@@ -84,4 +84,4 @@ XV6_DIR=/tmp/prism-rv-workloads/xv6-riscv .venv/bin/python tests/system/benchmar
 Options:
 - `--workload {usertests,usertests-q,boot}` (default: `usertests`)
 - `--elf <path>` to benchmark a standalone HTIF ELF under `prism-rv --stats`
-- `--timeout <seconds>` (default: `300`)
+- `--timeout <seconds>` (default: `900`)

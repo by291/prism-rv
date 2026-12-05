@@ -130,6 +130,9 @@ class PtyConsole:
                 close_fds=True,
                 start_new_session=True,
             )
+        except BaseException:
+            os.close(master_fd)
+            raise
         finally:
             os.close(slave_fd)
 

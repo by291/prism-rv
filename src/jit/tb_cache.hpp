@@ -19,9 +19,9 @@
 //         direct ARM64 `B` to `to_tb.entry`, tracking cross-4 KiB-page edges so
 //         `flush_vaddr_cache()` restores their original exit stubs without
 //         flushing the entire `CodeCache`.
-//       * `flush_vaddr_cache()`: clears `vaddr_map_`, invalidates `jump_cache_`,
+//       * `flush_vaddr_cache()`: clears `vaddr_slots_`, invalidates `jump_cache_`,
 //         and unchains cross-page direct branches (called on `satp`/`sfence.vma`).
-//       * `flush_all()`: resets `CodeCache`, clears `phys_map_`, `vaddr_map_`,
+//       * `flush_all()`: resets `CodeCache`, clears `phys_map_`, `vaddr_slots_`,
 //         and `jump_cache_` (called on `fence.i`, SMC, or cache exhaustion).
 // =============================================================================
 
@@ -105,11 +105,11 @@ class TbCache {
   // Physical-address lookup preserved across `satp` switches / `sfence.vma`.
   CompiledTb* lookup_phys(const TbKey& key) const;
 
-  // Stores `tb` under `key` and binds `vaddr` in both `vaddr_map_` and `jump_cache_`.
+  // Stores `tb` under `key` and binds `vaddr` in both `vaddr_slots_` and `jump_cache_`.
   // Returns `nullptr` if `tb.entry == nullptr`.
   CompiledTb* insert(const TbKey& key, uint64_t vaddr, const CompiledTb& tb);
 
-  // Binds `vaddr` -> `tb` in `vaddr_map_` and `jump_cache_` (e.g., after a `lookup_phys` hit).
+  // Binds `vaddr` -> `tb` in `vaddr_slots_` and `jump_cache_` (e.g., after a `lookup_phys` hit).
   void bind_vaddr(uint64_t vaddr, CompiledTb& tb);
 
   // Patches `from_tb.exit_patch_addrs[slot]` to jump directly to `to_tb.entry`.

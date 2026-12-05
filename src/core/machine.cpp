@@ -301,6 +301,11 @@ bool Machine::poll_stdin(int timeout_ms, bool tty_active) {
     return false;
   }
 
+  if ((pfd.revents & (POLLERR | POLLNVAL)) != 0 && (pfd.revents & POLLIN) == 0) {
+    stdin_eof_ = true;
+    return false;
+  }
+
   if ((pfd.revents & (POLLIN | POLLHUP)) == 0) {
     return false;
   }
@@ -454,24 +459,29 @@ CompiledTb* Machine::resolve_tb(Addr pc) {
     return nullptr;
   }
 
-  uint64_t lo16 = 0;
-  if (!bus_.read_phys(tr.paddr, 2, lo16)) {
+  std::optional<Addr> straddle_paddr2;
+  if ((pc & kPageMask) == kStraddlePageOffset) {
+    uint64_t lo16 = 0;
+    if (!bus_.read_phys(tr.paddr, 2, lo16)) {
+      raise_immediate_trap(TrapCause::exception(ExceptionCode::InstructionAccessFault, pc));
+      return nullptr;
+    }
+    if ((lo16 & 0x3ULL) == 0x3ULL) {
+      const TranslateResult tr2 = mmu_.translate(cpu_, csrs_, pc + 2ULL, AccessType::Fetch);
+      if (!tr2.ok) {
+        raise_immediate_trap(tr2.fault);
+        return nullptr;
+      }
+      if (!bus_.is_phys_mapped(tr2.paddr, 2)) {
+        raise_immediate_trap(
+            TrapCause::exception(ExceptionCode::InstructionAccessFault, pc + 2ULL));
+        return nullptr;
+      }
+      straddle_paddr2 = tr2.paddr;
+    }
+  } else if (!bus_.is_phys_mapped(tr.paddr, 2)) {
     raise_immediate_trap(TrapCause::exception(ExceptionCode::InstructionAccessFault, pc));
     return nullptr;
-  }
-
-  std::optional<Addr> straddle_paddr2;
-  if ((pc & kPageMask) == kStraddlePageOffset && (lo16 & 0x3ULL) == 0x3ULL) {
-    const TranslateResult tr2 = mmu_.translate(cpu_, csrs_, pc + 2ULL, AccessType::Fetch);
-    if (!tr2.ok) {
-      raise_immediate_trap(tr2.fault);
-      return nullptr;
-    }
-    if (!bus_.is_phys_mapped(tr2.paddr, 2)) {
-      raise_immediate_trap(TrapCause::exception(ExceptionCode::InstructionAccessFault, pc + 2ULL));
-      return nullptr;
-    }
-    straddle_paddr2 = tr2.paddr;
   }
 
   const TbKey key{tr.paddr, cpu_.priv, build_tb_flags(csrs_, pc)};
@@ -564,6 +574,13 @@ void Machine::run_jit_slice(uint64_t slice_budget) {
 
     if (cpu_.exit_reason == static_cast<uint64_t>(JitExitReason::DirectUnchained) &&
         cpu_.exit_slot_addr != 0ULL) {
+      // Stop before fetching/translating `next_pc` when the slice budget is
+      // already exhausted so `max_insns`, `tohost`, and pending interrupts run
+      // before any speculative fault can fire on `next_pc`.
+      if (cpu_.exec_budget == 0ULL) {
+        break;
+      }
+
       void* const exit_slot = reinterpret_cast<void*>(cpu_.exit_slot_addr);
       CompiledTb* owner_tb = nullptr;
       uint8_t owner_slot = 0;
@@ -597,10 +614,11 @@ void Machine::run_jit_slice(uint64_t slice_budget) {
           // W^X permissions and I-cache invalidation across `sfence.vma`.
           const uintptr_t slot_val = reinterpret_cast<uintptr_t>(exit_slot);
           auto& hot = jit_->cross_page_hot[(slot_val >> 2) & JitState::kCrossPageHotMask];
-          if (hot.slot_addr == slot_val && hot.vflush_gen == vflush_gen) {
+          if (hot.slot_addr == slot_val && hot.flush_gen == flush_gen &&
+              hot.vflush_gen == vflush_gen) {
             ++hot.hits;
           } else {
-            hot = {slot_val, vflush_gen, 1U};
+            hot = {slot_val, flush_gen, vflush_gen, 1U};
           }
           should_chain = (hot.hits >= 4U);
         }
@@ -679,6 +697,7 @@ void Machine::print_stats_summary() const {
 }
 
 int Machine::run() {
+  g_sigint_received = 0;
   RawTerminalGuard tty_guard(cfg_.enable_stdin);
   const auto t_start = std::chrono::steady_clock::now();
 

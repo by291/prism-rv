@@ -4,6 +4,8 @@
 
 #include <gtest/gtest.h>
 
+#include <unistd.h>
+
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -777,6 +779,141 @@ TEST(MachineElfTest, FenceIWithoutSmcPreservesCodeCacheAndTracksTlbHits) {
   EXPECT_EQ(machine.stats().code_cache_flushes, 0ULL);
   EXPECT_GE(machine.stats().tlb_hits, 100ULL);
   EXPECT_GT(machine.stats().tlb_hit_rate(), 0.90);
+}
+
+class ScopedStdinRedirect {
+ public:
+  ScopedStdinRedirect() : saved_stdin_(::dup(STDIN_FILENO)) {}
+
+  ~ScopedStdinRedirect() {
+    if (pipe_write_fd_ >= 0) {
+      ::close(pipe_write_fd_);
+    }
+    if (saved_stdin_ >= 0) {
+      ::dup2(saved_stdin_, STDIN_FILENO);
+      ::close(saved_stdin_);
+    } else {
+      ::close(STDIN_FILENO);
+    }
+  }
+
+  ScopedStdinRedirect(const ScopedStdinRedirect&) = delete;
+  ScopedStdinRedirect& operator=(const ScopedStdinRedirect&) = delete;
+
+  void close_stdin() { ::close(STDIN_FILENO); }
+
+  bool redirect_to_open_pipe() {
+    int fds[2] = {-1, -1};
+    if (::pipe(fds) != 0) {
+      return false;
+    }
+    if (fds[0] != STDIN_FILENO) {
+      if (::dup2(fds[0], STDIN_FILENO) < 0) {
+        ::close(fds[0]);
+        ::close(fds[1]);
+        return false;
+      }
+      ::close(fds[0]);
+    }
+    pipe_write_fd_ = fds[1];
+    return true;
+  }
+
+ private:
+  int saved_stdin_ = -1;
+  int pipe_write_fd_ = -1;
+};
+
+TEST(MachineElfTest, ClosedStdinHaltsCleanlyOnWfi) {
+  TempElfFile closed_from_start_elf("wfi_closed_stdin");
+  {
+    std::vector<uint8_t> code;
+    push_u32(code, encode_wfi());
+    push_u32(code, encode_jal(-4, 0));
+    write_rv64_elf(closed_from_start_elf.path, kDramBase, kDramBase, kDramBase, code);
+  }
+
+  TempElfFile closed_before_wfi_elf("wfi_closed_stdin_uart");
+  {
+    std::vector<uint8_t> code;
+    push_u32(code, encode_lui(static_cast<uint32_t>(kUartBase >> 12), 10));
+    push_u32(code, encode_addi('W', 0, 12));
+    push_u32(code, encode_sb(0, 12, 10));
+    push_u32(code, encode_wfi());
+    push_u32(code, encode_jal(-4, 0));
+    write_rv64_elf(closed_before_wfi_elf.path, kDramBase, kDramBase, kDramBase, code);
+  }
+
+  for (const auto mode : {MachineConfig::ExecMode::IrInterp, MachineConfig::ExecMode::Jit}) {
+    {
+      MachineConfig cfg;
+      cfg.kernel_path = closed_from_start_elf.path.string();
+      cfg.ram_mb = 4;
+      cfg.exec_mode = mode;
+      cfg.enable_htif = false;
+      cfg.enable_stdin = true;
+
+      Machine machine(cfg);
+      ScopedStdinRedirect stdin_guard;
+      stdin_guard.close_stdin();
+      EXPECT_EQ(machine.run(), 0);
+      EXPECT_LE(machine.stats().guest_insns, 16ULL);
+    }
+
+    {
+      ScopedStdinRedirect stdin_guard;
+      ASSERT_TRUE(stdin_guard.redirect_to_open_pipe());
+      bool closed = false;
+
+      MachineConfig cfg;
+      cfg.kernel_path = closed_before_wfi_elf.path.string();
+      cfg.ram_mb = 4;
+      cfg.exec_mode = mode;
+      cfg.enable_htif = false;
+      cfg.enable_stdin = true;
+      cfg.uart_tx_callback = [&stdin_guard, &closed](uint8_t b) {
+        if (b == 'W' && !closed) {
+          closed = true;
+          stdin_guard.close_stdin();
+        }
+      };
+
+      Machine machine(cfg);
+      EXPECT_EQ(machine.run(), 0);
+      EXPECT_TRUE(closed);
+      EXPECT_LE(machine.stats().guest_insns, 16ULL);
+    }
+  }
+}
+
+TEST(MachineElfTest, DirectUnchainedAtMaxInsnsDoesNotSpeculativelyFaultNextPc) {
+  TempElfFile elf_file("direct_unchained_max_insns");
+  std::vector<uint8_t> code;
+  // Two-instruction TB ending in `jal x0, -8`, targeting unmapped `0x7FFF_FFFC`
+  // right when `max_insns = 2` expires (`exec_budget == 0`).
+  push_u32(code, encode_addi(42, 0, 10));
+  push_u32(code, encode_jal(-8, 0));
+  write_rv64_elf(elf_file.path, kDramBase, kDramBase, kDramBase, code);
+
+  for (const auto mode : {MachineConfig::ExecMode::IrInterp, MachineConfig::ExecMode::Jit}) {
+    MachineConfig cfg;
+    cfg.kernel_path = elf_file.path.string();
+    cfg.ram_mb = 4;
+    cfg.exec_mode = mode;
+    cfg.enable_htif = false;
+    cfg.enable_stdin = false;
+    cfg.max_insns = 2;
+
+    Machine machine(cfg);
+    EXPECT_EQ(machine.run(), 0);
+    EXPECT_EQ(machine.stats().guest_insns, 2ULL);
+    EXPECT_EQ(machine.cpu().gpr[10], 42ULL);
+    EXPECT_EQ(machine.cpu().pc, kDramBase - 4ULL);
+    EXPECT_EQ(machine.csrs().mepc(), 0ULL);
+    const auto mcause = machine.csrs().read(prism::csr::kMcause, machine.cpu());
+    ASSERT_TRUE(mcause.ok);
+    EXPECT_EQ(mcause.value, 0ULL);
+  }
 }
 
 }  // namespace

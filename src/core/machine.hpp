@@ -109,6 +109,7 @@ class Machine {
   struct JitState {
     struct CrossPageHotEntry {
       uintptr_t slot_addr = 0;
+      uint64_t flush_gen = 0;
       uint64_t vflush_gen = 0;
       uint32_t hits = 0;
     };
