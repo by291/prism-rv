@@ -961,7 +961,7 @@ void emit_out_of_line_stubs(EmitCtx& ctx) {
   emit_mov_u64(a, asmjit::a64::x16, static_cast<uint64_t>(JitExitReason::BudgetExpired));
   check_asm(a.str(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kExitReasonOffset)),
             "str budget exit_reason");
-  if (ctx.needs_trap_exit) {
+  if (ctx.needs_indirect_exit || ctx.needs_trap_exit) {
     check_asm(a.b(ctx.exit_epilogue_stub_label), "b exit_epilogue");
   }
 

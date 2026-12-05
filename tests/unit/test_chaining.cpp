@@ -473,6 +473,23 @@ TEST(ChainingTest, InlineJumpCacheHitsAndSerializingBudgetCheck) {
   EXPECT_EQ(h.cpu.exit_reason, static_cast<uint64_t>(JitExitReason::IndirectMiss));
   EXPECT_EQ(h.cpu.exec_budget, 48ULL);
   EXPECT_EQ(h.cpu.pc, kDramBase + 0x0CULL);
+
+  // 6. Entry with `exec_budget == 0` on a pure-ALU + `jalr` TB (`needs_indirect_exit`,
+  //    `!needs_trap_exit`) must branch cleanly from `exit_budget` to `exit_epilogue`
+  //    at `tb.start_pc` without falling through into indirect stubs.
+  h.cpu.trap_pending = false;
+  h.cpu.pc = kDramBase + 0x100ULL;
+  h.cpu.gpr[1] = kDramBase + 0x0CULL;
+  h.cpu.gpr[10] = 500ULL;
+  const uint64_t instret_before_zero = h.cpu.instret;
+  h.cpu.exec_budget = 0ULL;
+  h.trampoline.enter(h.cpu, callee_tb->entry);
+  EXPECT_EQ(h.cpu.exec_budget, 0ULL);
+  EXPECT_EQ(h.cpu.exit_reason, static_cast<uint64_t>(JitExitReason::BudgetExpired));
+  EXPECT_EQ(h.cpu.pc, kDramBase + 0x100ULL);
+  EXPECT_EQ(h.cpu.next_pc, kDramBase + 0x100ULL);
+  EXPECT_EQ(h.cpu.gpr[10], 500ULL);
+  EXPECT_EQ(h.cpu.instret, instret_before_zero);
 }
 
 TEST(ChainingTest, JumpCacheDistinguishesCompressedBit1AndCollisions) {
@@ -651,6 +668,61 @@ TEST(ChainingTest, CrossPageDirectChainsUnchainedOnFlushVaddrCache) {
   ASSERT_TRUE(h.cpu.trap_pending);
   EXPECT_EQ(h.cpu.gpr[10], 55ULL);
   EXPECT_EQ(h.tb_cache.chain_count(), chains_before_same);
+
+  // Regression check (Important Finding 1): edge targeting a page-straddling
+  // `0x...FFE` TB on the SAME virtual page `0x10000`:
+  //   - `0x10FFA`: `addi x10, x0, 1` (ends TB before `0x10FFE`, `ExitDirect(0, 0x10FFE, 1)`)
+  //   - `0x10FFE`: low 16 bits (`0x0513`) in shared `pa_from + 0xFFE`, upper 16 bits in
+  //                `va_next` (`pa_next_1` = `addi x10, x0, 333` vs `pa_next_2` = `addi x10, x0,
+  //                444`)
+  //   - `0x11002`: `ecall`
+  // Switching `satp` from AS1 -> AS2 and flushing `vaddr` cache MUST unchain
+  // `0x10FFA -> 0x10FFE` even though both start PCs lie on `0x10000`!
+  const uint32_t insn_333 = encode_i(333, 0, 0U, 10, 0x13U);  // 0x14D00513
+  const uint32_t insn_444 = encode_i(444, 0, 0U, 10, 0x13U);  // 0x1BC00513
+  ASSERT_EQ(insn_333 & 0xFFFFU, insn_444 & 0xFFFFU);
+
+  std::vector<uint8_t> straddle_caller;
+  push_u32(straddle_caller, encode_i(1, 0, 0U, 10, 0x13U));
+  push_u16(straddle_caller, static_cast<uint16_t>(insn_333 & 0xFFFFU));
+  h.write_bytes(pa_from + 0xFFAULL, straddle_caller);
+
+  std::vector<uint8_t> upper_1;
+  push_u16(upper_1, static_cast<uint16_t>(insn_333 >> 16));
+  push_u32(upper_1, encode_ecall());
+  h.write_bytes(pa_next_1, upper_1);
+
+  std::vector<uint8_t> upper_2;
+  push_u16(upper_2, static_cast<uint16_t>(insn_444 >> 16));
+  push_u32(upper_2, encode_ecall());
+  h.write_bytes(pa_next_2, upper_2);
+
+  const uint64_t va_straddle_caller = 0x10FFAULL;
+  ASSERT_TRUE(h.csrs.write(prism::csr::kSatp, h.cpu, make_sv39_satp(l2_1), changed));
+  h.tlb.flush_all();
+  h.tb_cache.flush_vaddr_cache();
+
+  h.cpu.trap_pending = false;
+  h.cpu.pc = va_straddle_caller;
+  h.cpu.gpr[10] = 0;
+  h.run_slice(50);
+  ASSERT_TRUE(h.cpu.trap_pending);
+  EXPECT_EQ(h.cpu.gpr[10], 333ULL);
+
+  // Switch to AS2 and flush: `0x10FFA -> 0x10FFE` MUST have been unchained
+  // so `0x10FFE` re-translates against `pa_next_2` and produces `444` (not `333`)!
+  const uint64_t chains_before_straddle_switch = h.tb_cache.chain_count();
+  ASSERT_TRUE(h.csrs.write(prism::csr::kSatp, h.cpu, make_sv39_satp(l2_2), changed));
+  h.tlb.flush_all();
+  h.tb_cache.flush_vaddr_cache();
+
+  h.cpu.trap_pending = false;
+  h.cpu.pc = va_straddle_caller;
+  h.cpu.gpr[10] = 0;
+  h.run_slice(50);
+  ASSERT_TRUE(h.cpu.trap_pending);
+  EXPECT_EQ(h.cpu.gpr[10], 444ULL);
+  EXPECT_GT(h.tb_cache.chain_count(), chains_before_straddle_switch);
 }
 
 TEST(ChainingTest, SmcAndFenceIInvalidateChainedTbsReviewFocus2) {

@@ -100,11 +100,12 @@ void TbCache::chain(CompiledTb& from_tb, uint8_t slot, const CompiledTb& to_tb) 
 
   backend_.patch_direct_jump(code_cache_, patch_addr, to_tb.entry);
 
-  // Any cross-page target (or page-straddling 0x...FFE start PC) depends on the
-  // active Sv39 virtual-to-physical translation and must be unchained on `satp` /
-  // `sfence.vma` flushes.
+  // Any cross-page target (or page-straddling 0x...FFE start PC on either side)
+  // depends on the active Sv39 virtual-to-physical translation and must be
+  // unchained on `satp` / `sfence.vma` flushes.
   const bool cross_page = ((from_tb.start_pc & ~kPageMask) != (to_tb.start_pc & ~kPageMask)) ||
-                          ((from_tb.start_pc & kPageMask) == (kPageSize - 2ULL));
+                          ((from_tb.start_pc & kPageMask) == (kPageSize - 2ULL)) ||
+                          ((to_tb.start_pc & kPageMask) == (kPageSize - 2ULL));
   if (have_orig) {
     if (existing != active_patches_.end()) {
       const bool was_cross_page = existing->second.cross_page;
@@ -130,6 +131,17 @@ void TbCache::chain(CompiledTb& from_tb, uint8_t slot, const CompiledTb& to_tb) 
 void TbCache::flush_vaddr_cache() {
   vaddr_map_.clear();
   clear_jump_cache();
+
+  // Page-straddling TBs starting at `0x...FFE` fetch their upper 16 bits from
+  // the next virtual page (`P + 1`), so `phys_pc` of byte 0 alone cannot validate
+  // them across Sv39 `satp` / `sfence.vma` switches.
+  for (auto it = phys_map_.begin(); it != phys_map_.end();) {
+    if (it->second != nullptr && (it->second->start_pc & kPageMask) == (kPageSize - 2ULL)) {
+      it = phys_map_.erase(it);
+    } else {
+      ++it;
+    }
+  }
 
   if (!cross_page_addrs_.empty()) {
     // Coalesce `MAP_JIT` write-protection toggles across all restored patches.
