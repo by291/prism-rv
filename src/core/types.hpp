@@ -1,5 +1,18 @@
 #pragma once
 
+// =============================================================================
+// core/types.hpp — Fundamental Guest Address, Register, and Privilege Types
+// =============================================================================
+//
+// Shared architectural primitives used across the frontend, IR, MMU, JIT
+// backend, and device models:
+//   - `Addr` / `RegIdx`: 64-bit guest addresses and 5-bit GPR indices (x0..x31).
+//   - Page geometry constants (`kPageShift`, `kPageSize`, `kPageMask`) matching
+//     RISC-V Sv39 4 KiB base pages.
+//   - `PrivMode`: architectural 2-bit privilege level encodings (`U=0`, `S=1`,
+//     `M=3`) matching `mstatus.MPP` and `sstatus.SPP`.
+// =============================================================================
+
 #include <cstddef>
 #include <cstdint>
 #include <string_view>

@@ -1,3 +1,7 @@
+// =============================================================================
+// core/isa_config.cpp — RV64 ISA String Parser & `misa` Bitmask Computation
+// =============================================================================
+
 #include "core/isa_config.hpp"
 
 #include <cctype>

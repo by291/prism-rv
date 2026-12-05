@@ -1,5 +1,18 @@
 #pragma once
 
+// =============================================================================
+// core/isa_config.hpp — Modular RISC-V ISA Extension Configuration & `misa`
+// =============================================================================
+//
+// Models enabled RISC-V ISA extensions explicitly as a bitmask (`IsaExt`) so
+// decoder tables, CSR descriptors, and `misa` generation stay decoupled and
+// extensible:
+//   - Phase 1 default profile: `rv64imac_zicsr_zifencei_zicntr_sstc`.
+//   - Reserved Phase 2+ slots: `F`, `D`, `Zbb`, and `V`.
+//   - Any instruction or CSR belonging to a disabled extension traps cleanly
+//     with `IllegalInstruction` rather than relying on scattered ad-hoc checks.
+// =============================================================================
+
 #include <cstdint>
 #include <string_view>
 

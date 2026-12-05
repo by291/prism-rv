@@ -1,5 +1,14 @@
 #pragma once
 
+// =============================================================================
+// core/stats.hpp — Execution, SoftTLB, and JIT Block-Chaining Counters
+// =============================================================================
+//
+// Lightweight runtime counters exposed via `--stats` and used to benchmark
+// `prism-rv` against `qemu-system-riscv64` and validate SoftTLB hit rate and
+// direct/indirect block-chaining effectiveness.
+// =============================================================================
+
 #include <cstdint>
 
 namespace prism {

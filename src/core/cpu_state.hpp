@@ -1,5 +1,20 @@
 #pragma once
 
+// =============================================================================
+// core/cpu_state.hpp — Standard-Layout Guest Hart & JIT Runtime State
+// =============================================================================
+//
+// Defines `CpuState`, the single shared state block accessed by both C++
+// subsystems (MMU, CSRs, devices, IR interpreter) and ARM64 JIT machine code:
+//   - Strictly standard-layout and trivially copyable so C++ `offsetof` and
+//     ARM64 `[x19, #offset]` addressing stay guaranteed in lockstep.
+//   - `gpr[32]` starts at byte offset 0 (`[x19, #r*8]`), and the entire struct
+//     stays well under 4 KiB for single-instruction scaled addressing.
+//   - Holds hot JIT runtime pointers (`tlb_ptr`, `jump_cache_ptr`,
+//     `machine_ptr`) and exit/trap handoff fields (`exec_budget`,
+//     `exit_reason`, `exit_slot_addr`, `next_pc`, `pending_trap`).
+// =============================================================================
+
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
