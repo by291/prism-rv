@@ -119,6 +119,18 @@ target_link_libraries(prism_runtime
     prism_warnings
 )
 
+# Target-agnostic linear-scan register allocator and JIT compilation backend.
+add_library(prism_jit STATIC
+  src/jit/reg_alloc.cpp
+)
+target_link_libraries(prism_jit
+  PUBLIC
+    prism_core
+    prism_ir
+  PRIVATE
+    prism_warnings
+)
+
 enable_testing()
 
 add_executable(prism_unit_tests
@@ -127,11 +139,13 @@ add_executable(prism_unit_tests
   tests/unit/test_decoder.cpp
   tests/unit/test_ir.cpp
   tests/unit/test_mmu_tlb.cpp
+  tests/unit/test_reg_alloc.cpp
   tests/unit/test_translator_tb.cpp
   tests/unit/test_translators.cpp
 )
 target_link_libraries(prism_unit_tests PRIVATE
   prism_frontend
+  prism_jit
   prism_runtime
   prism_warnings
   GTest::gtest_main
