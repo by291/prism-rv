@@ -1,0 +1,69 @@
+cmake_minimum_required(VERSION 3.24)
+
+project(prism-rv VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+# Locate all Phase 1 dependencies provisioned by vcpkg manifest mode.
+find_package(asmjit CONFIG REQUIRED)
+find_package(capstone CONFIG REQUIRED)
+find_package(CLI11 CONFIG REQUIRED)
+find_package(elfio CONFIG REQUIRED)
+find_package(fmt CONFIG REQUIRED)
+find_package(GTest CONFIG REQUIRED)
+find_package(spdlog CONFIG REQUIRED)
+
+# Verify every imported vcpkg target name at configure time so downstream
+# subsystems can link them directly without target-name mismatches.
+foreach(_prism_dep IN ITEMS
+    asmjit::asmjit
+    capstone::capstone
+    CLI11::CLI11
+    elfio::elfio
+    fmt::fmt
+    GTest::gtest
+    GTest::gtest_main
+    spdlog::spdlog)
+  if(NOT TARGET "${_prism_dep}")
+    message(FATAL_ERROR "Expected vcpkg target '${_prism_dep}' was not defined.")
+  endif()
+endforeach()
+
+# Shared warning flags applied strictly to prism-rv first-party targets.
+add_library(prism_warnings INTERFACE)
+target_compile_options(prism_warnings INTERFACE
+  -Wall
+  -Wextra
+  -Wpedantic
+)
+
+# Core architectural state, ISA configuration, CSR, trap, and machine runtime.
+add_library(prism_core STATIC
+  src/core/isa_config.cpp
+)
+target_include_directories(prism_core PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(prism_core
+  PUBLIC
+    fmt::fmt
+    spdlog::spdlog
+  PRIVATE
+    prism_warnings
+)
+
+enable_testing()
+
+add_executable(prism_unit_tests
+  tests/unit/test_core.cpp
+)
+target_link_libraries(prism_unit_tests PRIVATE
+  prism_core
+  prism_warnings
+  GTest::gtest_main
+)
+
+add_test(NAME prism_unit_tests COMMAND prism_unit_tests)

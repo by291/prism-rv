@@ -1,0 +1,27 @@
+# Build outputs and artifacts
+build/
+cmake-build-*/
+out/
+*.o
+*.obj
+*.a
+*.so
+*.dylib
+*.d
+compile_commands.json
+
+# vcpkg manifest artifacts if installed outside build/
+vcpkg_installed/
+
+# Python virtual environment and caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Editor / OS metadata
+.DS_Store
+*.swp
+*.swo
+.vscode/
+.idea/

@@ -1,0 +1,22 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "prism-rv",
+  "version": "0.1.0",
+  "description": "QEMU-inspired RV64 full-system JIT emulator on macOS Apple Silicon",
+  "dependencies": [
+    "asmjit",
+    {
+      "name": "capstone",
+      "default-features": false,
+      "features": [
+        "arm64",
+        "riscv"
+      ]
+    },
+    "cli11",
+    "elfio",
+    "fmt",
+    "gtest",
+    "spdlog"
+  ]
+}
