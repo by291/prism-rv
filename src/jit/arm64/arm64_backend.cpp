@@ -70,6 +70,7 @@ constexpr int32_t kJumpCachePtrOffset = static_cast<int32_t>(offsetof(CpuState, 
 constexpr int32_t kExitReasonOffset = static_cast<int32_t>(offsetof(CpuState, exit_reason));
 constexpr int32_t kExitSlotAddrOffset = static_cast<int32_t>(offsetof(CpuState, exit_slot_addr));
 constexpr int32_t kNextPcOffset = static_cast<int32_t>(offsetof(CpuState, next_pc));
+constexpr int32_t kTlbHitsOffset = static_cast<int32_t>(offsetof(CpuState, tlb_hits));
 constexpr int32_t kIndirectCacheHitsOffset =
     static_cast<int32_t>(offsetof(CpuState, indirect_cache_hits));
 
@@ -85,8 +86,9 @@ static_assert(sizeof(JumpCacheEntry) == 16 && kJumpCacheSize == 2048,
 static_assert(offsetof(JumpCacheEntry, vaddr) == 0 && offsetof(JumpCacheEntry, tb_entry) == 8,
               "JumpCache fast path assumes ldp {vaddr, tb_entry}");
 static_assert(offsetof(CpuState, gpr) == 0, "CpuState::gpr must start at offset 0");
-static_assert(kJumpCachePtrOffset % 8 == 0 && kIndirectCacheHitsOffset % 8 == 0,
-              "CpuState JumpCache fields must remain 8-byte aligned");
+static_assert(kJumpCachePtrOffset % 8 == 0 && kTlbHitsOffset % 8 == 0 &&
+                  kIndirectCacheHitsOffset % 8 == 0,
+              "CpuState SoftTLB/JumpCache fields must remain 8-byte aligned");
 static_assert(kIndirectCacheHitsOffset + 8 <= 4096,
               "CpuState offsets must fit ARM64 single-insn ldr/str");
 
@@ -412,6 +414,13 @@ asmjit::a64::GpX emit_soft_tlb_fast_path(EmitCtx& ctx, const IrInst& inst, bool 
   check_asm(a.b_ne(slow_label), "b.ne tlb_miss");
   check_asm(a.ldr(asmjit::a64::x17, asmjit::a64::ptr(asmjit::a64::x16, kHostAddendOffset)),
             "ldr host_addend");
+
+  // Track inline SoftTLB hits in `CpuState::tlb_hits` (`x16` is free scratch).
+  check_asm(a.ldr(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kTlbHitsOffset)),
+            "ldr tlb_hits");
+  check_asm(a.add(asmjit::a64::x16, asmjit::a64::x16, 1), "add tlb_hits");
+  check_asm(a.str(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kTlbHitsOffset)),
+            "str tlb_hits");
 
   if (src1_loc.is_spilled) {
     // Restore unmasked `vaddr` into `x28` after using `x28` for `page_vaddr`.

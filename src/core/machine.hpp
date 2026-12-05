@@ -22,6 +22,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -106,6 +107,14 @@ class Machine {
 
  private:
   struct JitState {
+    struct CrossPageHotEntry {
+      uintptr_t slot_addr = 0;
+      uint64_t vflush_gen = 0;
+      uint32_t hits = 0;
+    };
+    static constexpr size_t kCrossPageHotSize = 1024;
+    static constexpr size_t kCrossPageHotMask = kCrossPageHotSize - 1U;
+
     JitState(const RuntimeHelperTable& helpers, ExecStats* stats);
 
     Arm64Trampoline trampoline;
@@ -113,6 +122,7 @@ class Machine {
     Arm64Backend backend;
     TbCache tb_cache;
     std::unordered_map<void*, std::pair<CompiledTb*, uint8_t>> patch_slot_owners;
+    std::array<CrossPageHotEntry, kCrossPageHotSize> cross_page_hot{};
   };
 
   void configure_tracing();
@@ -155,6 +165,7 @@ class Machine {
   std::optional<Addr> tohost_addr_;
 
   uint64_t last_instret_ = 0;
+  uint64_t next_stdin_poll_insns_ = 0;
   uint64_t tick_remainder_ = 0;
   uint64_t insns_per_tick_ = 1;
   double wall_seconds_ = 0.0;

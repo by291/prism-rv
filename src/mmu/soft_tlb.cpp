@@ -11,12 +11,16 @@ SoftTlb::SoftTlb() noexcept {
 }
 
 void SoftTlb::flush_all() noexcept {
+  if (!dirty_) {
+    return;
+  }
   for (SoftTlbEntry& entry : entries_) {
     entry.read_tag = kInvalidTlbTag;
     entry.write_tag = kInvalidTlbTag;
     entry.exec_tag = kInvalidTlbTag;
     entry.host_addend = 0;
   }
+  dirty_ = false;
 }
 
 void SoftTlb::flush_vaddr(uint64_t vaddr) noexcept {
@@ -81,6 +85,7 @@ void SoftTlb::install_tag(uint64_t vaddr, uint8_t* page_host_ptr,
   }
 
   entry.*tag_field = page_vaddr;
+  dirty_ = true;
 }
 
 }  // namespace prism

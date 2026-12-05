@@ -107,6 +107,7 @@ class SoftTlb {
                    uint64_t SoftTlbEntry::* tag_field) noexcept;
 
   alignas(32) std::array<SoftTlbEntry, kSize> entries_{};
+  bool dirty_ = true;
 };
 
 }  // namespace prism

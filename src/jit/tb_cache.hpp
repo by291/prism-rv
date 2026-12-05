@@ -137,6 +137,12 @@ class TbCache {
   }
 
  private:
+  struct VaddrSlot {
+    uint64_t vaddr = 0;
+    uint64_t gen = 0;
+    CompiledTb* tb = nullptr;
+  };
+
   struct PatchedEdge {
     uint32_t orig_insn = 0;
     void* target_entry = nullptr;
@@ -144,6 +150,8 @@ class TbCache {
   };
 
   void clear_jump_cache() noexcept;
+  void invalidate_vaddr_slots() noexcept;
+  void rehash_vaddr_slots(size_t new_capacity);
 
   CodeCache& code_cache_;
   JitBackend& backend_;
@@ -152,7 +160,10 @@ class TbCache {
   // Arena owning `CompiledTb` descriptors so pointers remain stable across inserts.
   std::deque<CompiledTb> tbs_;
   std::unordered_map<TbKey, CompiledTb*, TbKeyHash> phys_map_;
-  std::unordered_map<uint64_t, CompiledTb*> vaddr_map_;
+  std::vector<TbKey> straddle_phys_keys_;
+  std::vector<VaddrSlot> vaddr_slots_;
+  uint64_t vaddr_gen_ = 1;
+  size_t vaddr_count_ = 0;
 
   // Tracks patched direct-exit slots so double-chaining is idempotent and
   // cross-page patches can be restored to their original stub on `flush_vaddr_cache()`.
@@ -160,6 +171,7 @@ class TbCache {
   std::vector<void*> cross_page_addrs_;
 
   alignas(16) std::array<JumpCacheEntry, kJumpCacheSize> jump_cache_{};
+  bool jump_cache_dirty_ = true;
 
   uint64_t chain_count_ = 0;
   uint64_t flush_count_ = 0;

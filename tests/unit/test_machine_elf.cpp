@@ -729,4 +729,54 @@ TEST(MachineElfTest, Sv39PagingSmcAndFenceIInIrInterpAndJit) {
   }
 }
 
+TEST(MachineElfTest, FenceIWithoutSmcPreservesCodeCacheAndTracksTlbHits) {
+  TempElfFile elf_file("fence_i_tlb_hits");
+
+  constexpr Addr kDataAddr = kDramBase + 0x2000ULL;
+  std::vector<uint8_t> code;
+  // x10 = kDataAddr, x11 = 64 (loop count), x12 = 0 (sum)
+  emit_load_u32_addr(code, 10, static_cast<uint32_t>(kDataAddr));
+  push_u32(code, encode_addi(64, 0, 11));
+  push_u32(code, encode_addi(0, 0, 12));
+
+  // loop: sd x11, 0(x10); lw x13, 0(x10); addw x12, x12, x13; fence.i; addi x11, x11, -1;
+  //       bne x11, x0, loop
+  const size_t loop_off = code.size();
+  push_u32(code, encode_sd(0, 11, 10));
+  push_u32(code, encode_lw(0, 10, 13));
+  // addw x12, x12, x13 -> funct7=0, rs2=13, rs1=12, funct3=0, rd=12, opcode=0x3B
+  push_u32(code, (13U << 20) | (12U << 15) | (12U << 7) | 0x3BU);
+  push_u32(code, encode_fence_i());
+  push_u32(code, encode_addi(-1, 11, 11));
+  // bne x11, x0, loop (funct3 = 1)
+  const int32_t loop_rel = static_cast<int32_t>(loop_off) - static_cast<int32_t>(code.size());
+  push_u32(code, encode_b(loop_rel, 0, 11, 1U, 0x63U));
+
+  // Write sum into kDataAddr + 8, then tohost = 1.
+  push_u32(code, encode_sd(8, 12, 10));
+  emit_load_u32_addr(code, 14, static_cast<uint32_t>(kTohostAddr));
+  push_u32(code, encode_addi(1, 0, 15));
+  push_u32(code, encode_sd(0, 15, 14));
+  push_u32(code, encode_jal(0, 0));
+
+  write_rv64_elf(elf_file.path, kDramBase, kDramBase, kDramBase, code, 0x4000, kTohostAddr);
+
+  MachineConfig cfg;
+  cfg.kernel_path = elf_file.path.string();
+  cfg.ram_mb = 4;
+  cfg.exec_mode = MachineConfig::ExecMode::Jit;
+  cfg.enable_htif = true;
+  cfg.enable_stdin = false;
+
+  Machine machine(cfg);
+  EXPECT_EQ(machine.run(), 0);
+
+  uint64_t sum = 0;
+  ASSERT_TRUE(machine.bus().read_phys(kDataAddr + 8ULL, 8, sum));
+  EXPECT_EQ(sum, 64ULL * 65ULL / 2ULL);
+  EXPECT_EQ(machine.stats().code_cache_flushes, 0ULL);
+  EXPECT_GE(machine.stats().tlb_hits, 100ULL);
+  EXPECT_GT(machine.stats().tlb_hit_rate(), 0.90);
+}
+
 }  // namespace

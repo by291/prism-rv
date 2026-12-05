@@ -100,6 +100,7 @@ TEST(CpuStateTest, StandardLayoutForJitOffsets) {
   EXPECT_EQ(offsetof(prism::CpuState, exit_reason) % 8, 0U);
   EXPECT_EQ(offsetof(prism::CpuState, exit_slot_addr) % 8, 0U);
   EXPECT_EQ(offsetof(prism::CpuState, next_pc) % 8, 0U);
+  EXPECT_EQ(offsetof(prism::CpuState, tlb_hits) % 8, 0U);
   EXPECT_EQ(offsetof(prism::CpuState, indirect_cache_hits) % 8, 0U);
   EXPECT_LT(sizeof(prism::CpuState), 4096U);
 

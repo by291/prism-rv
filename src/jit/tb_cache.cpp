@@ -13,6 +13,12 @@
 namespace prism {
 namespace {
 
+constexpr size_t kInitialVaddrSlots = 4096;
+
+size_t vaddr_hash(uint64_t vaddr, size_t mask) noexcept {
+  return static_cast<size_t>(((vaddr * 0x9e3779b97f4a7c15ULL) >> 32) & mask);
+}
+
 bool is_active_code_u32(const CodeCache& cache, const void* addr) noexcept {
   if (!cache.contains(addr) || cache.base() == nullptr) {
     return false;
@@ -29,13 +35,23 @@ bool is_active_code_u32(const CodeCache& cache, const void* addr) noexcept {
 }  // namespace
 
 TbCache::TbCache(CodeCache& code_cache, JitBackend& backend, ExecStats* stats)
-    : code_cache_(code_cache), backend_(backend), stats_(stats) {
+    : code_cache_(code_cache), backend_(backend), stats_(stats), vaddr_slots_(kInitialVaddrSlots) {
   clear_jump_cache();
 }
 
 CompiledTb* TbCache::lookup_vaddr(uint64_t vaddr) const {
-  const auto it = vaddr_map_.find(vaddr);
-  return (it != vaddr_map_.end()) ? it->second : nullptr;
+  const size_t mask = vaddr_slots_.size() - 1U;
+  size_t idx = vaddr_hash(vaddr, mask);
+  while (true) {
+    const VaddrSlot& slot = vaddr_slots_[idx];
+    if (slot.gen != vaddr_gen_) {
+      return nullptr;
+    }
+    if (slot.vaddr == vaddr) {
+      return slot.tb;
+    }
+    idx = (idx + 1U) & mask;
+  }
 }
 
 CompiledTb* TbCache::lookup_phys(const TbKey& key) const {
@@ -43,12 +59,59 @@ CompiledTb* TbCache::lookup_phys(const TbKey& key) const {
   return (it != phys_map_.end()) ? it->second : nullptr;
 }
 
+void TbCache::rehash_vaddr_slots(size_t new_capacity) {
+  std::vector<VaddrSlot> next(new_capacity);
+  const size_t mask = new_capacity - 1U;
+  for (const VaddrSlot& old : vaddr_slots_) {
+    if (old.gen != vaddr_gen_) {
+      continue;
+    }
+    size_t idx = vaddr_hash(old.vaddr, mask);
+    while (next[idx].gen == vaddr_gen_) {
+      idx = (idx + 1U) & mask;
+    }
+    next[idx] = old;
+  }
+  vaddr_slots_ = std::move(next);
+}
+
+void TbCache::invalidate_vaddr_slots() noexcept {
+  vaddr_count_ = 0;
+  ++vaddr_gen_;
+  if (vaddr_gen_ == 0ULL) {
+    for (VaddrSlot& slot : vaddr_slots_) {
+      slot.gen = 0;
+    }
+    vaddr_gen_ = 1ULL;
+  }
+}
+
 void TbCache::bind_vaddr(uint64_t vaddr, CompiledTb& tb) {
   if (tb.entry == nullptr) {
     return;
   }
-  vaddr_map_[vaddr] = &tb;
+  if ((vaddr_count_ + 1U) * 2U >= vaddr_slots_.size()) {
+    rehash_vaddr_slots(vaddr_slots_.size() * 2U);
+  }
+  const size_t mask = vaddr_slots_.size() - 1U;
+  size_t idx = vaddr_hash(vaddr, mask);
+  while (true) {
+    VaddrSlot& slot = vaddr_slots_[idx];
+    if (slot.gen != vaddr_gen_) {
+      slot.vaddr = vaddr;
+      slot.gen = vaddr_gen_;
+      slot.tb = &tb;
+      ++vaddr_count_;
+      break;
+    }
+    if (slot.vaddr == vaddr) {
+      slot.tb = &tb;
+      break;
+    }
+    idx = (idx + 1U) & mask;
+  }
   jump_cache_[jump_cache_index(vaddr)] = JumpCacheEntry{vaddr, tb.entry};
+  jump_cache_dirty_ = true;
 }
 
 CompiledTb* TbCache::insert(const TbKey& key, uint64_t vaddr, const CompiledTb& tb) {
@@ -65,6 +128,9 @@ CompiledTb* TbCache::insert(const TbKey& key, uint64_t vaddr, const CompiledTb& 
     tbs_.push_back(tb);
     stored = &tbs_.back();
     phys_map_[key] = stored;
+    if ((tb.start_pc & kPageMask) == (kPageSize - 2ULL)) {
+      straddle_phys_keys_.push_back(key);
+    }
   }
 
   bind_vaddr(vaddr, *stored);
@@ -129,18 +195,17 @@ void TbCache::chain(CompiledTb& from_tb, uint8_t slot, const CompiledTb& to_tb) 
 }
 
 void TbCache::flush_vaddr_cache() {
-  vaddr_map_.clear();
+  invalidate_vaddr_slots();
   clear_jump_cache();
 
   // Page-straddling TBs starting at `0x...FFE` fetch their upper 16 bits from
   // the next virtual page (`P + 1`), so `phys_pc` of byte 0 alone cannot validate
   // them across Sv39 `satp` / `sfence.vma` switches.
-  for (auto it = phys_map_.begin(); it != phys_map_.end();) {
-    if (it->second != nullptr && (it->second->start_pc & kPageMask) == (kPageSize - 2ULL)) {
-      it = phys_map_.erase(it);
-    } else {
-      ++it;
+  if (!straddle_phys_keys_.empty()) {
+    for (const TbKey& key : straddle_phys_keys_) {
+      phys_map_.erase(key);
     }
+    straddle_phys_keys_.clear();
   }
 
   if (!cross_page_addrs_.empty()) {
@@ -165,7 +230,8 @@ void TbCache::flush_vaddr_cache() {
 void TbCache::flush_all() {
   code_cache_.reset();
   phys_map_.clear();
-  vaddr_map_.clear();
+  straddle_phys_keys_.clear();
+  invalidate_vaddr_slots();
   tbs_.clear();
   active_patches_.clear();
   cross_page_addrs_.clear();
@@ -178,7 +244,11 @@ void TbCache::flush_all() {
 }
 
 void TbCache::clear_jump_cache() noexcept {
+  if (!jump_cache_dirty_) {
+    return;
+  }
   jump_cache_.fill(JumpCacheEntry{kInvalidJumpVaddr, nullptr});
+  jump_cache_dirty_ = false;
 }
 
 }  // namespace prism

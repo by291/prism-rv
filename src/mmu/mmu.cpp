@@ -197,7 +197,16 @@ Mmu::WalkResult Mmu::walk_sv39(const CpuState& cpu, const CsrBank& csrs, uint64_
 }
 
 bool Mmu::commit_ad_update(const WalkResult& walk) {
-  return !walk.needs_ad_write || bus_.write_phys(walk.pte_addr, 8, walk.updated_pte);
+  if (!walk.needs_ad_write) {
+    return true;
+  }
+  if (!bus_.write_phys(walk.pte_addr, 8, walk.updated_pte)) {
+    return false;
+  }
+  if (bus_.is_code_page(walk.pte_addr) && on_code_page_write_) {
+    on_code_page_write_(walk.pte_addr & ~kPageMask);
+  }
+  return true;
 }
 
 TranslateResult Mmu::translate(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr,

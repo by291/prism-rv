@@ -36,6 +36,7 @@ namespace {
 
 constexpr uint64_t kDefaultSliceBudget = 4096ULL;
 constexpr uint64_t kHtifSliceBudget = 256ULL;
+constexpr uint64_t kStdinPollInsnInterval = 65536ULL;
 constexpr uint32_t kMaxJitHopsPerSlice = 256U;
 constexpr uint64_t kStraddlePageOffset = kPageSize - 2ULL;
 
@@ -194,7 +195,9 @@ Machine::Machine(const MachineConfig& cfg)
   env_.tlb = &tlb_;
   env_.stats = &stats_;
   env_.on_flush_vaddr_cache = [this]() { flush_vaddr_jit(); };
-  env_.on_flush_all_tbs = [this]() { flush_all_jit(); };
+  // All guest DRAM writes and VirtIO DMA touching compiled code pages eagerly
+  // invalidate JIT caches via `on_code_page_write_`, so `fence.i` serializes
+  // the TB (`exec_budget = 0`) without flushing `CodeCache` on every `userret`.
 
   cpu_.pc = loaded.entry_pc;
   cpu_.priv = PrivMode::Machine;
@@ -529,13 +532,15 @@ CompiledTb* Machine::resolve_tb(Addr pc) {
 
 void Machine::run_jit_slice(uint64_t slice_budget) {
   cpu_.exec_budget = slice_budget;
+  CompiledTb* next_tb = nullptr;
 
   for (uint32_t hop = 0; hop < kMaxJitHopsPerSlice; ++hop) {
     if (g_sigint_received != 0) {
       break;
     }
 
-    CompiledTb* const tb = resolve_tb(cpu_.pc);
+    CompiledTb* const tb = (next_tb != nullptr) ? next_tb : resolve_tb(cpu_.pc);
+    next_tb = nullptr;
     if (tb == nullptr) {
       break;
     }
@@ -581,11 +586,35 @@ void Machine::run_jit_slice(uint64_t slice_budget) {
       // triggered a `CodeCache` / `TbCache` flush.
       if (owner_tb != nullptr && jit_->tb_cache.flush_count() == flush_gen &&
           jit_->tb_cache.vaddr_flush_count() == vflush_gen) {
-        jit_->tb_cache.chain(*owner_tb, owner_slot, *target_tb);
+        const bool cross_page =
+            ((owner_tb->start_pc & ~kPageMask) != (target_tb->start_pc & ~kPageMask)) ||
+            ((owner_tb->start_pc & kPageMask) == kStraddlePageOffset) ||
+            ((target_tb->start_pc & kPageMask) == kStraddlePageOffset);
+        bool should_chain = !cross_page;
+        if (cross_page) {
+          // Defer cross-page patching until an edge executes multiple times
+          // within the same vaddr epoch so single-pass syscalls do not thrash
+          // W^X permissions and I-cache invalidation across `sfence.vma`.
+          const uintptr_t slot_val = reinterpret_cast<uintptr_t>(exit_slot);
+          auto& hot = jit_->cross_page_hot[(slot_val >> 2) & JitState::kCrossPageHotMask];
+          if (hot.slot_addr == slot_val && hot.vflush_gen == vflush_gen) {
+            ++hot.hits;
+          } else {
+            hot = {slot_val, vflush_gen, 1U};
+          }
+          should_chain = (hot.hits >= 4U);
+        }
+        if (should_chain) {
+          jit_->tb_cache.chain(*owner_tb, owner_slot, *target_tb);
+        }
       }
 
       if (cpu_.exec_budget == 0ULL) {
         break;
+      }
+      if (jit_->tb_cache.flush_count() == flush_gen &&
+          jit_->tb_cache.vaddr_flush_count() == vflush_gen && cpu_.pc == cpu_.next_pc) {
+        next_tb = target_tb;
       }
       continue;
     }
@@ -601,6 +630,7 @@ void Machine::run_jit_slice(uint64_t slice_budget) {
 }
 
 bool Machine::sync_after_slice(uint64_t max_expected_delta, int& exit_code) {
+  stats_.tlb_hits = cpu_.tlb_hits;
   stats_.indirect_cache_hits = cpu_.indirect_cache_hits;
   advance_clint_from_retired(max_expected_delta);
 
@@ -661,8 +691,11 @@ int Machine::run() {
       break;
     }
 
-    if (poll_stdin(/*timeout_ms=*/0, tty_guard.active())) {
-      break;
+    if (cfg_.enable_stdin && !stdin_eof_ && stats_.guest_insns >= next_stdin_poll_insns_) {
+      next_stdin_poll_insns_ = stats_.guest_insns + kStdinPollInsnInterval;
+      if (poll_stdin(/*timeout_ms=*/0, tty_guard.active())) {
+        break;
+      }
     }
 
     sync_irq_lines();
