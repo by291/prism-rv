@@ -121,10 +121,14 @@ target_link_libraries(prism_runtime
 
 # Target-agnostic linear-scan register allocator and JIT compilation backend.
 add_library(prism_jit STATIC
+  src/jit/code_cache.cpp
+  src/jit/jit_memory_macos.cpp
   src/jit/reg_alloc.cpp
+  src/jit/arm64/trampoline.cpp
 )
 target_link_libraries(prism_jit
   PUBLIC
+    asmjit::asmjit
     prism_core
     prism_ir
   PRIVATE
@@ -138,6 +142,7 @@ add_executable(prism_unit_tests
   tests/unit/test_csr_trap.cpp
   tests/unit/test_decoder.cpp
   tests/unit/test_ir.cpp
+  tests/unit/test_jit_runtime.cpp
   tests/unit/test_mmu_tlb.cpp
   tests/unit/test_reg_alloc.cpp
   tests/unit/test_translator_tb.cpp
