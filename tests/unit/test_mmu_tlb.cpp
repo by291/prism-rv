@@ -419,6 +419,23 @@ TEST(MmuTlbTest, MmioRoutesToDeviceWithoutInstallingSoftTlbTag) {
   EXPECT_EQ(uart.history[1].offset, 0x10ULL);
   EXPECT_EQ(uart.history[1].size, 4U);
 
+  // 8-byte MMIO store and load must dispatch as a single atomic size-8 `Device`
+  // transaction (never torn into two 4-byte accesses).
+  ASSERT_TRUE(mmu.store(cpu, csrs, va_mmio + 0x20, 8, 0x0102'0304'0506'0708ULL));
+  ASSERT_EQ(uart.history.size(), 3U);
+  EXPECT_TRUE(uart.history[2].is_write);
+  EXPECT_EQ(uart.history[2].offset, 0x20ULL);
+  EXPECT_EQ(uart.history[2].size, 8U);
+  EXPECT_EQ(uart.history[2].value, 0x0102'0304'0506'0708ULL);
+
+  uart.next_read_value = 0xDEAD'BEEF'CAFE'BABEULL;
+  ASSERT_TRUE(mmu.load(cpu, csrs, va_mmio + 0x28, 8, read_val));
+  EXPECT_EQ(read_val, 0xDEAD'BEEF'CAFE'BABEULL);
+  ASSERT_EQ(uart.history.size(), 4U);
+  EXPECT_FALSE(uart.history[3].is_write);
+  EXPECT_EQ(uart.history[3].offset, 0x28ULL);
+  EXPECT_EQ(uart.history[3].size, 8U);
+
   // MMIO accesses must NEVER populate SoftTLB tags.
   const SoftTlbEntry& slot = tlb.entry_for(va_mmio);
   EXPECT_EQ(slot.read_tag, prism::kInvalidTlbTag);

@@ -32,6 +32,12 @@ constexpr bool is_valid_access_size(uint8_t size) noexcept {
   return size == 1 || size == 2 || size == 4 || size == 8;
 }
 
+// Selects the largest valid bus transaction width (`8`, `4`, `2`, `1`) that
+// fits within `rem` bytes so 64-bit MMIO reads/writes remain atomic.
+constexpr uint8_t max_bus_chunk(size_t rem) noexcept {
+  return (rem >= 8U) ? 8U : ((rem >= 4U) ? 4U : ((rem >= 2U) ? 2U : 1U));
+}
+
 constexpr TrapCause page_fault_for(AccessType type, uint64_t vaddr) noexcept {
   switch (type) {
     case AccessType::Fetch:
@@ -248,8 +254,7 @@ bool Mmu::read_phys_bytes(uint64_t paddr, size_t len, uint8_t* dst) {
 
   size_t done = 0;
   while (done < len) {
-    const size_t rem = len - done;
-    const uint8_t chunk = (rem >= 4U) ? 4U : ((rem >= 2U) ? 2U : 1U);
+    const uint8_t chunk = max_bus_chunk(len - done);
     uint64_t val = 0;
     if (!bus_.read_phys(paddr + done, chunk, val)) {
       return false;
@@ -273,8 +278,7 @@ bool Mmu::write_phys_bytes(uint64_t paddr, size_t len, const uint8_t* src) {
 
   size_t done = 0;
   while (done < len) {
-    const size_t rem = len - done;
-    const uint8_t chunk = (rem >= 4U) ? 4U : ((rem >= 2U) ? 2U : 1U);
+    const uint8_t chunk = max_bus_chunk(len - done);
     uint64_t val = 0;
     std::memcpy(&val, src + done, chunk);
     if (!bus_.write_phys(paddr + done, chunk, val)) {
