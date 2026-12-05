@@ -22,13 +22,31 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 
 #include "core/types.hpp"
 
 namespace prism {
 
 struct CpuState;
+class CsrBank;
+class Mmu;
+class SoftTlb;
+struct ExecStats;
 enum class MemWidth : uint8_t;
+
+// Runtime execution environment bound to `CpuState::machine_ptr`, providing
+// C-ABI helpers uniform access to CSRs, Sv39 MMU, SoftTLB, stats, and cache
+// invalidation hooks across both `IrInterpreter` and compiled ARM64 JIT code.
+struct RuntimeEnv {
+  CsrBank* csrs = nullptr;
+  Mmu* mmu = nullptr;
+  SoftTlb* tlb = nullptr;
+  ExecStats* stats = nullptr;
+  std::function<void()> on_flush_vaddr_cache;
+  std::function<void()> on_flush_all_tbs;
+  bool wfi_requested = false;
+};
 
 // Unified C-ABI signature shared by every runtime helper callable from both
 // `IrInterpreter` (`IrOp::CallHelper`) and compiled ARM64 JIT machine code.
