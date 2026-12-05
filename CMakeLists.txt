@@ -42,7 +42,9 @@ target_compile_options(prism_warnings INTERFACE
 
 # Core architectural state, ISA configuration, CSR, trap, and machine runtime.
 add_library(prism_core STATIC
+  src/core/csr.cpp
   src/core/isa_config.cpp
+  src/core/trap.cpp
 )
 target_include_directories(prism_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -59,6 +61,7 @@ enable_testing()
 
 add_executable(prism_unit_tests
   tests/unit/test_core.cpp
+  tests/unit/test_csr_trap.cpp
 )
 target_link_libraries(prism_unit_tests PRIVATE
   prism_core
