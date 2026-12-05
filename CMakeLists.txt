@@ -85,14 +85,21 @@ target_link_libraries(prism_mmu
     prism_warnings
 )
 
-# Modular RISC-V frontend (RVC expander and declarative 32-bit decode tables).
+# Modular RISC-V frontend (RVC expander, declarative 32-bit decode tables, and
+# per-extension IR translators).
 add_library(prism_frontend STATIC
   src/frontend/decode_table.cpp
   src/frontend/rvc_decoder.cpp
+  src/frontend/trans_priv.cpp
+  src/frontend/trans_rva.cpp
+  src/frontend/trans_rvi.cpp
+  src/frontend/trans_rvm.cpp
+  src/frontend/trans_zicsr.cpp
 )
 target_link_libraries(prism_frontend
   PUBLIC
     prism_core
+    prism_ir
   PRIVATE
     prism_warnings
 )
@@ -105,6 +112,7 @@ add_executable(prism_unit_tests
   tests/unit/test_decoder.cpp
   tests/unit/test_ir.cpp
   tests/unit/test_mmu_tlb.cpp
+  tests/unit/test_translators.cpp
 )
 target_link_libraries(prism_unit_tests PRIVATE
   prism_frontend
