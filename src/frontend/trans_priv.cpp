@@ -13,8 +13,10 @@
 // - `MRET` and `SRET` emit `CallHelper` returning the restored `mepc`/`sepc`
 //   target into `ExitIndirect` (while trapping cleanly if `cpu->priv` or
 //   `mstatus.TSR` forbids the return).
-// - `SFENCE.VMA`, `FENCE.I`, and `WFI` emit `CallHelper` followed by
-//   `ExitDirect` to `pc + inst.len` with `insns_so_far + 1`.
+// - `SFENCE.VMA`, `FENCE.I`, and `WFI` emit `CallHelper` followed by an
+//   unchainable `ExitIndirect` (`emit_serialized_exit`) to `pc + inst.len` with
+//   `insns_so_far + 1` so direct block chaining cannot jump past TLB/CodeCache
+//   invalidations or bypass the dispatcher's `check_pending_interrupt` loop.
 // =============================================================================
 
 #include "frontend/trans_context.hpp"
@@ -56,8 +58,7 @@ TransStatus translate_priv(TransContext& ctx, const DecodedInst& inst) {
       const IrTemp t_pc = ctx.ir.emit_const(ctx.pc);
       ctx.ir.emit_call_helper(reinterpret_cast<void*>(ctx.helpers.sfence_vma),
                               {t_vaddr, t_packed, t_asid, t_pc}, false);
-      ctx.ir.emit_exit_direct(0, ctx.pc + inst.len, static_cast<uint16_t>(ctx.insns_so_far + 1));
-      return TransStatus::EndBlock;
+      return emit_serialized_exit(ctx, inst.len);
     }
 
     case RvOpcode::FenceI: {
@@ -66,8 +67,7 @@ TransStatus translate_priv(TransContext& ctx, const DecodedInst& inst) {
       const IrTemp t_insns = ctx.ir.emit_const(ctx.insns_so_far);
       ctx.ir.emit_call_helper(reinterpret_cast<void*>(ctx.helpers.fence_i), {t_next, t_pc, t_insns},
                               false);
-      ctx.ir.emit_exit_direct(0, ctx.pc + inst.len, static_cast<uint16_t>(ctx.insns_so_far + 1));
-      return TransStatus::EndBlock;
+      return emit_serialized_exit(ctx, inst.len);
     }
 
     case RvOpcode::Wfi: {
@@ -77,8 +77,7 @@ TransStatus translate_priv(TransContext& ctx, const DecodedInst& inst) {
       const IrTemp t_raw = ctx.ir.emit_const(inst.raw);
       ctx.ir.emit_call_helper(reinterpret_cast<void*>(ctx.helpers.wfi),
                               {t_next, t_pc, t_insns, t_raw}, false);
-      ctx.ir.emit_exit_direct(0, ctx.pc + inst.len, static_cast<uint16_t>(ctx.insns_so_far + 1));
-      return TransStatus::EndBlock;
+      return emit_serialized_exit(ctx, inst.len);
     }
 
     default:

@@ -65,6 +65,15 @@ inline TransStatus emit_trap_exit(TransContext& ctx, uint64_t cause, uint64_t tv
   return TransStatus::EndBlock;
 }
 
+// Emits an unchainable `ExitIndirect` to `ctx.pc + inst_len` so direct block
+// chaining (`TbCache::chain`) cannot patch a direct branch past serializing or
+// context-changing instructions (`SFENCE.VMA`, `FENCE.I`, `WFI`, CSR writes).
+inline TransStatus emit_serialized_exit(TransContext& ctx, uint8_t inst_len) {
+  const IrTemp t_next = ctx.ir.emit_const(ctx.pc + inst_len);
+  ctx.ir.emit_exit_indirect(t_next, static_cast<uint16_t>(ctx.insns_so_far + 1));
+  return TransStatus::EndBlock;
+}
+
 // Stamps the instruction's PC and prior retired count onto `ctx.ir` and
 // dispatches `inst` to the matching extension translator (or `Illegal` trap).
 inline TransStatus translate_instruction(TransContext& ctx, const DecodedInst& inst) {

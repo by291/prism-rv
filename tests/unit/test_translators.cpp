@@ -930,21 +930,6 @@ TEST(TranslatorExtTest, Rv64aAtomicsEmitHelpersAndPreserveAqRl) {
     EXPECT_EQ(cpu.instret, 5ULL);
   }
 
-  // CSRRWI x5, mscratch (0x340), zimm=0 -> CsrOp::Write still performs write and ends TB.
-  {
-    log = HelperCallLog{};
-    log.return_val = 0xCCULL;
-    CpuState cpu{};
-    const uint32_t word = encode_i(0x340, 0, 5U, 5, 0x73U);
-    const TransStatus status =
-        translate_and_run_single(word, 0x80000040ULL, 0, cpu, helpers, hooks);
-    EXPECT_EQ(status, TransStatus::EndBlock);
-    EXPECT_EQ(prism::unpack_csr_op(log.last_a0), CsrOp::Write);
-    EXPECT_EQ(prism::unpack_csr_rs1(log.last_a0), 0U);
-    EXPECT_EQ(log.last_a1, 0ULL);
-    EXPECT_EQ(cpu.gpr[5], 0xCCULL);
-  }
-
   g_helper_log = nullptr;
 }
 
@@ -954,16 +939,20 @@ TEST(TranslatorExtTest, ZicsrInstructionsAndSideEffectPacking) {
   const RuntimeHelperTable helpers = make_test_helpers();
   const IrRuntimeHooks hooks{};
 
-  // CSRRW x0, mscratch (0x340), x5 -> rd == 0 packed for read-suppression, ends TB.
+  // CSRRW x0, mscratch (0x340), x5 -> rd == 0 packed for read-suppression, ends TB via
+  // ExitIndirect.
   {
     log = HelperCallLog{};
     log.return_val = 0xDEADBEEFULL;
     CpuState cpu{};
     cpu.gpr[5] = 0x4242ULL;
+    IrBlock block{};
     const uint32_t word = encode_i(0x340, 5, 1U, 0, 0x73U);
     const TransStatus status =
-        translate_and_run_single(word, 0x80000000ULL, 1, cpu, helpers, hooks);
+        translate_and_run_single(word, 0x80000000ULL, 1, cpu, helpers, hooks, &block);
     EXPECT_EQ(status, TransStatus::EndBlock);
+    ASSERT_FALSE(block.insts.empty());
+    EXPECT_EQ(block.insts.back().op, IrOp::ExitIndirect);
     EXPECT_EQ(log.csr_calls, 1);
     EXPECT_EQ(prism::unpack_csr_op(log.last_a0), CsrOp::Write);
     EXPECT_EQ(prism::unpack_csr_addr(log.last_a0), 0x340U);
@@ -975,6 +964,7 @@ TEST(TranslatorExtTest, ZicsrInstructionsAndSideEffectPacking) {
     EXPECT_EQ(log.last_a3, word);
     EXPECT_EQ(cpu.gpr[0], 0ULL);
     EXPECT_EQ(cpu.pc, 0x80000004ULL);
+    EXPECT_EQ(cpu.next_pc, 0x80000004ULL);
     EXPECT_EQ(cpu.instret, 2ULL);
   }
 
@@ -996,20 +986,25 @@ TEST(TranslatorExtTest, ZicsrInstructionsAndSideEffectPacking) {
     EXPECT_EQ(cpu.gpr[10], 0x123456ULL);
   }
 
-  // CSRRSI x10, mstatus (0x300), zimm=17 -> passes immediate 17 (NOT gpr[17]), ends TB.
+  // CSRRSI x10, mstatus (0x300), zimm=17 -> passes immediate 17 (NOT gpr[17]), ends via
+  // ExitIndirect.
   {
     log = HelperCallLog{};
     log.return_val = 0xAAULL;
     CpuState cpu{};
     cpu.gpr[17] = 0x999999ULL;
+    IrBlock block{};
     const uint32_t word = encode_i(0x300, 17, 6U, 10, 0x73U);
     const TransStatus status =
-        translate_and_run_single(word, 0x80000020ULL, 0, cpu, helpers, hooks);
+        translate_and_run_single(word, 0x80000020ULL, 0, cpu, helpers, hooks, &block);
     EXPECT_EQ(status, TransStatus::EndBlock);
+    ASSERT_FALSE(block.insts.empty());
+    EXPECT_EQ(block.insts.back().op, IrOp::ExitIndirect);
     EXPECT_EQ(prism::unpack_csr_op(log.last_a0), CsrOp::Set);
     EXPECT_EQ(prism::unpack_csr_rs1(log.last_a0), 17U);
     EXPECT_EQ(log.last_a1, 17ULL);
     EXPECT_EQ(cpu.gpr[10], 0xAAULL);
+    EXPECT_EQ(cpu.pc, 0x80000024ULL);
   }
 
   // CSRRCI x10, mstatus (0x300), zimm=0 -> pure read (zimm == 0), continues TB.
@@ -1027,19 +1022,24 @@ TEST(TranslatorExtTest, ZicsrInstructionsAndSideEffectPacking) {
     EXPECT_EQ(cpu.gpr[10], 0xBBULL);
   }
 
-  // CSRRWI x5, mscratch (0x340), zimm=0 -> CsrOp::Write still performs write and ends TB.
+  // CSRRWI x5, mscratch (0x340), zimm=0 -> CsrOp::Write still performs write and ends via
+  // ExitIndirect.
   {
     log = HelperCallLog{};
     log.return_val = 0xCCULL;
     CpuState cpu{};
+    IrBlock block{};
     const uint32_t word = encode_i(0x340, 0, 5U, 5, 0x73U);
     const TransStatus status =
-        translate_and_run_single(word, 0x80000040ULL, 0, cpu, helpers, hooks);
+        translate_and_run_single(word, 0x80000040ULL, 0, cpu, helpers, hooks, &block);
     EXPECT_EQ(status, TransStatus::EndBlock);
+    ASSERT_FALSE(block.insts.empty());
+    EXPECT_EQ(block.insts.back().op, IrOp::ExitIndirect);
     EXPECT_EQ(prism::unpack_csr_op(log.last_a0), CsrOp::Write);
     EXPECT_EQ(prism::unpack_csr_rs1(log.last_a0), 0U);
     EXPECT_EQ(log.last_a1, 0ULL);
     EXPECT_EQ(cpu.gpr[5], 0xCCULL);
+    EXPECT_EQ(cpu.pc, 0x80000044ULL);
   }
 
   g_helper_log = nullptr;
@@ -1119,15 +1119,19 @@ TEST(TranslatorExtTest, PrivilegedAndIllegalInstructions) {
     EXPECT_EQ(cpu_trap.pending_trap.tval, 0x30200073U);
   }
 
-  // SFENCE.VMA, FENCE.I, WFI all emit CallHelper + ExitDirect + EndBlock.
+  // SFENCE.VMA, FENCE.I, WFI all emit CallHelper + unchainable ExitIndirect + EndBlock.
   {
     log = HelperCallLog{};
     CpuState cpu{};
     cpu.gpr[10] = 0x123000ULL;
     cpu.gpr[11] = 7ULL;
+    IrBlock sfence_block{};
     const uint32_t sfence_word = encode_r(0x09U, 11, 10, 0U, 0, 0x73U);
-    EXPECT_EQ(translate_and_run_single(sfence_word, 0x80001030ULL, 0, cpu, helpers, hooks),
-              TransStatus::EndBlock);
+    EXPECT_EQ(
+        translate_and_run_single(sfence_word, 0x80001030ULL, 0, cpu, helpers, hooks, &sfence_block),
+        TransStatus::EndBlock);
+    ASSERT_FALSE(sfence_block.insts.empty());
+    EXPECT_EQ(sfence_block.insts.back().op, IrOp::ExitIndirect);
     EXPECT_EQ(log.sfence_calls, 1);
     EXPECT_EQ(log.last_a0, 0x123000ULL);
     EXPECT_EQ(prism::unpack_sfence_rs1(log.last_a1), 10U);
@@ -1136,20 +1140,34 @@ TEST(TranslatorExtTest, PrivilegedAndIllegalInstructions) {
     EXPECT_EQ(log.last_a2, 7ULL);
     EXPECT_EQ(log.last_a3, 0x80001030ULL);
     EXPECT_EQ(cpu.pc, 0x80001034ULL);
+    EXPECT_EQ(cpu.next_pc, 0x80001034ULL);
+    EXPECT_EQ(cpu.instret, 1ULL);
 
     log = HelperCallLog{};
     CpuState cpu_fi{};
-    EXPECT_EQ(translate_and_run_single(0x0000100FU, 0x80001040ULL, 0, cpu_fi, helpers, hooks),
-              TransStatus::EndBlock);
+    IrBlock fi_block{};
+    EXPECT_EQ(
+        translate_and_run_single(0x0000100FU, 0x80001040ULL, 2, cpu_fi, helpers, hooks, &fi_block),
+        TransStatus::EndBlock);
+    ASSERT_FALSE(fi_block.insts.empty());
+    EXPECT_EQ(fi_block.insts.back().op, IrOp::ExitIndirect);
     EXPECT_EQ(log.fence_i_calls, 1);
     EXPECT_EQ(cpu_fi.pc, 0x80001044ULL);
+    EXPECT_EQ(cpu_fi.next_pc, 0x80001044ULL);
+    EXPECT_EQ(cpu_fi.instret, 3ULL);
 
     log = HelperCallLog{};
     CpuState cpu_wfi{};
-    EXPECT_EQ(translate_and_run_single(0x10500073U, 0x80001050ULL, 0, cpu_wfi, helpers, hooks),
+    IrBlock wfi_block{};
+    EXPECT_EQ(translate_and_run_single(0x10500073U, 0x80001050ULL, 1, cpu_wfi, helpers, hooks,
+                                       &wfi_block),
               TransStatus::EndBlock);
+    ASSERT_FALSE(wfi_block.insts.empty());
+    EXPECT_EQ(wfi_block.insts.back().op, IrOp::ExitIndirect);
     EXPECT_EQ(log.wfi_calls, 1);
     EXPECT_EQ(cpu_wfi.pc, 0x80001054ULL);
+    EXPECT_EQ(cpu_wfi.next_pc, 0x80001054ULL);
+    EXPECT_EQ(cpu_wfi.instret, 2ULL);
   }
 
   // Illegal / disabled-extension instruction routes to helpers.trap with IllegalInstruction + raw.
@@ -1177,21 +1195,6 @@ TEST(TranslatorExtTest, PrivilegedAndIllegalInstructions) {
     EXPECT_TRUE(cpu16.trap_pending);
     EXPECT_EQ(cpu16.pending_trap.tval, 0x0000U);
     EXPECT_EQ(cpu16.instret, 1ULL);
-  }
-
-  // CSRRWI x5, mscratch (0x340), zimm=0 -> CsrOp::Write still performs write and ends TB.
-  {
-    log = HelperCallLog{};
-    log.return_val = 0xCCULL;
-    CpuState cpu{};
-    const uint32_t word = encode_i(0x340, 0, 5U, 5, 0x73U);
-    const TransStatus status =
-        translate_and_run_single(word, 0x80000040ULL, 0, cpu, helpers, hooks);
-    EXPECT_EQ(status, TransStatus::EndBlock);
-    EXPECT_EQ(prism::unpack_csr_op(log.last_a0), CsrOp::Write);
-    EXPECT_EQ(prism::unpack_csr_rs1(log.last_a0), 0U);
-    EXPECT_EQ(log.last_a1, 0ULL);
-    EXPECT_EQ(cpu.gpr[5], 0xCCULL);
   }
 
   g_helper_log = nullptr;

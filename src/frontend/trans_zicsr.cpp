@@ -12,10 +12,11 @@
 //    - `CSRRS`/`CSRRC`/`CSRRSI`/`CSRRCI` with `rs1 == x0` / `zimm == 0`
 //      suppresses CSR writes (and read-only write traps).
 // 2. Any CSR instruction that can write (`CSRRW`/`CSRRWI`, or `CSRRS`/`CSRRC`/
-//    `CSRRSI`/`CSRRCI` with `rs1 != 0`) terminates the TB (`EndBlock` via
-//    `ExitDirect` to `pc + inst.len`) so changes to `satp`, `mstatus`,
-//    `sstatus`, `menvcfg`, or `stimecmp` take effect immediately on the next
-//    instruction. Pure CSR reads (`rs1 == 0` on set/clear) continue the TB.
+//    `CSRRSI`/`CSRRCI` with `rs1 != 0`) terminates the TB with an unchainable
+//    `ExitIndirect` (`emit_serialized_exit`) to `pc + inst.len` so changes to
+//    `satp`, `mstatus`, `sstatus`, `menvcfg`, or `stimecmp` take effect
+//    immediately without direct block chaining bypassing translation/IRQ checks.
+//    Pure CSR reads (`rs1 == 0` on set/clear) continue the TB.
 // =============================================================================
 
 #include "frontend/trans_context.hpp"
@@ -73,12 +74,11 @@ TransStatus translate_zicsr(TransContext& ctx, const DecodedInst& inst) {
     ctx.ir.emit_write_gpr(inst.rd, t_old);
   }
 
-  // End the TB on any CSR write (`CSRRW`/`CSRRWI` always write; set/clear
-  // write iff `rs1/zimm != 0`).
+  // End the TB with an unchainable ExitIndirect on any CSR write (`CSRRW`/
+  // `CSRRWI` always write; set/clear write iff `rs1/zimm != 0`).
   const bool performs_write = (spec->op == CsrOp::Write) || (inst.rs1 != 0);
   if (performs_write) {
-    ctx.ir.emit_exit_direct(0, ctx.pc + inst.len, static_cast<uint16_t>(ctx.insns_so_far + 1));
-    return TransStatus::EndBlock;
+    return emit_serialized_exit(ctx, inst.len);
   }
 
   return TransStatus::Continue;
