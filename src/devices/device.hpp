@@ -1,0 +1,32 @@
+// =============================================================================
+// devices/device.hpp — Abstract Memory-Mapped I/O (MMIO) Device Interface
+// =============================================================================
+//
+// Defines the uniform `Device` contract implemented by all Phase 1 platform
+// peripherals (CLINT, PLIC, 16550 UART, VirtIO-blk, and test finishers) and
+// dispatched by physical `AddressSpace`:
+//   - `read(offset, size)`: performs an `8`/`16`/`32`/`64`-bit MMIO register
+//     read relative to the device's registered base address.
+//   - `write(offset, size, value)`: performs a width-qualified MMIO register
+//     write relative to the device's registered base address.
+// =============================================================================
+
+#pragma once
+
+#include <cstdint>
+
+namespace prism {
+
+// Abstract interface for memory-mapped I/O peripherals attached to `AddressSpace`.
+class Device {
+ public:
+  virtual ~Device() = default;
+
+  // Reads `size` bytes (`1`, `2`, `4`, or `8`) at byte `offset` within the device.
+  virtual uint64_t read(uint64_t offset, uint8_t size) = 0;
+
+  // Writes the low `size` bytes (`1`, `2`, `4`, or `8`) of `value` at byte `offset`.
+  virtual void write(uint64_t offset, uint8_t size, uint64_t value) = 0;
+};
+
+}  // namespace prism

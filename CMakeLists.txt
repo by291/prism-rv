@@ -72,15 +72,30 @@ target_link_libraries(prism_ir
     prism_warnings
 )
 
+# Physical address space, SoftTLB, and RISC-V Sv39 MMU.
+add_library(prism_mmu STATIC
+  src/mmu/address_space.cpp
+  src/mmu/mmu.cpp
+  src/mmu/soft_tlb.cpp
+)
+target_link_libraries(prism_mmu
+  PUBLIC
+    prism_core
+  PRIVATE
+    prism_warnings
+)
+
 enable_testing()
 
 add_executable(prism_unit_tests
   tests/unit/test_core.cpp
   tests/unit/test_csr_trap.cpp
   tests/unit/test_ir.cpp
+  tests/unit/test_mmu_tlb.cpp
 )
 target_link_libraries(prism_unit_tests PRIVATE
   prism_ir
+  prism_mmu
   prism_warnings
   GTest::gtest_main
 )
