@@ -165,6 +165,48 @@ target_link_libraries(prism_debug
     prism_warnings
 )
 
+# RV64 ELF64 binary loader backed by elfio.
+add_library(prism_loader STATIC
+  src/loader/elf_loader.cpp
+)
+target_link_libraries(prism_loader
+  PUBLIC
+    prism_core
+    prism_mmu
+  PRIVATE
+    elfio::elfio
+    prism_warnings
+)
+
+# Full-system QEMU `virt` machine orchestration, JIT/IR loop, and interrupts.
+add_library(prism_machine STATIC
+  src/core/machine.cpp
+)
+target_link_libraries(prism_machine
+  PUBLIC
+    prism_core
+    prism_devices
+    prism_frontend
+    prism_jit
+    prism_mmu
+  PRIVATE
+    prism_debug
+    prism_ir
+    prism_loader
+    prism_runtime
+    prism_warnings
+)
+
+# Top-level full-system RISC-V emulator executable.
+add_executable(prism-rv
+  src/main.cpp
+)
+target_link_libraries(prism-rv PRIVATE
+  CLI11::CLI11
+  prism_machine
+  prism_warnings
+)
+
 enable_testing()
 
 add_executable(prism_unit_tests
@@ -175,17 +217,18 @@ add_executable(prism_unit_tests
   tests/unit/test_devices.cpp
   tests/unit/test_ir.cpp
   tests/unit/test_jit_runtime.cpp
+  tests/unit/test_machine_elf.cpp
   tests/unit/test_mmu_tlb.cpp
   tests/unit/test_reg_alloc.cpp
   tests/unit/test_translator_tb.cpp
   tests/unit/test_translators.cpp
 )
 target_link_libraries(prism_unit_tests PRIVATE
-  prism_devices
-  prism_frontend
-  prism_jit
+  prism_machine
+  prism_loader
   prism_runtime
   prism_warnings
+  elfio::elfio
   GTest::gtest_main
 )
 

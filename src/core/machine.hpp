@@ -1,0 +1,169 @@
+// =============================================================================
+// core/machine.hpp — Full-System RISC-V Machine & Dispatcher Execution Loop
+// =============================================================================
+//
+// Wires together every `prism-rv` subsystem into the QEMU `virt`-compatible
+// RV64 full-system emulator:
+//   - Physical memory map (`AddressSpace`):
+//       * DRAM:        `0x8000_0000` (`cfg.ram_mb` MiB, default 128 MiB)
+//       * CLINT:       `0x0200_0000` (64 KiB)
+//       * PLIC:        `0x0C00_0000` (64 MiB)
+//       * UART0:       `0x1000_0000` (256 B, PLIC IRQ 10)
+//       * VirtIO-blk0: `0x1000_1000` (4 KiB, PLIC IRQ 1)
+//   - Two execution engines over identical `Translator` IR:
+//       * `ExecMode::Jit`: ARM64 native JIT (`Arm64Backend` + `CodeCache` +
+//         `TbCache` direct chaining + inline `JumpCache` + `SoftTlb`).
+//       * `ExecMode::IrInterp`: reference flat IR interpreter (`run_ir_block`).
+//   - Deterministic CLINT `mtime` progression, `MTIP`/`MSIP`/`MEIP`/`SEIP`/`STIP`
+//     arbitration, interactive non-blocking stdin + `WFI` wakeups, `termios`
+//     RAII raw-tty guard, SMC / `fence.i` / `sfence.vma` coherence, and HTIF
+//     `tohost` exit support for `riscv-tests`.
+// =============================================================================
+
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <utility>
+
+#include <spdlog/logger.h>
+
+#include "core/cpu_state.hpp"
+#include "core/csr.hpp"
+#include "core/isa_config.hpp"
+#include "core/runtime_helpers.hpp"
+#include "core/stats.hpp"
+#include "core/types.hpp"
+#include "devices/clint.hpp"
+#include "devices/plic.hpp"
+#include "devices/uart16550.hpp"
+#include "devices/virtio_blk.hpp"
+#include "frontend/translator.hpp"
+#include "jit/arm64/arm64_backend.hpp"
+#include "jit/arm64/trampoline.hpp"
+#include "jit/code_cache.hpp"
+#include "jit/tb_cache.hpp"
+#include "mmu/address_space.hpp"
+#include "mmu/mmu.hpp"
+#include "mmu/soft_tlb.hpp"
+
+namespace prism {
+
+// Configuration parameters controlling `Machine` instantiation and execution.
+struct MachineConfig {
+  std::string kernel_path;
+  std::string disk_path;
+  std::string isa_str = "rv64imac_zicsr_zifencei_zicntr_sstc";
+  size_t ram_mb = 128;
+
+  enum class ExecMode {
+    Jit,
+    IrInterp,
+  } exec_mode = ExecMode::Jit;
+
+  bool dump_ir = false;
+  bool dump_asm = false;
+  bool print_stats = false;
+  bool enable_htif = false;
+  uint64_t max_insns = 0;
+  std::string trace_channels;
+
+  // Optional runtime knobs used by tests and custom embeddings (safe defaults
+  // match production CLI behavior).
+  bool enable_stdin = true;
+  uint64_t insns_per_tick = 1;
+  std::function<void(uint8_t)> uart_tx_callback;
+};
+
+// Full-system RV64 machine owning CPU, CSRs, Sv39 MMU, devices, and JIT/IR runtime.
+class Machine {
+ public:
+  static constexpr uint64_t kDramBase = 0x8000'0000ULL;
+
+  explicit Machine(const MachineConfig& cfg);
+  ~Machine();
+
+  Machine(const Machine&) = delete;
+  Machine& operator=(const Machine&) = delete;
+
+  // Executes until HTIF `tohost` termination, `--max-insns`, interactive
+  // `Ctrl-A x` / `SIGINT`, or an unrecoverable `WFI` halt. Returns process exit code.
+  int run();
+
+  const ExecStats& stats() const noexcept { return stats_; }
+  double wall_seconds() const noexcept { return wall_seconds_; }
+
+  Uart16550& uart() noexcept { return uart_; }
+  const CpuState& cpu() const noexcept { return cpu_; }
+  const CsrBank& csrs() const noexcept { return csrs_; }
+  const AddressSpace& bus() const noexcept { return bus_; }
+  AddressSpace& bus() noexcept { return bus_; }
+
+ private:
+  struct JitState {
+    JitState(const RuntimeHelperTable& helpers, ExecStats* stats);
+
+    Arm64Trampoline trampoline;
+    CodeCache code_cache;
+    Arm64Backend backend;
+    TbCache tb_cache;
+    std::unordered_map<void*, std::pair<CompiledTb*, uint8_t>> patch_slot_owners;
+  };
+
+  void configure_tracing();
+  void flush_all_jit();
+  void flush_vaddr_jit();
+
+  bool sync_after_slice(uint64_t max_expected_delta, int& exit_code);
+  void advance_clint_from_retired(uint64_t max_expected_delta);
+  void sync_irq_lines();
+  bool deliver_pending_irq();
+  bool poll_stdin(int timeout_ms, bool tty_active);
+  bool handle_wfi_idle(bool tty_active);
+
+  void run_ir_interp_step();
+  void run_jit_slice(uint64_t slice_budget);
+  CompiledTb* resolve_tb(Addr pc);
+  void raise_immediate_trap(const TrapCause& trap);
+  void print_stats_summary() const;
+
+  MachineConfig cfg_;
+  std::shared_ptr<spdlog::logger> logger_;
+  IsaConfig isa_;
+
+  AddressSpace bus_;
+  SoftTlb tlb_;
+  CsrBank csrs_;
+  ExecStats stats_{};
+  RuntimeEnv env_{};
+  CpuState cpu_{};
+  RuntimeHelperTable helpers_;
+  Translator translator_;
+
+  Clint clint_{};
+  Plic plic_{};
+  Uart16550 uart_;
+  VirtioBlk virtio_blk_;
+  Mmu mmu_;
+
+  std::unique_ptr<JitState> jit_;
+  std::optional<Addr> tohost_addr_;
+
+  uint64_t last_instret_ = 0;
+  uint64_t tick_remainder_ = 0;
+  uint64_t insns_per_tick_ = 1;
+  double wall_seconds_ = 0.0;
+
+  bool stdin_eof_ = false;
+  bool ctrl_a_pending_ = false;
+  bool trace_tb_ = false;
+  bool trace_trap_ = false;
+  bool trace_irq_ = false;
+};
+
+}  // namespace prism
