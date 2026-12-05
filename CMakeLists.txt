@@ -57,14 +57,30 @@ target_link_libraries(prism_core
     prism_warnings
 )
 
+# Platform-independent flat IR, verifier, printer, optimizer, and interpreter.
+add_library(prism_ir STATIC
+  src/ir/ir_builder.cpp
+  src/ir/ir_interpreter.cpp
+  src/ir/ir_optimizer.cpp
+  src/ir/ir_printer.cpp
+  src/ir/ir_verifier.cpp
+)
+target_link_libraries(prism_ir
+  PUBLIC
+    prism_core
+  PRIVATE
+    prism_warnings
+)
+
 enable_testing()
 
 add_executable(prism_unit_tests
   tests/unit/test_core.cpp
   tests/unit/test_csr_trap.cpp
+  tests/unit/test_ir.cpp
 )
 target_link_libraries(prism_unit_tests PRIVATE
-  prism_core
+  prism_ir
   prism_warnings
   GTest::gtest_main
 )
