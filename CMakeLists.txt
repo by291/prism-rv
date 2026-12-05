@@ -85,6 +85,21 @@ target_link_libraries(prism_mmu
     prism_warnings
 )
 
+# QEMU `virt` memory-mapped I/O peripherals (CLINT, PLIC, NS16550A UART, VirtIO-blk).
+add_library(prism_devices STATIC
+  src/devices/clint.cpp
+  src/devices/plic.cpp
+  src/devices/uart16550.cpp
+  src/devices/virtio_blk.cpp
+)
+target_link_libraries(prism_devices
+  PUBLIC
+    prism_core
+    prism_mmu
+  PRIVATE
+    prism_warnings
+)
+
 # Modular RISC-V frontend (RVC expander, declarative 32-bit decode tables,
 # per-extension IR translators, and TB translation driver).
 add_library(prism_frontend STATIC
@@ -157,6 +172,7 @@ add_executable(prism_unit_tests
   tests/unit/test_core.cpp
   tests/unit/test_csr_trap.cpp
   tests/unit/test_decoder.cpp
+  tests/unit/test_devices.cpp
   tests/unit/test_ir.cpp
   tests/unit/test_jit_runtime.cpp
   tests/unit/test_mmu_tlb.cpp
@@ -165,6 +181,7 @@ add_executable(prism_unit_tests
   tests/unit/test_translators.cpp
 )
 target_link_libraries(prism_unit_tests PRIVATE
+  prism_devices
   prism_frontend
   prism_jit
   prism_runtime
