@@ -52,6 +52,7 @@
 #include "ir/ir_verifier.hpp"
 #include "jit/reg_alloc.hpp"
 #include "jit/target_reg_info.hpp"
+#include "jit/tb_cache.hpp"
 #include "mmu/soft_tlb.hpp"
 
 namespace prism {
@@ -65,9 +66,12 @@ constexpr int32_t kReservationValidOffset =
     static_cast<int32_t>(offsetof(CpuState, reservation_valid));
 constexpr int32_t kTrapPendingOffset = static_cast<int32_t>(offsetof(CpuState, trap_pending));
 constexpr int32_t kTlbPtrOffset = static_cast<int32_t>(offsetof(CpuState, tlb_ptr));
+constexpr int32_t kJumpCachePtrOffset = static_cast<int32_t>(offsetof(CpuState, jump_cache_ptr));
 constexpr int32_t kExitReasonOffset = static_cast<int32_t>(offsetof(CpuState, exit_reason));
 constexpr int32_t kExitSlotAddrOffset = static_cast<int32_t>(offsetof(CpuState, exit_slot_addr));
 constexpr int32_t kNextPcOffset = static_cast<int32_t>(offsetof(CpuState, next_pc));
+constexpr int32_t kIndirectCacheHitsOffset =
+    static_cast<int32_t>(offsetof(CpuState, indirect_cache_hits));
 
 // Verified byte offsets into 32-byte `SoftTlbEntry`.
 constexpr int32_t kReadTagOffset = static_cast<int32_t>(offsetof(SoftTlbEntry, read_tag));
@@ -76,8 +80,15 @@ constexpr int32_t kHostAddendOffset = static_cast<int32_t>(offsetof(SoftTlbEntry
 
 static_assert(sizeof(SoftTlbEntry) == 32 && SoftTlb::kSize == 1024,
               "SoftTLB fast path assumes 1024 entries of 32 bytes each (ubfx #12, #10 + lsl #5)");
+static_assert(sizeof(JumpCacheEntry) == 16 && kJumpCacheSize == 2048,
+              "JumpCache fast path assumes 2048 entries of 16 bytes each (ubfx #1, #11 + lsl #4)");
+static_assert(offsetof(JumpCacheEntry, vaddr) == 0 && offsetof(JumpCacheEntry, tb_entry) == 8,
+              "JumpCache fast path assumes ldp {vaddr, tb_entry}");
 static_assert(offsetof(CpuState, gpr) == 0, "CpuState::gpr must start at offset 0");
-static_assert(kNextPcOffset + 8 <= 4096, "CpuState offsets must fit ARM64 single-insn ldr/str");
+static_assert(kJumpCachePtrOffset % 8 == 0 && kIndirectCacheHitsOffset % 8 == 0,
+              "CpuState JumpCache fields must remain 8-byte aligned");
+static_assert(kIndirectCacheHitsOffset + 8 <= 4096,
+              "CpuState offsets must fit ARM64 single-insn ldr/str");
 
 void check_asm(asmjit::Error err, const char* step) {
   if (err != asmjit::kErrorOk) {
@@ -143,12 +154,15 @@ struct EmitCtx {
   std::vector<asmjit::Label> inst_labels;
   asmjit::Label exit_budget_label;
   asmjit::Label exit_trap_label;
+  asmjit::Label exit_indirect_budget_label;
+  asmjit::Label exit_indirect_miss_label;
   asmjit::Label exit_epilogue_stub_label;
   std::array<asmjit::Label, 2> direct_patch_labels{};
   std::array<asmjit::Label, 2> direct_stub_labels{};
   std::array<bool, 2> direct_slot_used{};
   std::array<Addr, 2> direct_exit_targets{};
   bool needs_trap_exit = false;
+  bool needs_indirect_exit = false;
   std::vector<MemSlowStub> mem_slow_stubs;
 
   EmitCtx(asmjit::a64::Assembler& assembler, const IrBlock& ir_block, const RegAllocResult& ra,
@@ -160,6 +174,8 @@ struct EmitCtx {
         exit_epilogue_addr(epilogue_addr),
         exit_budget_label(assembler.newLabel()),
         exit_trap_label(assembler.newLabel()),
+        exit_indirect_budget_label(assembler.newLabel()),
+        exit_indirect_miss_label(assembler.newLabel()),
         exit_epilogue_stub_label(assembler.newLabel()),
         direct_patch_labels{assembler.newLabel(), assembler.newLabel()},
         direct_stub_labels{assembler.newLabel(), assembler.newLabel()} {
@@ -829,17 +845,47 @@ void emit_inst(EmitCtx& ctx, size_t idx) {
     }
 
     case IrOp::ExitIndirect: {
-      const asmjit::a64::GpX target = ctx.read_temp(inst.src1, asmjit::a64::x28);
-      check_asm(a.str(target, asmjit::a64::ptr(asmjit::a64::x19, kPcOffset)), "str indirect pc");
-      check_asm(a.str(target, asmjit::a64::ptr(asmjit::a64::x19, kNextPcOffset)),
+      ctx.needs_indirect_exit = true;
+      const asmjit::a64::GpX target = ctx.read_temp(inst.src1, asmjit::a64::x0);
+      if (target.id() != asmjit::a64::x0.id()) {
+        check_asm(a.mov(asmjit::a64::x0, target), "mov indirect target");
+      }
+      check_asm(a.str(asmjit::a64::x0, asmjit::a64::ptr(asmjit::a64::x19, kPcOffset)),
+                "str indirect pc");
+      check_asm(a.str(asmjit::a64::x0, asmjit::a64::ptr(asmjit::a64::x19, kNextPcOffset)),
                 "str indirect next_pc");
+
+      // Account retired instructions and check `exec_budget` (`x20`) BEFORE
+      // probing `JumpCache` so budget exhaustion and serializing instructions
+      // (`mret`/`sret`/`sfence.vma`/`fence.i`/`wfi`/CSR write setting
+      // `exec_budget = 0`) always return directly to the C++ dispatcher.
       emit_retire_and_consume_budget(ctx, inst.insns_so_far);
-      check_asm(a.str(asmjit::a64::xzr, asmjit::a64::ptr(asmjit::a64::x19, kExitSlotAddrOffset)),
-                "str indirect slot_addr");
-      emit_mov_u64(a, asmjit::a64::x16, static_cast<uint64_t>(JitExitReason::IndirectMiss));
-      check_asm(a.str(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kExitReasonOffset)),
-                "str indirect exit_reason");
-      check_asm(a.b(ctx.exit_epilogue_stub_label), "b exit_epilogue");
+      check_asm(a.cbz(asmjit::a64::x20, ctx.exit_indirect_budget_label), "cbz indirect budget");
+
+      // Inline 2048-entry direct-mapped `JumpCache` probe:
+      //   slot = jump_cache_ptr + (((next_pc >> 1) & 0x7FF) << 4)
+      //   ldp {entry.vaddr, entry.tb_entry}, [slot]
+      check_asm(a.ldr(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kJumpCachePtrOffset)),
+                "ldr jump_cache_ptr");
+      check_asm(a.cbz(asmjit::a64::x16, ctx.exit_indirect_miss_label), "cbz jump_cache_ptr");
+      check_asm(a.ubfx(asmjit::a64::x17, asmjit::a64::x0, 1, 11), "ubfx jump_cache_idx");
+      check_asm(a.add(asmjit::a64::x16, asmjit::a64::x16, asmjit::a64::x17, asmjit::arm::lsl(4)),
+                "add jump_cache_slot");
+      check_asm(a.ldp(asmjit::a64::x17, asmjit::a64::x28, asmjit::a64::ptr(asmjit::a64::x16)),
+                "ldp jump_cache_entry");
+      check_asm(a.cmp(asmjit::a64::x17, asmjit::a64::x0), "cmp jump_cache_vaddr");
+      check_asm(a.b_ne(ctx.exit_indirect_miss_label), "b.ne jump_cache_miss");
+      check_asm(a.cbz(asmjit::a64::x28, ctx.exit_indirect_miss_label), "cbz jump_cache_tb");
+
+      // JumpCache hit: increment inline counter and tail-jump directly to target TB.
+      check_asm(
+          a.ldr(asmjit::a64::x17, asmjit::a64::ptr(asmjit::a64::x19, kIndirectCacheHitsOffset)),
+          "ldr indirect_cache_hits");
+      check_asm(a.add(asmjit::a64::x17, asmjit::a64::x17, 1), "add indirect_cache_hits");
+      check_asm(
+          a.str(asmjit::a64::x17, asmjit::a64::ptr(asmjit::a64::x19, kIndirectCacheHitsOffset)),
+          "str indirect_cache_hits");
+      check_asm(a.br(asmjit::a64::x28), "br jump_cache_tb");
       return;
     }
 
@@ -919,7 +965,25 @@ void emit_out_of_line_stubs(EmitCtx& ctx) {
     check_asm(a.b(ctx.exit_epilogue_stub_label), "b exit_epilogue");
   }
 
-  // 4. Synchronous mid-TB trap exit stub (`raise_trap` already updated `pc` & `instret`).
+  // 4. Out-of-line indirect exit stubs (budget/serialization expiry vs JumpCache miss).
+  if (ctx.needs_indirect_exit) {
+    const asmjit::Label indirect_exit_common = a.newLabel();
+    check_asm(a.bind(ctx.exit_indirect_budget_label), "bind exit_indirect_budget");
+    emit_mov_u64(a, asmjit::a64::x16, static_cast<uint64_t>(JitExitReason::BudgetExpired));
+    check_asm(a.b(indirect_exit_common), "b indirect_exit_common");
+
+    check_asm(a.bind(ctx.exit_indirect_miss_label), "bind exit_indirect_miss");
+    emit_mov_u64(a, asmjit::a64::x16, static_cast<uint64_t>(JitExitReason::IndirectMiss));
+
+    check_asm(a.bind(indirect_exit_common), "bind indirect_exit_common");
+    check_asm(a.str(asmjit::a64::xzr, asmjit::a64::ptr(asmjit::a64::x19, kExitSlotAddrOffset)),
+              "str indirect slot_addr");
+    check_asm(a.str(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kExitReasonOffset)),
+              "str indirect exit_reason");
+    check_asm(a.b(ctx.exit_epilogue_stub_label), "b exit_epilogue");
+  }
+
+  // 5. Synchronous mid-TB trap exit stub (`raise_trap` already updated `pc` & `instret`).
   if (ctx.needs_trap_exit) {
     check_asm(a.bind(ctx.exit_trap_label), "bind exit_trap");
     check_asm(a.str(asmjit::a64::xzr, asmjit::a64::ptr(asmjit::a64::x19, kExitSlotAddrOffset)),
@@ -933,7 +997,7 @@ void emit_out_of_line_stubs(EmitCtx& ctx) {
               "str trap exit_reason");
   }
 
-  // 5. Shared tail jump to `Arm64Trampoline::exit_epilogue_addr()`.
+  // 6. Shared tail jump to `Arm64Trampoline::exit_epilogue_addr()`.
   check_asm(a.bind(ctx.exit_epilogue_stub_label), "bind exit_epilogue_stub");
   emit_mov_u64(a, asmjit::a64::x16, reinterpret_cast<uint64_t>(ctx.exit_epilogue_addr));
   check_asm(a.br(asmjit::a64::x16), "br exit_epilogue");

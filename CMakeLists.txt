@@ -124,6 +124,7 @@ add_library(prism_jit STATIC
   src/jit/code_cache.cpp
   src/jit/jit_memory_macos.cpp
   src/jit/reg_alloc.cpp
+  src/jit/tb_cache.cpp
   src/jit/arm64/arm64_backend.cpp
   src/jit/arm64/trampoline.cpp
 )
@@ -152,6 +153,7 @@ target_link_libraries(prism_debug
 enable_testing()
 
 add_executable(prism_unit_tests
+  tests/unit/test_chaining.cpp
   tests/unit/test_core.cpp
   tests/unit/test_csr_trap.cpp
   tests/unit/test_decoder.cpp

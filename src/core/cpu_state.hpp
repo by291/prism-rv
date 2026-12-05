@@ -88,6 +88,10 @@ struct CpuState {
   uint64_t exit_reason = 0;
   uint64_t exit_slot_addr = 0;
   uint64_t next_pc = 0;
+
+  // Inline ARM64 `JumpCache` hit counter incremented directly on `ExitIndirect`
+  // fast-path hits without leaving native JIT execution.
+  uint64_t indirect_cache_hits = 0;
 };
 
 static_assert(std::is_standard_layout_v<CpuState>,
