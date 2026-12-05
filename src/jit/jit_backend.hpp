@@ -22,6 +22,16 @@
 
 namespace prism {
 
+// Reason code written to `CpuState::exit_reason` by compiled TBs before
+// branching to the shared trampoline exit epilogue.
+enum class JitExitReason : uint64_t {
+  None = 0,
+  BudgetExpired = 1,
+  DirectUnchained = 2,
+  IndirectMiss = 3,
+  Trap = 4,
+};
+
 // Host machine code descriptor produced by `JitBackend::compile`.
 struct CompiledTb {
   void* entry = nullptr;                           // Host entry pointer (starts with budget check).

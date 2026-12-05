@@ -124,6 +124,7 @@ add_library(prism_jit STATIC
   src/jit/code_cache.cpp
   src/jit/jit_memory_macos.cpp
   src/jit/reg_alloc.cpp
+  src/jit/arm64/arm64_backend.cpp
   src/jit/arm64/trampoline.cpp
 )
 target_link_libraries(prism_jit
@@ -132,6 +133,19 @@ target_link_libraries(prism_jit
     prism_core
     prism_ir
   PRIVATE
+    prism_mmu
+    prism_warnings
+)
+
+# Capstone-backed RV64 & ARM64 disassembler for diagnostics and tests.
+add_library(prism_debug STATIC
+  src/debug/disassembler.cpp
+)
+target_link_libraries(prism_debug
+  PUBLIC
+    prism_core
+  PRIVATE
+    capstone::capstone
     prism_warnings
 )
 
@@ -157,3 +171,17 @@ target_link_libraries(prism_unit_tests PRIVATE
 )
 
 add_test(NAME prism_unit_tests COMMAND prism_unit_tests)
+
+add_executable(prism_diff_tests
+  tests/diff/test_ir_vs_jit.cpp
+)
+target_link_libraries(prism_diff_tests PRIVATE
+  prism_debug
+  prism_frontend
+  prism_jit
+  prism_runtime
+  prism_warnings
+  GTest::gtest_main
+)
+
+add_test(NAME prism_diff_tests COMMAND prism_diff_tests)
