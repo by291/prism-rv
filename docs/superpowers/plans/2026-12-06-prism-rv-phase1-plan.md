@@ -6,7 +6,7 @@
 
 **Architecture:** Modular RISC-V frontend (`IsaConfig` + decoupled `RvcDecoder` + declarative per-extension 32-bit decode tables) translates basic blocks into a platform-independent ~38-op flat IR, verified and optimized (intra-TB GPR caching, constant folding, DCE), then either evaluated by a ~200-line reference `IrInterpreter` (differential testing oracle) or compiled by a linear-scan register allocator + `Arm64Backend` (using `asmjit::a64::Assembler`) into a `MAP_JIT` `CodeCache` with inline SoftTLB fast paths and direct/indirect block chaining. Full-system execution runs on a QEMU `virt`-compatible machine (`CLINT` + `Sstc`, `PLIC`, `NS16550A` UART, `VirtIO-MMIO` v2 block device, 128 MiB DRAM).
 
-**Tech Stack:** C++20 (Apple Clang 21), CMake + Ninja, `vcpkg` manifest (`asmjit`, `capstone`, `spdlog`, `fmt`, `cli11`, `elfio`, `gtest`), Python 3 (`unittest` + `subprocess` for system/differential/benchmark runners).
+**Tech Stack:** C++20 (Apple Clang 21), CMake + Ninja, `vcpkg` manifest (`asmjit`, `capstone`, `spdlog`, `fmt`, `cli11`, `elfio`, `gtest`), Python 3 + `pytest` (`pip` / `.venv` for system/differential/benchmark runners).
 
 **Spec:** [docs/superpowers/specs/2026-12-06-prism-rv-jit-emulator-design.md](../specs/2026-12-06-prism-rv-jit-emulator-design.md)
 
@@ -17,7 +17,7 @@
 - **`asmjit` Boundary:** Use strictly `asmjit::a64::Assembler` + `CodeHolder` for instruction encoding and label binding; **never** use `asmjit::a64::Compiler`.
 - **No Standalone RV Interpreter:** Only the IR-level `IrInterpreter` (consuming frontend-produced `IrBlock`) is allowed for testing/differential verification; never duplicate RISC-V instruction semantics outside `src/frontend/`.
 - **Code Style & Learning Comments:** Maintain `.clang-format`; separate distinct logical phases inside functions with clear blank lines; write detailed explanatory comments covering *why*, architectural invariants, RISC-V/ARM64 ABI rules, SoftTLB bit layouts, and subtle edge cases.
-- **Polyglot Testing:** Use C++ `gtest` for white-box unit & in-process IR-vs-JIT differential tests; use Python 3 (`unittest` / scripts) for `riscv-tests`, headless `xv6-riscv` `usertests`, and QEMU benchmarking.
+- **Polyglot Testing:** Use C++ `gtest` for white-box unit & in-process IR-vs-JIT differential tests; use Python 3 + `pytest` (`pip` via `.venv` + `tests/system/requirements.txt`) for `riscv-tests`, headless `xv6-riscv` `usertests`, and QEMU benchmarking.
 - **Phase 1 ISA & Exclusions:** `rv64imac_zicsr_zifencei_zicntr_sstc`; read-only `misa`, 0 hardware debug triggers (`tselect`/`tdata1`), non-enforcing `pmpcfg*`/`pmpaddr*` storage; explicit exclusion table for out-of-scope privilege tests in the Python `riscv-tests` runner.
 
 ## Review Focus
@@ -40,7 +40,7 @@
 - JIT: `src/jit/{target_reg_info.hpp, reg_alloc.{hpp,cpp}, jit_memory.hpp, jit_memory_macos.cpp, code_cache.{hpp,cpp}, jit_backend.hpp, tb_cache.{hpp,cpp}}`, `src/jit/arm64/{trampoline.{hpp,cpp}, arm64_backend.{hpp,cpp}}`
 - Devices: `src/devices/{device.hpp, clint.{hpp,cpp}, plic.{hpp,cpp}, uart16550.{hpp,cpp}, virtio_blk.{hpp,cpp}}`
 - Loader & Debug: `src/loader/elf_loader.{hpp,cpp}`, `src/debug/disassembler.{hpp,cpp}`, `src/main.cpp`
-- Tests: `tests/unit/*.cpp`, `tests/diff/test_ir_vs_jit.cpp`, `tests/system/{test_riscv_tests.py, test_xv6.py, benchmark_qemu.py}`
+- Tests: `tests/unit/*.cpp`, `tests/diff/test_ir_vs_jit.cpp`, `tests/system/{requirements.txt, conftest.py, test_riscv_tests.py, test_xv6.py, benchmark_qemu.py}`
 
 ---
 
@@ -731,37 +731,40 @@ git commit -m "feat(core): add ELF64 loader, Machine execution loop, and prism-r
 
 ---
 
-### Task 14: Python System Test Suites (`riscv-tests`, Headless `xv6-riscv` + `usertests`, and QEMU Benchmark)
+### Task 14: Python `pytest` System Test Suites (`riscv-tests`, Headless `xv6-riscv` + `usertests`, and QEMU Benchmark)
 
 **Files:**
-- Create: `tests/system/test_riscv_tests.py`, `tests/system/test_xv6.py`, `tests/system/benchmark_qemu.py`, `tests/system/README.md`
+- Create: `tests/system/requirements.txt`, `tests/system/conftest.py`, `tests/system/test_riscv_tests.py`, `tests/system/test_xv6.py`, `tests/system/benchmark_qemu.py`, `tests/system/README.md`
+- Modify: `.gitignore` (ensure `.venv/` and `__pycache__/` are ignored)
 
 **Interfaces:**
 - Consumes: `./build/prism-rv` binary (`--kernel`, `--drive`, `--exec={jit,ir-interp}`, `--htif`, `--stats`), local `qemu-system-riscv64`, and user-supplied or env-configured `RISCV_TESTS_DIR` / `XV6_DIR` paths (documented in `tests/system/README.md` with exact build commands using `riscv64-elf-gcc`).
 - Produces:
-  - `tests/system/test_riscv_tests.py`: Python `unittest` parallel runner executing `rv64ui-p-*`, `rv64ui-v-*`, `rv64um-p-*`, `rv64ua-p-*`, `rv64uc-p-*`, `rv64mi-p-*`, `rv64si-p-*` in **both** `--exec=jit` and `--exec=ir-interp`, checking exit code 0 (HTIF `tohost == 1`), with an explicit documented `EXCLUDED_TESTS` dictionary explaining any out-of-scope privilege tests (`pmp*`, `instret_overflow`, etc.).
-  - `tests/system/test_xv6.py`: Python `unittest` headless harness spawning `prism-rv --kernel $XV6_DIR/kernel/kernel --drive $XV6_DIR/fs.img --stats`, waiting for `xv6 kernel is booting` and `$ `, running quick sanity commands (`ls\n`, `echo hello\n`) and full `usertests\n`, asserting `ALL TESTS PASSED` within timeout.
-  - `tests/system/benchmark_qemu.py`: Runs `prism-rv --stats` vs `qemu-system-riscv64` on `xv6` boot + `usertests` (or a specified compute ELF), printing side-by-side wall time, MIPS, SoftTLB hit rate, and chaining stats.
+  - `tests/system/requirements.txt`: pins `pytest` and `pytest-xdist` (installed via `python3 -m venv .venv && .venv/bin/pip install -r tests/system/requirements.txt`).
+  - `tests/system/conftest.py`: shared fixtures locating `./build/prism-rv`, `RISCV_TESTS_DIR`, and `XV6_DIR` (skipping cleanly with setup instructions if env vars are unset).
+  - `tests/system/test_riscv_tests.py`: parametrized `pytest` suite (`@pytest.mark.parametrize`) executing each discovered `rv64ui-p-*`, `rv64ui-v-*`, `rv64um-p-*`, `rv64ua-p-*`, `rv64uc-p-*`, `rv64mi-p-*`, `rv64si-p-*` ELF in **both** `--exec=jit` and `--exec=ir-interp`, asserting exit code 0 (HTIF `tohost == 1`), with an explicit documented `EXCLUDED_TESTS` dictionary explaining any out-of-scope privilege tests (`pmp*`, `instret_overflow`, etc.).
+  - `tests/system/test_xv6.py`: headless `pytest` harness spawning `prism-rv --kernel $XV6_DIR/kernel/kernel --drive $XV6_DIR/fs.img --stats`, waiting for `xv6 kernel is booting` and `$ `, running quick sanity commands (`ls\n`, `echo hello\n`) and full `usertests\n`, asserting `ALL TESTS PASSED` within timeout.
+  - `tests/system/benchmark_qemu.py`: runs `prism-rv --stats` vs `qemu-system-riscv64` on `xv6` boot + `usertests` (or a specified compute ELF), printing side-by-side wall time, MIPS, SoftTLB hit rate, and chaining stats.
 
-- [ ] **Step 1: Write `tests/system/test_riscv_tests.py`, `tests/system/test_xv6.py`, `tests/system/benchmark_qemu.py`, and `tests/system/README.md`**
+- [ ] **Step 1: Write `tests/system/requirements.txt`, `conftest.py`, `test_riscv_tests.py`, `test_xv6.py`, `benchmark_qemu.py`, and `README.md`**
 
-Make tests gracefully skip with a clear setup message if `RISCV_TESTS_DIR` / `XV6_DIR` env vars are not yet set, and fail loudly when set and any test fails or times out.
+Configure `.gitignore` to ignore `.venv/`, `__pycache__/`, and `build/`. Make tests skip gracefully via `pytest.skip(...)` if `RISCV_TESTS_DIR` / `XV6_DIR` env vars are not set, and fail loudly when set and any test fails or times out.
 
-- [ ] **Step 2: Smoke-test the Python scripts syntax & CLI invocation**
+- [ ] **Step 2: Create `.venv`, install `pytest` via `pip`, and verify test collection**
 
-Run: `python3 -m unittest discover -s tests/system -v`
-Expected: Test discovery succeeds cleanly (either passing against configured `RISCV_TESTS_DIR`/`XV6_DIR` or cleanly reporting skipped due to missing env var with setup instructions).
+Run: `python3 -m venv .venv && .venv/bin/pip install -r tests/system/requirements.txt && .venv/bin/pytest tests/system -v`
+Expected: `pytest` collects tests cleanly (passing against configured `RISCV_TESTS_DIR`/`XV6_DIR` or cleanly reporting skipped due to missing env var with setup instructions).
 
 - [ ] **Step 3: Build/run against real `riscv-tests` and `xv6-riscv` (`CPUS=1`), fix any discovered ISA/device edge cases, and record benchmark vs `qemu-system-riscv64`**
 
 Run:
-1. `RISCV_TESTS_DIR=<path> python3 -m unittest tests/system/test_riscv_tests.py -v` — Expected: 100% pass across all non-excluded `rv64u{i,m,a,c}-p-*`, `rv64ui-v-*`, `rv64mi-p-*`, `rv64si-p-*` in both `jit` and `ir-interp` modes.
-2. `XV6_DIR=<path> python3 -m unittest tests/system/test_xv6.py -v` — Expected: `xv6` boots to `$ ` and `usertests` prints `ALL TESTS PASSED`.
-3. `XV6_DIR=<path> python3 tests/system/benchmark_qemu.py` — Expected: Clean benchmark table showing `prism-rv` MIPS, SoftTLB hit rate (>95% typical), and comparison against `qemu-system-riscv64`.
+1. `RISCV_TESTS_DIR=<path> .venv/bin/pytest tests/system/test_riscv_tests.py -n auto -v` — Expected: 100% pass across all non-excluded `rv64u{i,m,a,c}-p-*`, `rv64ui-v-*`, `rv64mi-p-*`, `rv64si-p-*` in both `jit` and `ir-interp` modes.
+2. `XV6_DIR=<path> .venv/bin/pytest tests/system/test_xv6.py -v` — Expected: `xv6` boots to `$ ` and `usertests` prints `ALL TESTS PASSED`.
+3. `XV6_DIR=<path> .venv/bin/python tests/system/benchmark_qemu.py` — Expected: Clean benchmark table showing `prism-rv` MIPS, SoftTLB hit rate (>95% typical), and comparison against `qemu-system-riscv64`.
 
 - [ ] **Step 4: Commit**
 
 ```bash
-git add tests/system/
-git commit -m "test(system): add Python riscv-tests runner, xv6 usertests harness, and QEMU benchmark"
+git add .gitignore tests/system/
+git commit -m "test(system): add pytest riscv-tests runner, xv6 usertests harness, and QEMU benchmark"
 ```
