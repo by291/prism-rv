@@ -632,4 +632,169 @@ TEST(IrTest, PrinterDeterministicSnapshot) {
   EXPECT_EQ(prism::print_ir(b.block()), printed);
 }
 
+TEST(IrTest, OptimizerHandlesNonSsaTempRedefinitionsSafely) {
+  // Case 1: `t0 = read_gpr x5; t0 = const 99; t1 = read_gpr x5; write_gpr x6, t1`
+  {
+    prism::IrBlock block{};
+    block.start_pc = 0x80000000ULL;
+    block.guest_insn_count = 2;
+    block.temp_count = 2;
+
+    prism::IrInst rd1{};
+    rd1.op = prism::IrOp::ReadGpr;
+    rd1.dst = 0;
+    rd1.subop = 5;
+    block.insts.push_back(rd1);
+
+    prism::IrInst redef{};
+    redef.op = prism::IrOp::ConstI64;
+    redef.dst = 0;
+    redef.imm = 99;
+    block.insts.push_back(redef);
+
+    prism::IrInst rd2{};
+    rd2.op = prism::IrOp::ReadGpr;
+    rd2.dst = 1;
+    rd2.subop = 5;
+    block.insts.push_back(rd2);
+
+    prism::IrInst wr{};
+    wr.op = prism::IrOp::WriteGpr;
+    wr.src1 = 1;
+    wr.subop = 6;
+    block.insts.push_back(wr);
+
+    prism::IrInst exit{};
+    exit.op = prism::IrOp::ExitDirect;
+    exit.subop = 0;
+    exit.imm = 0x80000008ULL;
+    exit.insns_so_far = 2;
+    block.insts.push_back(exit);
+
+    ASSERT_TRUE(prism::verify_ir(block));
+
+    prism::CpuState cpu_before{};
+    cpu_before.gpr[5] = 777;
+    prism::IrRuntimeHooks hooks{};
+    prism::run_ir_block(block, cpu_before, hooks);
+
+    prism::optimize_ir(block);
+    std::string err;
+    ASSERT_TRUE(prism::verify_ir(block, &err)) << err;
+
+    prism::CpuState cpu_after{};
+    cpu_after.gpr[5] = 777;
+    prism::run_ir_block(block, cpu_after, hooks);
+
+    EXPECT_EQ(cpu_before.gpr[6], 777ULL);
+    EXPECT_EQ(cpu_after.gpr[6], cpu_before.gpr[6]);
+    EXPECT_EQ(cpu_after.gpr[5], cpu_before.gpr[5]);
+  }
+
+  // Case 2: `t0 = const 10; write_gpr x5, t0; t0 = const 20`
+  {
+    prism::IrBlock block{};
+    block.start_pc = 0x80000000ULL;
+    block.guest_insn_count = 2;
+    block.temp_count = 1;
+
+    prism::IrInst c10{};
+    c10.op = prism::IrOp::ConstI64;
+    c10.dst = 0;
+    c10.imm = 10;
+    block.insts.push_back(c10);
+
+    prism::IrInst wr{};
+    wr.op = prism::IrOp::WriteGpr;
+    wr.src1 = 0;
+    wr.subop = 5;
+    block.insts.push_back(wr);
+
+    prism::IrInst c20{};
+    c20.op = prism::IrOp::ConstI64;
+    c20.dst = 0;
+    c20.imm = 20;
+    block.insts.push_back(c20);
+
+    prism::IrInst exit{};
+    exit.op = prism::IrOp::ExitDirect;
+    exit.subop = 0;
+    exit.imm = 0x80000008ULL;
+    exit.insns_so_far = 2;
+    block.insts.push_back(exit);
+
+    ASSERT_TRUE(prism::verify_ir(block));
+
+    prism::CpuState cpu_before{};
+    prism::IrRuntimeHooks hooks{};
+    prism::run_ir_block(block, cpu_before, hooks);
+
+    prism::optimize_ir(block);
+    std::string err;
+    ASSERT_TRUE(prism::verify_ir(block, &err)) << err;
+
+    prism::CpuState cpu_after{};
+    prism::run_ir_block(block, cpu_after, hooks);
+
+    EXPECT_EQ(cpu_before.gpr[5], 10ULL);
+    EXPECT_EQ(cpu_after.gpr[5], cpu_before.gpr[5]);
+  }
+
+  // Case 3: `t0 = const 10; write_gpr x5, t0; t0 = read_gpr x5; write_gpr x6, t0`
+  {
+    prism::IrBlock block{};
+    block.start_pc = 0x80000000ULL;
+    block.guest_insn_count = 2;
+    block.temp_count = 1;
+
+    prism::IrInst c10{};
+    c10.op = prism::IrOp::ConstI64;
+    c10.dst = 0;
+    c10.imm = 10;
+    block.insts.push_back(c10);
+
+    prism::IrInst wr5{};
+    wr5.op = prism::IrOp::WriteGpr;
+    wr5.src1 = 0;
+    wr5.subop = 5;
+    block.insts.push_back(wr5);
+
+    prism::IrInst rd5{};
+    rd5.op = prism::IrOp::ReadGpr;
+    rd5.dst = 0;
+    rd5.subop = 5;
+    block.insts.push_back(rd5);
+
+    prism::IrInst wr6{};
+    wr6.op = prism::IrOp::WriteGpr;
+    wr6.src1 = 0;
+    wr6.subop = 6;
+    block.insts.push_back(wr6);
+
+    prism::IrInst exit{};
+    exit.op = prism::IrOp::ExitDirect;
+    exit.subop = 0;
+    exit.imm = 0x80000008ULL;
+    exit.insns_so_far = 2;
+    block.insts.push_back(exit);
+
+    ASSERT_TRUE(prism::verify_ir(block));
+
+    prism::CpuState cpu_before{};
+    prism::IrRuntimeHooks hooks{};
+    prism::run_ir_block(block, cpu_before, hooks);
+
+    prism::optimize_ir(block);
+    ASSERT_TRUE(prism::verify_ir(block));
+
+    prism::CpuState cpu_after{};
+    prism::run_ir_block(block, cpu_after, hooks);
+
+    EXPECT_EQ(cpu_before.gpr[5], 10ULL);
+    EXPECT_EQ(cpu_before.gpr[6], 10ULL);
+    EXPECT_EQ(cpu_after.gpr[5], cpu_before.gpr[5]);
+    EXPECT_EQ(cpu_after.gpr[6], cpu_before.gpr[6]);
+  }
+}
+
 }  // namespace

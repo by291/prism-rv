@@ -326,25 +326,44 @@ void coalesce_gprs_and_insert_barriers(IrBlock& block) {
   out.reserve(n);
   std::vector<size_t> old_to_new(n + 1, 0);
 
+  auto flush_reg = [&](RegIdx reg) {
+    if (!dirty[reg]) {
+      return;
+    }
+    IrInst wr{};
+    wr.op = IrOp::WriteGpr;
+    wr.src1 = cached_temp[reg];
+    wr.subop = reg;
+    wr.guest_pc = dirty_pc[reg];
+    wr.insns_so_far = dirty_insns[reg];
+    out.push_back(wr);
+    dirty[reg] = false;
+  };
+
   auto flush_dirty = [&]() {
     for (RegIdx reg = 1; reg < kNumGprs; ++reg) {
-      if (!dirty[reg]) {
-        continue;
-      }
-      IrInst wr{};
-      wr.op = IrOp::WriteGpr;
-      wr.src1 = cached_temp[reg];
-      wr.subop = reg;
-      wr.guest_pc = dirty_pc[reg];
-      wr.insns_so_far = dirty_insns[reg];
-      out.push_back(wr);
-      dirty[reg] = false;
+      flush_reg(reg);
     }
   };
 
   auto invalidate_cache = [&]() {
     cached_temp.fill(kInvalidTemp);
     dirty.fill(false);
+  };
+
+  // For hand-built non-SSA blocks, redefining an `IrTemp` overwrites the value
+  // held in any matching `cached_temp[reg]`. Flush dirty entries using the
+  // prior value and drop stale read-cache entries before emitting `inst`.
+  auto flush_and_invalidate_temp = [&](IrTemp temp) {
+    if (temp == kInvalidTemp) {
+      return;
+    }
+    for (RegIdx reg = 1; reg < kNumGprs; ++reg) {
+      if (cached_temp[reg] == temp) {
+        flush_reg(reg);
+        cached_temp[reg] = kInvalidTemp;
+      }
+    }
   };
 
   for (size_t i = 0; i < n; ++i) {
@@ -357,6 +376,7 @@ void coalesce_gprs_and_insert_barriers(IrBlock& block) {
 
     old_to_new[i] = out.size();
     IrInst inst = block.insts[i];
+    flush_and_invalidate_temp(inst.dst);
 
     switch (inst.op) {
       case IrOp::ReadGpr:
