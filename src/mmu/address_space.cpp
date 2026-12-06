@@ -15,15 +15,6 @@
 namespace prism {
 namespace {
 
-constexpr bool IsValidBusWidth(uint8_t size) noexcept {
-  return size == 1 || size == 2 || size == 4 || size == 8;
-}
-
-constexpr uint64_t WidthMask(uint8_t size) noexcept {
-  return (size == 8) ? ~uint64_t{0}
-                     : ((uint64_t{1} << (static_cast<uint64_t>(size) * 8ULL)) - 1ULL);
-}
-
 constexpr bool IsValidDramRange(uint64_t dram_base, size_t dram_size) noexcept {
   if (dram_size == 0) {
     return true;
@@ -117,7 +108,7 @@ bool AddressSpace::IsPhysMapped(uint64_t paddr, size_t len) const {
 }
 
 bool AddressSpace::ReadPhys(uint64_t paddr, uint8_t size, uint64_t& out) {
-  if (!IsValidBusWidth(size)) {
+  if (!IsValidAccessSize(size)) {
     return false;
   }
 
@@ -140,7 +131,7 @@ bool AddressSpace::ReadPhys(uint64_t paddr, uint8_t size, uint64_t& out) {
 }
 
 bool AddressSpace::PeekPhys(uint64_t paddr, uint8_t size, uint64_t& out) {
-  if (!IsValidBusWidth(size)) {
+  if (!IsValidAccessSize(size)) {
     return false;
   }
 
@@ -161,7 +152,7 @@ bool AddressSpace::PeekPhys(uint64_t paddr, uint8_t size, uint64_t& out) {
 }
 
 bool AddressSpace::WritePhys(uint64_t paddr, uint8_t size, uint64_t val) {
-  if (!IsValidBusWidth(size)) {
+  if (!IsValidAccessSize(size)) {
     return false;
   }
 

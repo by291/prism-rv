@@ -253,4 +253,27 @@ TEST(ExecStatsTest, DefaultZeroedAndHitRate) {
   EXPECT_EQ(stats.tlb_misses, 0ULL);
 }
 
+TEST(CoreUtilsTest, AccessSizeWidthMaskAndIalignMask) {
+  EXPECT_TRUE(prism::IsValidAccessSize(1U));
+  EXPECT_TRUE(prism::IsValidAccessSize(2U));
+  EXPECT_TRUE(prism::IsValidAccessSize(4U));
+  EXPECT_TRUE(prism::IsValidAccessSize(8U));
+
+  for (const uint8_t bad : {0U, 3U, 5U, 6U, 7U, 16U, 255U}) {
+    EXPECT_FALSE(prism::IsValidAccessSize(bad)) << "Unexpectedly accepted size=" << int{bad};
+  }
+
+  EXPECT_EQ(prism::WidthMask(0U), 0ULL);
+  EXPECT_EQ(prism::WidthMask(1U), 0xFFULL);
+  EXPECT_EQ(prism::WidthMask(2U), 0xFFFFULL);
+  EXPECT_EQ(prism::WidthMask(3U), 0xFF'FFFFULL);
+  EXPECT_EQ(prism::WidthMask(4U), 0xFFFF'FFFFULL);
+  EXPECT_EQ(prism::WidthMask(8U), ~uint64_t{0});
+
+  const prism::IsaConfig with_c = prism::IsaConfig::Parse("rv64gc").Value();
+  const prism::IsaConfig no_c = prism::IsaConfig::Parse("rv64ima").Value();
+  EXPECT_EQ(with_c.IalignMask(), ~uint64_t{1});
+  EXPECT_EQ(no_c.IalignMask(), ~uint64_t{3});
+}
+
 }  // namespace

@@ -20,15 +20,6 @@ namespace {
 constexpr uint32_t kVirtioBlkFeatureFlush = 1U << 9;         // `VIRTIO_BLK_F_FLUSH` (bit 9).
 constexpr uint32_t kVirtioFeatureVersion1LoWord1 = 1U << 0;  // `VIRTIO_F_VERSION_1` (bit 32).
 
-constexpr bool IsValidAccessSize(uint8_t size) noexcept {
-  return size == 1 || size == 2 || size == 4 || size == 8;
-}
-
-constexpr uint64_t WidthMask(uint8_t bytes) noexcept {
-  return (bytes >= 8) ? ~uint64_t{0}
-                      : ((uint64_t{1} << (static_cast<uint64_t>(bytes) * 8ULL)) - 1ULL);
-}
-
 void SetLowU32(uint64_t& reg, uint32_t lo) noexcept {
   reg = (reg & 0xFFFF'FFFF'0000'0000ULL) | static_cast<uint64_t>(lo);
 }

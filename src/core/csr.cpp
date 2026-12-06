@@ -107,10 +107,6 @@ bool IsContextChangingCsr(uint16_t addr) noexcept {
   }
 }
 
-uint64_t IalignMask(const IsaConfig& isa) noexcept {
-  return isa.Has(IsaExt::C) ? ~uint64_t{1} : ~uint64_t{3};
-}
-
 uint64_t LegalizeTvec(uint64_t val) noexcept {
   // RISC-V Spec §3.1.7: `BASE` is 4-byte aligned; `MODE` supports Direct (0)
   // and Vectored (1). Reserved modes >= 2 are clamped to Direct (0).
@@ -537,7 +533,7 @@ void CsrBank::RegisterSupervisorCsrs() {
       false,
       std::nullopt,
       [](const CsrBank& bank, const CpuState&) { return bank.sepc_; },
-      [](CsrBank& bank, CpuState&, uint64_t val) { bank.sepc_ = val & IalignMask(bank.isa_); },
+      [](CsrBank& bank, CpuState&, uint64_t val) { bank.sepc_ = val & bank.isa_.IalignMask(); },
   });
 
   RegisterCsrUnchecked(CsrDescriptor{
@@ -768,7 +764,7 @@ void CsrBank::RegisterMachineCsrs() {
       false,
       std::nullopt,
       [](const CsrBank& bank, const CpuState&) { return bank.mepc_; },
-      [](CsrBank& bank, CpuState&, uint64_t val) { bank.mepc_ = val & IalignMask(bank.isa_); },
+      [](CsrBank& bank, CpuState&, uint64_t val) { bank.mepc_ = val & bank.isa_.IalignMask(); },
   });
 
   RegisterCsrUnchecked(CsrDescriptor{

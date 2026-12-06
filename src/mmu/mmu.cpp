@@ -32,10 +32,6 @@ constexpr uint64_t kSatpPpnMask = kPtePpnMask;
 // across bits [63:38]).
 constexpr uint64_t kSv39SignBitsMask = ~((uint64_t{1} << 38) - 1ULL);
 
-constexpr bool IsValidAccessSize(uint8_t size) noexcept {
-  return size == 1 || size == 2 || size == 4 || size == 8;
-}
-
 // Selects the largest valid bus transaction width (`8`, `4`, `2`, `1`) that
 // fits within `rem` bytes so 64-bit MMIO reads/writes remain atomic.
 constexpr uint8_t MaxBusChunk(size_t rem) noexcept {

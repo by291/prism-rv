@@ -9,17 +9,10 @@
 #include <limits>
 #include <utility>
 
+#include "core/types.hpp"
+
 namespace prism {
 namespace {
-
-constexpr bool IsValidAccessSize(uint8_t size) noexcept {
-  return size == 1 || size == 2 || size == 4 || size == 8;
-}
-
-constexpr uint64_t WidthMask(uint8_t bytes) noexcept {
-  return (bytes >= 8) ? ~uint64_t{0}
-                      : ((uint64_t{1} << (static_cast<uint64_t>(bytes) * 8ULL)) - 1ULL);
-}
 
 // Reads up to `size` little-endian bytes from an arbitrary-width backing register
 // spanning `[0, reg_bytes)`.

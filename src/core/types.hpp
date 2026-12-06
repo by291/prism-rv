@@ -42,6 +42,24 @@ enum class PrivMode : uint8_t {
   MACHINE = 3,
 };
 
+// Returns `true` iff `size` is a valid RISC-V / MMIO scalar bus access width
+// (`1`, `2`, `4`, or `8` bytes).
+constexpr bool IsValidAccessSize(uint8_t size) noexcept {
+  return size == 1U || size == 2U || size == 4U || size == 8U;
+}
+
+// Returns a little-endian low-byte mask covering `bytes` bytes (`0` -> `0`,
+// `1` -> `0xFF`, ..., `>= 8` -> `~0ULL`), avoiding UB from shifting by 64.
+constexpr uint64_t WidthMask(uint8_t bytes) noexcept {
+  if (bytes == 0U) {
+    return 0ULL;
+  }
+  if (bytes >= 8U) {
+    return ~uint64_t{0};
+  }
+  return (uint64_t{1} << (static_cast<uint64_t>(bytes) * 8ULL)) - 1ULL;
+}
+
 // Human-readable label for trace logs and diagnostic dumps.
 constexpr std::string_view PrivModeName(PrivMode mode) noexcept {
   switch (mode) {

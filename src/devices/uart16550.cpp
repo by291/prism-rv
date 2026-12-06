@@ -7,14 +7,9 @@
 #include <cstdint>
 #include <utility>
 
+#include "core/types.hpp"
+
 namespace prism {
-namespace {
-
-constexpr bool IsValidAccessSize(uint8_t size) noexcept {
-  return size == 1 || size == 2 || size == 4 || size == 8;
-}
-
-}  // namespace
 
 Uart16550::Uart16550(Plic& plic, uint32_t irq) : plic_(plic), irq_(irq) {}
 

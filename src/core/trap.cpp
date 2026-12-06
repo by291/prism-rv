@@ -14,10 +14,6 @@
 namespace prism {
 namespace {
 
-uint64_t IalignMask(const IsaConfig& isa) noexcept {
-  return isa.Has(IsaExt::C) ? ~uint64_t{1} : ~uint64_t{3};
-}
-
 void SetBit(uint64_t& word, uint64_t mask, bool enabled) noexcept {
   if (enabled) {
     word |= mask;
@@ -66,7 +62,7 @@ void TakeTrap(CpuState& cpu, CsrBank& csrs, const TrapCause& trap) {
   cpu.reservation_paddr = 0;
   cpu.trap_pending = false;
 
-  const uint64_t pc_mask = IalignMask(csrs.Isa());
+  const uint64_t pc_mask = csrs.Isa().IalignMask();
 
   // Traps from M-mode never delegate down to S-mode; M-mode `ecall` (11) is
   // also non-delegatable (`medeleg` bit 11 is hardwired 0).
@@ -140,7 +136,7 @@ bool ExecMret(CpuState& cpu, CsrBank& csrs) {
   }
   csrs.mstatus_ = mstatus;
 
-  cpu.pc = csrs.mepc_ & IalignMask(csrs.Isa());
+  cpu.pc = csrs.mepc_ & csrs.Isa().IalignMask();
   cpu.priv = next_priv;
   cpu.reservation_valid = false;
   cpu.reservation_paddr = 0;
@@ -169,7 +165,7 @@ bool ExecSret(CpuState& cpu, CsrBank& csrs) {
   mstatus &= ~csr::kMstatusMprv;
   csrs.mstatus_ = mstatus;
 
-  cpu.pc = csrs.sepc_ & IalignMask(csrs.Isa());
+  cpu.pc = csrs.sepc_ & csrs.Isa().IalignMask();
   cpu.priv = next_priv;
   cpu.reservation_valid = false;
   cpu.reservation_paddr = 0;

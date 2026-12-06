@@ -83,8 +83,7 @@ IrBlock Translator::TranslateBlock(const CpuState& cpu, const CsrBank& csrs, Mmu
 
   // Enforce architectural IALIGN (`2` bytes with `C`, `4` bytes without `C`)
   // before touching instruction memory.
-  const uint64_t align_mask = isa_.Has(IsaExt::C) ? 1ULL : 3ULL;
-  if ((start_pc & align_mask) != 0ULL) {
+  if ((start_pc & ~isa_.IalignMask()) != 0ULL) {
     builder.SetCurrentGuestPc(start_pc, 0);
     (void)EmitTrapExit(ctx, static_cast<uint64_t>(ExceptionCode::INSTRUCTION_ADDRESS_MISALIGNED),
                        start_pc, /*tval_is_pc=*/true);

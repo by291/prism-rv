@@ -69,6 +69,10 @@ class IsaConfig {
   bool HasUser() const noexcept { return has_user_; }
   uint64_t ExtensionMask() const noexcept { return ext_mask_; }
 
+  // Architectural instruction-address alignment mask (`IALIGN = 16` with `C`,
+  // `32` without `C`): clears bit 0 when `C` is enabled, or bits [1:0] otherwise.
+  uint64_t IalignMask() const noexcept { return Has(IsaExt::C) ? ~uint64_t{1} : ~uint64_t{3}; }
+
   // Bitmask of `IsaExt` values currently implemented end-to-end by the decoder,
   // translators, CSR bank, and runtime. Reserved future extensions (`ZBB`, `V`)
   // remain parseable by `IsaConfig::Parse` but are excluded here so `Machine`
