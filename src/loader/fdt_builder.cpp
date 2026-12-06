@@ -22,6 +22,8 @@
 
 #include <fmt/format.h>
 
+#include "devices/virt_map.hpp"
+
 namespace prism {
 namespace {
 
@@ -34,26 +36,6 @@ constexpr uint32_t kFdtEnd = 9U;
 // Fixed DTB header (40 bytes) + 16-byte empty `mem_rsvmap` terminator.
 constexpr uint32_t kFdtHeaderSize = 40U;
 constexpr uint32_t kFdtRsvMapSize = 16U;
-
-// QEMU `virt` platform constants matching `prism-rv`'s MMIO map and IRQs.
-constexpr uint32_t kMaxVirtHarts = 8U;
-constexpr uint32_t kTimebaseHz = 10'000'000U;  // 10 MHz CLINT timebase.
-constexpr uint32_t kUartClockHz = 3'686'400U;  // Standard QEMU `virt` NS16550A clock.
-constexpr uint64_t kSifiveTestBase = 0x0010'0000ULL;
-constexpr uint64_t kSifiveTestSize = 0x1000ULL;
-constexpr uint32_t kSifiveFinisherPass = 0x5555U;
-constexpr uint32_t kSifiveFinisherReset = 0x7777U;
-constexpr uint64_t kClintBase = 0x0200'0000ULL;
-constexpr uint64_t kClintSize = 0x10000ULL;
-constexpr uint64_t kPlicBase = 0x0C00'0000ULL;
-constexpr uint64_t kPlicDtbSize = 0x0060'0000ULL;  // 6 MiB covers priority/enable/16 contexts.
-constexpr uint32_t kPlicNdev = 95U;
-constexpr uint64_t kUartBase = 0x1000'0000ULL;
-constexpr uint64_t kUartSize = 0x100ULL;
-constexpr uint32_t kUartIrq = 10U;
-constexpr uint64_t kVirtioBlkBase = 0x1000'1000ULL;
-constexpr uint64_t kVirtioBlkSize = 0x1000ULL;
-constexpr uint32_t kVirtioBlkIrq = 1U;
 
 // RISC-V local interrupt cause codes referenced by `interrupts-extended`.
 constexpr uint32_t kIrqMSoft = 3U;
@@ -70,47 +52,6 @@ constexpr uint32_t IntcPhandle(uint32_t hart_id) noexcept {
 }
 constexpr uint32_t kPlicPhandle = 100U;
 constexpr uint32_t kTestPhandle = 101U;
-
-// Builds canonical `riscv,isa` string and `riscv,isa-extensions` list from `IsaConfig`.
-void BuildIsaProperties(const IsaConfig& isa, std::string& isa_str,
-                        std::vector<std::string_view>& extensions) {
-  isa_str = "rv64";
-  extensions.clear();
-
-  struct ExtMapping {
-    IsaExt ext;
-    const char* single_letter;  // Non-null for single-letter base extensions.
-    const char* dt_name;        // Lowercase extension name for `riscv,isa-extensions`.
-  };
-
-  static constexpr std::array<ExtMapping, 12> kMappings{{
-      {IsaExt::I, "i", "i"},
-      {IsaExt::M, "m", "m"},
-      {IsaExt::A, "a", "a"},
-      {IsaExt::F, "f", "f"},
-      {IsaExt::D, "d", "d"},
-      {IsaExt::C, "c", "c"},
-      {IsaExt::V, "v", "v"},
-      {IsaExt::ZICSR, nullptr, "zicsr"},
-      {IsaExt::ZIFENCEI, nullptr, "zifencei"},
-      {IsaExt::ZICNTR, nullptr, "zicntr"},
-      {IsaExt::ZBB, nullptr, "zbb"},
-      {IsaExt::SSTC, nullptr, "sstc"},
-  }};
-
-  for (const ExtMapping& m : kMappings) {
-    if (!isa.Has(m.ext)) {
-      continue;
-    }
-    if (m.single_letter != nullptr) {
-      isa_str += m.single_letter;
-    } else {
-      isa_str += '_';
-      isa_str += m.dt_name;
-    }
-    extensions.emplace_back(m.dt_name);
-  }
-}
 
 void FillRngSeed(std::array<uint8_t, 32>& seed) noexcept {
 #if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__)
@@ -331,9 +272,9 @@ Result<std::vector<uint8_t>> FdtBuilder::Finish() const {
 }
 
 Result<std::vector<uint8_t>> BuildVirtFdt(const VirtFdtConfig& cfg) {
-  if (cfg.num_harts == 0U || cfg.num_harts > kMaxVirtHarts) {
+  if (cfg.num_harts == 0U || cfg.num_harts > virt_map::kMaxHarts) {
     return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
-                          "BuildVirtFdt: num_harts must be in 1..{} (got {})", kMaxVirtHarts,
+                          "BuildVirtFdt: num_harts must be in 1..{} (got {})", virt_map::kMaxHarts,
                           cfg.num_harts);
   }
   if (cfg.dram_size == 0ULL) {
@@ -346,7 +287,10 @@ Result<std::vector<uint8_t>> BuildVirtFdt(const VirtFdtConfig& cfg) {
 
   std::string isa_str;
   std::vector<std::string_view> isa_extensions;
-  BuildIsaProperties(cfg.isa, isa_str, isa_extensions);
+  cfg.isa.FormatFdtIsa(isa_str, isa_extensions);
+
+  const std::string uart_node = fmt::format("serial@{:x}", virt_map::kUartBase);
+  const std::string uart_path = fmt::format("/soc/{}", uart_node);
 
   FdtBuilder fdt;
   fdt.BeginNode("");
@@ -355,19 +299,19 @@ Result<std::vector<uint8_t>> BuildVirtFdt(const VirtFdtConfig& cfg) {
   fdt.PropString("compatible", "riscv-virtio");
   fdt.PropString("model", "riscv-virtio,qemu");
 
-  // `syscon-poweroff` and `syscon-reboot` wired to `/soc/test@100000`.
+  // `syscon-poweroff` and `syscon-reboot` wired to `/soc/test@<base>`.
   fdt.BeginNode("poweroff");
   fdt.PropString("compatible", "syscon-poweroff");
   fdt.PropU32("regmap", kTestPhandle);
   fdt.PropU32("offset", 0U);
-  fdt.PropU32("value", kSifiveFinisherPass);
+  fdt.PropU32("value", virt_map::kSifiveFinisherPass);
   fdt.EndNode();
 
   fdt.BeginNode("reboot");
   fdt.PropString("compatible", "syscon-reboot");
   fdt.PropU32("regmap", kTestPhandle);
   fdt.PropU32("offset", 0U);
-  fdt.PropU32("value", kSifiveFinisherReset);
+  fdt.PropU32("value", virt_map::kSifiveFinisherReset);
   fdt.EndNode();
 
   // Main DRAM region (`/memory@<dram_base>`).
@@ -381,7 +325,7 @@ Result<std::vector<uint8_t>> BuildVirtFdt(const VirtFdtConfig& cfg) {
   fdt.BeginNode("cpus");
   fdt.PropU32("#address-cells", 1U);
   fdt.PropU32("#size-cells", 0U);
-  fdt.PropU32("timebase-frequency", kTimebaseHz);
+  fdt.PropU32("timebase-frequency", virt_map::kTimebaseHz);
 
   for (uint32_t h = 0; h < cfg.num_harts; ++h) {
     fdt.BeginNode(fmt::format("cpu@{}", h));
@@ -421,11 +365,11 @@ Result<std::vector<uint8_t>> BuildVirtFdt(const VirtFdtConfig& cfg) {
 
   // Console alias and `/chosen` boot parameters.
   fdt.BeginNode("aliases");
-  fdt.PropString("serial0", "/soc/serial@10000000");
+  fdt.PropString("serial0", uart_path);
   fdt.EndNode();
 
   fdt.BeginNode("chosen");
-  fdt.PropString("stdout-path", "/soc/serial@10000000");
+  fdt.PropString("stdout-path", uart_path);
   if (!cfg.bootargs.empty()) {
     fdt.PropString("bootargs", cfg.bootargs);
   }
@@ -445,12 +389,12 @@ Result<std::vector<uint8_t>> BuildVirtFdt(const VirtFdtConfig& cfg) {
   fdt.PropString("compatible", "simple-bus");
   fdt.PropEmpty("ranges");
 
-  // CLINT (`0x0200_0000`): M-mode software (3) and timer (7) interrupts per hart.
+  // CLINT: M-mode software (3) and timer (7) interrupts per hart.
   {
-    fdt.BeginNode("clint@2000000");
+    fdt.BeginNode(fmt::format("clint@{:x}", virt_map::kClintBase));
     const std::array<std::string_view, 2> compat{"sifive,clint0", "riscv,clint0"};
     fdt.PropStringList("compatible", compat);
-    const std::array<uint64_t, 2> reg{kClintBase, kClintSize};
+    const std::array<uint64_t, 2> reg{virt_map::kClintBase, virt_map::kClintSize};
     fdt.PropU64Array("reg", reg);
 
     std::vector<uint32_t> irqs;
@@ -465,17 +409,17 @@ Result<std::vector<uint8_t>> BuildVirtFdt(const VirtFdtConfig& cfg) {
     fdt.EndNode();
   }
 
-  // PLIC (`0x0C00_0000`): M-mode (11) and S-mode (9) external interrupts per hart.
+  // PLIC: M-mode (11) and S-mode (9) external interrupts per hart.
   {
-    fdt.BeginNode("interrupt-controller@c000000");
+    fdt.BeginNode(fmt::format("interrupt-controller@{:x}", virt_map::kPlicBase));
     fdt.PropU32("phandle", kPlicPhandle);
     fdt.PropU32("#address-cells", 0U);
     fdt.PropU32("#interrupt-cells", 1U);
     fdt.PropEmpty("interrupt-controller");
     const std::array<std::string_view, 2> compat{"sifive,plic-1.0.0", "riscv,plic0"};
     fdt.PropStringList("compatible", compat);
-    fdt.PropU32("riscv,ndev", kPlicNdev);
-    const std::array<uint64_t, 2> reg{kPlicBase, kPlicDtbSize};
+    fdt.PropU32("riscv,ndev", virt_map::kPlicNumSources);
+    const std::array<uint64_t, 2> reg{virt_map::kPlicBase, virt_map::kPlicSize};
     fdt.PropU64Array("reg", reg);
 
     std::vector<uint32_t> irqs;
@@ -490,37 +434,37 @@ Result<std::vector<uint8_t>> BuildVirtFdt(const VirtFdtConfig& cfg) {
     fdt.EndNode();
   }
 
-  // NS16550A UART0 (`0x1000_0000`, PLIC IRQ 10).
+  // NS16550A UART0.
   {
-    fdt.BeginNode("serial@10000000");
+    fdt.BeginNode(uart_node);
     fdt.PropString("compatible", "ns16550a");
-    const std::array<uint64_t, 2> reg{kUartBase, kUartSize};
+    const std::array<uint64_t, 2> reg{virt_map::kUartBase, virt_map::kUartSize};
     fdt.PropU64Array("reg", reg);
-    fdt.PropU32("clock-frequency", kUartClockHz);
+    fdt.PropU32("clock-frequency", virt_map::kUartClockHz);
     fdt.PropU32("interrupt-parent", kPlicPhandle);
-    fdt.PropU32("interrupts", kUartIrq);
+    fdt.PropU32("interrupts", virt_map::kUartIrq);
     fdt.EndNode();
   }
 
-  // SiFive Test Finisher / syscon (`0x0010_0000`) for OpenSBI SRST & Linux poweroff.
+  // SiFive Test Finisher / syscon for OpenSBI SRST & Linux poweroff.
   {
-    fdt.BeginNode("test@100000");
+    fdt.BeginNode(fmt::format("test@{:x}", virt_map::kSifiveTestBase));
     fdt.PropU32("phandle", kTestPhandle);
     const std::array<std::string_view, 3> compat{"sifive,test1", "sifive,test0", "syscon"};
     fdt.PropStringList("compatible", compat);
-    const std::array<uint64_t, 2> reg{kSifiveTestBase, kSifiveTestSize};
+    const std::array<uint64_t, 2> reg{virt_map::kSifiveTestBase, virt_map::kSifiveTestSize};
     fdt.PropU64Array("reg", reg);
     fdt.EndNode();
   }
 
-  // VirtIO-MMIO v2 block device (`0x1000_1000`, PLIC IRQ 1) when disk is attached.
+  // VirtIO-MMIO v2 block device when disk is attached.
   if (cfg.has_virtio_blk) {
-    fdt.BeginNode("virtio_mmio@10001000");
+    fdt.BeginNode(fmt::format("virtio_mmio@{:x}", virt_map::kVirtioBlkBase));
     fdt.PropString("compatible", "virtio,mmio");
-    const std::array<uint64_t, 2> reg{kVirtioBlkBase, kVirtioBlkSize};
+    const std::array<uint64_t, 2> reg{virt_map::kVirtioBlkBase, virt_map::kVirtioBlkSize};
     fdt.PropU64Array("reg", reg);
     fdt.PropU32("interrupt-parent", kPlicPhandle);
-    fdt.PropU32("interrupts", kVirtioBlkIrq);
+    fdt.PropU32("interrupts", virt_map::kVirtioBlkIrq);
     fdt.EndNode();
   }
 

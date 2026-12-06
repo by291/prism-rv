@@ -1,15 +1,42 @@
 // =============================================================================
-// core/isa_config.cpp — RV64 ISA String Parser & `misa` Bitmask Computation
+// core/isa_config.cpp — RV64 ISA String Parser, `misa`, & Devicetree Formatting
 // =============================================================================
 
 #include "core/isa_config.hpp"
 
+#include <array>
 #include <cctype>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace prism {
 namespace {
+
+// Single source of truth for every recognized RV64 ISA extension, ordered in
+// RISC-V canonical ISA string order (single-letter standard extensions first,
+// followed by multi-letter `Z*`/`S*` extensions).
+struct IsaExtMeta {
+  IsaExt ext;
+  char single_letter;   // Lowercase single-letter key ('\0' for multi-letter `Z*`/`S*`).
+  char misa_letter;     // Uppercase `misa` bit letter ('\0' if not represented in `misa`).
+  const char* dt_name;  // Canonical lowercase name for parsing, diagnostics, and FDT.
+};
+
+constexpr std::array<IsaExtMeta, 12> kIsaExtTable{{
+    {IsaExt::I, 'i', 'I', "i"},
+    {IsaExt::M, 'm', 'M', "m"},
+    {IsaExt::A, 'a', 'A', "a"},
+    {IsaExt::F, 'f', 'F', "f"},
+    {IsaExt::D, 'd', 'D', "d"},
+    {IsaExt::C, 'c', 'C', "c"},
+    {IsaExt::V, 'v', 'V', "v"},
+    {IsaExt::ZICSR, '\0', '\0', "zicsr"},
+    {IsaExt::ZIFENCEI, '\0', '\0', "zifencei"},
+    {IsaExt::ZICNTR, '\0', '\0', "zicntr"},
+    {IsaExt::ZBB, '\0', '\0', "zbb"},
+    {IsaExt::SSTC, '\0', '\0', "sstc"},
+}};
 
 std::string ToLowerAscii(std::string_view sv) {
   std::string out;
@@ -49,60 +76,39 @@ constexpr uint64_t MisaLetterBit(char letter) noexcept {
 }
 
 Status EnableSingleLetterExt(IsaConfig& cfg, char letter) {
-  switch (letter) {
-    case 'i':
-      cfg.Enable(IsaExt::I);
-      return Status::Ok();
-    case 'm':
-      cfg.Enable(IsaExt::M);
-      return Status::Ok();
-    case 'a':
-      cfg.Enable(IsaExt::A);
-      return Status::Ok();
-    case 'c':
-      cfg.Enable(IsaExt::C);
-      return Status::Ok();
-    case 'f':
-      cfg.Enable(IsaExt::F);
-      return Status::Ok();
-    case 'd':
-      cfg.Enable(IsaExt::D);
-      return Status::Ok();
-    case 'v':
-      cfg.Enable(IsaExt::V);
-      return Status::Ok();
-    case 'g':
-      // Per the RISC-V Unprivileged Spec, `G` is shorthand for IMAFD + Zicsr + Zifencei.
-      cfg.Enable(IsaExt::I);
-      cfg.Enable(IsaExt::M);
-      cfg.Enable(IsaExt::A);
-      cfg.Enable(IsaExt::F);
-      cfg.Enable(IsaExt::D);
-      cfg.Enable(IsaExt::ZICSR);
-      cfg.Enable(IsaExt::ZIFENCEI);
-      return Status::Ok();
-    default:
-      return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
-                            "Unsupported single-letter RV64 extension: '{}'", letter);
+  if (letter == 'g') {
+    // Per the RISC-V Unprivileged Spec, `G` is shorthand for IMAFD + Zicsr + Zifencei.
+    cfg.Enable(IsaExt::I);
+    cfg.Enable(IsaExt::M);
+    cfg.Enable(IsaExt::A);
+    cfg.Enable(IsaExt::F);
+    cfg.Enable(IsaExt::D);
+    cfg.Enable(IsaExt::ZICSR);
+    cfg.Enable(IsaExt::ZIFENCEI);
+    return Status::Ok();
   }
+
+  for (const IsaExtMeta& meta : kIsaExtTable) {
+    if (meta.single_letter != '\0' && meta.single_letter == letter) {
+      cfg.Enable(meta.ext);
+      return Status::Ok();
+    }
+  }
+
+  return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
+                        "Unsupported single-letter RV64 extension: '{}'", letter);
 }
 
 Status EnableMultiLetterExt(IsaConfig& cfg, std::string_view token) {
-  if (token == "zicsr") {
-    cfg.Enable(IsaExt::ZICSR);
-  } else if (token == "zifencei") {
-    cfg.Enable(IsaExt::ZIFENCEI);
-  } else if (token == "zicntr") {
-    cfg.Enable(IsaExt::ZICNTR);
-  } else if (token == "sstc") {
-    cfg.Enable(IsaExt::SSTC);
-  } else if (token == "zbb") {
-    cfg.Enable(IsaExt::ZBB);
-  } else {
-    return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
-                          "Unsupported multi-letter RV64 extension: {}", token);
+  for (const IsaExtMeta& meta : kIsaExtTable) {
+    if (meta.single_letter == '\0' && token == meta.dt_name) {
+      cfg.Enable(meta.ext);
+      return Status::Ok();
+    }
   }
-  return Status::Ok();
+
+  return Status::Errorf(ErrorCode::INVALID_ARGUMENT, "Unsupported multi-letter RV64 extension: {}",
+                        token);
 }
 
 }  // namespace
@@ -135,8 +141,8 @@ Result<IsaConfig> IsaConfig::Parse(std::string_view isa_str) {
                           "RV64 ISA string must include base integer ISA 'i' or 'g': {}", isa_str);
   }
 
-  // Subsequent underscore-separated tokens specify multi-letter Z*/S* extensions
-  // (or an underscore-separated single-letter extension such as `_v`).
+  // Subsequent underscore-separated tokens specify multi-letter `Z*`/`S*`
+  // extensions (or an underscore-separated single-letter extension such as `_v`).
   for (std::size_t idx = 1; idx < tokens.size(); ++idx) {
     if (tokens[idx].empty()) {
       return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
@@ -176,26 +182,10 @@ uint64_t IsaConfig::MisaValue() const noexcept {
   // MXL = 2 in bits [63:62] encodes 64-bit XLEN (RV64) per RISC-V Privileged Spec §3.1.1.
   uint64_t misa = uint64_t{2} << 62;
 
-  if (Has(IsaExt::A)) {
-    misa |= MisaLetterBit('A');
-  }
-  if (Has(IsaExt::C)) {
-    misa |= MisaLetterBit('C');
-  }
-  if (Has(IsaExt::D)) {
-    misa |= MisaLetterBit('D');
-  }
-  if (Has(IsaExt::F)) {
-    misa |= MisaLetterBit('F');
-  }
-  if (Has(IsaExt::I)) {
-    misa |= MisaLetterBit('I');
-  }
-  if (Has(IsaExt::M)) {
-    misa |= MisaLetterBit('M');
-  }
-  if (Has(IsaExt::V)) {
-    misa |= MisaLetterBit('V');
+  for (const IsaExtMeta& meta : kIsaExtTable) {
+    if (meta.misa_letter != '\0' && Has(meta.ext)) {
+      misa |= MisaLetterBit(meta.misa_letter);
+    }
   }
 
   // Supervisor and User privilege modes are represented directly in `misa` bits
@@ -216,24 +206,15 @@ std::string IsaConfig::FormatUnimplemented() const {
     return {};
   }
 
-  struct ExtName {
-    IsaExt ext;
-    const char* name;
-  };
-  static constexpr ExtName kReservedNames[] = {
-      {IsaExt::ZBB, "zbb"},
-      {IsaExt::V, "v"},
-  };
-
   std::string out;
-  for (const auto& entry : kReservedNames) {
-    if ((missing & ExtBit(entry.ext)) == 0ULL) {
+  for (const IsaExtMeta& meta : kIsaExtTable) {
+    if ((missing & ExtBit(meta.ext)) == 0ULL) {
       continue;
     }
     if (!out.empty()) {
       out += ", ";
     }
-    out += entry.name;
+    out += meta.dt_name;
   }
 
   if (out.empty()) {
@@ -241,6 +222,26 @@ std::string IsaConfig::FormatUnimplemented() const {
   }
 
   return out;
+}
+
+void IsaConfig::FormatFdtIsa(std::string& isa_str,
+                             std::vector<std::string_view>& extensions) const {
+  isa_str = "rv64";
+  extensions.clear();
+
+  for (const IsaExtMeta& meta : kIsaExtTable) {
+    if (!Has(meta.ext)) {
+      continue;
+    }
+
+    if (meta.single_letter != '\0') {
+      isa_str.push_back(meta.single_letter);
+    } else {
+      isa_str.push_back('_');
+      isa_str += meta.dt_name;
+    }
+    extensions.emplace_back(meta.dt_name);
+  }
 }
 
 }  // namespace prism

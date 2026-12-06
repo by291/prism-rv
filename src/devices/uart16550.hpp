@@ -33,15 +33,16 @@
 
 #include "devices/device.hpp"
 #include "devices/plic.hpp"
+#include "devices/virt_map.hpp"
 
 namespace prism {
 
 // QEMU `virt` NS16550A-compatible serial controller attached to a `Plic` IRQ.
 class Uart16550 final : public Device {
  public:
-  static constexpr uint64_t kBaseAddr = 0x1000'0000ULL;
-  static constexpr uint64_t kSize = 0x100ULL;
-  static constexpr uint32_t kDefaultIrq = 10U;
+  static constexpr uint64_t kBaseAddr = virt_map::kUartBase;
+  static constexpr uint64_t kSize = virt_map::kUartSize;
+  static constexpr uint32_t kDefaultIrq = virt_map::kUartIrq;
 
   // Standard 16550A register offsets (`+0..+7`).
   static constexpr uint64_t kRegRbrThrDll = 0ULL;

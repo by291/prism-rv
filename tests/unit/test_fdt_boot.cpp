@@ -548,10 +548,19 @@ TEST(FdtBootTest, ElfBiosAndKernelAutoDetectAndOverlapRejections) {
 
 TEST(FdtBootTest, BuildVirtFdtOrdersZbbBeforeSstcInCanonicalIsaString) {
   VirtFdtConfig cfg{};
-  cfg.dram_base = 0x8000'0000ULL;
+  cfg.dram_base = prism::virt_map::kDramBase;
   cfg.dram_size = 128ULL * 1024ULL * 1024ULL;
   cfg.num_harts = 1U;
   cfg.isa = IsaConfig::Parse("rv64gc_zicntr_zbb_sstc").Value();
+
+  // Verify `IsaConfig::FormatFdtIsa` produces identical canonical properties.
+  std::string isa_str;
+  std::vector<std::string_view> exts;
+  cfg.isa.FormatFdtIsa(isa_str, exts);
+  EXPECT_EQ(isa_str, "rv64imafdc_zicsr_zifencei_zicntr_zbb_sstc");
+  EXPECT_EQ(exts.size(), 11U);
+  EXPECT_EQ(exts[9], "zbb");
+  EXPECT_EQ(exts[10], "sstc");
 
   auto dtb_res = BuildVirtFdt(cfg);
   ASSERT_TRUE(dtb_res.IsOk()) << dtb_res.GetStatus().Message();
@@ -559,6 +568,14 @@ TEST(FdtBootTest, BuildVirtFdtOrdersZbbBeforeSstcInCanonicalIsaString) {
 
   const std::string_view raw(reinterpret_cast<const char*>(dtb.data()), dtb.size());
   EXPECT_NE(raw.find("rv64imafdc_zicsr_zifencei_zicntr_zbb_sstc"), std::string_view::npos);
+
+  // Verify DTB PLIC `reg` size and `riscv,ndev` match `virt_map` and `Plic` identically.
+  std::string dts;
+  if (DecompileDtbWithDtc(dtb, "plic_parity", dts)) {
+    EXPECT_NE(dts.find("riscv,ndev = <0x5f>"),
+              std::string::npos);  // 95 == virt_map::kPlicNumSources
+    EXPECT_NE(dts.find("0xc000000 0x00 0x600000"), std::string::npos);
+  }
 }
 
 }  // namespace

@@ -37,6 +37,7 @@
 
 #include "devices/device.hpp"
 #include "devices/plic.hpp"
+#include "devices/virt_map.hpp"
 #include "mmu/address_space.hpp"
 
 namespace prism {
@@ -44,9 +45,9 @@ namespace prism {
 // VirtIO-MMIO v2 (modern) block device with synchronous split-virtqueue DMA.
 class VirtioBlk final : public Device {
  public:
-  static constexpr uint64_t kBaseAddr = 0x1000'1000ULL;
-  static constexpr uint64_t kSize = 0x1000ULL;
-  static constexpr uint32_t kDefaultIrq = 1U;
+  static constexpr uint64_t kBaseAddr = virt_map::kVirtioBlkBase;
+  static constexpr uint64_t kSize = virt_map::kVirtioBlkSize;
+  static constexpr uint32_t kDefaultIrq = virt_map::kVirtioBlkIrq;
 
   // VirtIO-MMIO v2 register offsets (VirtIO 1.2 §4.2.2).
   static constexpr uint64_t kRegMagicValue = 0x000ULL;

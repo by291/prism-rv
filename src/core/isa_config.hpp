@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "core/status.hpp"
 
@@ -96,6 +97,12 @@ class IsaConfig {
   // Formats enabled but unimplemented extensions as a comma-separated list
   // (e.g. `"zbb, v"`), or an empty string if all enabled extensions are supported.
   std::string FormatUnimplemented() const;
+
+  // Formats canonical Devicetree `riscv,isa` (e.g.
+  // `"rv64imafdc_zicsr_zifencei_zicntr_sstc"`) and the ordered
+  // `riscv,isa-extensions` string list directly from `IsaConfig`'s extension
+  // metadata table so DTB generation never drifts from ISA parsing.
+  void FormatFdtIsa(std::string& isa_str, std::vector<std::string_view>& extensions) const;
 
  private:
   uint64_t ext_mask_ = 0;

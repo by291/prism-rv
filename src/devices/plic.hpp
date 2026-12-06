@@ -4,10 +4,11 @@
 // devices/plic.hpp — Multi-Hart RISC-V Platform-Level Interrupt Controller
 // =============================================================================
 //
-// Models the QEMU `virt` PLIC mapped at `0x0C00_0000` (size `0x0400_0000`,
-// 64 MiB) supporting interrupt sources `1..1023` across `2 * num_harts` target
-// contexts (`2 * h` = M-mode, `2 * h + 1` = S-mode, matching `xv6-riscv`
-// `kernel/plic.c` for up to `kMaxHarts = 8` harts):
+// Models the QEMU `virt` PLIC mapped at `0x0C00_0000` (size `0x0060_0000`,
+// 6 MiB) supporting up to `kMaxIrqs - 1` (`1023`, default `virt_map::kPlicNumSources = 95`)
+// interrupt sources across `2 * num_harts` target contexts (`2 * h` = M-mode,
+// `2 * h + 1` = S-mode, matching `xv6-riscv` `kernel/plic.c` for up to
+// `kMaxHarts = 8` harts):
 //   - `0x000000 + irq * 4`: Source priority (`irq = 0` hardwired 0).
 //   - `0x001000 + (irq / 32) * 4`: Read-only interrupt pending bitmap.
 //   - `0x002000 + ctx * 0x80 + (irq / 32) * 4`: Per-context enable bitmap.
@@ -33,18 +34,20 @@
 #include <mutex>
 
 #include "devices/device.hpp"
+#include "devices/virt_map.hpp"
 
 namespace prism {
 
 // QEMU `virt` multi-hart PLIC driving `MEIP`/`SEIP` for up to 8 harts.
 class Plic final : public Device {
  public:
-  static constexpr uint64_t kBaseAddr = 0x0C00'0000ULL;
-  static constexpr uint64_t kSize = 0x0400'0000ULL;
+  static constexpr uint64_t kBaseAddr = virt_map::kPlicBase;
+  static constexpr uint64_t kSize = virt_map::kPlicSize;
 
   static constexpr uint32_t kMaxIrqs = 1024U;
+  static constexpr uint32_t kDefaultNumSources = virt_map::kPlicNumSources;
   static constexpr uint32_t kNumWords = kMaxIrqs / 32U;
-  static constexpr uint32_t kMaxHarts = 8U;
+  static constexpr uint32_t kMaxHarts = virt_map::kMaxHarts;
   static constexpr uint32_t kMaxContexts = kMaxHarts * 2U;
 
   static constexpr uint32_t kContextMMode = 0U;
@@ -57,16 +60,18 @@ class Plic final : public Device {
   static constexpr uint64_t kContextBase = 0x200000ULL;
   static constexpr uint64_t kContextStride = 0x1000ULL;
 
-  explicit Plic(uint32_t num_harts = 1U, std::function<void()> on_irq_wake = {});
+  explicit Plic(uint32_t num_harts = 1U, std::function<void()> on_irq_wake = {},
+                uint32_t num_sources = kDefaultNumSources);
 
   // Installs or replaces the callback invoked when any context becomes pending.
   void SetIrqWakeCallback(std::function<void()> cb);
 
-  // Updates the external level-triggered interrupt line for `irq` (`1..1023`).
+  // Updates the external level-triggered interrupt line for `irq` (`1..num_sources_`).
   void SetIrq(uint32_t irq, bool level);
 
   uint32_t NumHarts() const noexcept { return num_harts_; }
   uint32_t NumContexts() const noexcept { return num_contexts_; }
+  uint32_t NumSources() const noexcept { return num_sources_; }
 
   bool MeipPending(uint32_t hart_id = 0U) const noexcept {
     if (hart_id >= num_harts_) {
@@ -95,6 +100,9 @@ class Plic final : public Device {
 
   uint32_t num_harts_ = 1U;
   uint32_t num_contexts_ = 2U;
+  uint32_t num_sources_ = kDefaultNumSources;
+  uint32_t active_words_ = (kDefaultNumSources + 32U) / 32U;
+  uint32_t last_word_mask_ = ~uint32_t{0};
 
   mutable std::mutex mu_;
   std::function<void()> on_irq_wake_;

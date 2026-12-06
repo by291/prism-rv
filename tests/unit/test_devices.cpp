@@ -952,4 +952,36 @@ TEST(DevicesTest, VirtioBlkUnalignedRingAddressesFallbackCleanly) {
   EXPECT_EQ(used_idx, 1ULL);
 }
 
+TEST(DevicesTest, PlicMatchesVirtMapGeometryAndEnforcesNumSources) {
+  // Default PLIC geometry must match the unified QEMU `virt` platform map.
+  Plic default_plic(/*num_harts=*/1U);
+  EXPECT_EQ(Plic::kBaseAddr, prism::virt_map::kPlicBase);
+  EXPECT_EQ(Plic::kSize, prism::virt_map::kPlicSize);
+  EXPECT_EQ(default_plic.NumSources(), prism::virt_map::kPlicNumSources);
+
+  // Source at `num_sources` (`95`) is valid; source `96` (`> num_sources`) is ignored.
+  default_plic.Write(95ULL * 4ULL, 4, 3ULL);
+  default_plic.Write(96ULL * 4ULL, 4, 7ULL);
+  EXPECT_EQ(default_plic.Read(95ULL * 4ULL, 4), 3ULL);
+  EXPECT_EQ(default_plic.Read(96ULL * 4ULL, 4), 0ULL);
+
+  // Enable word 2 (`IRQs 64..95`) accepts bit 31 (`IRQ 95`), while word 3 (`96..127`) is 0.
+  default_plic.Write(kPlicMEnableBase + 2ULL * 4ULL, 4, 1ULL << 31);
+  default_plic.Write(kPlicMEnableBase + 3ULL * 4ULL, 4, 0xFFFF'FFFFULL);
+  EXPECT_EQ(default_plic.Read(kPlicMEnableBase + 2ULL * 4ULL, 4), 1ULL << 31);
+  EXPECT_EQ(default_plic.Read(kPlicMEnableBase + 3ULL * 4ULL, 4), 0ULL);
+
+  default_plic.SetIrq(96U, true);
+  EXPECT_FALSE(default_plic.MeipPending());
+  default_plic.SetIrq(95U, true);
+  EXPECT_TRUE(default_plic.MeipPending());
+  EXPECT_EQ(default_plic.Read(kPlicMClaim, 4), 95ULL);
+
+  // Custom non-32-aligned `num_sources` (`34`) masks off bits above IRQ 34 in word 1.
+  Plic small_plic(/*num_harts=*/1U, {}, /*num_sources=*/34U);
+  EXPECT_EQ(small_plic.NumSources(), 34U);
+  small_plic.Write(kPlicMEnableBase + 4ULL, 4, 0xFFFF'FFFFULL);
+  EXPECT_EQ(small_plic.Read(kPlicMEnableBase + 4ULL, 4), 0x7ULL);  // Bits 0..2 = IRQs 32..34.
+}
+
 }  // namespace
