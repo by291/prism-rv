@@ -28,7 +28,10 @@ uint64_t InvokeHelperDefault(void* fn, CpuState& cpu, const uint64_t args[4],
 }  // namespace
 
 void RunIrBlock(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hooks) {
-  if (block.insts.empty()) {
+  // Refuse to execute malformed blocks that overflowed the 16-bit temporary ID
+  // space (`kInvalidTemp`), preventing out-of-bounds `temps[]` writes in Release
+  // builds where `VerifyIr` assertions are compiled out.
+  if (block.insts.empty() || block.temp_overflow) {
     return;
   }
 

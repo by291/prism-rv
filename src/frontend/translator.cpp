@@ -141,7 +141,11 @@ IrBlock Translator::TranslateBlock(CpuState& cpu, const CsrBank& csrs, Mmu& mmu,
     ++insns;
     pc += inst.len;
 
-    if (insns >= limit || straddled_page || (pc & kPageMask) == 0ULL) {
+    // Leave generous headroom below `kInvalidTemp` (`65535`) so no translated TB
+    // can ever trigger `IrBlock::temp_overflow` in Release builds (`NDEBUG`).
+    constexpr IrTemp kTempFlushThreshold = 60000U;
+    if (insns >= limit || straddled_page || (pc & kPageMask) == 0ULL ||
+        builder.TempCount() >= kTempFlushThreshold) {
       builder.EmitExitDirect(0, pc, insns);
       break;
     }

@@ -202,6 +202,7 @@ void AnalyzeArm64Folding(const IrBlock& block, Arm64FoldingPlan& plan) {
       case IrOp::READ_FPR:
       case IrOp::READ_PC_PAGE_BASE:
       case IrOp::EXIT_DIRECT:
+      case IrOp::FENCE:
         break;
 
       case IrOp::MOV:

@@ -1047,4 +1047,48 @@ TEST(IrTest, ReadPcPageBaseVerifyPrintOptimizeCseAndRelocatedInterp) {
   EXPECT_EQ(cpu_fault.instret, 2ULL);
 }
 
+TEST(IrTest, TempCountTracksAllocationsAndSaturatesAtInvalidTemp) {
+  prism::IrBuilder b(0x8000'0000ULL);
+  EXPECT_EQ(b.TempCount(), 0U);
+  EXPECT_FALSE(b.HasOverflow());
+
+  (void)b.EmitConst(1ULL);
+  (void)b.EmitConst(2ULL);
+  EXPECT_EQ(b.TempCount(), 2U);
+  EXPECT_FALSE(b.HasOverflow());
+
+  // Drive `AllocTemp()` all the way to `kInvalidTemp` (`65535`) and confirm saturation.
+  for (uint32_t i = 2U; i < prism::kInvalidTemp; ++i) {
+    ASSERT_NE(b.AllocTemp(), prism::kInvalidTemp);
+  }
+  EXPECT_EQ(b.TempCount(), prism::kInvalidTemp);
+  EXPECT_FALSE(b.HasOverflow());
+
+  EXPECT_EQ(b.AllocTemp(), prism::kInvalidTemp);
+  EXPECT_TRUE(b.HasOverflow());
+  EXPECT_EQ(b.TempCount(), prism::kInvalidTemp);
+}
+
+TEST(IrTest, RunIrBlockSkipsOverflowedBlockWithoutOutOfBoundsAccess) {
+  // Simulate a Release-mode `temp_overflow` block whose instruction writes `dst == kInvalidTemp`.
+  prism::IrBlock block{};
+  block.start_pc = 0x8000'0000ULL;
+  block.temp_count = 4U;
+  block.temp_overflow = true;
+
+  prism::IrInst bad{};
+  bad.op = prism::IrOp::CONST_I64;
+  bad.dst = prism::kInvalidTemp;
+  bad.imm = 0xDEAD'BEEFULL;
+  block.insts.push_back(bad);
+
+  prism::CpuState cpu{};
+  cpu.pc = 0x8000'0000ULL;
+  cpu.next_pc = 0x8000'0000ULL;
+  prism::RunIrBlock(block, cpu, prism::IrRuntimeHooks{});
+
+  EXPECT_EQ(cpu.pc, 0x8000'0000ULL);
+  EXPECT_EQ(cpu.instret, 0ULL);
+}
+
 }  // namespace

@@ -38,6 +38,7 @@ class IrBuilder {
   // Allocates a fresh virtual temporary ID (`0..temp_count-1`). Returns
   // `kInvalidTemp` and records overflow if `temp_count` hits `kInvalidTemp`.
   IrTemp AllocTemp();
+  IrTemp TempCount() const noexcept { return block_.temp_count; }
   bool HasOverflow() const noexcept { return block_.temp_overflow; }
 
   // Constants, moves, and guest GPR/FPR transfers.
