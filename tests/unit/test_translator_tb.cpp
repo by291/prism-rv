@@ -997,11 +997,13 @@ TEST(TranslatorTbTest, SstatusSieToggleAndSamePrivSretPreserveTlbAndVaddrCache) 
   EXPECT_EQ(h.vaddr_cache_flushes, flushes0);
   EXPECT_EQ(h.cpu.exec_budget, 0);
 
-  // 3. `csrs sstatus, SUM`: translation bit changed -> MUST flush SoftTLB & vaddr cache!
+  // 3. `csrs sstatus, SUM`: with 4-bank `SoftTlb`, toggling `SUM` never affects
+  //    instruction fetches (no vaddr cache flush) and switches banks cleanly
+  //    while zeroing `exec_budget` so `Arm64Trampoline::Enter` reloads `x21`.
   h.cpu.exec_budget = 100;
   h.StepOneTb();
-  EXPECT_EQ(h.tlb.EntryFor(kDataPage).read_tag, prism::kInvalidTlbTag);
-  EXPECT_EQ(h.vaddr_cache_flushes, flushes0 + 1);
+  EXPECT_EQ(h.tlb.EntryFor(kDataPage).read_tag, kDataPage);
+  EXPECT_EQ(h.vaddr_cache_flushes, flushes0);
   EXPECT_EQ(h.cpu.exec_budget, 0);
 
   // 4. Same-privilege `sret` (S -> S): preserves SoftTLB & vaddr cache, zeroes exec_budget.

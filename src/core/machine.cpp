@@ -334,7 +334,7 @@ class Machine::GdbAdapter final : public GdbTarget {
         return false;
       }
       hart.cpu.priv = static_cast<PrivMode>(val);
-      hart.tlb.FlushAll();
+      hart.mmu.SyncActiveTlb(hart.cpu, hart.csrs);
       machine_.FlushVaddrJit(hart);
       return true;
     }
@@ -353,7 +353,10 @@ class Machine::GdbAdapter final : public GdbTarget {
       const uint8_t new_fs_state = hart.csrs.FsState();
       const bool new_frm_invalid = (((hart.cpu.fcsr >> csr::kFrmShift) & csr::kFrmMask) >= 5ULL);
       if (context_changed) {
-        hart.tlb.FlushAll();
+        if (addr == csr::kSatp) {
+          hart.mmu.FlushSv39Tlb();
+        }
+        hart.mmu.SyncActiveTlb(hart.cpu, hart.csrs);
         machine_.FlushVaddrJit(hart);
       } else if (new_fs_state != old_fs_state || new_frm_invalid != old_frm_invalid) {
         // `TbKey::flags` specializes on `FsState()` and `frm_invalid`, so FP CSR
@@ -945,8 +948,10 @@ bool Machine::DeliverPendingIrq(Hart& hart) {
   TakeTrap(hart.cpu, hart.csrs, *irq);
   const uint64_t new_trans = hart.csrs.Mstatus() & csr::kMstatusTranslationMask;
   if (hart.cpu.priv != old_priv || new_trans != old_trans) {
-    hart.tlb.FlushAll();
-    FlushVaddrJit(hart);
+    hart.mmu.SyncActiveTlb(hart.cpu, hart.csrs);
+    if (hart.cpu.priv != old_priv) {
+      FlushVaddrJit(hart);
+    }
   }
   return true;
 }
@@ -1286,8 +1291,10 @@ void Machine::RaiseImmediateTrap(Hart& hart, const TrapCause& trap) {
   TakeTrap(hart.cpu, hart.csrs, trap);
   const uint64_t new_trans = hart.csrs.Mstatus() & csr::kMstatusTranslationMask;
   if (hart.cpu.priv != old_priv || new_trans != old_trans) {
-    hart.tlb.FlushAll();
-    FlushVaddrJit(hart);
+    hart.mmu.SyncActiveTlb(hart.cpu, hart.csrs);
+    if (hart.cpu.priv != old_priv) {
+      FlushVaddrJit(hart);
+    }
   }
 }
 

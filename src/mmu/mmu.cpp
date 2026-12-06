@@ -280,7 +280,47 @@ TranslateResult Mmu::Translate(const CpuState& cpu, const CsrBank& csrs, uint64_
   }
 }
 
-bool Mmu::SyncTlbContext(const CpuState& cpu, const CsrBank& csrs, AccessType type) noexcept {
+void Mmu::SyncActiveTlb(CpuState& cpu, const CsrBank& csrs) noexcept {
+  const uint64_t satp = csrs.Satp();
+  const uint64_t mode = satp >> csr::kSatpModeShift;
+  const PrivMode data_priv = ResolveEffectivePriv(cpu, csrs, AccessType::LOAD);
+  const uint64_t sstatus = csrs.Sstatus();
+
+  TlbBank bank = TlbBank::MACHINE;
+  if (data_priv != PrivMode::MACHINE && mode != csr::kSatpModeBare) {
+    if (data_priv == PrivMode::USER) {
+      bank = TlbBank::USER;
+    } else {
+      bank = ((sstatus & csr::kSstatusSum) != 0ULL) ? TlbBank::SUPERVISOR_SUM : TlbBank::SUPERVISOR;
+    }
+  }
+
+  tlb_.SetActiveBank(bank);
+
+  if (bank != TlbBank::MACHINE) {
+    const BankContext current{satp, (sstatus & csr::kSstatusMxr) != 0ULL, true};
+    BankContext& cached = bank_ctx_[SoftTlb::BankIndex(bank)];
+    if (!cached.valid) {
+      cached = current;
+    } else if (cached != current) {
+      tlb_.FlushBank(bank);
+      cached = current;
+    }
+  }
+
+  if (cpu.tlb_ptr != nullptr) {
+    cpu.tlb_ptr = tlb_.Data();
+  }
+}
+
+void Mmu::FlushSv39Tlb() noexcept {
+  tlb_.FlushSv39();
+  for (size_t b = 0U; b < SoftTlb::kSv39BankCount; ++b) {
+    bank_ctx_[b].valid = false;
+  }
+}
+
+bool Mmu::SyncTlbContext(CpuState& cpu, const CsrBank& csrs, AccessType type) noexcept {
   const uint64_t satp = csrs.Satp();
   const PrivMode data_priv = ResolveEffectivePriv(cpu, csrs, AccessType::LOAD);
 
@@ -292,19 +332,7 @@ bool Mmu::SyncTlbContext(const CpuState& cpu, const CsrBank& csrs, AccessType ty
     return false;
   }
 
-  const uint64_t sstatus = csrs.Sstatus();
-  const TlbContext current{
-      satp, data_priv, (sstatus & csr::kSstatusSum) != 0ULL, (sstatus & csr::kSstatusMxr) != 0ULL,
-      true,
-  };
-
-  if (!cached_context_.valid) {
-    cached_context_ = current;
-  } else if (current != cached_context_) {
-    tlb_.FlushAll();
-    cached_context_ = current;
-  }
-
+  SyncActiveTlb(cpu, csrs);
   return true;
 }
 

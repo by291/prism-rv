@@ -853,4 +853,86 @@ TEST(MmuTlbTest, ConcurrentMultiThreadTranslateAtomicAdUpdatesNeverLoseBits) {
   }
 }
 
+TEST(MmuTlbTest, FourBankSoftTlbPreservesEntriesAcrossPrivAndSumAndShootsDownWriteTags) {
+  AddressSpace bus(kDramBase, kDramSize);
+  SoftTlb tlb;
+  Mmu mmu(bus, tlb, {});
+  CsrBank csrs(MakePhase1Isa());
+  CpuState cpu{};
+  cpu.tlb_ptr = tlb.Data();
+  bool ctx_changed = false;
+
+  const uint64_t l2_pt = kDramBase + 0x1000;
+  const uint64_t l1_pt = kDramBase + 0x2000;
+  const uint64_t l0_pt = kDramBase + 0x3000;
+  const uint64_t s_pa = kDramBase + 0x8000;
+  const uint64_t u_pa = kDramBase + 0x9000;
+  const uint64_t m_pa = kDramBase + 0xA000;
+  const uint64_t va_s = 0x10000ULL;
+  const uint64_t va_u = 0x20000ULL;
+
+  ASSERT_TRUE(bus.WritePhys(s_pa, 8, 0x1111'2222'3333'4444ULL));
+  ASSERT_TRUE(bus.WritePhys(u_pa, 8, 0x5555'6666'7777'8888ULL));
+  ASSERT_TRUE(bus.WritePhys(m_pa, 8, 0x9999'AAAA'BBBB'CCCCULL));
+
+  cpu.priv = PrivMode::MACHINE;
+  ASSERT_TRUE(csrs.Write(prism::csr::kSatp, cpu, MakeSv39Satp(l2_pt), ctx_changed));
+  MapSv394k(bus, l2_pt, l1_pt, l0_pt, va_s, s_pa, kPteV | kPteR | kPteW | kPteA | kPteD);
+  MapSv394k(bus, l2_pt, l1_pt, l0_pt, va_u, u_pa, kPteV | kPteR | kPteW | kPteU | kPteA | kPteD);
+
+  uint64_t val = 0;
+
+  // 1. Populate all 4 banks (`MACHINE`, `USER`, `SUPERVISOR`, `SUPERVISOR_SUM`).
+  ASSERT_TRUE(mmu.Store(cpu, csrs, m_pa, 8, 0x9999'AAAA'BBBB'CCCCULL));
+  EXPECT_EQ(tlb.ActiveBank(), prism::TlbBank::MACHINE);
+  EXPECT_EQ(cpu.tlb_ptr, tlb.Data(prism::TlbBank::MACHINE));
+
+  cpu.priv = PrivMode::USER;
+  ASSERT_TRUE(mmu.Store(cpu, csrs, va_u, 8, 0x5555'6666'7777'8888ULL));
+  EXPECT_EQ(tlb.ActiveBank(), prism::TlbBank::USER);
+  EXPECT_EQ(cpu.tlb_ptr, tlb.Data(prism::TlbBank::USER));
+
+  cpu.priv = PrivMode::SUPERVISOR;
+  ASSERT_TRUE(mmu.Store(cpu, csrs, va_s, 8, 0x1111'2222'3333'4444ULL));
+  EXPECT_EQ(tlb.ActiveBank(), prism::TlbBank::SUPERVISOR);
+  EXPECT_EQ(cpu.tlb_ptr, tlb.Data(prism::TlbBank::SUPERVISOR));
+
+  ASSERT_TRUE(csrs.Write(prism::csr::kSstatus, cpu, prism::csr::kSstatusSum, ctx_changed));
+  ASSERT_TRUE(mmu.Load(cpu, csrs, va_u, 8, val));
+  EXPECT_EQ(val, 0x5555'6666'7777'8888ULL);
+  EXPECT_EQ(tlb.ActiveBank(), prism::TlbBank::SUPERVISOR_SUM);
+  EXPECT_EQ(cpu.tlb_ptr, tlb.Data(prism::TlbBank::SUPERVISOR_SUM));
+
+  // 2. Verify all 4 banks remained simultaneously warm without flushing one another!
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::MACHINE, m_pa).write_tag, m_pa);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::USER, va_u).write_tag, va_u);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_s).write_tag, va_s);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR_SUM, va_u).read_tag, va_u);
+
+  // 3. Clearing `SUM` switches back to `SUPERVISOR` bank and still forbids `va_u`.
+  ASSERT_TRUE(csrs.Write(prism::csr::kSstatus, cpu, 0ULL, ctx_changed));
+  mmu.SyncActiveTlb(cpu, csrs);
+  EXPECT_EQ(tlb.ActiveBank(), prism::TlbBank::SUPERVISOR);
+  EXPECT_EQ(cpu.tlb_ptr, tlb.Data(prism::TlbBank::SUPERVISOR));
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_s).write_tag, va_s);
+  EXPECT_FALSE(mmu.Load(cpu, csrs, va_u, 8, val));
+  cpu.trap_pending = false;
+
+  // 4. `InvalidateAllWriteTags` clears `write_tag` across ALL 4 banks for SMP SMC.
+  tlb.InvalidateAllWriteTags();
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::MACHINE, m_pa).write_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::USER, va_u).write_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_s).write_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR_SUM, va_u).read_tag, va_u);
+
+  // 5. `FlushSv39Tlb` clears all 3 Sv39 banks while preserving the bare `MACHINE` bank.
+  cpu.priv = PrivMode::MACHINE;
+  ASSERT_TRUE(mmu.Load(cpu, csrs, m_pa, 8, val));
+  mmu.FlushSv39Tlb();
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::USER, va_u).read_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_s).read_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR_SUM, va_u).read_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::MACHINE, m_pa).read_tag, m_pa);
+}
+
 }  // namespace

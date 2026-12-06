@@ -337,7 +337,22 @@ uint64_t HelperCsr(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
       const uint64_t new_mstatus = env->csrs->Mstatus();
       const uint64_t changed_bits = old_mstatus ^ new_mstatus;
       if ((changed_bits & csr::kMstatusTranslationMask) != 0ULL) {
-        FlushTranslationAndExitSlice(cpu, env, /*flush_tlb=*/true);
+        // `SUM`, `MXR`, `MPRV`, and `MPP` affect data memory translation only,
+        // NEVER instruction fetches. Switching the active 4-bank `SoftTlb`
+        // (`USER` / `SUPERVISOR` / `SUPERVISOR_SUM` / `MACHINE`) handles `SUM`,
+        // `MPRV`, and `MPP` with ZERO TLB flushes and ZERO vaddr/JumpCache
+        // flushes (while `MXR` flushes only the affected Sv39 bank).
+        if (env->mmu != nullptr) {
+          env->mmu->SyncActiveTlb(*cpu, *env->csrs);
+        } else if (env->tlb != nullptr && (changed_bits & csr::kMstatusMxr) != 0ULL) {
+          env->tlb->FlushSv39();
+        }
+        if ((changed_bits & csr::kMstatusFsMask) != 0ULL && env->on_flush_vaddr_cache) {
+          env->on_flush_vaddr_cache();
+        }
+        // Exit the current JIT slice so `Arm64Trampoline::Enter` reloads `x21`
+        // from the updated `cpu->tlb_ptr`.
+        cpu->exec_budget = 0;
       } else if ((changed_bits & csr::kMstatusFsMask) != 0ULL) {
         // `TbKey::flags` specializes compiled TBs by `mstatus.FS` (`Off`/`Clean`/`Dirty`);
         // flush vaddr/JumpCache bindings without touching `SoftTlb`.
@@ -358,8 +373,15 @@ uint64_t HelperCsr(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
         FlushTranslationAndExitSlice(cpu, env, /*flush_tlb=*/false);
       }
     } else if (context_changed) {
-      const bool tlb_affected = (addr == csr::kSatp);
-      FlushTranslationAndExitSlice(cpu, env, tlb_affected);
+      if (addr == csr::kSatp) {
+        if (env->mmu != nullptr) {
+          env->mmu->FlushSv39Tlb();
+          env->mmu->SyncActiveTlb(*cpu, *env->csrs);
+        } else if (env->tlb != nullptr) {
+          env->tlb->FlushSv39();
+        }
+      }
+      FlushTranslationAndExitSlice(cpu, env, /*flush_tlb=*/false);
     } else if (IsIrqControlCsr(addr)) {
       cpu->exec_budget = 0;
     }
@@ -647,7 +669,11 @@ uint64_t HelperMret(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64
     return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::ILLEGAL_INSTRUCTION, raw), pc, insns);
   }
 
-  FlushTranslationAndExitSlice(cpu, env, /*flush_tlb=*/true);
+  // Switch active `SoftTlb` bank without flushing cached Sv39/M-mode mappings.
+  if (env->mmu != nullptr) {
+    env->mmu->SyncActiveTlb(*cpu, *env->csrs);
+  }
+  FlushTranslationAndExitSlice(cpu, env, /*flush_tlb=*/false);
   return cpu->pc;
 }
 
@@ -670,7 +696,13 @@ uint64_t HelperSret(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64
 
   const uint64_t new_trans = env->csrs->Mstatus() & csr::kMstatusTranslationMask;
   if (cpu->priv != old_priv || new_trans != old_trans) {
-    FlushTranslationAndExitSlice(cpu, env, /*flush_tlb=*/true);
+    if (env->mmu != nullptr) {
+      env->mmu->SyncActiveTlb(*cpu, *env->csrs);
+    }
+    if (cpu->priv != old_priv && env->on_flush_vaddr_cache) {
+      env->on_flush_vaddr_cache();
+    }
+    cpu->exec_budget = 0;
   } else {
     // Same-privilege `sret` (e.g., S->S kernel interrupt return) leaves all
     // virtual mappings intact; only exit the slice so newly enabled IRQs run.
@@ -700,12 +732,14 @@ uint64_t HelperSfenceVma(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, u
     return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::ILLEGAL_INSTRUCTION, raw), pc, insns);
   }
 
-  if (env->tlb != nullptr) {
-    if (rs1 == 0U) {
-      env->tlb->FlushAll();
-    } else {
-      env->tlb->FlushVaddr(vaddr);
+  if (rs1 == 0U) {
+    if (env->mmu != nullptr) {
+      env->mmu->FlushSv39Tlb();
+    } else if (env->tlb != nullptr) {
+      env->tlb->FlushSv39();
     }
+  } else if (env->tlb != nullptr) {
+    env->tlb->FlushVaddr(vaddr);
   }
 
   FlushTranslationAndExitSlice(cpu, env, /*flush_tlb=*/false);

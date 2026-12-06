@@ -62,59 +62,102 @@ static_assert(offsetof(SoftTlbEntry, write_tag) == 8);
 static_assert(offsetof(SoftTlbEntry, exec_tag) == 16);
 static_assert(offsetof(SoftTlbEntry, host_addend) == 24);
 
-// Fixed 1024-entry direct-mapped software TLB caching 4 KiB guest RAM pages.
+// Privilege / `sstatus.SUM` partition index for the 4-bank `SoftTlb`.
+// Separating `USER`, `SUPERVISOR`, `SUPERVISOR_SUM`, and `MACHINE` (Bare)
+// lets Linux `ecall` -> `sstatus.SUM` (`copy_to_user`) -> `sret` and OpenSBI
+// `ecall` -> `mret` transitions switch `cpu.tlb_ptr` (`x21`) in O(1) without
+// flushing any cached page translations.
+enum class TlbBank : uint8_t {
+  USER = 0,            // Sv39 effective data privilege == U.
+  SUPERVISOR = 1,      // Sv39 effective data privilege == S with `SUM == 0`.
+  SUPERVISOR_SUM = 2,  // Sv39 effective data privilege == S with `SUM == 1`.
+  MACHINE = 3,         // Bare physical mapping (`M`-mode or `satp.MODE == Bare`).
+};
+
+// Fixed 4-bank x 1024-entry direct-mapped software TLB caching 4 KiB guest RAM pages.
 class SoftTlb {
  public:
   static constexpr size_t kSize = 1024;
   static constexpr size_t kIndexMask = kSize - 1U;
+  static constexpr size_t kNumBanks = 4;
+  static constexpr size_t kSv39BankCount = 3;
 
   SoftTlb() noexcept;
 
-  // Invalidates every entry in the SoftTLB (e.g., on `satp` switch or `sfence.vma x0`).
+  // Selects the active bank exposed by `Data()` and single-bank helpers.
+  void SetActiveBank(TlbBank bank) noexcept { active_bank_ = bank; }
+  TlbBank ActiveBank() const noexcept { return active_bank_; }
+
+  // Invalidates every entry in a single bank (no-op if that bank is already clean).
+  void FlushBank(TlbBank bank) noexcept;
+
+  // Invalidates all three Sv39 banks (`USER`, `SUPERVISOR`, `SUPERVISOR_SUM`)
+  // while keeping the bare `MACHINE` bank warm across `satp`/`sfence.vma`.
+  void FlushSv39() noexcept;
+
+  // Invalidates every entry across all 4 banks.
   void FlushAll() noexcept;
 
-  // Invalidates any cached entry matching the 4 KiB virtual page containing `vaddr`.
+  // Invalidates any cached entry matching the 4 KiB virtual page containing
+  // `vaddr` across the Sv39 banks (and the `MACHINE` bank if currently active).
   void FlushVaddr(uint64_t vaddr) noexcept;
 
-  // Clears `write_tag` for the 4 KiB virtual page containing `vaddr` while
-  // preserving `read_tag` and `exec_tag` (used when marking a code page).
+  // Clears `write_tag` for the 4 KiB virtual page containing `vaddr` across all
+  // 4 banks while preserving `read_tag` and `exec_tag`.
   void InvalidateWriteTag(uint64_t vaddr) noexcept;
 
   // Unconditionally stores `kInvalidTlbTag` into the `write_tag` slot indexed
-  // by `vaddr` using `std::atomic_ref<uint64_t>` (`release`), preserving
-  // `read_tag`, `exec_tag`, and `host_addend`.
+  // by `vaddr` across all 4 banks using `std::atomic_ref<uint64_t>` (`release`),
+  // preserving `read_tag`, `exec_tag`, and `host_addend`.
   void ClearWriteTagAtomic(uint64_t vaddr) noexcept;
 
-  // Clears `write_tag` across all 1024 entries atomically via `std::atomic_ref`
-  // (safe to call from another hart during wait-free SMP SMC shootdown without
-  // touching `read_tag`, `exec_tag`, `host_addend`, or `dirty_`).
+  // Clears `write_tag` across all 4 banks x 1024 entries atomically via
+  // `std::atomic_ref` (safe to call from another hart during wait-free SMP
+  // Dekker SMC shootdown without touching owner-private tags or `dirty_`).
   void InvalidateAllWriteTags() noexcept;
 
-  // Atomically loads `write_tag` for the slot indexed by `vaddr` (`relaxed`).
+  // Atomically loads `write_tag` from the active bank for the slot indexed by `vaddr`.
   uint64_t LoadWriteTagAtomic(uint64_t vaddr) noexcept;
 
-  // Installs `read_tag`, `write_tag`, or `exec_tag` for the 4 KiB virtual page
-  // containing `vaddr`, backed by byte 0 of the host RAM page `page_host_ptr`.
+  // Installs `read_tag`, `write_tag`, or `exec_tag` into the active bank for
+  // the 4 KiB virtual page containing `vaddr`.
   void InstallRead(uint64_t vaddr, uint8_t* page_host_ptr) noexcept;
   void InstallWrite(uint64_t vaddr, uint8_t* page_host_ptr) noexcept;
   void InstallExec(uint64_t vaddr, uint8_t* page_host_ptr) noexcept;
 
-  SoftTlbEntry* Data() noexcept { return entries_.data(); }
-  const SoftTlbEntry* Data() const noexcept { return entries_.data(); }
+  SoftTlbEntry* Data() noexcept { return banks_[BankIndex(active_bank_)].data(); }
+  const SoftTlbEntry* Data() const noexcept { return banks_[BankIndex(active_bank_)].data(); }
 
-  SoftTlbEntry& EntryFor(uint64_t vaddr) noexcept { return entries_[IndexFor(vaddr)]; }
-  const SoftTlbEntry& EntryFor(uint64_t vaddr) const noexcept { return entries_[IndexFor(vaddr)]; }
+  SoftTlbEntry* Data(TlbBank bank) noexcept { return banks_[BankIndex(bank)].data(); }
+  const SoftTlbEntry* Data(TlbBank bank) const noexcept { return banks_[BankIndex(bank)].data(); }
+
+  SoftTlbEntry& EntryFor(uint64_t vaddr) noexcept {
+    return banks_[BankIndex(active_bank_)][IndexFor(vaddr)];
+  }
+  const SoftTlbEntry& EntryFor(uint64_t vaddr) const noexcept {
+    return banks_[BankIndex(active_bank_)][IndexFor(vaddr)];
+  }
+
+  SoftTlbEntry& EntryFor(TlbBank bank, uint64_t vaddr) noexcept {
+    return banks_[BankIndex(bank)][IndexFor(vaddr)];
+  }
+  const SoftTlbEntry& EntryFor(TlbBank bank, uint64_t vaddr) const noexcept {
+    return banks_[BankIndex(bank)][IndexFor(vaddr)];
+  }
 
   static constexpr size_t IndexFor(uint64_t vaddr) noexcept {
     return static_cast<size_t>((vaddr >> kPageShift) & kIndexMask);
   }
 
+  static constexpr size_t BankIndex(TlbBank bank) noexcept { return static_cast<size_t>(bank); }
+
  private:
   void InstallTag(uint64_t vaddr, uint8_t* page_host_ptr,
                   uint64_t SoftTlbEntry::* tag_field) noexcept;
 
-  alignas(32) std::array<SoftTlbEntry, kSize> entries_{};
-  bool dirty_ = true;
+  alignas(32) std::array<std::array<SoftTlbEntry, kSize>, kNumBanks> banks_{};
+  std::array<bool, kNumBanks> dirty_{true, true, true, true};
+  TlbBank active_bank_ = TlbBank::MACHINE;
 };
 
 }  // namespace prism

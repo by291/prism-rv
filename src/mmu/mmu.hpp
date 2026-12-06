@@ -37,6 +37,7 @@
 //    SoftTLB `write_tag`; stores into them invoke `on_code_page_write(page)`.
 // =============================================================================
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -103,15 +104,23 @@ class Mmu {
   bool DebugWrite(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, size_t len,
                   const uint8_t* src);
 
+  // Selects the active `SoftTlb` bank for `(cpu.priv, satp, mstatus.MPRV/MPP,
+  // sstatus.SUM/MXR)`, flushes that bank only if its cached `(satp, MXR)`
+  // drifted, and updates `cpu.tlb_ptr` (when non-null) without flushing other banks.
+  void SyncActiveTlb(CpuState& cpu, const CsrBank& csrs) noexcept;
+
+  // Invalidates all three Sv39 `SoftTlb` banks (`USER`, `SUPERVISOR`,
+  // `SUPERVISOR_SUM`) and resets their cached contexts while keeping the bare
+  // `MACHINE` bank warm.
+  void FlushSv39Tlb() noexcept;
+
  private:
-  struct TlbContext {
+  struct BankContext {
     uint64_t satp = 0;
-    PrivMode data_priv = PrivMode::MACHINE;
-    bool sum = false;
     bool mxr = false;
     bool valid = false;
 
-    bool operator==(const TlbContext&) const = default;
+    bool operator==(const BankContext&) const = default;
   };
 
   struct WalkResult {
@@ -126,9 +135,9 @@ class Mmu {
                       AccessType type) const;
   bool CommitAdUpdate(const WalkResult& walk, bool& retry_walk);
 
-  // Returns `true` when `SoftTlb` applies to this access, flushing `tlb_` if
-  // `(satp, effective_data_priv, SUM, MXR)` changed since the prior access.
-  bool SyncTlbContext(const CpuState& cpu, const CsrBank& csrs, AccessType type) noexcept;
+  // Returns `true` when `SoftTlb` applies to this access, selecting the active
+  // bank and flushing only if its `(satp, MXR)` context changed.
+  bool SyncTlbContext(CpuState& cpu, const CsrBank& csrs, AccessType type) noexcept;
 
   bool ReadMem(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size, AccessType type,
                uint64_t& out);
@@ -143,7 +152,7 @@ class Mmu {
   SoftTlb& tlb_;
   std::function<void(uint64_t paddr)> on_code_page_write_;
   bool smp_mode_ = false;
-  TlbContext cached_context_{};
+  std::array<BankContext, SoftTlb::kNumBanks> bank_ctx_{};
 };
 
 }  // namespace prism
