@@ -23,7 +23,7 @@
 //    enabled, `menvcfg.STCE == 1`, and `mtime >= stimecmp`.
 // 5. Each `CsrDescriptor` owns its canonical name, dynamic access gate, and
 //    post-write invalidation side effects (`csr_effect::*`), acting as the
-//    single source of truth for `HelperCsr`, `GdbAdapter::WriteReg`, and
+//    single source of truth for `HelperCsr`, `MachineGdbAdapter::WriteReg`, and
 //    `MachineGdbAdapter::InitCsrList`.
 // =============================================================================
 
@@ -178,7 +178,7 @@ inline constexpr uint64_t kSatpModeSv39 = 8;
 }  // namespace csr
 
 // Post-write architectural invalidation bitmask returned by `CsrBank` write
-// APIs so runtime helpers (`HelperCsr`) and debugger writes (`GdbAdapter`)
+// APIs so runtime helpers (`HelperCsr`) and debugger writes (`MachineGdbAdapter`)
 // apply identical TLB, vaddr-TB, and slice-exit actions from one source of truth.
 namespace csr_effect {
 

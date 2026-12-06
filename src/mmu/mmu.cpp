@@ -527,7 +527,7 @@ void Mmu::HandleStoreTlbAndSmc(uint64_t vaddr, uint64_t paddr, bool use_tlb) {
     if (uint8_t* page_host = bus_.DramHostPtr(paddr & ~kPageMask, kPageSize)) {
       tlb_.InstallWrite(vaddr, page_host);
       if (smp_mode_) {
-        // Dekker wait-free coherence partner to `Machine::ShootdownRemoteWriteTags`:
+        // Dekker wait-free coherence partner to `SmpCoordinator::ShootdownRemoteWriteTags`:
         // publish `write_tag` BEFORE re-reading `code_page_harts_` across a
         // `seq_cst` fence so either the compiling hart's shootdown observes and
         // clears our `write_tag`, OR we observe the newly marked code page here,

@@ -13,7 +13,7 @@
 //   - Bit 4     (`frm_invalid`): `fcsr.frm >= 5` (reserved dynamic rounding mode).
 //   - Bit 5     (`pcrel`):       VA-page-independent PC-relative TB (`cpu.pc_page_base`).
 //
-// Sharing this typed struct across `Machine`, `TbCache`, `Translator`, and
+// Sharing this typed struct across `ExecutionEngine`, `TbCache`, `Translator`, and
 // `runtime_helpers.cpp` guarantees compile-time agreement between what the
 // frontend specializes on and what the JIT cache keys and invalidates on.
 // =============================================================================

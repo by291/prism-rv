@@ -21,14 +21,13 @@ namespace {
 
 Result<size_t> ComputeDramBytes(size_t ram_mb) {
   if (ram_mb == 0U) {
-    return Status::Error(ErrorCode::INVALID_ARGUMENT,
-                         "MachineConfig::ram_mb must be greater than 0");
+    return Status::Error(ErrorCode::INVALID_ARGUMENT, "VirtBoard: ram_mb must be greater than 0");
   }
 
   constexpr size_t kBytesPerMb = 1024ULL * 1024ULL;
   if (ram_mb > std::numeric_limits<size_t>::max() / kBytesPerMb) {
     return Status::Error(ErrorCode::OVERFLOW_ERROR,
-                         "MachineConfig::ram_mb overflows host address space");
+                         "VirtBoard: ram_mb overflows host address space");
   }
 
   return ram_mb * kBytesPerMb;
@@ -92,7 +91,7 @@ Result<std::unique_ptr<VirtBoard>> VirtBoard::Create(const VirtBoardConfig& cfg)
   }
 
   if (!cfg.disk_path.empty() && !board->virtio_blk_.AttachImage(cfg.disk_path)) {
-    return Status::Errorf(ErrorCode::IO_ERROR, "Machine: failed to attach VirtIO disk image '{}'",
+    return Status::Errorf(ErrorCode::IO_ERROR, "VirtBoard: failed to attach VirtIO disk image '{}'",
                           cfg.disk_path);
   }
 

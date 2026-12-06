@@ -213,7 +213,7 @@ ConsolePollResult HostConsole::PollWithExtraFd(int extra_fd, int timeout_ms,
     return res;
   }
 
-  if (extra_idx >= 0 && (pfds[extra_idx].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+  if (extra_idx >= 0 && (pfds[extra_idx].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0) {
     res.extra_fd_ready = true;
   }
 

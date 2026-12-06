@@ -39,6 +39,7 @@ class HostConsole {
  public:
   // RAII scope activating raw TTY mode and `SIGINT` capture for the duration of
   // a `Machine::Run()` invocation, restoring previous OS state on destruction.
+  // Lifetime requirement: a `Session` must not outlive its owning `HostConsole`.
   class Session {
    public:
     ~Session();

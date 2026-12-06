@@ -228,8 +228,8 @@ void Plic::Write(uint64_t offset, uint8_t size, uint64_t value) {
         }
       }
     } else if (offset >= kPendingBase &&
-               offset < kPendingBase + static_cast<uint64_t>(kNumWords) * 4ULL) {
-      // Pending array (`0x001000..0x00107C`) is read-only.
+               offset < kPendingBase + static_cast<uint64_t>(active_words_) * 4ULL) {
+      // Pending array (`0x001000` + `active_words_ * 4`) is read-only.
     } else {
       // Per-context enable bits: `0x002000 + ctx * 0x80`.
       const uint64_t enable_end =
