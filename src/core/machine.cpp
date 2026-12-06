@@ -1578,22 +1578,25 @@ Status Machine::RunJitSlice(Hart& hart, uint64_t slice_budget) {
             ((owner_tb->start_pc & ~kPageMask) != (target_tb->start_pc & ~kPageMask)) ||
             ((owner_tb->start_pc & kPageMask) == kStraddlePageOffset) ||
             ((target_tb->start_pc & kPageMask) == kStraddlePageOffset);
-        bool should_chain = !cross_page;
-        if (cross_page) {
-          // Defer cross-page patching until an edge executes multiple times
-          // within the same vaddr epoch so single-pass syscalls do not thrash
-          // W^X permissions and I-cache invalidation across `sfence.vma`.
-          const uintptr_t slot_val = reinterpret_cast<uintptr_t>(exit_slot);
-          auto& hot = hart.jit->cross_page_hot[(slot_val >> 2) & JitState::kCrossPageHotMask];
-          if (hot.slot_addr == slot_val && hot.flush_gen == flush_gen &&
-              hot.vflush_gen == vflush_gen) {
-            ++hot.hits;
-          } else {
-            hot = {slot_val, flush_gen, vflush_gen, 1U};
-          }
-          should_chain = (hot.hits >= 4U);
+
+        // Defer direct-branch patching so one-shot cold edges during Linux boot
+        // never pay `MAP_JIT` W^X toggles, `sys_icache_invalidate`, and patch
+        // tracking overhead. Same-page edges chain on hit >= 2; cross-page edges
+        // chain on hit >= 4 within the same vaddr epoch.
+        const uintptr_t slot_val = reinterpret_cast<uintptr_t>(exit_slot);
+        const size_t hot_idx = static_cast<size_t>(
+            (((slot_val >> 2) * 0x9e3779b97f4a7c15ULL) >> 52) & JitState::kEdgeHotMask);
+        auto& hot = hart.jit->edge_hot[hot_idx];
+        const bool epoch_match = (hot.slot_addr == slot_val && hot.flush_gen == flush_gen &&
+                                  (!cross_page || hot.vflush_gen == vflush_gen));
+        if (epoch_match) {
+          ++hot.hits;
+        } else {
+          hot = {slot_val, flush_gen, vflush_gen, 1U};
         }
-        if (should_chain) {
+
+        const uint32_t threshold = cross_page ? 4U : 2U;
+        if (hot.hits >= threshold) {
           const Status chain_st = hart.jit->tb_cache.Chain(*owner_tb, owner_slot, *target_tb);
           if (!chain_st.IsOk()) {
             return chain_st;

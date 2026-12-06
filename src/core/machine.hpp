@@ -144,14 +144,14 @@ class Machine {
 
  private:
   struct JitState {
-    struct CrossPageHotEntry {
+    struct EdgeHotEntry {
       uintptr_t slot_addr = 0;
       uint64_t flush_gen = 0;
       uint64_t vflush_gen = 0;
       uint32_t hits = 0;
     };
-    static constexpr size_t kCrossPageHotSize = 1024;
-    static constexpr size_t kCrossPageHotMask = kCrossPageHotSize - 1U;
+    static constexpr size_t kEdgeHotSize = 4096;
+    static constexpr size_t kEdgeHotMask = kEdgeHotSize - 1U;
 
     static Result<std::unique_ptr<JitState>> Create(const RuntimeHelperTable& helpers,
                                                     ExecStats* stats,
@@ -162,7 +162,7 @@ class Machine {
     CodeCache code_cache;
     Arm64Backend backend;
     TbCache tb_cache;
-    std::array<CrossPageHotEntry, kCrossPageHotSize> cross_page_hot{};
+    std::array<EdgeHotEntry, kEdgeHotSize> edge_hot{};
 
    private:
     JitState(Arm64Trampoline tramp, CodeCache cache, const RuntimeHelperTable& helpers,
