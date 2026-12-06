@@ -1785,15 +1785,41 @@ struct X86AbiCallbackLog {
 
 X86AbiCallbackLog g_x86_abi_log{};
 
-extern "C" uint64_t VerifyX86AbiAndAlignmentCb(prism::CpuState* cpu, uint64_t arg1) {
-  uintptr_t rsp_val = 0;
-#if defined(__x86_64__)
-  // Inside a standard C++ function prologue (`push rbp; mov rbp, rsp; sub rsp, N`),
-  // SysV AMD64 guarantees `rsp` is 16-byte aligned if the caller entered `call`
-  // with `rsp % 16 == 0` (so `call` pushed 8 B and `push rbp` pushed 8 B).
-  asm volatile("mov %%rsp, %0" : "=r"(rsp_val));
-#endif
+// Emits a tiny SysV wrapper at `CodeCache` that captures the exact caller
+// `rsp` prior to `call` (`rsp + 8` at entry, 100% immune to `-O2` leaf-function
+// frame-pointer elision or red-zone optimizations) into `rdx` (3rd SysV arg)
+// and tail-jumps directly to `target_fn`.
+uint8_t* EmitSysvEntryAlignmentWrapper(prism::CodeCache& cache, uint64_t target_fn) {
+  asmjit::CodeHolder code;
+  EXPECT_EQ(code.init(asmjit::Environment(asmjit::Arch::kX64)), asmjit::kErrorOk);
+  asmjit::x86::Assembler a(&code);
+  a.lea(asmjit::x86::rdx, asmjit::x86::ptr(asmjit::x86::rsp, 8));
+  a.mov(asmjit::x86::r10, target_fn);
+  a.jmp(asmjit::x86::r10);
+  const std::vector<uint8_t> bytes = FinalizeX86Bytes(code);
+  return cache.Emit(bytes.data(), bytes.size(), 16);
+}
 
+// Emits a standalone SysV helper `(rdi=cpu, rsi=arg0)` that checks the true
+// SysV entry invariant `(rsp + 8) % 16 == 0` at the exact `call` boundary,
+// records `1`/`0` into `cpu->gpr[31]`, and returns `arg0 + 7`.
+uint8_t* EmitCheckX86EntryRspStub(prism::CodeCache& cache) {
+  asmjit::CodeHolder code;
+  EXPECT_EQ(code.init(asmjit::Environment(asmjit::Arch::kX64)), asmjit::kErrorOk);
+  asmjit::x86::Assembler a(&code);
+  a.lea(asmjit::x86::r10, asmjit::x86::ptr(asmjit::x86::rsp, 8));
+  a.test(asmjit::x86::r10b, 15);
+  a.sete(asmjit::x86::al);
+  a.movzx(asmjit::x86::eax, asmjit::x86::al);
+  a.mov(asmjit::x86::qword_ptr(asmjit::x86::rdi, 31 * 8), asmjit::x86::rax);
+  a.lea(asmjit::x86::rax, asmjit::x86::ptr(asmjit::x86::rsi, 7));
+  a.ret();
+  const std::vector<uint8_t> bytes = FinalizeX86Bytes(code);
+  return cache.Emit(bytes.data(), bytes.size(), 16);
+}
+
+extern "C" uint64_t VerifyX86AbiAndAlignmentCb(prism::CpuState* cpu, uint64_t arg1,
+                                               uintptr_t entry_caller_rsp) {
   volatile uint64_t scratch_locals[8] = {1, 2, 3, 4, 5, 6, 7, 8};
   uint64_t mix = 0;
   for (uint64_t v : scratch_locals) {
@@ -1803,8 +1829,8 @@ extern "C" uint64_t VerifyX86AbiAndAlignmentCb(prism::CpuState* cpu, uint64_t ar
   g_x86_abi_log.call_count += 1;
   g_x86_abi_log.seen_cpu = cpu;
   g_x86_abi_log.seen_arg1 = arg1;
-  g_x86_abi_log.seen_rsp = rsp_val;
-  g_x86_abi_log.rsp_aligned_16 = (rsp_val % 16U) == 0U;
+  g_x86_abi_log.seen_rsp = entry_caller_rsp;
+  g_x86_abi_log.rsp_aligned_16 = (entry_caller_rsp % 16U) == 0U;
 
   return arg1 + 0x100ULL + (mix & 0ULL);
 }
@@ -1862,14 +1888,9 @@ uint64_t X86ClobberingStoreSlow(prism::CpuState* /*cpu*/, uint64_t vaddr, uint64
   return 0ULL;
 }
 
-uint64_t CheckX86RspAlignmentHelper(prism::CpuState* cpu, uint64_t arg0, uint64_t /*a1*/,
-                                    uint64_t /*a2*/, uint64_t /*a3*/) {
-  uintptr_t rsp_val = 0;
-#if defined(__x86_64__)
-  asm volatile("mov %%rsp, %0" : "=r"(rsp_val));
-#endif
-  cpu->gpr[31] = ((rsp_val % 16U) == 0U) ? 1ULL : 0ULL;
-  return arg0 + 7ULL;
+uint64_t X86NoopHelper(prism::CpuState* /*cpu*/, uint64_t /*a0*/, uint64_t /*a1*/, uint64_t /*a2*/,
+                       uint64_t /*a3*/) {
+  return 0ULL;
 }
 
 }  // namespace
@@ -1910,10 +1931,14 @@ TEST(JitRuntimeTest, X86_64TrampolineAbiAlignmentSpillSlotsAndCalleeSaved) {
   a.mov(asmjit::x86::r11, kSpillHighMagic);
   a.mov(asmjit::x86::qword_ptr(asmjit::x86::rsp, kMaxSpillOffset), asmjit::x86::r11);
 
+  uint8_t* const cb_wrapper =
+      EmitSysvEntryAlignmentWrapper(cache, reinterpret_cast<uint64_t>(&VerifyX86AbiAndAlignmentCb));
+  ASSERT_NE(cb_wrapper, nullptr);
+
   a.mov(asmjit::x86::rsi, asmjit::x86::qword_ptr(asmjit::x86::r12, 8));
   a.add(asmjit::x86::rsi, 0x23);
   a.mov(asmjit::x86::rdi, asmjit::x86::r12);
-  a.mov(asmjit::x86::r10, reinterpret_cast<uint64_t>(&VerifyX86AbiAndAlignmentCb));
+  a.mov(asmjit::x86::r10, reinterpret_cast<uint64_t>(cb_wrapper));
   a.call(asmjit::x86::r10);
 
   a.mov(asmjit::x86::qword_ptr(asmjit::x86::r12, 8), asmjit::x86::rax);
@@ -2366,6 +2391,103 @@ TEST(JitRuntimeTest, X86_64BackendColdMemSlowStubPreservesLiveCallerSavedIncludi
   EXPECT_EQ(trap_cpu.exit_reason, static_cast<uint64_t>(prism::JitExitReason::TRAP));
 }
 
+TEST(JitRuntimeTest, X86_64BackendSpilledSoftTlbFastPathAndEdgeMisses) {
+  auto trampoline_res = prism::X86_64Trampoline::Create();
+  ASSERT_TRUE(trampoline_res.IsOk()) << trampoline_res.GetStatus().Message();
+  prism::X86_64Trampoline trampoline = std::move(trampoline_res).Value();
+  auto cache_res = prism::CodeCache::Create(1024 * 1024);
+  ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
+  prism::CodeCache cache = std::move(cache_res).Value();
+
+  prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
+  helpers.load_slow = &X86ClobberingLoadSlow;
+  helpers.store_slow = &X86ClobberingStoreSlow;
+  prism::X86_64Backend backend(trampoline, helpers,
+                               prism::X86_64BackendConfig{.enable_inline_stats = true});
+
+  // Allocate 6 long-lived anchors BEFORE defining `vaddr` and `store_val` across
+  // a `CALL_HELPER` so both `rbx`/`r15` callee-saved regs are occupied by early
+  // anchors and BOTH `vaddr` AND `store_val` are forced to stack spill slots!
+  prism::IrBuilder b(0x8000'4500ULL);
+  std::array<prism::IrTemp, 6> anchors{};
+  for (size_t i = 0; i < anchors.size(); ++i) {
+    anchors[i] = b.EmitReadGpr(static_cast<prism::RegIdx>(10 + i));
+  }
+  const prism::IrTemp vaddr = b.EmitReadGpr(1);
+  const prism::IrTemp store_val = b.EmitReadGpr(2);
+  (void)b.EmitCallHelper(reinterpret_cast<void*>(&X86NoopHelper), {}, false);
+
+  b.EmitGuestStore(prism::MemWidth::U64, vaddr, store_val);
+  const prism::IrTemp loaded = b.EmitGuestLoad(prism::MemWidth::U64, vaddr);
+
+  prism::IrTemp acc = loaded;
+  for (prism::IrTemp a : anchors) {
+    acc = b.EmitAlu(prism::IrOp::XOR, acc, a);
+  }
+  b.EmitWriteGpr(20, acc);
+  b.EmitWriteGpr(21, loaded);
+  b.EmitExitDirect(0, 0x8000'4504ULL, 1);
+
+  const prism::RegAllocResult ra =
+      prism::AllocateRegisters(b.Block(), prism::MakeX86_64TargetRegInfo());
+  ASSERT_TRUE(ra.locations[vaddr].is_spilled);
+  ASSERT_TRUE(ra.locations[store_val].is_spilled);
+
+  auto tb_res = backend.Compile(b.Block(), cache);
+  ASSERT_TRUE(tb_res.IsOk()) << tb_res.GetStatus().Message();
+  const prism::CompiledTb tb = tb_res.Value();
+
+  // Backing 4 KiB guest page + live SoftTLB.
+  alignas(4096) std::array<uint8_t, 4096> page{};
+  prism::SoftTlb tlb{};
+  constexpr uint64_t kGuestPageVa = 0x1000'2000ULL;
+  constexpr uint64_t kGuestOff = 0x128ULL;
+  tlb.InstallRead(kGuestPageVa, page.data());
+  tlb.InstallWrite(kGuestPageVa, page.data());
+
+  // 1. Warm SoftTLB hit with BOTH `vaddr` and `store_val` spilled: zero slow calls!
+  g_x86_cold_state = X86ColdStubState{};
+  prism::CpuState cpu{};
+  cpu.tlb_ptr = tlb.Data();
+  cpu.gpr[1] = kGuestPageVa + kGuestOff;
+  cpu.gpr[2] = 0xFEED'FACE'CAFE'BABEULL;
+  for (size_t i = 0; i < anchors.size(); ++i) {
+    cpu.gpr[10 + i] = 0x100ULL * (i + 1U);
+  }
+  cpu.exec_budget = 10;
+  ASSERT_TRUE(trampoline.Enter(cpu, tb.entry).IsOk());
+
+  EXPECT_EQ(g_x86_cold_state.load_calls, 0ULL);
+  EXPECT_EQ(g_x86_cold_state.store_calls, 0ULL);
+  EXPECT_EQ(cpu.tlb_hits, 2ULL);
+  EXPECT_EQ(cpu.gpr[21], 0xFEED'FACE'CAFE'BABEULL);
+  uint64_t ram_word = 0;
+  std::memcpy(&ram_word, page.data() + kGuestOff, sizeof(ram_word));
+  EXPECT_EQ(ram_word, 0xFEED'FACE'CAFE'BABEULL);
+
+  // 2. Same SoftTLB index, different upper tag -> must miss to slow path.
+  g_x86_cold_state = X86ColdStubState{};
+  cpu.tlb_hits = 0;
+  cpu.gpr[1] = kGuestPageVa + (static_cast<uint64_t>(prism::SoftTlb::kSize) << 12) + kGuestOff;
+  cpu.exec_budget = 10;
+  ASSERT_TRUE(trampoline.Enter(cpu, tb.entry).IsOk());
+  EXPECT_EQ(g_x86_cold_state.store_calls, 1ULL);
+  EXPECT_EQ(g_x86_cold_state.load_calls, 1ULL);
+  EXPECT_EQ(cpu.tlb_hits, 0ULL);
+
+  // 3. High canonical VA `0xFFFF'FFFF'FFFF'F000` against an invalid TLB slot
+  //    (`~0ULL`, bit 0 == 1) must reject cleanly to the slow path.
+  tlb.FlushAll();
+  g_x86_cold_state = X86ColdStubState{};
+  cpu.tlb_hits = 0;
+  cpu.gpr[1] = 0xFFFF'FFFF'FFFF'F008ULL;
+  cpu.exec_budget = 10;
+  ASSERT_TRUE(trampoline.Enter(cpu, tb.entry).IsOk());
+  EXPECT_EQ(g_x86_cold_state.store_calls, 1ULL);
+  EXPECT_EQ(g_x86_cold_state.load_calls, 1ULL);
+  EXPECT_EQ(cpu.tlb_hits, 0ULL);
+}
+
 TEST(JitRuntimeTest, X86_64BackendDynamicSpillFrameExceeds512BytesAndChainsCleanly) {
   auto trampoline_res = prism::X86_64Trampoline::Create();
   ASSERT_TRUE(trampoline_res.IsOk()) << trampoline_res.GetStatus().Message();
@@ -2378,12 +2500,14 @@ TEST(JitRuntimeTest, X86_64BackendDynamicSpillFrameExceeds512BytesAndChainsClean
   helpers.load_slow = &X86ClobberingLoadSlow;
   prism::X86_64Backend backend(trampoline, helpers);
 
-  // Normal successor TB (uses default 512B frame) that verifies `rsp % 16 == 0`
-  // after being reached via direct 5-byte `0xE9` or indirect `JumpCache` chain.
+  uint8_t* const check_rsp_stub = EmitCheckX86EntryRspStub(cache);
+  ASSERT_NE(check_rsp_stub, nullptr);
+
+  // Normal successor TB (uses default 512B frame) that verifies `(rsp + 8) % 16 == 0`
+  // at the `call` boundary after direct 5-byte `0xE9` or indirect `JumpCache` chaining.
   prism::IrBuilder b_succ(0x8000'6000ULL);
   const prism::IrTemp s_arg = b_succ.EmitReadGpr(29);
-  const prism::IrTemp s_ret =
-      b_succ.EmitCallHelper(reinterpret_cast<void*>(&CheckX86RspAlignmentHelper), {s_arg}, true);
+  const prism::IrTemp s_ret = b_succ.EmitCallHelper(check_rsp_stub, {s_arg}, true);
   b_succ.EmitWriteGpr(28, s_ret);
   b_succ.EmitExitDirect(0, 0x8000'6004ULL, 1);
 
@@ -2403,10 +2527,9 @@ TEST(JitRuntimeTest, X86_64BackendDynamicSpillFrameExceeds512BytesAndChainsClean
       live.push_back(b.EmitAlu(prism::IrOp::ADD, base, k));
     }
 
-    // Call helper mid-TB to force all `num_live` temps into callee-saved + spills
-    // and check `rsp % 16 == 0` inside the dynamically expanded frame.
-    const prism::IrTemp h_ret =
-        b.EmitCallHelper(reinterpret_cast<void*>(&CheckX86RspAlignmentHelper), {live[0]}, true);
+    // Call alignment stub mid-TB to force all `num_live` temps into callee-saved
+    // + spill slots and verify `rsp % 16 == 0` before `call` inside the dynamic frame.
+    const prism::IrTemp h_ret = b.EmitCallHelper(check_rsp_stub, {live[0]}, true);
     prism::IrTemp acc = h_ret;
     for (prism::IrTemp t : live) {
       acc = b.EmitAlu(prism::IrOp::ADD, acc, t);
@@ -2504,8 +2627,7 @@ TEST(JitRuntimeTest, X86_64BackendDynamicSpillFrameExceeds512BytesAndChainsClean
       const prism::IrTemp k = b_over.EmitConst(static_cast<uint64_t>(i + 1U));
       over_live.push_back(b_over.EmitAlu(prism::IrOp::ADD, over_base, k));
     }
-    (void)b_over.EmitCallHelper(reinterpret_cast<void*>(&CheckX86RspAlignmentHelper),
-                                {over_live[0]}, false);
+    (void)b_over.EmitCallHelper(check_rsp_stub, {over_live[0]}, false);
     prism::IrTemp over_acc = over_live[0];
     for (size_t i = 1; i < over_live.size(); ++i) {
       over_acc = b_over.EmitAlu(prism::IrOp::ADD, over_acc, over_live[i]);
@@ -2519,13 +2641,10 @@ TEST(JitRuntimeTest, X86_64BackendDynamicSpillFrameExceeds512BytesAndChainsClean
   }
 }
 
-#else  // !defined(PRISM_HOST_ARM64) && !defined(PRISM_HOST_X86_64)
+#else   // !defined(PRISM_HOST_ARM64) && !defined(PRISM_HOST_X86_64)
 
 TEST(JitRuntimeTest, UnimplementedHostJitReportsUnimplementedStatus) {
   EXPECT_FALSE(prism::HostHasJitBackend());
-#if defined(PRISM_HOST_X86_64)
-  EXPECT_EQ(prism::CurrentHostArch(), prism::HostArch::X86_64);
-#endif
 
   const auto tramp_res = prism::GetSharedHostTrampoline();
   ASSERT_FALSE(tramp_res.IsOk());
@@ -2550,6 +2669,6 @@ TEST(JitRuntimeTest, UnimplementedHostJitReportsUnimplementedStatus) {
   EXPECT_EQ(backend_res.GetStatus().Code(), prism::ErrorCode::UNIMPLEMENTED);
 }
 
-#endif  // defined(PRISM_HOST_ARM64)
+#endif  // defined(PRISM_HOST_ARM64) / defined(PRISM_HOST_X86_64)
 
 }  // namespace

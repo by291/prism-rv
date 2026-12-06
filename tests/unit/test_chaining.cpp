@@ -1075,9 +1075,15 @@ TEST(ChainingTest, PageGranularInvalidationPreservesOtherPagesAndUnchainsIncomin
   ASSERT_NE(tb_c_before, nullptr);
   ASSERT_NE(tb_d_before, nullptr);
 
-  // Capture the patched `B` word in `TB_C` so we verify `TB_C -> TB_D` stays chained.
-  uint32_t tb_c_branch_before = 0;
-  std::memcpy(&tb_c_branch_before, tb_c_before->code.exit_patch_addrs[0], sizeof(uint32_t));
+  // Capture the full patched jump encoding in `TB_C` (4 bytes on ARM64, 5 bytes
+  // on x86_64) so we verify `TB_C -> TB_D` stays chained after P1 invalidation.
+#if defined(PRISM_HOST_X86_64)
+  constexpr size_t kDirectPatchBytes = 5U;
+#else
+  constexpr size_t kDirectPatchBytes = 4U;
+#endif
+  std::array<uint8_t, kDirectPatchBytes> tb_c_branch_before{};
+  std::memcpy(tb_c_branch_before.data(), tb_c_before->code.exit_patch_addrs[0], kDirectPatchBytes);
 
   // Invalidate ONLY P1 (`TB_B`), leaving P0 and P2 intact.
   const size_t invalidated = h.tb_cache.InvalidatePhysPage(p1);
@@ -1091,9 +1097,9 @@ TEST(ChainingTest, PageGranularInvalidationPreservesOtherPagesAndUnchainsIncomin
   EXPECT_EQ(h.tb_cache.LookupPhys(key_c), tb_c_before);
   EXPECT_EQ(h.tb_cache.LookupPhys(key_d), tb_d_before);
 
-  // `TB_C -> TB_D` branch word must remain unchanged (still chained!).
-  uint32_t tb_c_branch_after = 0;
-  std::memcpy(&tb_c_branch_after, tb_c_before->code.exit_patch_addrs[0], sizeof(uint32_t));
+  // `TB_C -> TB_D` branch encoding must remain unchanged (still chained!).
+  std::array<uint8_t, kDirectPatchBytes> tb_c_branch_after{};
+  std::memcpy(tb_c_branch_after.data(), tb_c_before->code.exit_patch_addrs[0], kDirectPatchBytes);
   EXPECT_EQ(tb_c_branch_after, tb_c_branch_before);
 
   // Overwrite `TB_B` on P1 (`addi x10, x0, 99`) and re-run from `TB_A`:
