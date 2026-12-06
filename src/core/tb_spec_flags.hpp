@@ -40,9 +40,7 @@ struct TbSpecFlags {
   constexpr bool operator==(const TbSpecFlags&) const noexcept = default;
 
   // Returns true iff `fcsr.frm` holds a reserved dynamic rounding mode (`5..7`).
-  static constexpr bool IsFrmInvalid(uint32_t fcsr) noexcept {
-    return ((fcsr >> csr::kFrmShift) & csr::kFrmMask) >= 5ULL;
-  }
+  static constexpr bool IsFrmInvalid(uint32_t fcsr) noexcept { return csr::IsFrmInvalid(fcsr); }
 
   // Returns true iff `pc` sits at byte offset `0xFFE` within its 4 KiB page.
   static constexpr bool IsStraddlePc(Addr pc) noexcept {

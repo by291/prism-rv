@@ -6,6 +6,8 @@
 
 #include <cstdint>
 #include <optional>
+#include <string>
+#include <unordered_map>
 
 #include "core/cpu_state.hpp"
 #include "core/csr.hpp"
@@ -357,12 +359,10 @@ TEST(CsrTrapTest, NonDelegatedTrapMretAndPendingInterruptPriority) {
 
   // Verify extensible custom CSR registration and out-of-range guard.
   const prism::Status bad_csr = csrs.RegisterCsr(CsrDescriptor{
-      4096,
-      PrivMode::SUPERVISOR,
-      false,
-      std::nullopt,
-      [](const CsrBank&, const CpuState&) { return 0ULL; },
-      {},
+      .addr = 4096,
+      .min_priv = PrivMode::SUPERVISOR,
+      .read_only = false,
+      .read = [](const CsrBank&, const CpuState&) { return 0ULL; },
   });
   EXPECT_FALSE(bad_csr.IsOk());
   EXPECT_EQ(bad_csr.Code(), prism::ErrorCode::INVALID_ARGUMENT);
@@ -371,12 +371,13 @@ TEST(CsrTrapTest, NonDelegatedTrapMretAndPendingInterruptPriority) {
   ASSERT_TRUE(
       csrs
           .RegisterCsr(CsrDescriptor{
-              0x8F0,
-              PrivMode::SUPERVISOR,
-              false,
-              std::nullopt,
-              [&custom_backing](const CsrBank&, const CpuState&) { return custom_backing; },
-              [&custom_backing](CsrBank&, CpuState&, uint64_t val) { custom_backing = val; },
+              .addr = 0x8F0,
+              .min_priv = PrivMode::SUPERVISOR,
+              .read_only = false,
+              .read = [&custom_backing](const CsrBank&, const CpuState&) { return custom_backing; },
+              .write = [&custom_backing](CsrBank&, CpuState&,
+                                         uint64_t val) { custom_backing = val; },
+              .name = "custom_8f0",
           })
           .IsOk());
   cpu.priv = PrivMode::SUPERVISOR;
@@ -764,6 +765,110 @@ TEST(CsrTrapTest, PmpLockPreventsCfgAndAddrOverwrite) {
   EXPECT_EQ(csrs.Read(kPmpaddr15, cpu).value, 0x7777ULL);
   ASSERT_TRUE(csrs.Write(prism::csr::kPmpcfg2, cpu, 0ULL, ctx_changed));
   EXPECT_EQ((csrs.Read(prism::csr::kPmpcfg2, cpu).value >> 56) & 0xFFULL, 0x8FULL);
+}
+
+TEST(CsrTrapTest, DescriptorMetadataDynamicGatesWriteEffectsAndIteration) {
+  const IsaConfig isa = IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+  CsrBank csrs(isa);
+  CpuState cpu{};
+  cpu.priv = PrivMode::MACHINE;
+
+  // 1. `Descriptors()` enumerates every registered CSR with non-empty
+  //    null-terminated names and unique 12-bit addresses.
+  const auto descs = csrs.Descriptors();
+  EXPECT_GE(descs.size(), 61U);
+
+  std::unordered_map<uint16_t, std::string> by_addr;
+  for (const CsrDescriptor& desc : descs) {
+    ASSERT_NE(desc.name, nullptr);
+    EXPECT_NE(desc.name[0], '\0') << "Missing CSR name for addr 0x" << std::hex << desc.addr;
+    EXPECT_TRUE(by_addr.emplace(desc.addr, desc.name).second)
+        << "Duplicate CSR descriptor for addr 0x" << std::hex << desc.addr;
+  }
+
+  EXPECT_EQ(by_addr[prism::csr::kFflags], "fflags");
+  EXPECT_EQ(by_addr[prism::csr::kFrm], "frm");
+  EXPECT_EQ(by_addr[prism::csr::kFcsr], "fcsr");
+  EXPECT_EQ(by_addr[prism::csr::kSatp], "satp");
+  EXPECT_EQ(by_addr[prism::csr::kMstatus], "mstatus");
+  EXPECT_EQ(by_addr[prism::csr::kPmpaddr0], "pmpaddr0");
+  EXPECT_EQ(by_addr[static_cast<uint16_t>(prism::csr::kPmpaddr0 + 15U)], "pmpaddr15");
+
+  // 2. `WriteWithEffects` reports exact fine-grained invalidation masks.
+  {
+    const auto satp_res = csrs.WriteWithEffects(prism::csr::kSatp, cpu, (8ULL << 60) | 0x80001ULL);
+    ASSERT_TRUE(satp_res.ok);
+    EXPECT_EQ(satp_res.effects, prism::csr_effect::kFlushSv39Tlb | prism::csr_effect::kSyncTlb |
+                                    prism::csr_effect::kFlushVaddr | prism::csr_effect::kExitSlice);
+
+    // Enable `SIE` (0 -> 1): exit slice for pending IRQ delivery, zero TLB/vaddr flush.
+    const auto sie_on = csrs.WriteWithEffects(prism::csr::kSstatus, cpu, prism::csr::kSstatusSie);
+    ASSERT_TRUE(sie_on.ok);
+    EXPECT_EQ(sie_on.effects, prism::csr_effect::kExitSlice);
+
+    // Clear `SIE` (1 -> 0): zero effects.
+    const auto sie_off = csrs.WriteWithEffects(prism::csr::kSstatus, cpu, 0ULL);
+    ASSERT_TRUE(sie_off.ok);
+    EXPECT_EQ(sie_off.effects, prism::csr_effect::kNone);
+
+    // Toggle `SUM` (0 -> 1): sync active 4-bank SoftTLB + exit slice (no vaddr/Sv39 flush).
+    const auto sum_on = csrs.WriteWithEffects(prism::csr::kSstatus, cpu, prism::csr::kSstatusSum);
+    ASSERT_TRUE(sum_on.ok);
+    EXPECT_EQ(sum_on.effects, prism::csr_effect::kSyncTlb | prism::csr_effect::kExitSlice);
+
+    // Change `FS` (`Off` -> `Clean`): flush vaddr TB cache + exit slice (no TLB flush).
+    const auto fs_clean = csrs.WriteWithEffects(
+        prism::csr::kSstatus, cpu, prism::csr::kSstatusSum | prism::csr::kMstatusFsClean);
+    ASSERT_TRUE(fs_clean.ok);
+    EXPECT_EQ(fs_clean.effects, prism::csr_effect::kFlushVaddr | prism::csr_effect::kExitSlice);
+
+    // Writing `frm = 5` transitions `FS` `Clean -> Dirty` and flips `frm_invalid`.
+    const auto frm_bad = csrs.WriteWithEffects(prism::csr::kFrm, cpu, 5ULL);
+    ASSERT_TRUE(frm_bad.ok);
+    EXPECT_EQ(frm_bad.effects, prism::csr_effect::kFlushVaddr | prism::csr_effect::kExitSlice);
+
+    // Writing `frm = 5` again when already `Dirty` and `frm_invalid == true`: zero effects.
+    const auto frm_same = csrs.WriteWithEffects(prism::csr::kFrm, cpu, 5ULL);
+    ASSERT_TRUE(frm_same.ok);
+    EXPECT_EQ(frm_same.effects, prism::csr_effect::kNone);
+
+    // IRQ control CSR (`mie`) requests slice exit; plain scratch CSR (`mscratch`) has no effects.
+    const auto mie_res = csrs.WriteWithEffects(prism::csr::kMie, cpu, prism::csr::kIrqMtip);
+    ASSERT_TRUE(mie_res.ok);
+    EXPECT_EQ(mie_res.effects, prism::csr_effect::kExitSlice);
+
+    const auto scratch_res = csrs.WriteWithEffects(prism::csr::kMscratch, cpu, 0x1234ULL);
+    ASSERT_TRUE(scratch_res.ok);
+    EXPECT_EQ(scratch_res.effects, prism::csr_effect::kNone);
+  }
+
+  // 3. Custom CSR descriptor with custom `can_access` gate and `write_effects`.
+  {
+    bool gate_open = false;
+    uint64_t custom_val = 0;
+
+    CsrDescriptor custom{};
+    custom.addr = 0x8F1U;
+    custom.name = "custom_gated";
+    custom.min_priv = PrivMode::USER;
+    custom.can_access = [&gate_open](const CsrBank&, const CpuState&) { return gate_open; };
+    custom.write_effects = prism::csr_effect::kFlushVaddr | prism::csr_effect::kExitSlice;
+    custom.read = [&custom_val](const CsrBank&, const CpuState&) { return custom_val; };
+    custom.write = [&custom_val](CsrBank&, CpuState&, uint64_t v) { custom_val = v; };
+    ASSERT_TRUE(csrs.RegisterCsr(std::move(custom)).IsOk());
+
+    // Gate closed -> architectural Read/Write fail, while DebugRead still succeeds.
+    EXPECT_FALSE(csrs.Read(0x8F1U, cpu).ok);
+    EXPECT_FALSE(csrs.WriteWithEffects(0x8F1U, cpu, 77ULL).ok);
+    EXPECT_TRUE(csrs.DebugRead(0x8F1U, cpu).ok);
+
+    // Gate open -> architectural Write succeeds and propagates descriptor `write_effects`.
+    gate_open = true;
+    const auto wr = csrs.WriteWithEffects(0x8F1U, cpu, 77ULL);
+    ASSERT_TRUE(wr.ok);
+    EXPECT_EQ(wr.effects, prism::csr_effect::kFlushVaddr | prism::csr_effect::kExitSlice);
+    EXPECT_EQ(csrs.Read(0x8F1U, cpu).value, 77ULL);
+  }
 }
 
 }  // namespace

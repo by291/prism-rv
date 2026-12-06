@@ -334,26 +334,15 @@ class Machine::GdbAdapter final : public GdbTarget {
       if (data.size() != 8U) {
         return false;
       }
+
       const uint16_t addr = static_cast<uint16_t>(regnum - kGdbRegCsrBase);
-      const uint8_t old_fs_state = hart.csrs.FsState();
-      const bool old_frm_invalid = TbSpecFlags::IsFrmInvalid(hart.cpu.fcsr);
-      bool context_changed = false;
-      if (!hart.csrs.DebugWrite(addr, hart.cpu, LoadLe64(data), context_changed)) {
+      const CsrWriteResult wr = hart.csrs.DebugWriteWithEffects(addr, hart.cpu, LoadLe64(data));
+      if (!wr.ok) {
         return false;
       }
-      const uint8_t new_fs_state = hart.csrs.FsState();
-      const bool new_frm_invalid = TbSpecFlags::IsFrmInvalid(hart.cpu.fcsr);
-      if (context_changed) {
-        if (addr == csr::kSatp) {
-          hart.mmu.FlushSv39Tlb();
-        }
-        hart.mmu.SyncActiveTlb(hart.cpu, hart.csrs);
-        machine_.FlushVaddrJit(hart);
-      } else if (new_fs_state != old_fs_state || new_frm_invalid != old_frm_invalid) {
-        // `TbKey::flags` specializes on `FsState()` and `frm_invalid`, so FP CSR
-        // mutations (`fflags`/`frm`/`fcsr`) must invalidate vaddr TB bindings.
-        machine_.FlushVaddrJit(hart);
-      }
+
+      ApplyCsrWriteEffects(wr.effects, hart.cpu, hart.csrs, &hart.mmu, &hart.tlb,
+                           [&]() { machine_.FlushVaddrJit(hart); });
       return true;
     }
 
@@ -675,75 +664,18 @@ uint16_t Machine::GdbBoundPort() const noexcept {
 }
 
 void Machine::InitGdbCsrList() {
-  static constexpr std::array<GdbCsrEntry, 61> kCandidateCsrs{{
-      {csr::kFflags, "fflags"},
-      {csr::kFrm, "frm"},
-      {csr::kFcsr, "fcsr"},
-      {csr::kCycle, "cycle"},
-      {csr::kTime, "time"},
-      {csr::kInstret, "instret"},
-      {csr::kSstatus, "sstatus"},
-      {csr::kSie, "sie"},
-      {csr::kStvec, "stvec"},
-      {csr::kScounteren, "scounteren"},
-      {csr::kSenvcfg, "senvcfg"},
-      {csr::kSscratch, "sscratch"},
-      {csr::kSepc, "sepc"},
-      {csr::kScause, "scause"},
-      {csr::kStval, "stval"},
-      {csr::kSip, "sip"},
-      {csr::kStimecmp, "stimecmp"},
-      {csr::kSatp, "satp"},
-      {csr::kMstatus, "mstatus"},
-      {csr::kMisa, "misa"},
-      {csr::kMedeleg, "medeleg"},
-      {csr::kMideleg, "mideleg"},
-      {csr::kMie, "mie"},
-      {csr::kMtvec, "mtvec"},
-      {csr::kMcounteren, "mcounteren"},
-      {csr::kMenvcfg, "menvcfg"},
-      {csr::kMcountinhibit, "mcountinhibit"},
-      {csr::kMscratch, "mscratch"},
-      {csr::kMepc, "mepc"},
-      {csr::kMcause, "mcause"},
-      {csr::kMtval, "mtval"},
-      {csr::kMip, "mip"},
-      {csr::kPmpcfg0, "pmpcfg0"},
-      {csr::kPmpcfg2, "pmpcfg2"},
-      {static_cast<uint16_t>(csr::kPmpaddr0 + 0U), "pmpaddr0"},
-      {static_cast<uint16_t>(csr::kPmpaddr0 + 1U), "pmpaddr1"},
-      {static_cast<uint16_t>(csr::kPmpaddr0 + 2U), "pmpaddr2"},
-      {static_cast<uint16_t>(csr::kPmpaddr0 + 3U), "pmpaddr3"},
-      {static_cast<uint16_t>(csr::kPmpaddr0 + 4U), "pmpaddr4"},
-      {static_cast<uint16_t>(csr::kPmpaddr0 + 5U), "pmpaddr5"},
-      {static_cast<uint16_t>(csr::kPmpaddr0 + 6U), "pmpaddr6"},
-      {static_cast<uint16_t>(csr::kPmpaddr0 + 7U), "pmpaddr7"},
-      {static_cast<uint16_t>(csr::kPmpaddr0 + 8U), "pmpaddr8"},
-      {static_cast<uint16_t>(csr::kPmpaddr0 + 9U), "pmpaddr9"},
-      {static_cast<uint16_t>(csr::kPmpaddr0 + 10U), "pmpaddr10"},
-      {static_cast<uint16_t>(csr::kPmpaddr0 + 11U), "pmpaddr11"},
-      {static_cast<uint16_t>(csr::kPmpaddr0 + 12U), "pmpaddr12"},
-      {static_cast<uint16_t>(csr::kPmpaddr0 + 13U), "pmpaddr13"},
-      {static_cast<uint16_t>(csr::kPmpaddr0 + 14U), "pmpaddr14"},
-      {static_cast<uint16_t>(csr::kPmpaddr0 + 15U), "pmpaddr15"},
-      {csr::kTselect, "tselect"},
-      {csr::kTdata1, "tdata1"},
-      {csr::kTdata2, "tdata2"},
-      {csr::kTdata3, "tdata3"},
-      {csr::kMcycle, "mcycle"},
-      {csr::kMinstret, "minstret"},
-      {csr::kMvendorid, "mvendorid"},
-      {csr::kMarchid, "marchid"},
-      {csr::kMimpid, "mimpid"},
-      {csr::kMhartid, "mhartid"},
-      {csr::kMconfigptr, "mconfigptr"},
-  }};
-
+  // Derive the published GDB CSR XML table directly from `CsrBank`'s
+  // descriptor registry so adding or gating a CSR never requires updating a
+  // second hardcoded name table.
   const Hart& hart0 = *harts_[0];
   gdb_csr_list_.clear();
-  for (const GdbCsrEntry& entry : kCandidateCsrs) {
-    if (hart0.csrs.DebugRead(entry.addr, hart0.cpu).ok) {
-      gdb_csr_list_.push_back(entry);
+
+  for (const CsrDescriptor& desc : hart0.csrs.Descriptors()) {
+    if (desc.name == nullptr || desc.name[0] == '\0') {
+      continue;
+    }
+    if (hart0.csrs.DebugRead(desc.addr, hart0.cpu).ok) {
+      gdb_csr_list_.push_back(GdbCsrEntry{desc.addr, desc.name});
     }
   }
 }

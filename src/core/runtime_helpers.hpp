@@ -356,6 +356,13 @@ uint64_t HelperFpCvt(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint6
 uint64_t HelperFpMarkDirty(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
 }
 
+// Applies the `csr_effect::*` post-write invalidation bitmask returned by
+// `CsrBank::WriteWithEffects` / `DebugWriteWithEffects` to SoftTLB, MMU,
+// vaddr/JumpCache bindings, and `cpu.exec_budget`. Shared identically between
+// `HelperCsr` and `GdbAdapter::WriteReg`.
+void ApplyCsrWriteEffects(uint8_t effects, CpuState& cpu, const CsrBank& csrs, Mmu* mmu,
+                          SoftTlb* tlb, const std::function<void()>& on_flush_vaddr_cache);
+
 // Returns the default production `RuntimeHelperTable` wired to `Machine`.
 RuntimeHelperTable MakeDefaultRuntimeHelpers();
 

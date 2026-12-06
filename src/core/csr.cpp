@@ -4,6 +4,7 @@
 
 #include "core/csr.hpp"
 
+#include <array>
 #include <cassert>
 #include <utility>
 
@@ -27,6 +28,50 @@ constexpr uint64_t ComputeMstatusSd(uint64_t mstatus, const IsaConfig& isa) noex
   return 0ULL;
 }
 
+// Computes exact post-write `csr_effect::*` flags for a `mstatus` / `sstatus`
+// transition so callers flush only what actually changed:
+//   - `SUM`/`MXR`/`MPRV`/`MPP`: sync 4-bank SoftTLB + exit slice (no vaddr flush).
+//   - `FS`: flush vaddr TB & JumpCache (specialized by `TbSpecFlags::fs_state`).
+//   - `MIE`/`SIE` 0->1 or `TVM`/`TW`/`TSR`: exit slice only for dispatcher re-check.
+//   - Clearing `MIE`/`SIE` 1->0 alone: zero side effects (Linux hot path).
+constexpr uint8_t ComputeMstatusWriteEffects(uint64_t old_mstatus, uint64_t new_mstatus) noexcept {
+  const uint64_t changed = old_mstatus ^ new_mstatus;
+  uint8_t effects = csr_effect::kNone;
+
+  if ((changed & csr::kMstatusTranslationMask) != 0ULL) {
+    effects |= csr_effect::kSyncTlb | csr_effect::kExitSlice;
+    if ((changed & csr::kMstatusMxr) != 0ULL) {
+      effects |= csr_effect::kMxrChanged;
+    }
+  }
+
+  if ((changed & csr::kMstatusFsMask) != 0ULL) {
+    effects |= csr_effect::kFlushVaddr | csr_effect::kExitSlice;
+  }
+
+  const bool irq_enabled =
+      (((~old_mstatus) & new_mstatus & (csr::kMstatusMie | csr::kMstatusSie)) != 0ULL);
+  const bool trap_ctrl_changed =
+      ((changed & (csr::kMstatusTvm | csr::kMstatusTw | csr::kMstatusTsr)) != 0ULL);
+  if (irq_enabled || trap_ctrl_changed) {
+    effects |= csr_effect::kExitSlice;
+  }
+
+  return effects;
+}
+
+// Computes post-write `csr_effect::*` flags for FP CSR writes (`fflags`/`frm`/`fcsr`):
+// only transitioning `mstatus.FS` (`Clean -> Dirty`) or flipping `frm_invalid`
+// (`frm >= 5`) invalidates vaddr/JumpCache TB specialization bindings.
+constexpr uint8_t ComputeFpCsrWriteEffects(uint8_t old_fs, uint8_t new_fs, uint32_t old_fcsr,
+                                           uint32_t new_fcsr) noexcept {
+  if (old_fs != new_fs || csr::IsFrmInvalid(old_fcsr) != csr::IsFrmInvalid(new_fcsr)) {
+    return csr_effect::kFlushVaddr | csr_effect::kExitSlice;
+  }
+
+  return csr_effect::kNone;
+}
+
 // Delegatable exceptions in `medeleg`: synchronous exceptions 0..9, 12, 13, 15.
 // Bit 11 (`EnvironmentCallFromM`) and reserved bits 10, 14 are hardwired 0.
 constexpr uint64_t kMedelegWritableMask = 0x000000000000B3FFULL;
@@ -46,6 +91,21 @@ constexpr uint8_t kPmpcfgAddrModeTor = 0x08U;
 
 // RV64 `pmpaddr*` stores 54 address bits `[55:2]` (bits `[63:54]` are WPRI 0).
 constexpr uint64_t kPmpaddrMask = (uint64_t{1} << 54) - 1ULL;
+
+// Null-terminated canonical names for `pmpaddr0..15` (zero heap allocation).
+constexpr std::array<const char*, 16> kPmpaddrNames = {
+    "pmpaddr0",  "pmpaddr1",  "pmpaddr2",  "pmpaddr3",  "pmpaddr4",  "pmpaddr5",
+    "pmpaddr6",  "pmpaddr7",  "pmpaddr8",  "pmpaddr9",  "pmpaddr10", "pmpaddr11",
+    "pmpaddr12", "pmpaddr13", "pmpaddr14", "pmpaddr15",
+};
+
+// Null-terminated canonical names and addresses for zero-trigger debug stubs.
+constexpr std::array<std::pair<uint16_t, const char*>, 4> kDebugTriggerCsrs = {{
+    {csr::kTselect, "tselect"},
+    {csr::kTdata1, "tdata1"},
+    {csr::kTdata2, "tdata2"},
+    {csr::kTdata3, "tdata3"},
+}};
 
 // Writes an RV64 `pmpcfg*` register while preserving any byte whose `L` (Lock)
 // bit is already set (RISC-V Privileged Spec §3.7.1).
@@ -94,19 +154,6 @@ bool IsPmpAddrLocked(uint64_t pmpcfg0, uint64_t pmpcfg2, std::size_t idx,
   return false;
 }
 
-bool IsContextChangingCsr(uint16_t addr) noexcept {
-  switch (addr) {
-    case csr::kSatp:
-    case csr::kMstatus:
-    case csr::kSstatus:
-    case csr::kMenvcfg:
-    case csr::kStimecmp:
-      return true;
-    default:
-      return false;
-  }
-}
-
 uint64_t LegalizeTvec(uint64_t val) noexcept {
   // RISC-V Spec §3.1.7: `BASE` is 4-byte aligned; `MODE` supports Direct (0)
   // and Vectored (1). Reserved modes >= 2 are clamped to Direct (0).
@@ -151,6 +198,12 @@ uint64_t WriteMstatusValue(uint64_t current, uint64_t written, const IsaConfig& 
   return next | ComputeMstatusSd(next, isa);
 }
 
+// Dynamic access predicate shared by `fflags`, `frm`, and `fcsr`:
+// FP CSRs trap whenever `mstatus.FS == Off` (RISC-V Priv Spec §3.1.6.6).
+bool CanAccessFpCsr(const CsrBank& bank, const CpuState&) noexcept {
+  return (bank.Mstatus() & csr::kMstatusFsMask) != csr::kMstatusFsOff;
+}
+
 }  // namespace
 
 CsrBank::CsrBank(const IsaConfig& isa) : isa_(isa), misa_(isa.MisaValue()) {
@@ -183,6 +236,7 @@ Status CsrBank::RegisterCsr(CsrDescriptor desc) {
 
 void CsrBank::RegisterCsrUnchecked(CsrDescriptor desc) {
   assert(desc.addr < kCsrSpaceSize);
+
   const int16_t existing = index_by_addr_[desc.addr];
   if (existing >= 0) {
     descriptors_[static_cast<std::size_t>(existing)] = std::move(desc);
@@ -207,49 +261,6 @@ const CsrDescriptor* CsrBank::FindDescriptor(uint16_t addr) const noexcept {
   return &descriptors_[static_cast<std::size_t>(idx)];
 }
 
-bool CsrBank::IsDynamicAccessAllowed(uint16_t addr, const CpuState& cpu) const noexcept {
-  // Floating-point CSRs (`fflags`, `frm`, `fcsr`) trap with illegal instruction
-  // on both reads and writes whenever `mstatus.FS == Off` (RISC-V Priv Spec §3.1.6.6).
-  if (addr == csr::kFflags || addr == csr::kFrm || addr == csr::kFcsr) {
-    return (mstatus_ & csr::kMstatusFsMask) != csr::kMstatusFsOff;
-  }
-
-  // `satp` access in S-mode traps with illegal instruction when `mstatus.TVM == 1`.
-  if (addr == csr::kSatp) {
-    if (cpu.priv == PrivMode::SUPERVISOR && (mstatus_ & csr::kMstatusTvm) != 0) {
-      return false;
-    }
-
-    return true;
-  }
-
-  // `stimecmp` access in S-mode requires both `menvcfg.STCE == 1` and `mcounteren.TM == 1`.
-  if (addr == csr::kStimecmp) {
-    if (cpu.priv == PrivMode::SUPERVISOR) {
-      const bool stce_enabled = (menvcfg_ & csr::kMenvcfgStce) != 0;
-      const bool tm_enabled = (mcounteren_ & csr::kCounterenTm) != 0;
-      return stce_enabled && tm_enabled;
-    }
-
-    return true;
-  }
-
-  // Unprivileged `cycle` (`0xC00`), `time` (`0xC01`), and `instret` (`0xC02`)
-  // are gated by `mcounteren` in S-mode and by both `mcounteren` & `scounteren`
-  // in U-mode (RISC-V Privileged Spec §3.1.11 / §4.1.6).
-  if (addr == csr::kCycle || addr == csr::kTime || addr == csr::kInstret) {
-    const uint64_t bit = uint64_t{1} << (addr - csr::kCycle);
-    if (cpu.priv == PrivMode::SUPERVISOR) {
-      return (mcounteren_ & bit) != 0;
-    }
-    if (cpu.priv == PrivMode::USER) {
-      return (mcounteren_ & bit) != 0 && (scounteren_ & bit) != 0;
-    }
-  }
-
-  return true;
-}
-
 bool CsrBank::CanAccess(const CsrDescriptor& desc, const CpuState& cpu) const noexcept {
   if (static_cast<uint8_t>(cpu.priv) < static_cast<uint8_t>(desc.min_priv)) {
     return false;
@@ -259,7 +270,20 @@ bool CsrBank::CanAccess(const CsrDescriptor& desc, const CpuState& cpu) const no
     return false;
   }
 
-  return IsDynamicAccessAllowed(desc.addr, cpu);
+  if (desc.can_access && !desc.can_access(*this, cpu)) {
+    return false;
+  }
+
+  return true;
+}
+
+uint8_t CsrBank::InvokeWrite(const CsrDescriptor& desc, CpuState& cpu, uint64_t val) {
+  if (desc.write_with_effects) {
+    return static_cast<uint8_t>(desc.write_effects | desc.write_with_effects(*this, cpu, val));
+  }
+
+  desc.write(*this, cpu, val);
+  return desc.write_effects;
 }
 
 CsrResult CsrBank::Read(uint16_t addr, const CpuState& cpu) const {
@@ -271,17 +295,20 @@ CsrResult CsrBank::Read(uint16_t addr, const CpuState& cpu) const {
   return CsrResult{true, desc->read(*this, cpu)};
 }
 
-bool CsrBank::Write(uint16_t addr, CpuState& cpu, uint64_t val, bool& context_changed) {
-  context_changed = false;
-
+CsrWriteResult CsrBank::WriteWithEffects(uint16_t addr, CpuState& cpu, uint64_t val) {
   const CsrDescriptor* desc = FindDescriptor(addr);
-  if (desc == nullptr || desc->read_only || !desc->write || !CanAccess(*desc, cpu)) {
-    return false;
+  const bool has_writer = (desc != nullptr) && (desc->write || desc->write_with_effects);
+  if (desc == nullptr || desc->read_only || !has_writer || !CanAccess(*desc, cpu)) {
+    return CsrWriteResult{false, csr_effect::kNone};
   }
 
-  desc->write(*this, cpu, val);
-  context_changed = IsContextChangingCsr(addr);
-  return true;
+  return CsrWriteResult{true, InvokeWrite(*desc, cpu, val)};
+}
+
+bool CsrBank::Write(uint16_t addr, CpuState& cpu, uint64_t val, bool& context_changed) {
+  const CsrWriteResult res = WriteWithEffects(addr, cpu, val);
+  context_changed = (res.effects & csr_effect::kContextChangedMask) != 0U;
+  return res.ok;
 }
 
 CsrResult CsrBank::DebugRead(uint16_t addr, const CpuState& cpu) const {
@@ -297,21 +324,24 @@ CsrResult CsrBank::DebugRead(uint16_t addr, const CpuState& cpu) const {
   return CsrResult{true, desc->read(*this, cpu)};
 }
 
-bool CsrBank::DebugWrite(uint16_t addr, CpuState& cpu, uint64_t val, bool& context_changed) {
-  context_changed = false;
-
+CsrWriteResult CsrBank::DebugWriteWithEffects(uint16_t addr, CpuState& cpu, uint64_t val) {
   const CsrDescriptor* desc = FindDescriptor(addr);
-  if (desc == nullptr || desc->read_only || !desc->write) {
-    return false;
+  const bool has_writer = (desc != nullptr) && (desc->write || desc->write_with_effects);
+  if (desc == nullptr || desc->read_only || !has_writer) {
+    return CsrWriteResult{false, csr_effect::kNone};
   }
 
   if (desc->required_ext.has_value() && !isa_.Has(*desc->required_ext)) {
-    return false;
+    return CsrWriteResult{false, csr_effect::kNone};
   }
 
-  desc->write(*this, cpu, val);
-  context_changed = IsContextChangingCsr(addr);
-  return true;
+  return CsrWriteResult{true, InvokeWrite(*desc, cpu, val)};
+}
+
+bool CsrBank::DebugWrite(uint16_t addr, CpuState& cpu, uint64_t val, bool& context_changed) {
+  const CsrWriteResult res = DebugWriteWithEffects(addr, cpu, val);
+  context_changed = (res.effects & csr_effect::kContextChangedMask) != 0U;
+  return res.ok;
 }
 
 void CsrBank::SetMtimeSource(std::function<uint64_t()> fn) {
@@ -381,497 +411,589 @@ uint8_t CsrBank::FsState() const noexcept {
 
 void CsrBank::RegisterUnprivilegedCsrs() {
   // Unprivileged floating-point CSRs backed by `CpuState::fcsr` (`frm[7:5] | fflags[4:0]`).
-  // Any actual write marks `mstatus.FS = Dirty` (pure reads leave `FS` unchanged).
+  // Any actual write marks `mstatus.FS = Dirty` and reports `kFlushVaddr | kExitSlice`
+  // iff `FS` transitioned or `frm_invalid` (`frm >= 5`) flipped.
   RegisterCsrUnchecked(CsrDescriptor{
-      csr::kFflags,
-      PrivMode::USER,
-      false,
-      IsaExt::F,
-      [](const CsrBank&, const CpuState& cpu) {
-        return static_cast<uint64_t>(cpu.fcsr) & csr::kFflagsMask;
-      },
-      [](CsrBank& bank, CpuState& cpu, uint64_t val) {
-        cpu.fcsr = (cpu.fcsr & ~static_cast<uint32_t>(csr::kFflagsMask)) |
-                   static_cast<uint32_t>(val & csr::kFflagsMask);
-        (void)bank.MarkFsDirty();
-      },
+      .addr = csr::kFflags,
+      .min_priv = PrivMode::USER,
+      .read_only = false,
+      .required_ext = IsaExt::F,
+      .read =
+          [](const CsrBank&, const CpuState& cpu) {
+            return static_cast<uint64_t>(cpu.fcsr) & csr::kFflagsMask;
+          },
+      .name = "fflags",
+      .can_access = CanAccessFpCsr,
+      .write_with_effects =
+          [](CsrBank& bank, CpuState& cpu, uint64_t val) {
+            const uint8_t old_fs = bank.FsState();
+            const uint32_t old_fcsr = cpu.fcsr;
+
+            cpu.fcsr = (cpu.fcsr & ~static_cast<uint32_t>(csr::kFflagsMask)) |
+                       static_cast<uint32_t>(val & csr::kFflagsMask);
+            (void)bank.MarkFsDirty();
+
+            return ComputeFpCsrWriteEffects(old_fs, bank.FsState(), old_fcsr, cpu.fcsr);
+          },
   });
 
   RegisterCsrUnchecked(CsrDescriptor{
-      csr::kFrm,
-      PrivMode::USER,
-      false,
-      IsaExt::F,
-      [](const CsrBank&, const CpuState& cpu) {
-        return (static_cast<uint64_t>(cpu.fcsr) >> csr::kFrmShift) & csr::kFrmMask;
-      },
-      [](CsrBank& bank, CpuState& cpu, uint64_t val) {
-        const uint32_t cleared =
-            cpu.fcsr & ~(static_cast<uint32_t>(csr::kFrmMask) << csr::kFrmShift);
-        cpu.fcsr = cleared | static_cast<uint32_t>((val & csr::kFrmMask) << csr::kFrmShift);
-        (void)bank.MarkFsDirty();
-      },
+      .addr = csr::kFrm,
+      .min_priv = PrivMode::USER,
+      .read_only = false,
+      .required_ext = IsaExt::F,
+      .read =
+          [](const CsrBank&, const CpuState& cpu) {
+            return (static_cast<uint64_t>(cpu.fcsr) >> csr::kFrmShift) & csr::kFrmMask;
+          },
+      .name = "frm",
+      .can_access = CanAccessFpCsr,
+      .write_with_effects =
+          [](CsrBank& bank, CpuState& cpu, uint64_t val) {
+            const uint8_t old_fs = bank.FsState();
+            const uint32_t old_fcsr = cpu.fcsr;
+
+            const uint32_t cleared =
+                cpu.fcsr & ~(static_cast<uint32_t>(csr::kFrmMask) << csr::kFrmShift);
+            cpu.fcsr = cleared | static_cast<uint32_t>((val & csr::kFrmMask) << csr::kFrmShift);
+            (void)bank.MarkFsDirty();
+
+            return ComputeFpCsrWriteEffects(old_fs, bank.FsState(), old_fcsr, cpu.fcsr);
+          },
   });
 
   RegisterCsrUnchecked(CsrDescriptor{
-      csr::kFcsr,
-      PrivMode::USER,
-      false,
-      IsaExt::F,
-      [](const CsrBank&, const CpuState& cpu) {
-        return static_cast<uint64_t>(cpu.fcsr) & csr::kFcsrMask;
-      },
-      [](CsrBank& bank, CpuState& cpu, uint64_t val) {
-        cpu.fcsr = static_cast<uint32_t>(val & csr::kFcsrMask);
-        (void)bank.MarkFsDirty();
-      },
+      .addr = csr::kFcsr,
+      .min_priv = PrivMode::USER,
+      .read_only = false,
+      .required_ext = IsaExt::F,
+      .read = [](const CsrBank&,
+                 const CpuState& cpu) { return static_cast<uint64_t>(cpu.fcsr) & csr::kFcsrMask; },
+      .name = "fcsr",
+      .can_access = CanAccessFpCsr,
+      .write_with_effects =
+          [](CsrBank& bank, CpuState& cpu, uint64_t val) {
+            const uint8_t old_fs = bank.FsState();
+            const uint32_t old_fcsr = cpu.fcsr;
+
+            cpu.fcsr = static_cast<uint32_t>(val & csr::kFcsrMask);
+            (void)bank.MarkFsDirty();
+
+            return ComputeFpCsrWriteEffects(old_fs, bank.FsState(), old_fcsr, cpu.fcsr);
+          },
+  });
+
+  // Unprivileged `Zicntr` counters (`cycle`, `time`, `instret`): gated by
+  // `mcounteren` in S-mode and both `mcounteren` & `scounteren` in U-mode
+  // (RISC-V Privileged Spec §3.1.11 / §4.1.6).
+  auto make_counter_gate = [](uint64_t counter_bit) {
+    return [counter_bit](const CsrBank& bank, const CpuState& cpu) noexcept {
+      if (cpu.priv == PrivMode::SUPERVISOR) {
+        return (bank.mcounteren_ & counter_bit) != 0ULL;
+      }
+      if (cpu.priv == PrivMode::USER) {
+        return (bank.mcounteren_ & counter_bit) != 0ULL && (bank.scounteren_ & counter_bit) != 0ULL;
+      }
+      return true;
+    };
+  };
+
+  RegisterCsrUnchecked(CsrDescriptor{
+      .addr = csr::kCycle,
+      .min_priv = PrivMode::USER,
+      .read_only = true,
+      .required_ext = IsaExt::ZICNTR,
+      .read = [](const CsrBank& bank,
+                 const CpuState& cpu) { return cpu.instret + bank.mcycle_offset_; },
+      .name = "cycle",
+      .can_access = make_counter_gate(csr::kCounterenCy),
   });
 
   RegisterCsrUnchecked(CsrDescriptor{
-      csr::kCycle,
-      PrivMode::USER,
-      true,
-      IsaExt::ZICNTR,
-      [](const CsrBank& bank, const CpuState& cpu) { return cpu.instret + bank.mcycle_offset_; },
-      {},
+      .addr = csr::kTime,
+      .min_priv = PrivMode::USER,
+      .read_only = true,
+      .required_ext = IsaExt::ZICNTR,
+      .read = [](const CsrBank& bank, const CpuState&) { return bank.ReadMtime(); },
+      .name = "time",
+      .can_access = make_counter_gate(csr::kCounterenTm),
   });
 
   RegisterCsrUnchecked(CsrDescriptor{
-      csr::kTime,
-      PrivMode::USER,
-      true,
-      IsaExt::ZICNTR,
-      [](const CsrBank& bank, const CpuState&) { return bank.ReadMtime(); },
-      {},
-  });
-
-  RegisterCsrUnchecked(CsrDescriptor{
-      csr::kInstret,
-      PrivMode::USER,
-      true,
-      IsaExt::ZICNTR,
-      [](const CsrBank&, const CpuState& cpu) { return cpu.instret; },
-      {},
+      .addr = csr::kInstret,
+      .min_priv = PrivMode::USER,
+      .read_only = true,
+      .required_ext = IsaExt::ZICNTR,
+      .read = [](const CsrBank&, const CpuState& cpu) { return cpu.instret; },
+      .name = "instret",
+      .can_access = make_counter_gate(csr::kCounterenIr),
   });
 }
 
 void CsrBank::RegisterSupervisorCsrs() {
   // Supervisor Trap Setup.
   RegisterCsrUnchecked(CsrDescriptor{
-      csr::kSstatus,
-      PrivMode::SUPERVISOR,
-      false,
-      std::nullopt,
-      [](const CsrBank& bank, const CpuState&) { return bank.Sstatus(); },
-      [](CsrBank& bank, CpuState&, uint64_t val) {
-        const uint64_t write_mask =
-            kSstatusBaseWriteMask | (bank.isa_.Has(IsaExt::F) ? csr::kSstatusFsMask : 0ULL);
-        const uint64_t updated =
-            (bank.mstatus_ & ~(write_mask | csr::kMstatusSd)) | (val & write_mask);
-        bank.mstatus_ = updated | ComputeMstatusSd(updated, bank.isa_);
-      },
+      .addr = csr::kSstatus,
+      .min_priv = PrivMode::SUPERVISOR,
+      .read_only = false,
+      .read = [](const CsrBank& bank, const CpuState&) { return bank.Sstatus(); },
+      .name = "sstatus",
+      .write_with_effects =
+          [](CsrBank& bank, CpuState&, uint64_t val) {
+            const uint64_t old_mstatus = bank.mstatus_;
+            const uint64_t write_mask =
+                kSstatusBaseWriteMask | (bank.isa_.Has(IsaExt::F) ? csr::kSstatusFsMask : 0ULL);
+            const uint64_t updated =
+                (bank.mstatus_ & ~(write_mask | csr::kMstatusSd)) | (val & write_mask);
+            bank.mstatus_ = updated | ComputeMstatusSd(updated, bank.isa_);
+
+            return ComputeMstatusWriteEffects(old_mstatus, bank.mstatus_);
+          },
   });
 
   RegisterCsrUnchecked(CsrDescriptor{
-      csr::kSie,
-      PrivMode::SUPERVISOR,
-      false,
-      std::nullopt,
-      [](const CsrBank& bank, const CpuState&) {
-        return bank.mie_ & bank.mideleg_ & kSupervisorIrqMask;
-      },
-      [](CsrBank& bank, CpuState&, uint64_t val) {
-        const uint64_t writable = bank.mideleg_ & kSupervisorIrqMask;
-        bank.mie_ = (bank.mie_ & ~writable) | (val & writable);
-      },
+      .addr = csr::kSie,
+      .min_priv = PrivMode::SUPERVISOR,
+      .read_only = false,
+      .read = [](const CsrBank& bank,
+                 const CpuState&) { return bank.mie_ & bank.mideleg_ & kSupervisorIrqMask; },
+      .write =
+          [](CsrBank& bank, CpuState&, uint64_t val) {
+            const uint64_t writable = bank.mideleg_ & kSupervisorIrqMask;
+            bank.mie_ = (bank.mie_ & ~writable) | (val & writable);
+          },
+      .name = "sie",
+      .write_effects = csr_effect::kExitSlice,
   });
 
   RegisterCsrUnchecked(CsrDescriptor{
-      csr::kStvec,
-      PrivMode::SUPERVISOR,
-      false,
-      std::nullopt,
-      [](const CsrBank& bank, const CpuState&) { return bank.stvec_; },
-      [](CsrBank& bank, CpuState&, uint64_t val) { bank.stvec_ = LegalizeTvec(val); },
+      .addr = csr::kStvec,
+      .min_priv = PrivMode::SUPERVISOR,
+      .read_only = false,
+      .read = [](const CsrBank& bank, const CpuState&) { return bank.stvec_; },
+      .write = [](CsrBank& bank, CpuState&, uint64_t val) { bank.stvec_ = LegalizeTvec(val); },
+      .name = "stvec",
   });
 
   RegisterCsrUnchecked(CsrDescriptor{
-      csr::kScounteren,
-      PrivMode::SUPERVISOR,
-      false,
-      std::nullopt,
-      [](const CsrBank& bank, const CpuState&) { return bank.scounteren_; },
-      [](CsrBank& bank, CpuState&, uint64_t val) {
-        const uint64_t mask = bank.isa_.Has(IsaExt::ZICNTR) ? 0x7ULL : 0ULL;
-        bank.scounteren_ = val & mask;
-      },
+      .addr = csr::kScounteren,
+      .min_priv = PrivMode::SUPERVISOR,
+      .read_only = false,
+      .read = [](const CsrBank& bank, const CpuState&) { return bank.scounteren_; },
+      .write =
+          [](CsrBank& bank, CpuState&, uint64_t val) {
+            const uint64_t mask = bank.isa_.Has(IsaExt::ZICNTR) ? 0x7ULL : 0ULL;
+            bank.scounteren_ = val & mask;
+          },
+      .name = "scounteren",
   });
 
   // Supervisor Configuration (`senvcfg`, WARL 0 in Phase 1).
   RegisterCsrUnchecked(CsrDescriptor{
-      csr::kSenvcfg,
-      PrivMode::SUPERVISOR,
-      false,
-      std::nullopt,
-      [](const CsrBank&, const CpuState&) { return 0ULL; },
-      [](CsrBank&, CpuState&, uint64_t) {},
+      .addr = csr::kSenvcfg,
+      .min_priv = PrivMode::SUPERVISOR,
+      .read_only = false,
+      .read = [](const CsrBank&, const CpuState&) { return 0ULL; },
+      .write = [](CsrBank&, CpuState&, uint64_t) {},
+      .name = "senvcfg",
   });
 
   // Supervisor Trap Handling.
   RegisterCsrUnchecked(CsrDescriptor{
-      csr::kSscratch,
-      PrivMode::SUPERVISOR,
-      false,
-      std::nullopt,
-      [](const CsrBank& bank, const CpuState&) { return bank.sscratch_; },
-      [](CsrBank& bank, CpuState&, uint64_t val) { bank.sscratch_ = val; },
+      .addr = csr::kSscratch,
+      .min_priv = PrivMode::SUPERVISOR,
+      .read_only = false,
+      .read = [](const CsrBank& bank, const CpuState&) { return bank.sscratch_; },
+      .write = [](CsrBank& bank, CpuState&, uint64_t val) { bank.sscratch_ = val; },
+      .name = "sscratch",
   });
 
   RegisterCsrUnchecked(CsrDescriptor{
-      csr::kSepc,
-      PrivMode::SUPERVISOR,
-      false,
-      std::nullopt,
-      [](const CsrBank& bank, const CpuState&) { return bank.sepc_; },
-      [](CsrBank& bank, CpuState&, uint64_t val) { bank.sepc_ = val & bank.isa_.IalignMask(); },
+      .addr = csr::kSepc,
+      .min_priv = PrivMode::SUPERVISOR,
+      .read_only = false,
+      .read = [](const CsrBank& bank, const CpuState&) { return bank.sepc_; },
+      .write = [](CsrBank& bank, CpuState&,
+                  uint64_t val) { bank.sepc_ = val & bank.isa_.IalignMask(); },
+      .name = "sepc",
   });
 
   RegisterCsrUnchecked(CsrDescriptor{
-      csr::kScause,
-      PrivMode::SUPERVISOR,
-      false,
-      std::nullopt,
-      [](const CsrBank& bank, const CpuState&) { return bank.scause_; },
-      [](CsrBank& bank, CpuState&, uint64_t val) { bank.scause_ = val; },
+      .addr = csr::kScause,
+      .min_priv = PrivMode::SUPERVISOR,
+      .read_only = false,
+      .read = [](const CsrBank& bank, const CpuState&) { return bank.scause_; },
+      .write = [](CsrBank& bank, CpuState&, uint64_t val) { bank.scause_ = val; },
+      .name = "scause",
   });
 
   RegisterCsrUnchecked(CsrDescriptor{
-      csr::kStval,
-      PrivMode::SUPERVISOR,
-      false,
-      std::nullopt,
-      [](const CsrBank& bank, const CpuState&) { return bank.stval_; },
-      [](CsrBank& bank, CpuState&, uint64_t val) { bank.stval_ = val; },
+      .addr = csr::kStval,
+      .min_priv = PrivMode::SUPERVISOR,
+      .read_only = false,
+      .read = [](const CsrBank& bank, const CpuState&) { return bank.stval_; },
+      .write = [](CsrBank& bank, CpuState&, uint64_t val) { bank.stval_ = val; },
+      .name = "stval",
   });
 
   RegisterCsrUnchecked(CsrDescriptor{
-      csr::kSip,
-      PrivMode::SUPERVISOR,
-      false,
-      std::nullopt,
-      [](const CsrBank& bank, const CpuState&) {
-        return bank.EffectiveMip() & bank.mideleg_ & kSupervisorIrqMask;
-      },
-      [](CsrBank& bank, CpuState&, uint64_t val) {
-        // Per RISC-V Privileged Spec §4.1.4, only `SSIP` is writable via `sip`.
-        const uint64_t writable = bank.mideleg_ & csr::kIrqSsip;
-        bank.mip_ = (bank.mip_ & ~writable) | (val & writable);
-      },
+      .addr = csr::kSip,
+      .min_priv = PrivMode::SUPERVISOR,
+      .read_only = false,
+      .read =
+          [](const CsrBank& bank, const CpuState&) {
+            return bank.EffectiveMip() & bank.mideleg_ & kSupervisorIrqMask;
+          },
+      .write =
+          [](CsrBank& bank, CpuState&, uint64_t val) {
+            // Per RISC-V Privileged Spec §4.1.4, only `SSIP` is writable via `sip`.
+            const uint64_t writable = bank.mideleg_ & csr::kIrqSsip;
+            bank.mip_ = (bank.mip_ & ~writable) | (val & writable);
+          },
+      .name = "sip",
+      .write_effects = csr_effect::kExitSlice,
   });
 
-  // Supervisor Timer Compare (`Sstc` extension).
+  // Supervisor Timer Compare (`Sstc` extension): S-mode access requires both
+  // `menvcfg.STCE == 1` and `mcounteren.TM == 1`.
   RegisterCsrUnchecked(CsrDescriptor{
-      csr::kStimecmp,
-      PrivMode::SUPERVISOR,
-      false,
-      IsaExt::SSTC,
-      [](const CsrBank& bank, const CpuState&) { return bank.stimecmp_; },
-      [](CsrBank& bank, CpuState&, uint64_t val) { bank.stimecmp_ = val; },
+      .addr = csr::kStimecmp,
+      .min_priv = PrivMode::SUPERVISOR,
+      .read_only = false,
+      .required_ext = IsaExt::SSTC,
+      .read = [](const CsrBank& bank, const CpuState&) { return bank.stimecmp_; },
+      .write = [](CsrBank& bank, CpuState&, uint64_t val) { bank.stimecmp_ = val; },
+      .name = "stimecmp",
+      .can_access =
+          [](const CsrBank& bank, const CpuState& cpu) noexcept {
+            if (cpu.priv == PrivMode::SUPERVISOR) {
+              return (bank.menvcfg_ & csr::kMenvcfgStce) != 0ULL &&
+                     (bank.mcounteren_ & csr::kCounterenTm) != 0ULL;
+            }
+            return true;
+          },
+      .write_effects = csr_effect::kFlushVaddr | csr_effect::kExitSlice,
   });
 
-  // Supervisor Address Translation and Protection (`Sv39` / `Bare` WARL).
+  // Supervisor Address Translation and Protection (`Sv39` / `Bare` WARL):
+  // S-mode access traps when `mstatus.TVM == 1`.
   RegisterCsrUnchecked(CsrDescriptor{
-      csr::kSatp,
-      PrivMode::SUPERVISOR,
-      false,
-      std::nullopt,
-      [](const CsrBank& bank, const CpuState&) { return bank.satp_; },
-      [](CsrBank& bank, CpuState&, uint64_t val) {
-        const uint64_t mode = val >> csr::kSatpModeShift;
-        // RISC-V Privileged Spec §4.1.11: unsupported `satp.MODE` writes are ignored cleanly.
-        if (mode == csr::kSatpModeBare || mode == csr::kSatpModeSv39) {
-          bank.satp_ = val;
-        }
-      },
+      .addr = csr::kSatp,
+      .min_priv = PrivMode::SUPERVISOR,
+      .read_only = false,
+      .read = [](const CsrBank& bank, const CpuState&) { return bank.satp_; },
+      .write =
+          [](CsrBank& bank, CpuState&, uint64_t val) {
+            const uint64_t mode = val >> csr::kSatpModeShift;
+            // RISC-V Privileged Spec §4.1.11: unsupported `satp.MODE` writes are ignored cleanly.
+            if (mode == csr::kSatpModeBare || mode == csr::kSatpModeSv39) {
+              bank.satp_ = val;
+            }
+          },
+      .name = "satp",
+      .can_access =
+          [](const CsrBank& bank, const CpuState& cpu) noexcept {
+            return !(cpu.priv == PrivMode::SUPERVISOR &&
+                     (bank.mstatus_ & csr::kMstatusTvm) != 0ULL);
+          },
+      .write_effects = csr_effect::kFlushSv39Tlb | csr_effect::kSyncTlb | csr_effect::kFlushVaddr |
+                       csr_effect::kExitSlice,
   });
 }
 
 void CsrBank::RegisterMachineCsrs() {
   // Machine Information Registers (architecturally read-only).
   RegisterCsrUnchecked(CsrDescriptor{
-      csr::kMvendorid,
-      PrivMode::MACHINE,
-      true,
-      std::nullopt,
-      [](const CsrBank&, const CpuState&) { return 0ULL; },
-      {},
+      .addr = csr::kMvendorid,
+      .min_priv = PrivMode::MACHINE,
+      .read_only = true,
+      .read = [](const CsrBank&, const CpuState&) { return 0ULL; },
+      .name = "mvendorid",
   });
 
   RegisterCsrUnchecked(CsrDescriptor{
-      csr::kMarchid,
-      PrivMode::MACHINE,
-      true,
-      std::nullopt,
-      [](const CsrBank&, const CpuState&) { return 0ULL; },
-      {},
+      .addr = csr::kMarchid,
+      .min_priv = PrivMode::MACHINE,
+      .read_only = true,
+      .read = [](const CsrBank&, const CpuState&) { return 0ULL; },
+      .name = "marchid",
   });
 
   RegisterCsrUnchecked(CsrDescriptor{
-      csr::kMimpid,
-      PrivMode::MACHINE,
-      true,
-      std::nullopt,
-      [](const CsrBank&, const CpuState&) { return 0ULL; },
-      {},
+      .addr = csr::kMimpid,
+      .min_priv = PrivMode::MACHINE,
+      .read_only = true,
+      .read = [](const CsrBank&, const CpuState&) { return 0ULL; },
+      .name = "mimpid",
   });
 
   RegisterCsrUnchecked(CsrDescriptor{
-      csr::kMhartid,
-      PrivMode::MACHINE,
-      true,
-      std::nullopt,
-      [](const CsrBank&, const CpuState& cpu) { return cpu.mhartid; },
-      {},
+      .addr = csr::kMhartid,
+      .min_priv = PrivMode::MACHINE,
+      .read_only = true,
+      .read = [](const CsrBank&, const CpuState& cpu) { return cpu.mhartid; },
+      .name = "mhartid",
   });
 
   RegisterCsrUnchecked(CsrDescriptor{
-      csr::kMconfigptr,
-      PrivMode::MACHINE,
-      true,
-      std::nullopt,
-      [](const CsrBank&, const CpuState&) { return 0ULL; },
-      {},
+      .addr = csr::kMconfigptr,
+      .min_priv = PrivMode::MACHINE,
+      .read_only = true,
+      .read = [](const CsrBank&, const CpuState&) { return 0ULL; },
+      .name = "mconfigptr",
   });
 
   // Machine Trap Setup.
   RegisterCsrUnchecked(CsrDescriptor{
-      csr::kMstatus,
-      PrivMode::MACHINE,
-      false,
-      std::nullopt,
-      [](const CsrBank& bank, const CpuState&) { return bank.mstatus_; },
-      [](CsrBank& bank, CpuState&, uint64_t val) {
-        bank.mstatus_ = WriteMstatusValue(bank.mstatus_, val, bank.isa_);
-      },
+      .addr = csr::kMstatus,
+      .min_priv = PrivMode::MACHINE,
+      .read_only = false,
+      .read = [](const CsrBank& bank, const CpuState&) { return bank.mstatus_; },
+      .name = "mstatus",
+      .write_with_effects =
+          [](CsrBank& bank, CpuState&, uint64_t val) {
+            const uint64_t old_mstatus = bank.mstatus_;
+            bank.mstatus_ = WriteMstatusValue(bank.mstatus_, val, bank.isa_);
+
+            return ComputeMstatusWriteEffects(old_mstatus, bank.mstatus_);
+          },
   });
 
   // `misa` sits in the RW address space (`0x301`); per WARL spec, fixed
   // implementations silently ignore writes without raising an exception.
   RegisterCsrUnchecked(CsrDescriptor{
-      csr::kMisa,
-      PrivMode::MACHINE,
-      false,
-      std::nullopt,
-      [](const CsrBank& bank, const CpuState&) { return bank.misa_; },
-      [](CsrBank&, CpuState&, uint64_t) {},
+      .addr = csr::kMisa,
+      .min_priv = PrivMode::MACHINE,
+      .read_only = false,
+      .read = [](const CsrBank& bank, const CpuState&) { return bank.misa_; },
+      .write = [](CsrBank&, CpuState&, uint64_t) {},
+      .name = "misa",
   });
 
   RegisterCsrUnchecked(CsrDescriptor{
-      csr::kMedeleg,
-      PrivMode::MACHINE,
-      false,
-      std::nullopt,
-      [](const CsrBank& bank, const CpuState&) { return bank.medeleg_; },
-      [](CsrBank& bank, CpuState&, uint64_t val) {
-        bank.medeleg_ = bank.isa_.HasSupervisor() ? (val & kMedelegWritableMask) : 0ULL;
-      },
+      .addr = csr::kMedeleg,
+      .min_priv = PrivMode::MACHINE,
+      .read_only = false,
+      .read = [](const CsrBank& bank, const CpuState&) { return bank.medeleg_; },
+      .write =
+          [](CsrBank& bank, CpuState&, uint64_t val) {
+            bank.medeleg_ = bank.isa_.HasSupervisor() ? (val & kMedelegWritableMask) : 0ULL;
+          },
+      .name = "medeleg",
   });
 
   RegisterCsrUnchecked(CsrDescriptor{
-      csr::kMideleg,
-      PrivMode::MACHINE,
-      false,
-      std::nullopt,
-      [](const CsrBank& bank, const CpuState&) { return bank.mideleg_; },
-      [](CsrBank& bank, CpuState&, uint64_t val) {
-        bank.mideleg_ = bank.isa_.HasSupervisor() ? (val & kSupervisorIrqMask) : 0ULL;
-      },
+      .addr = csr::kMideleg,
+      .min_priv = PrivMode::MACHINE,
+      .read_only = false,
+      .read = [](const CsrBank& bank, const CpuState&) { return bank.mideleg_; },
+      .write =
+          [](CsrBank& bank, CpuState&, uint64_t val) {
+            bank.mideleg_ = bank.isa_.HasSupervisor() ? (val & kSupervisorIrqMask) : 0ULL;
+          },
+      .name = "mideleg",
+      .write_effects = csr_effect::kExitSlice,
   });
 
   RegisterCsrUnchecked(CsrDescriptor{
-      csr::kMie,
-      PrivMode::MACHINE,
-      false,
-      std::nullopt,
-      [](const CsrBank& bank, const CpuState&) { return bank.mie_; },
-      [](CsrBank& bank, CpuState&, uint64_t val) {
-        const uint64_t mask = bank.isa_.HasSupervisor()
-                                  ? kMachineIrqMask
-                                  : (csr::kIrqMsip | csr::kIrqMtip | csr::kIrqMeip);
-        bank.mie_ = val & mask;
-      },
+      .addr = csr::kMie,
+      .min_priv = PrivMode::MACHINE,
+      .read_only = false,
+      .read = [](const CsrBank& bank, const CpuState&) { return bank.mie_; },
+      .write =
+          [](CsrBank& bank, CpuState&, uint64_t val) {
+            const uint64_t mask = bank.isa_.HasSupervisor()
+                                      ? kMachineIrqMask
+                                      : (csr::kIrqMsip | csr::kIrqMtip | csr::kIrqMeip);
+            bank.mie_ = val & mask;
+          },
+      .name = "mie",
+      .write_effects = csr_effect::kExitSlice,
   });
 
   RegisterCsrUnchecked(CsrDescriptor{
-      csr::kMtvec,
-      PrivMode::MACHINE,
-      false,
-      std::nullopt,
-      [](const CsrBank& bank, const CpuState&) { return bank.mtvec_; },
-      [](CsrBank& bank, CpuState&, uint64_t val) { bank.mtvec_ = LegalizeTvec(val); },
+      .addr = csr::kMtvec,
+      .min_priv = PrivMode::MACHINE,
+      .read_only = false,
+      .read = [](const CsrBank& bank, const CpuState&) { return bank.mtvec_; },
+      .write = [](CsrBank& bank, CpuState&, uint64_t val) { bank.mtvec_ = LegalizeTvec(val); },
+      .name = "mtvec",
   });
 
   RegisterCsrUnchecked(CsrDescriptor{
-      csr::kMcounteren,
-      PrivMode::MACHINE,
-      false,
-      std::nullopt,
-      [](const CsrBank& bank, const CpuState&) { return bank.mcounteren_; },
-      [](CsrBank& bank, CpuState&, uint64_t val) {
-        const uint64_t mask = bank.isa_.Has(IsaExt::ZICNTR) ? 0x7ULL : 0ULL;
-        bank.mcounteren_ = val & mask;
-      },
+      .addr = csr::kMcounteren,
+      .min_priv = PrivMode::MACHINE,
+      .read_only = false,
+      .read = [](const CsrBank& bank, const CpuState&) { return bank.mcounteren_; },
+      .write =
+          [](CsrBank& bank, CpuState&, uint64_t val) {
+            const uint64_t mask = bank.isa_.Has(IsaExt::ZICNTR) ? 0x7ULL : 0ULL;
+            bank.mcounteren_ = val & mask;
+          },
+      .name = "mcounteren",
   });
 
   RegisterCsrUnchecked(CsrDescriptor{
-      csr::kMenvcfg,
-      PrivMode::MACHINE,
-      false,
-      std::nullopt,
-      [](const CsrBank& bank, const CpuState&) { return bank.menvcfg_; },
-      [](CsrBank& bank, CpuState&, uint64_t val) {
-        const uint64_t writable = bank.isa_.Has(IsaExt::SSTC) ? csr::kMenvcfgStce : 0ULL;
-        bank.menvcfg_ = val & writable;
-        if ((bank.menvcfg_ & csr::kMenvcfgStce) != 0) {
-          // Clear any legacy software-written `STIP` once `Sstc` owns `STIP`.
-          bank.mip_ &= ~csr::kIrqStip;
-        }
-      },
+      .addr = csr::kMenvcfg,
+      .min_priv = PrivMode::MACHINE,
+      .read_only = false,
+      .read = [](const CsrBank& bank, const CpuState&) { return bank.menvcfg_; },
+      .write =
+          [](CsrBank& bank, CpuState&, uint64_t val) {
+            const uint64_t writable = bank.isa_.Has(IsaExt::SSTC) ? csr::kMenvcfgStce : 0ULL;
+            bank.menvcfg_ = val & writable;
+            if ((bank.menvcfg_ & csr::kMenvcfgStce) != 0) {
+              // Clear any legacy software-written `STIP` once `Sstc` owns `STIP`.
+              bank.mip_ &= ~csr::kIrqStip;
+            }
+          },
+      .name = "menvcfg",
+      .write_effects = csr_effect::kFlushVaddr | csr_effect::kExitSlice,
   });
 
   RegisterCsrUnchecked(CsrDescriptor{
-      csr::kMcountinhibit,
-      PrivMode::MACHINE,
-      false,
-      std::nullopt,
-      [](const CsrBank&, const CpuState&) { return 0ULL; },
-      [](CsrBank&, CpuState&, uint64_t) {},
+      .addr = csr::kMcountinhibit,
+      .min_priv = PrivMode::MACHINE,
+      .read_only = false,
+      .read = [](const CsrBank&, const CpuState&) { return 0ULL; },
+      .write = [](CsrBank&, CpuState&, uint64_t) {},
+      .name = "mcountinhibit",
   });
 
   // Machine Trap Handling.
   RegisterCsrUnchecked(CsrDescriptor{
-      csr::kMscratch,
-      PrivMode::MACHINE,
-      false,
-      std::nullopt,
-      [](const CsrBank& bank, const CpuState&) { return bank.mscratch_; },
-      [](CsrBank& bank, CpuState&, uint64_t val) { bank.mscratch_ = val; },
+      .addr = csr::kMscratch,
+      .min_priv = PrivMode::MACHINE,
+      .read_only = false,
+      .read = [](const CsrBank& bank, const CpuState&) { return bank.mscratch_; },
+      .write = [](CsrBank& bank, CpuState&, uint64_t val) { bank.mscratch_ = val; },
+      .name = "mscratch",
   });
 
   RegisterCsrUnchecked(CsrDescriptor{
-      csr::kMepc,
-      PrivMode::MACHINE,
-      false,
-      std::nullopt,
-      [](const CsrBank& bank, const CpuState&) { return bank.mepc_; },
-      [](CsrBank& bank, CpuState&, uint64_t val) { bank.mepc_ = val & bank.isa_.IalignMask(); },
+      .addr = csr::kMepc,
+      .min_priv = PrivMode::MACHINE,
+      .read_only = false,
+      .read = [](const CsrBank& bank, const CpuState&) { return bank.mepc_; },
+      .write = [](CsrBank& bank, CpuState&,
+                  uint64_t val) { bank.mepc_ = val & bank.isa_.IalignMask(); },
+      .name = "mepc",
   });
 
   RegisterCsrUnchecked(CsrDescriptor{
-      csr::kMcause,
-      PrivMode::MACHINE,
-      false,
-      std::nullopt,
-      [](const CsrBank& bank, const CpuState&) { return bank.mcause_; },
-      [](CsrBank& bank, CpuState&, uint64_t val) { bank.mcause_ = val; },
+      .addr = csr::kMcause,
+      .min_priv = PrivMode::MACHINE,
+      .read_only = false,
+      .read = [](const CsrBank& bank, const CpuState&) { return bank.mcause_; },
+      .write = [](CsrBank& bank, CpuState&, uint64_t val) { bank.mcause_ = val; },
+      .name = "mcause",
   });
 
   RegisterCsrUnchecked(CsrDescriptor{
-      csr::kMtval,
-      PrivMode::MACHINE,
-      false,
-      std::nullopt,
-      [](const CsrBank& bank, const CpuState&) { return bank.mtval_; },
-      [](CsrBank& bank, CpuState&, uint64_t val) { bank.mtval_ = val; },
+      .addr = csr::kMtval,
+      .min_priv = PrivMode::MACHINE,
+      .read_only = false,
+      .read = [](const CsrBank& bank, const CpuState&) { return bank.mtval_; },
+      .write = [](CsrBank& bank, CpuState&, uint64_t val) { bank.mtval_ = val; },
+      .name = "mtval",
   });
 
   RegisterCsrUnchecked(CsrDescriptor{
-      csr::kMip,
-      PrivMode::MACHINE,
-      false,
-      std::nullopt,
-      [](const CsrBank& bank, const CpuState&) { return bank.EffectiveMip(); },
-      [](CsrBank& bank, CpuState&, uint64_t val) {
-        if (!bank.isa_.HasSupervisor()) {
-          return;
-        }
-        uint64_t writable = csr::kIrqSsip | csr::kIrqSeip;
-        if (!bank.SstcTimerActive()) {
-          writable |= csr::kIrqStip;
-        }
-        bank.mip_ = (bank.mip_ & ~writable) | (val & writable);
-      },
+      .addr = csr::kMip,
+      .min_priv = PrivMode::MACHINE,
+      .read_only = false,
+      .read = [](const CsrBank& bank, const CpuState&) { return bank.EffectiveMip(); },
+      .write =
+          [](CsrBank& bank, CpuState&, uint64_t val) {
+            if (!bank.isa_.HasSupervisor()) {
+              return;
+            }
+
+            uint64_t writable = csr::kIrqSsip | csr::kIrqSeip;
+            if (!bank.SstcTimerActive()) {
+              writable |= csr::kIrqStip;
+            }
+            bank.mip_ = (bank.mip_ & ~writable) | (val & writable);
+          },
+      .name = "mip",
+      .write_effects = csr_effect::kExitSlice,
   });
 
   // Machine Counters (`mcycle`, `minstret`).
   RegisterCsrUnchecked(CsrDescriptor{
-      csr::kMcycle,
-      PrivMode::MACHINE,
-      false,
-      std::nullopt,
-      [](const CsrBank& bank, const CpuState& cpu) { return cpu.instret + bank.mcycle_offset_; },
-      [](CsrBank& bank, CpuState& cpu, uint64_t val) { bank.mcycle_offset_ = val - cpu.instret; },
+      .addr = csr::kMcycle,
+      .min_priv = PrivMode::MACHINE,
+      .read_only = false,
+      .read = [](const CsrBank& bank,
+                 const CpuState& cpu) { return cpu.instret + bank.mcycle_offset_; },
+      .write = [](CsrBank& bank, CpuState& cpu,
+                  uint64_t val) { bank.mcycle_offset_ = val - cpu.instret; },
+      .name = "mcycle",
   });
 
   RegisterCsrUnchecked(CsrDescriptor{
-      csr::kMinstret,
-      PrivMode::MACHINE,
-      false,
-      std::nullopt,
-      [](const CsrBank&, const CpuState& cpu) { return cpu.instret; },
-      [](CsrBank& bank, CpuState& cpu, uint64_t val) {
-        // Keep `mcycle` (`cpu.instret + mcycle_offset_`) continuous across `minstret` writes.
-        bank.mcycle_offset_ += cpu.instret - val;
-        cpu.instret = val;
-      },
+      .addr = csr::kMinstret,
+      .min_priv = PrivMode::MACHINE,
+      .read_only = false,
+      .read = [](const CsrBank&, const CpuState& cpu) { return cpu.instret; },
+      .write =
+          [](CsrBank& bank, CpuState& cpu, uint64_t val) {
+            // Keep `mcycle` (`cpu.instret + mcycle_offset_`) continuous across `minstret` writes.
+            bank.mcycle_offset_ += cpu.instret - val;
+            cpu.instret = val;
+          },
+      .name = "minstret",
   });
 
   // Minimal Physical Memory Protection (PMP): even-numbered `pmpcfg0`/`pmpcfg2`
   // plus `pmpaddr0..15` with spec-compliant `L`-bit write locking (without
   // enforcing sub-page SoftTLB checks).
   RegisterCsrUnchecked(CsrDescriptor{
-      csr::kPmpcfg0,
-      PrivMode::MACHINE,
-      false,
-      std::nullopt,
-      [](const CsrBank& bank, const CpuState&) { return bank.pmpcfg0_; },
-      [](CsrBank& bank, CpuState&, uint64_t val) { WritePmpcfgRespectingLock(bank.pmpcfg0_, val); },
+      .addr = csr::kPmpcfg0,
+      .min_priv = PrivMode::MACHINE,
+      .read_only = false,
+      .read = [](const CsrBank& bank, const CpuState&) { return bank.pmpcfg0_; },
+      .write = [](CsrBank& bank, CpuState&,
+                  uint64_t val) { WritePmpcfgRespectingLock(bank.pmpcfg0_, val); },
+      .name = "pmpcfg0",
   });
 
   RegisterCsrUnchecked(CsrDescriptor{
-      csr::kPmpcfg2,
-      PrivMode::MACHINE,
-      false,
-      std::nullopt,
-      [](const CsrBank& bank, const CpuState&) { return bank.pmpcfg2_; },
-      [](CsrBank& bank, CpuState&, uint64_t val) { WritePmpcfgRespectingLock(bank.pmpcfg2_, val); },
+      .addr = csr::kPmpcfg2,
+      .min_priv = PrivMode::MACHINE,
+      .read_only = false,
+      .read = [](const CsrBank& bank, const CpuState&) { return bank.pmpcfg2_; },
+      .write = [](CsrBank& bank, CpuState&,
+                  uint64_t val) { WritePmpcfgRespectingLock(bank.pmpcfg2_, val); },
+      .name = "pmpcfg2",
   });
 
   for (std::size_t idx = 0; idx < kNumPmpRegions; ++idx) {
     RegisterCsrUnchecked(CsrDescriptor{
-        static_cast<uint16_t>(csr::kPmpaddr0 + idx),
-        PrivMode::MACHINE,
-        false,
-        std::nullopt,
-        [idx](const CsrBank& bank, const CpuState&) { return bank.pmpaddr_[idx]; },
-        [idx](CsrBank& bank, CpuState&, uint64_t val) {
-          if (IsPmpAddrLocked(bank.pmpcfg0_, bank.pmpcfg2_, idx, kNumPmpRegions)) {
-            return;
-          }
-          bank.pmpaddr_[idx] = val & kPmpaddrMask;
-        },
+        .addr = static_cast<uint16_t>(csr::kPmpaddr0 + idx),
+        .min_priv = PrivMode::MACHINE,
+        .read_only = false,
+        .read = [idx](const CsrBank& bank, const CpuState&) { return bank.pmpaddr_[idx]; },
+        .write =
+            [idx](CsrBank& bank, CpuState&, uint64_t val) {
+              if (IsPmpAddrLocked(bank.pmpcfg0_, bank.pmpcfg2_, idx, kNumPmpRegions)) {
+                return;
+              }
+              bank.pmpaddr_[idx] = val & kPmpaddrMask;
+            },
+        .name = kPmpaddrNames[idx],
     });
   }
 
   // Debug / Trace Triggers: spec-legal zero hardware triggers (`tdata1.type == 0`).
-  for (const uint16_t addr : {csr::kTselect, csr::kTdata1, csr::kTdata2, csr::kTdata3}) {
+  for (const auto& [addr, name] : kDebugTriggerCsrs) {
     RegisterCsrUnchecked(CsrDescriptor{
-        addr,
-        PrivMode::MACHINE,
-        false,
-        std::nullopt,
-        [](const CsrBank&, const CpuState&) { return 0ULL; },
-        [](CsrBank&, CpuState&, uint64_t) {},
+        .addr = addr,
+        .min_priv = PrivMode::MACHINE,
+        .read_only = false,
+        .read = [](const CsrBank&, const CpuState&) { return 0ULL; },
+        .write = [](CsrBank&, CpuState&, uint64_t) {},
+        .name = name,
     });
   }
 }

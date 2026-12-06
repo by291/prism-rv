@@ -14,21 +14,24 @@
 //    optional `IsaExt` gating (`Zicntr`, `Sstc`, etc.).
 // 2. Dynamic architectural traps that depend on runtime control bits
 //    (`mcounteren`/`scounteren` on `cycle`/`time`/`instret`, `mstatus.TVM` on
-//    `satp`, and `menvcfg.STCE`/`mcounteren.TM` on `stimecmp`) are enforced
-//    before invoking descriptor callbacks.
+//    `satp`, `mstatus.FS == Off` on FP CSRs, and `menvcfg.STCE`/`mcounteren.TM`
+//    on `stimecmp`) are declared directly on each `CsrDescriptor::can_access`
+//    predicate and enforced before invoking descriptor callbacks.
 // 3. `sstatus`, `sie`, and `sip` are live masked views over `mstatus`, `mie`,
 //    and `effective_mip()`/`mideleg` rather than duplicated shadow copies.
 // 4. `effective_mip()` dynamically ORs `STIP` (bit 5) when `IsaExt::Sstc` is
 //    enabled, `menvcfg.STCE == 1`, and `mtime >= stimecmp`.
-// 5. Writes to `satp`, `mstatus`, `sstatus`, `menvcfg`, and `stimecmp` set
-//    `context_changed = true` so the translator/JIT loop can end TBs and flush
-//    cached TLB/translation state cleanly.
+// 5. Each `CsrDescriptor` owns its canonical name, dynamic access gate, and
+//    post-write invalidation side effects (`csr_effect::*`), acting as the
+//    single source of truth for `HelperCsr`, `GdbAdapter::WriteReg`, and
+//    `Machine::InitGdbCsrList`.
 // =============================================================================
 
 #include <array>
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <span>
 #include <vector>
 
 #include "core/cpu_state.hpp"
@@ -52,6 +55,11 @@ inline constexpr uint64_t kFflagsMask = 0x1FULL;  // Bits [4:0]: NV, DZ, OF, UF,
 inline constexpr uint64_t kFrmShift = 5;          // Bits [7:5]: dynamic rounding mode
 inline constexpr uint64_t kFrmMask = 0x7ULL;
 inline constexpr uint64_t kFcsrMask = 0xFFULL;    // Bits [7:0]: `(frm << 5) | fflags`
+
+// Returns `true` iff `fcsr.frm` holds a reserved dynamic rounding mode (`5..7`).
+constexpr bool IsFrmInvalid(uint32_t fcsr) noexcept {
+  return ((fcsr >> kFrmShift) & kFrmMask) >= 5ULL;
+}
 
 // Unprivileged (`Zicntr`) read-only counters (`addr[11:10] == 0b11`).
 inline constexpr uint16_t kCycle = 0xC00;
@@ -169,20 +177,53 @@ inline constexpr uint64_t kSatpModeSv39 = 8;
 
 }  // namespace csr
 
+// Post-write architectural invalidation bitmask returned by `CsrBank` write
+// APIs so runtime helpers (`HelperCsr`) and debugger writes (`GdbAdapter`)
+// apply identical TLB, vaddr-TB, and slice-exit actions from one source of truth.
+namespace csr_effect {
+
+inline constexpr uint8_t kNone = 0U;
+inline constexpr uint8_t kFlushSv39Tlb = 1U << 0;  // Flush all 3 Sv39 SoftTLB banks (`satp`).
+inline constexpr uint8_t kSyncTlb = 1U << 1;       // Switch/sync active 4-bank SoftTLB bank.
+inline constexpr uint8_t kFlushVaddr = 1U << 2;    // Flush vaddr TB & JumpCache (keep SoftTLB).
+inline constexpr uint8_t kExitSlice = 1U << 3;     // Zero `cpu.exec_budget` to re-enter dispatcher.
+inline constexpr uint8_t kMxrChanged = 1U << 4;  // `sstatus.MXR` bit changed (fallback TLB flush).
+
+// Legacy summary bitmask indicating that translation or TB specialization
+// context changed (`Write(..., bool& context_changed)` compatibility).
+inline constexpr uint8_t kContextChangedMask = kFlushSv39Tlb | kSyncTlb | kFlushVaddr;
+
+}  // namespace csr_effect
+
 // Result of an architectural CSR read attempt.
 struct CsrResult {
   bool ok = false;     // `false` if CSR access is illegal at current priv/ISA state.
   uint64_t value = 0;  // CSR value read when `ok == true`.
 };
 
+// Result of an architectural or debugger CSR write attempt.
+struct CsrWriteResult {
+  bool ok = false;                      // `false` if CSR write is illegal or read-only.
+  uint8_t effects = csr_effect::kNone;  // Bitmask of `csr_effect::*` post-write actions.
+};
+
 // Declarative registration entry for a single 12-bit RISC-V CSR.
+// Acts as the single source of truth for address, canonical GDB/debug name,
+// static privilege/ISA gating, dynamic runtime gating, read/write behavior,
+// and post-write cache/slice invalidation effects.
 struct CsrDescriptor {
   uint16_t addr = 0;                                  // 12-bit CSR address (`0x000..0xFFF`).
   PrivMode min_priv = PrivMode::MACHINE;              // Minimum privilege required to access.
   bool read_only = false;                             // True for `addr[11:10] == 0b11` CSRs.
   std::optional<IsaExt> required_ext = std::nullopt;  // Optional gating ISA extension.
   std::function<uint64_t(const CsrBank&, const CpuState&)> read;  // Read callback.
-  std::function<void(CsrBank&, CpuState&, uint64_t)> write;  // Write callback (optional if RO).
+  std::function<void(CsrBank&, CpuState&, uint64_t)> write;       // Simple write callback.
+  const char* name = "";  // Canonical null-terminated CSR name.
+  std::function<bool(const CsrBank&, const CpuState&)> can_access;  // Optional dynamic gate.
+  uint8_t write_effects = csr_effect::kNone;  // Static `csr_effect::*` flags for `write`.
+  // Optional write callback returning dynamic `csr_effect::*` bits based on
+  // which architectural fields actually mutated (e.g. `mstatus`, `sstatus`, FP CSRs).
+  std::function<uint8_t(CsrBank&, CpuState&, uint64_t)> write_with_effects;
 };
 
 // Architectural CSR storage and privilege-checked dispatch registry for one hart.
@@ -196,12 +237,18 @@ class CsrBank {
   // Registers (or replaces) a CSR descriptor for a 12-bit CSR address.
   Status RegisterCsr(CsrDescriptor desc);
 
-  // Attempts a privilege- and extension-checked CSR read.
+  // Returns a read-only view of all registered CSR descriptors in registration order.
+  std::span<const CsrDescriptor> Descriptors() const noexcept { return descriptors_; }
+
+  // Attempts a privilege-, extension-, and dynamic-gate-checked CSR read.
   CsrResult Read(uint16_t addr, const CpuState& cpu) const;
 
-  // Attempts a privilege- and extension-checked CSR write. Sets `context_changed`
-  // to `true` on writes to translation/privilege-context CSRs (`satp`, `mstatus`,
-  // `sstatus`, `menvcfg`, `stimecmp`) and `false` otherwise.
+  // Attempts a privilege-, extension-, and dynamic-gate-checked CSR write,
+  // returning exact post-write `csr_effect::*` flags.
+  CsrWriteResult WriteWithEffects(uint16_t addr, CpuState& cpu, uint64_t val);
+
+  // Convenience wrapper setting `context_changed` whenever `WriteWithEffects`
+  // reports any bit in `csr_effect::kContextChangedMask`.
   bool Write(uint16_t addr, CpuState& cpu, uint64_t val, bool& context_changed);
 
   // Debugger CSR read bypassing privilege checks and dynamic gates (`FS == Off`,
@@ -209,8 +256,11 @@ class CsrBank {
   CsrResult DebugRead(uint16_t addr, const CpuState& cpu) const;
 
   // Debugger CSR write bypassing privilege and dynamic gates while honoring
-  // ISA extension presence and read-only CSR descriptors. Sets `context_changed`
-  // identically to `Write` so callers can flush SoftTLB / vaddr JIT caches.
+  // ISA extension presence and read-only descriptors, returning exact
+  // post-write `csr_effect::*` flags.
+  CsrWriteResult DebugWriteWithEffects(uint16_t addr, CpuState& cpu, uint64_t val);
+
+  // Convenience wrapper setting `context_changed` from `DebugWriteWithEffects`.
   bool DebugWrite(uint16_t addr, CpuState& cpu, uint64_t val, bool& context_changed);
 
   // Binds the CLINT `mtime` callback used by `time` (`Zicntr`) and `stimecmp` (`Sstc`).
@@ -263,7 +313,7 @@ class CsrBank {
 
   const CsrDescriptor* FindDescriptor(uint16_t addr) const noexcept;
   bool CanAccess(const CsrDescriptor& desc, const CpuState& cpu) const noexcept;
-  bool IsDynamicAccessAllowed(uint16_t addr, const CpuState& cpu) const noexcept;
+  uint8_t InvokeWrite(const CsrDescriptor& desc, CpuState& cpu, uint64_t val);
   uint64_t ReadMtime() const;
   bool SstcTimerActive() const noexcept;
 

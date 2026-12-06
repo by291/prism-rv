@@ -30,7 +30,6 @@
 #include "core/cpu_state.hpp"
 #include "core/csr.hpp"
 #include "core/stats.hpp"
-#include "core/tb_spec_flags.hpp"
 #include "core/trap.hpp"
 #include "core/types.hpp"
 #include "ir/ir_op.hpp"
@@ -190,19 +189,6 @@ bool ExecDramAtomicAmo(AmoOp op, uint8_t* dram_ptr, UInt src_val, std::memory_or
   }
 }
 
-bool IsIrqControlCsr(uint16_t addr) noexcept {
-  switch (addr) {
-    case csr::kMie:
-    case csr::kSie:
-    case csr::kMip:
-    case csr::kSip:
-    case csr::kMideleg:
-      return true;
-    default:
-      return false;
-  }
-}
-
 void FlushTranslationAndExitSlice(CpuState* cpu, RuntimeEnv* env, bool flush_tlb) {
   if (flush_tlb && env->tlb != nullptr) {
     env->tlb->FlushAll();
@@ -214,6 +200,45 @@ void FlushTranslationAndExitSlice(CpuState* cpu, RuntimeEnv* env, bool flush_tlb
 }
 
 }  // namespace
+
+void ApplyCsrWriteEffects(uint8_t effects, CpuState& cpu, const CsrBank& csrs, Mmu* mmu,
+                          SoftTlb* tlb, const std::function<void()>& on_flush_vaddr_cache) {
+  if (effects == csr_effect::kNone) {
+    return;
+  }
+
+  // 1. Sv39 TLB invalidation (`satp` writes).
+  if ((effects & csr_effect::kFlushSv39Tlb) != 0U) {
+    if (mmu != nullptr) {
+      mmu->FlushSv39Tlb();
+    } else if (tlb != nullptr) {
+      tlb->FlushSv39();
+    }
+  }
+
+  // 2. Active 4-bank SoftTLB synchronization (`satp`, `SUM`/`MXR`/`MPRV`/`MPP`).
+  //    Switching banks handles `SUM`/`MPRV`/`MPP` with zero TLB flushes, while
+  //    `MXR` flushes only the affected Sv39 bank inside `SyncActiveTlb`.
+  if ((effects & csr_effect::kSyncTlb) != 0U) {
+    if (mmu != nullptr) {
+      mmu->SyncActiveTlb(cpu, csrs);
+    } else if ((effects & csr_effect::kMxrChanged) != 0U && tlb != nullptr) {
+      tlb->FlushSv39();
+    }
+  }
+
+  // 3. Virtual-address TB & JumpCache invalidation (`satp`, `FS`, `frm_invalid`,
+  //    `menvcfg`, `stimecmp`).
+  if ((effects & csr_effect::kFlushVaddr) != 0U && on_flush_vaddr_cache) {
+    on_flush_vaddr_cache();
+  }
+
+  // 4. Slice exit so the execution loop reloads `x21` (`cpu.tlb_ptr`) and
+  //    re-evaluates newly enabled pending interrupts or trap controls.
+  if ((effects & csr_effect::kExitSlice) != 0U) {
+    cpu.exec_budget = 0;
+  }
+}
 
 extern "C" {
 
@@ -301,9 +326,7 @@ uint64_t HelperCsr(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
     old_val = res.value;
   }
 
-  bool context_changed = false;
-  const uint64_t old_mstatus = env->csrs->Mstatus();
-  const bool old_frm_invalid = TbSpecFlags::IsFrmInvalid(cpu->fcsr);
+  uint8_t write_effects = csr_effect::kNone;
   if (should_write) {
     // Per RISC-V Privileged Spec §3.1.9, `CSRRS`/`CSRRC` on `mip`/`sip` return
     // the logical-OR of software and hardware lines in `rd`, but the RMW update
@@ -318,11 +341,13 @@ uint64_t HelperCsr(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
       new_val = rmw_base & ~src_val;
     }
 
-    if (!env->csrs->Write(addr, *cpu, new_val, context_changed)) {
+    const CsrWriteResult wr = env->csrs->WriteWithEffects(addr, *cpu, new_val);
+    if (!wr.ok) {
       cpu->instret = base_instret;
       return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::ILLEGAL_INSTRUCTION, raw), pc,
                        insns);
     }
+    write_effects = wr.effects;
   }
 
   if (should_write && addr == csr::kMinstret) {
@@ -334,58 +359,8 @@ uint64_t HelperCsr(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
   }
 
   if (should_write) {
-    if (addr == csr::kMstatus || addr == csr::kSstatus) {
-      const uint64_t new_mstatus = env->csrs->Mstatus();
-      const uint64_t changed_bits = old_mstatus ^ new_mstatus;
-      if ((changed_bits & csr::kMstatusTranslationMask) != 0ULL) {
-        // `SUM`, `MXR`, `MPRV`, and `MPP` affect data memory translation only,
-        // NEVER instruction fetches. Switching the active 4-bank `SoftTlb`
-        // (`USER` / `SUPERVISOR` / `SUPERVISOR_SUM` / `MACHINE`) handles `SUM`,
-        // `MPRV`, and `MPP` with ZERO TLB flushes and ZERO vaddr/JumpCache
-        // flushes (while `MXR` flushes only the affected Sv39 bank).
-        if (env->mmu != nullptr) {
-          env->mmu->SyncActiveTlb(*cpu, *env->csrs);
-        } else if (env->tlb != nullptr && (changed_bits & csr::kMstatusMxr) != 0ULL) {
-          env->tlb->FlushSv39();
-        }
-        if ((changed_bits & csr::kMstatusFsMask) != 0ULL && env->on_flush_vaddr_cache) {
-          env->on_flush_vaddr_cache();
-        }
-        // Exit the current JIT slice so `Arm64Trampoline::Enter` reloads `x21`
-        // from the updated `cpu->tlb_ptr`.
-        cpu->exec_budget = 0;
-      } else if ((changed_bits & csr::kMstatusFsMask) != 0ULL) {
-        // `TbKey::flags` specializes compiled TBs by `mstatus.FS` (`Off`/`Clean`/`Dirty`);
-        // flush vaddr/JumpCache bindings without touching `SoftTlb`.
-        FlushTranslationAndExitSlice(cpu, env, /*flush_tlb=*/false);
-      } else if ((((~old_mstatus) & new_mstatus & (csr::kMstatusMie | csr::kMstatusSie)) != 0ULL) ||
-                 ((changed_bits & (csr::kMstatusTvm | csr::kMstatusTw | csr::kMstatusTsr)) !=
-                  0ULL)) {
-        // Newly enabled interrupts (`MIE`/`SIE` 0->1) or trap-control
-        // bit updates only need a dispatcher re-check, never a TLB flush.
-        cpu->exec_budget = 0;
-      }
-    } else if (addr == csr::kFflags || addr == csr::kFrm || addr == csr::kFcsr) {
-      // Writing FP CSRs may transition `mstatus.FS` to `Dirty` or flip `frm_invalid`
-      // (`frm >= 5`), both encoded in `TbKey::flags`; flush vaddr/JumpCache only.
-      const uint64_t fs_changed = (old_mstatus ^ env->csrs->Mstatus()) & csr::kMstatusFsMask;
-      const bool new_frm_invalid = TbSpecFlags::IsFrmInvalid(cpu->fcsr);
-      if (fs_changed != 0ULL || old_frm_invalid != new_frm_invalid) {
-        FlushTranslationAndExitSlice(cpu, env, /*flush_tlb=*/false);
-      }
-    } else if (context_changed) {
-      if (addr == csr::kSatp) {
-        if (env->mmu != nullptr) {
-          env->mmu->FlushSv39Tlb();
-          env->mmu->SyncActiveTlb(*cpu, *env->csrs);
-        } else if (env->tlb != nullptr) {
-          env->tlb->FlushSv39();
-        }
-      }
-      FlushTranslationAndExitSlice(cpu, env, /*flush_tlb=*/false);
-    } else if (IsIrqControlCsr(addr)) {
-      cpu->exec_budget = 0;
-    }
+    ApplyCsrWriteEffects(write_effects, *cpu, *env->csrs, env->mmu, env->tlb,
+                         env->on_flush_vaddr_cache);
   }
 
   return old_val;
