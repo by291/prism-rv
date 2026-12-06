@@ -5,10 +5,10 @@
 # Validates `prism-rv` across all supported host platforms using the unified
 # `CMakePresets.json` (`default` / `debug` / `asan-ubsan`) and `vcpkg` manifest:
 #   - `format`       : Enforces `.clang-format` across `src/` and `tests/`.
-#   - `macos-arm64`  : Apple Silicon Release + Debug CTest (ARM64 MAP_JIT).
-#   - `linux-arm64`  : Ubuntu ARM64 GCC Release + Debug + ASan/UBSan CTest
+#   - `macos-arm64`  : Apple Silicon Release + Debug + ASan/UBSan CTest (MAP_JIT).
+#   - `linux-arm64`  : Ubuntu ARM64 GCC Release + Debug & Clang ASan/UBSan CTest
 #                      (dual-mapped `memfd_create` ARM64 JIT + `prism_diff_tests`).
-#   - `linux-x86_64` : Ubuntu x86_64 GCC Release + Debug + ASan/UBSan CTest
+#   - `linux-x86_64` : Ubuntu x86_64 GCC Release + Debug & Clang ASan/UBSan CTest
 #                      (dual-mapped `memfd_create` x86_64 JIT + `prism_diff_tests`).
 # =============================================================================
 
@@ -42,7 +42,7 @@ jobs:
             | xargs -0 clang-format --dry-run --Werror
 
   macos-arm64:
-    name: macOS ARM64 (Release + Debug)
+    name: macOS ARM64 (Release + Debug + ASan/UBSan)
     runs-on: macos-15
     steps:
       - name: Checkout repository
@@ -91,8 +91,14 @@ jobs:
           cmake --build --preset debug --parallel
           ctest --preset debug --output-on-failure -j "$(sysctl -n hw.ncpu)"
 
+      - name: Configure, build, and test (ASan + UBSan)
+        run: |
+          cmake --preset asan-ubsan
+          cmake --build --preset asan-ubsan --parallel
+          ctest --preset asan-ubsan --output-on-failure -j "$(sysctl -n hw.ncpu)"
+
   linux-arm64:
-    name: Linux ARM64 (Release + Debug + ASan/UBSan)
+    name: Linux ARM64 (GCC Release/Debug + Clang ASan/UBSan)
     runs-on: ubuntu-26.04-arm
     env:
       # On Linux ARM64 runners, use system CMake/Ninja instead of x86_64 prebuilts.
@@ -105,7 +111,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake ninja-build pkg-config \
+            build-essential clang cmake ninja-build pkg-config \
             curl zip unzip tar git device-tree-compiler
 
       - name: Ensure writable vcpkg is available
@@ -130,8 +136,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/vcpkg-cache
-          key: vcpkg-${{ runner.os }}-${{ runner.arch }}-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json', 'cmake/vcpkg-ports/**') }}
+          key: vcpkg-gcc-clang-${{ runner.os }}-${{ runner.arch }}-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json', 'cmake/vcpkg-ports/**') }}
           restore-keys: |
+            vcpkg-gcc-clang-${{ runner.os }}-${{ runner.arch }}-${{ env.VCPKG_COMMIT }}-
             vcpkg-${{ runner.os }}-${{ runner.arch }}-${{ env.VCPKG_COMMIT }}-
             vcpkg-${{ runner.os }}-${{ runner.arch }}-
 
@@ -147,14 +154,17 @@ jobs:
           cmake --build --preset debug --parallel
           ctest --preset debug --output-on-failure -j "$(nproc)"
 
-      - name: Configure, build, and test (ASan + UBSan)
+      - name: Configure, build, and test (ASan + UBSan, Clang)
+        env:
+          CC: clang
+          CXX: clang++
         run: |
           cmake --preset asan-ubsan
           cmake --build --preset asan-ubsan --parallel
           ctest --preset asan-ubsan --output-on-failure -j "$(nproc)"
 
   linux-x86_64:
-    name: Linux x86_64 (Release + Debug + ASan/UBSan)
+    name: Linux x86_64 (GCC Release/Debug + Clang ASan/UBSan)
     runs-on: ubuntu-26.04
     steps:
       - name: Checkout repository
@@ -164,7 +174,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake ninja-build pkg-config \
+            build-essential clang cmake ninja-build pkg-config \
             curl zip unzip tar git device-tree-compiler
 
       - name: Ensure writable vcpkg is available
@@ -189,8 +199,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/vcpkg-cache
-          key: vcpkg-${{ runner.os }}-${{ runner.arch }}-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json', 'cmake/vcpkg-ports/**') }}
+          key: vcpkg-gcc-clang-${{ runner.os }}-${{ runner.arch }}-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json', 'cmake/vcpkg-ports/**') }}
           restore-keys: |
+            vcpkg-gcc-clang-${{ runner.os }}-${{ runner.arch }}-${{ env.VCPKG_COMMIT }}-
             vcpkg-${{ runner.os }}-${{ runner.arch }}-${{ env.VCPKG_COMMIT }}-
             vcpkg-${{ runner.os }}-${{ runner.arch }}-
 
@@ -206,7 +217,10 @@ jobs:
           cmake --build --preset debug --parallel
           ctest --preset debug --output-on-failure -j "$(nproc)"
 
-      - name: Configure, build, and test (ASan + UBSan)
+      - name: Configure, build, and test (ASan + UBSan, Clang)
+        env:
+          CC: clang
+          CXX: clang++
         run: |
           cmake --preset asan-ubsan
           cmake --build --preset asan-ubsan --parallel
