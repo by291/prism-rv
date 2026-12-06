@@ -711,4 +711,35 @@ TEST(JitRuntimeTest, Arm64BackendReuseScratchCleanlyAfterCompileError) {
   }
 }
 
+TEST(JitRuntimeTest, Arm64BackendRejectsOverflowedBlockEvenWithoutVerifyIr) {
+  auto trampoline_res = prism::Arm64Trampoline::Create();
+  ASSERT_TRUE(trampoline_res.IsOk()) << trampoline_res.GetStatus().Message();
+  prism::Arm64Trampoline trampoline = std::move(trampoline_res).Value();
+
+  auto cache_res = prism::CodeCache::Create(1024 * 1024);
+  ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
+  prism::CodeCache cache = std::move(cache_res).Value();
+
+  // Mirror production `Machine::Create` config where `verify_ir` is disabled.
+  prism::Arm64BackendConfig cfg{};
+  cfg.verify_ir = false;
+  const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
+  prism::Arm64Backend backend(trampoline, helpers, cfg);
+
+  prism::IrBlock overflow_block{};
+  overflow_block.start_pc = 0x8000'0000ULL;
+  overflow_block.temp_count = 4U;
+  overflow_block.temp_overflow = true;
+
+  prism::IrInst bad{};
+  bad.op = prism::IrOp::CONST_I64;
+  bad.dst = prism::kInvalidTemp;
+  bad.imm = 42ULL;
+  overflow_block.insts.push_back(bad);
+
+  const auto res = backend.Compile(overflow_block, cache);
+  ASSERT_FALSE(res.IsOk());
+  EXPECT_EQ(res.GetStatus().Code(), prism::ErrorCode::INVALID_ARGUMENT);
+}
+
 }  // namespace

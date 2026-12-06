@@ -236,6 +236,10 @@ std::string IsaConfig::FormatUnimplemented() const {
     out += entry.name;
   }
 
+  if (out.empty()) {
+    return "unknown";
+  }
+
   return out;
 }
 

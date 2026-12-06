@@ -911,4 +911,45 @@ TEST(DevicesTest, PlicPeekClaimDoesNotMutatePendingOrClaimed) {
   EXPECT_FALSE(plic.SeipPending(0U));
 }
 
+TEST(DevicesTest, VirtioBlkUnalignedRingAddressesFallbackCleanly) {
+  constexpr uint64_t kDramBase = 0x8000'0000ULL;
+  AddressSpace bus(kDramBase, 64ULL * 1024ULL);
+  Plic plic;
+  VirtioBlk blk(bus, plic);
+
+  std::vector<uint8_t> image(4096U, 0U);
+  image[0] = 0x5AU;
+  image[511] = 0xA5U;
+  blk.AttachMemoryImage(std::move(image));
+
+  // Place `avail` and `used` rings at odd physical addresses to exercise the
+  // non-`atomic_ref` unaligned fallback path without alignment UB.
+  constexpr uint64_t kDescPaddr = kDramBase + 0x0000ULL;
+  constexpr uint64_t kAvailPaddr = kDramBase + 0x1001ULL;
+  constexpr uint64_t kUsedPaddr = kDramBase + 0x2001ULL;
+  constexpr uint64_t kReqPaddr = kDramBase + 0x3000ULL;
+  constexpr uint64_t kDataPaddr = kDramBase + 0x4000ULL;
+  constexpr uint64_t kStatusPaddr = kDramBase + 0x5000ULL;
+
+  SetupVirtioV2Queue(blk, 4U, kDescPaddr, kAvailPaddr, kUsedPaddr);
+  WriteVirtioBlkReq(bus, kReqPaddr, kVirtioBlkTIn, 0ULL);
+  ASSERT_TRUE(bus.WritePhys(kStatusPaddr, 1, 0xFFULL));
+  WriteVirtqDesc(bus, kDescPaddr, 0U, kReqPaddr, 16U, kVirtqDescFlagNext, 1U);
+  WriteVirtqDesc(bus, kDescPaddr, 1U, kDataPaddr, 512U, kVirtqDescFlagNext | kVirtqDescFlagWrite,
+                 2U);
+  WriteVirtqDesc(bus, kDescPaddr, 2U, kStatusPaddr, 1U, kVirtqDescFlagWrite, 0U);
+
+  WriteDramU16(bus, kAvailPaddr + 4ULL, 0U);
+  WriteDramU16(bus, kAvailPaddr + 2ULL, 1U);
+  blk.Write(VirtioBlk::kRegQueueNotify, 4, 0ULL);
+
+  EXPECT_EQ(ReadDramU8(bus, kStatusPaddr), kVirtioBlkSOk);
+  EXPECT_EQ(ReadDramU8(bus, kDataPaddr + 0ULL), 0x5AU);
+  EXPECT_EQ(ReadDramU8(bus, kDataPaddr + 511ULL), 0xA5U);
+
+  uint64_t used_idx = 0;
+  ASSERT_TRUE(bus.ReadPhys(kUsedPaddr + 2ULL, 2, used_idx));
+  EXPECT_EQ(used_idx, 1ULL);
+}
+
 }  // namespace

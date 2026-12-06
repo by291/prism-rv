@@ -1750,6 +1750,11 @@ Arm64Backend::Arm64Backend(const Arm64Trampoline& trampoline, const RuntimeHelpe
 Arm64Backend::~Arm64Backend() = default;
 
 Result<CompiledTb> Arm64Backend::Compile(const IrBlock& block, CodeCache& cache) {
+  if (block.temp_overflow) {
+    return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                         "Arm64Backend::Compile: IrBlock temporary overflow");
+  }
+
   if (cfg_.verify_ir) {
     std::string verify_err;
     if (!VerifyIr(block, &verify_err)) {

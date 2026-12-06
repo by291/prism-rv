@@ -748,6 +748,14 @@ TEST(CsrTrapTest, PmpLockPreventsCfgAndAddrOverwrite) {
   ASSERT_TRUE(csrs.Write(kPmpaddr1, cpu, 0xBBBBULL, ctx_changed));
   EXPECT_EQ(csrs.Read(kPmpaddr1, cpu).value, 0x5678ULL);
 
+  // Cross-register TOR boundary: locking entry 8 (`pmpcfg2` byte 0) with `A == TOR`
+  // must also lock `pmpaddr7` (whose own config byte lives in `pmpcfg0` byte 7).
+  constexpr uint16_t kPmpaddr7 = static_cast<uint16_t>(prism::csr::kPmpaddr0 + 7U);
+  ASSERT_TRUE(csrs.Write(kPmpaddr7, cpu, 0x3333ULL, ctx_changed));
+  ASSERT_TRUE(csrs.Write(prism::csr::kPmpcfg2, cpu, 0x88ULL, ctx_changed));
+  ASSERT_TRUE(csrs.Write(kPmpaddr7, cpu, 0x4444ULL, ctx_changed));
+  EXPECT_EQ(csrs.Read(kPmpaddr7, cpu).value, 0x3333ULL);
+
   // Locking entry 15 (`pmpcfg2` byte 7) must lock `pmpaddr15` without out-of-bounds checks.
   const uint16_t kPmpaddr15 = static_cast<uint16_t>(prism::csr::kPmpaddr0 + 15U);
   ASSERT_TRUE(csrs.Write(kPmpaddr15, cpu, 0x7777ULL, ctx_changed));

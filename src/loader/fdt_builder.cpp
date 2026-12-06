@@ -156,6 +156,10 @@ void FillRngSeed(std::array<uint8_t, 32>& seed) noexcept {
     const uint64_t ticks =
         static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
     uint64_t state = 0x9E3779B97F4A7C15ULL ^ ticks;
+    if (state == 0ULL) {
+      // Avoid the xorshift64* zero fixed point.
+      state = 0x9E3779B97F4A7C15ULL;
+    }
     for (size_t i = filled; i < seed.size(); ++i) {
       state ^= state >> 12;
       state ^= state << 25;
