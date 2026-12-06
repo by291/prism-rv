@@ -742,4 +742,39 @@ TEST(JitRuntimeTest, Arm64BackendRejectsOverflowedBlockEvenWithoutVerifyIr) {
   EXPECT_EQ(res.GetStatus().Code(), prism::ErrorCode::INVALID_ARGUMENT);
 }
 
+TEST(JitRuntimeTest, Arm64BackendExitTrapEmitsZeroDirectPatchSlots) {
+  auto trampoline_res = prism::Arm64Trampoline::Create();
+  ASSERT_TRUE(trampoline_res.IsOk()) << trampoline_res.GetStatus().Message();
+  prism::Arm64Trampoline trampoline = std::move(trampoline_res).Value();
+
+  auto cache_res = prism::CodeCache::Create(1024 * 1024);
+  ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
+  prism::CodeCache cache = std::move(cache_res).Value();
+
+  const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
+  prism::Arm64Backend backend(trampoline, helpers);
+
+  // Synthetic no-op helper that leaves `trap_pending == false`, ensuring the
+  // trailing `EXIT_TRAP` path itself still exits cleanly via `TRAP_PENDING`.
+  static auto noop_helper =
+      +[](prism::CpuState*, uint64_t, uint64_t, uint64_t, uint64_t) -> uint64_t { return 0ULL; };
+
+  prism::IrBuilder b(0x8000'0000ULL);
+  (void)b.EmitCallHelper(reinterpret_cast<void*>(noop_helper), {}, false);
+  b.EmitExitTrap(0);
+
+  auto compiled_res = backend.Compile(b.Block(), cache);
+  ASSERT_TRUE(compiled_res.IsOk()) << compiled_res.GetStatus().Message();
+  const prism::CompiledTb tb = compiled_res.Value();
+
+  // `EXIT_TRAP` must not allocate any direct-chaining patch slots or dead stubs.
+  EXPECT_EQ(tb.exit_patch_addrs[0], nullptr);
+  EXPECT_EQ(tb.exit_patch_addrs[1], nullptr);
+
+  prism::CpuState cpu{};
+  cpu.exec_budget = 10;
+  ASSERT_TRUE(trampoline.Enter(cpu, tb.entry).IsOk());
+  EXPECT_EQ(cpu.exit_reason, static_cast<uint64_t>(prism::JitExitReason::TRAP));
+}
+
 }  // namespace

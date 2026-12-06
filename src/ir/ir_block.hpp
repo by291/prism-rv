@@ -30,6 +30,8 @@
 //                   `insns_so_far = guest insns retired on this exit`
 // - `ExitIndirect`: `src1 = dynamic next_pc temp`,
 //                   `insns_so_far = guest insns retired on this exit`
+// - `ExitTrap`:     no temps; unchainable terminator after a trap helper call,
+//                   `insns_so_far = guest insns retired prior to the trap`
 // - `CallHelper`:   `imm = uintptr_t(fn_ptr)`, `subop = uint8_t(CallHelperEffect)`,
 //                   `helper_argc = 0..4`, `helper_args[0..helper_argc-1]`, optional
 //                   `dst` (`kInvalidTemp` if void/unused), `guest_pc`, `insns_so_far`.

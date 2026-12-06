@@ -109,6 +109,10 @@ std::string PrintIr(const IrBlock& block) {
                            inst.insns_so_far);
         break;
 
+      case IrOp::EXIT_TRAP:
+        out += fmt::format("exit_trap insns={}\n", inst.insns_so_far);
+        break;
+
       case IrOp::CALL_HELPER: {
         std::string args_str;
         const uint8_t argc = inst.helper_argc <= 4 ? inst.helper_argc : 4;

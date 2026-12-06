@@ -75,8 +75,8 @@ inline IrTemp EmitPcAddr(TransContext& ctx, int64_t offset = 0) {
 }
 
 // Emits a synchronous trap call (`helpers.trap(cause, tval, pc, insns_so_far)`)
-// followed by a structural `ExitDirect` terminator so `verify_ir` always passes
-// even if a synthetic test stub leaves `cpu.trap_pending == false`.
+// followed by an unchainable `EXIT_TRAP` terminator (no wasted direct-branch
+// patch slot or dead `DIRECT_UNCHAINED` stub in JIT code cache).
 // When `tval_is_pc` is true (e.g., `EBREAK` or misaligned fetch), `tval` uses
 // the dynamic `t_pc` temporary rather than a baked absolute constant.
 inline TransStatus EmitTrapExit(TransContext& ctx, uint64_t cause, uint64_t tval,
@@ -87,7 +87,7 @@ inline TransStatus EmitTrapExit(TransContext& ctx, uint64_t cause, uint64_t tval
   const IrTemp t_insns = ctx.ir.EmitConst(ctx.insns_so_far);
   ctx.ir.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.trap), {t_cause, t_tval, t_pc, t_insns},
                         false);
-  ctx.ir.EmitExitDirect(0, ctx.pc, ctx.insns_so_far);
+  ctx.ir.EmitExitTrap(ctx.insns_so_far);
   return TransStatus::END_BLOCK;
 }
 

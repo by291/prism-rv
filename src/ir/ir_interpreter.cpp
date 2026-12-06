@@ -192,6 +192,14 @@ void RunIrBlock(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hooks
         return;
       }
 
+      case IrOp::EXIT_TRAP:
+        // Normally unreachable because the preceding `CALL_HELPER(trap)` sets
+        // `cpu.trap_pending` and returns early; if a synthetic test stub leaves
+        // `trap_pending == false`, retire `insns_so_far` and exit cleanly.
+        cpu.next_pc = cpu.pc;
+        cpu.instret += inst.insns_so_far;
+        return;
+
       case IrOp::CALL_HELPER: {
         uint64_t args[4] = {0, 0, 0, 0};
         for (uint8_t i = 0; i < inst.helper_argc && i < 4; ++i) {

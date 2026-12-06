@@ -558,6 +558,7 @@ void CoalesceGprsAndInsertBarriers(IrBlock& block, IrOptScratch& s, bool all_ssa
       case IrOp::BRANCH_COND:
       case IrOp::EXIT_DIRECT:
       case IrOp::EXIT_INDIRECT:
+      case IrOp::EXIT_TRAP:
         flush_dirty();
         invalidate_cache();
         s.out_insts.push_back(inst);

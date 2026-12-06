@@ -646,169 +646,132 @@ TEST(IrTest, PrinterDeterministicSnapshot) {
   EXPECT_EQ(prism::PrintIr(b.Block()), printed);
 }
 
-TEST(IrTest, OptimizerHandlesNonSsaTempRedefinitionsSafely) {
-  // Case 1: `t0 = read_gpr x5; t0 = const 99; t1 = read_gpr x5; write_gpr x6, t1`
+TEST(IrTest, VerifierEnforcesStrictSsaPathSensitiveBranchDefsUniqueExitSlotsAndPcRelPage) {
+  std::string err;
+
+  // 1. Strict SSA: redefining an already-defined temporary (`t0`) must be rejected.
   {
     prism::IrBlock block{};
-    block.start_pc = 0x80000000ULL;
-    block.guest_insn_count = 2;
-    block.temp_count = 2;
-
-    prism::IrInst rd1{};
-    rd1.op = prism::IrOp::READ_GPR;
-    rd1.dst = 0;
-    rd1.subop = 5;
-    block.insts.push_back(rd1);
-
-    prism::IrInst redef{};
-    redef.op = prism::IrOp::CONST_I64;
-    redef.dst = 0;
-    redef.imm = 99;
-    block.insts.push_back(redef);
-
-    prism::IrInst rd2{};
-    rd2.op = prism::IrOp::READ_GPR;
-    rd2.dst = 1;
-    rd2.subop = 5;
-    block.insts.push_back(rd2);
-
-    prism::IrInst wr{};
-    wr.op = prism::IrOp::WRITE_GPR;
-    wr.src1 = 1;
-    wr.subop = 6;
-    block.insts.push_back(wr);
-
-    prism::IrInst exit{};
-    exit.op = prism::IrOp::EXIT_DIRECT;
-    exit.subop = 0;
-    exit.imm = 0x80000008ULL;
-    exit.insns_so_far = 2;
-    block.insts.push_back(exit);
-
-    ASSERT_TRUE(prism::VerifyIr(block));
-
-    prism::CpuState cpu_before{};
-    cpu_before.gpr[5] = 777;
-    prism::IrRuntimeHooks hooks{};
-    prism::RunIrBlock(block, cpu_before, hooks);
-
-    prism::OptimizeIr(block);
-    std::string err;
-    ASSERT_TRUE(prism::VerifyIr(block, &err)) << err;
-
-    prism::CpuState cpu_after{};
-    cpu_after.gpr[5] = 777;
-    prism::RunIrBlock(block, cpu_after, hooks);
-
-    EXPECT_EQ(cpu_before.gpr[6], 777ULL);
-    EXPECT_EQ(cpu_after.gpr[6], cpu_before.gpr[6]);
-    EXPECT_EQ(cpu_after.gpr[5], cpu_before.gpr[5]);
-  }
-
-  // Case 2: `t0 = const 10; write_gpr x5, t0; t0 = const 20`
-  {
-    prism::IrBlock block{};
-    block.start_pc = 0x80000000ULL;
-    block.guest_insn_count = 2;
+    block.start_pc = 0x8000'0000ULL;
+    block.guest_insn_count = 1;
     block.temp_count = 1;
 
-    prism::IrInst c10{};
-    c10.op = prism::IrOp::CONST_I64;
-    c10.dst = 0;
-    c10.imm = 10;
-    block.insts.push_back(c10);
+    prism::IrInst def1{};
+    def1.op = prism::IrOp::CONST_I64;
+    def1.dst = 0;
+    def1.imm = 10;
+    block.insts.push_back(def1);
 
-    prism::IrInst wr{};
-    wr.op = prism::IrOp::WRITE_GPR;
-    wr.src1 = 0;
-    wr.subop = 5;
-    block.insts.push_back(wr);
-
-    prism::IrInst c20{};
-    c20.op = prism::IrOp::CONST_I64;
-    c20.dst = 0;
-    c20.imm = 20;
-    block.insts.push_back(c20);
+    prism::IrInst def2{};
+    def2.op = prism::IrOp::CONST_I64;
+    def2.dst = 0;
+    def2.imm = 20;
+    block.insts.push_back(def2);
 
     prism::IrInst exit{};
     exit.op = prism::IrOp::EXIT_DIRECT;
     exit.subop = 0;
-    exit.imm = 0x80000008ULL;
-    exit.insns_so_far = 2;
+    exit.imm = 0x8000'0004ULL;
+    exit.insns_so_far = 1;
     block.insts.push_back(exit);
 
-    ASSERT_TRUE(prism::VerifyIr(block));
-
-    prism::CpuState cpu_before{};
-    prism::IrRuntimeHooks hooks{};
-    prism::RunIrBlock(block, cpu_before, hooks);
-
-    prism::OptimizeIr(block);
-    std::string err;
-    ASSERT_TRUE(prism::VerifyIr(block, &err)) << err;
-
-    prism::CpuState cpu_after{};
-    prism::RunIrBlock(block, cpu_after, hooks);
-
-    EXPECT_EQ(cpu_before.gpr[5], 10ULL);
-    EXPECT_EQ(cpu_after.gpr[5], cpu_before.gpr[5]);
+    err.clear();
+    EXPECT_FALSE(prism::VerifyIr(block, &err));
+    EXPECT_NE(err.find("SSA"), std::string::npos);
   }
 
-  // Case 3: `t0 = const 10; write_gpr x5, t0; t0 = read_gpr x5; write_gpr x6, t0`
+  // 2. Path-sensitive branch definedness: `t_only_fallthrough` defined strictly
+  //    between `BRANCH_COND` and its forward target `@4` is uninitialized along
+  //    the taken branch path and must be rejected if used at `@4`.
   {
-    prism::IrBlock block{};
-    block.start_pc = 0x80000000ULL;
-    block.guest_insn_count = 2;
-    block.temp_count = 1;
+    prism::IrBuilder b(0x8000'0000ULL);
+    const prism::IrTemp a = b.EmitReadGpr(1);
+    const prism::IrTemp zero = b.EmitConst(0ULL);
+    const size_t br = b.EmitBranchCond(prism::CondCode::EQ, a, zero, 0);
+    const prism::IrTemp only_fallthrough = b.EmitConst(99ULL);
+    const size_t target = b.NextInstIndex();
+    b.EmitWriteGpr(2, only_fallthrough);
+    b.EmitExitDirect(0, 0x8000'0004ULL, 1);
+    b.PatchBranchTarget(br, target);
 
-    prism::IrInst c10{};
-    c10.op = prism::IrOp::CONST_I64;
-    c10.dst = 0;
-    c10.imm = 10;
-    block.insts.push_back(c10);
-
-    prism::IrInst wr5{};
-    wr5.op = prism::IrOp::WRITE_GPR;
-    wr5.src1 = 0;
-    wr5.subop = 5;
-    block.insts.push_back(wr5);
-
-    prism::IrInst rd5{};
-    rd5.op = prism::IrOp::READ_GPR;
-    rd5.dst = 0;
-    rd5.subop = 5;
-    block.insts.push_back(rd5);
-
-    prism::IrInst wr6{};
-    wr6.op = prism::IrOp::WRITE_GPR;
-    wr6.src1 = 0;
-    wr6.subop = 6;
-    block.insts.push_back(wr6);
-
-    prism::IrInst exit{};
-    exit.op = prism::IrOp::EXIT_DIRECT;
-    exit.subop = 0;
-    exit.imm = 0x80000008ULL;
-    exit.insns_so_far = 2;
-    block.insts.push_back(exit);
-
-    ASSERT_TRUE(prism::VerifyIr(block));
-
-    prism::CpuState cpu_before{};
-    prism::IrRuntimeHooks hooks{};
-    prism::RunIrBlock(block, cpu_before, hooks);
-
-    prism::OptimizeIr(block);
-    ASSERT_TRUE(prism::VerifyIr(block));
-
-    prism::CpuState cpu_after{};
-    prism::RunIrBlock(block, cpu_after, hooks);
-
-    EXPECT_EQ(cpu_before.gpr[5], 10ULL);
-    EXPECT_EQ(cpu_before.gpr[6], 10ULL);
-    EXPECT_EQ(cpu_after.gpr[5], cpu_before.gpr[5]);
-    EXPECT_EQ(cpu_after.gpr[6], cpu_before.gpr[6]);
+    err.clear();
+    EXPECT_FALSE(prism::VerifyIr(b.Block(), &err));
   }
+
+  // 3. Valid branch join: a temp defined BEFORE `BRANCH_COND` remains defined on
+  //    both the fallthrough and taken paths and passes verification cleanly.
+  {
+    prism::IrBuilder b(0x8000'0000ULL);
+    const prism::IrTemp shared = b.EmitReadGpr(1);
+    const prism::IrTemp zero = b.EmitConst(0ULL);
+    const size_t br = b.EmitBranchCond(prism::CondCode::EQ, shared, zero, 0);
+    b.EmitExitDirect(0, 0x8000'0004ULL, 1);
+    const size_t target = b.NextInstIndex();
+    b.EmitWriteGpr(2, shared);
+    b.EmitExitDirect(1, 0x8000'0010ULL, 1);
+    b.PatchBranchTarget(br, target);
+
+    err.clear();
+    EXPECT_TRUE(prism::VerifyIr(b.Block(), &err)) << err;
+  }
+
+  // 4. Duplicate `EXIT_DIRECT` slot (`slot=0` used twice) must be rejected.
+  {
+    prism::IrBuilder b(0x8000'0000ULL);
+    const prism::IrTemp a = b.EmitReadGpr(1);
+    const prism::IrTemp zero = b.EmitConst(0ULL);
+    const size_t br = b.EmitBranchCond(prism::CondCode::EQ, a, zero, 0);
+    b.EmitExitDirect(0, 0x8000'0004ULL, 1);
+    const size_t target = b.NextInstIndex();
+    b.EmitExitDirect(0, 0x8000'0010ULL, 1);
+    b.PatchBranchTarget(br, target);
+
+    err.clear();
+    EXPECT_FALSE(prism::VerifyIr(b.Block(), &err));
+  }
+
+  // 5. In a `pcrel` block, every trapping op's `guest_pc` must lie on `start_pc`'s 4 KiB page.
+  {
+    prism::IrBuilder b(0x1000'0040ULL);
+    b.SetPcRel(true);
+    b.SetCurrentGuestPc(0x1000'1000ULL, 1);  // Wrong 4 KiB page!
+    const prism::IrTemp addr = b.EmitConst(0x2000'0000ULL);
+    (void)b.EmitGuestLoad(prism::MemWidth::U64, addr);
+    b.EmitExitDirect(0, 0x1000'0044ULL, 1);
+
+    err.clear();
+    EXPECT_FALSE(prism::VerifyIr(b.Block(), &err));
+  }
+}
+
+TEST(IrTest, ExitTrapVerifiesPrintsOptimizesAndExecutes) {
+  static auto set_trap_helper =
+      +[](prism::CpuState* cpu, uint64_t cause, uint64_t, uint64_t, uint64_t) -> uint64_t {
+    cpu->trap_pending = true;
+    cpu->pending_trap.code = cause;
+    return 0ULL;
+  };
+
+  prism::IrBuilder b(0x8000'0000ULL);
+  b.SetCurrentGuestPc(0x8000'0000ULL, 1);
+  const prism::IrTemp cause = b.EmitConst(2ULL);
+  (void)b.EmitCallHelper(reinterpret_cast<void*>(set_trap_helper), {cause}, false);
+  b.EmitExitTrap(1);
+
+  std::string err;
+  ASSERT_TRUE(prism::VerifyIr(b.Block(), &err)) << err;
+  EXPECT_NE(prism::PrintIr(b.Block()).find("exit_trap insns=1"), std::string::npos);
+
+  prism::IrBlock opt = b.TakeBlock();
+  prism::OptimizeIr(opt);
+  ASSERT_TRUE(prism::VerifyIr(opt, &err)) << err;
+  ASSERT_FALSE(opt.insts.empty());
+  EXPECT_EQ(opt.insts.back().op, prism::IrOp::EXIT_TRAP);
+
+  prism::CpuState cpu{};
+  prism::RunIrBlock(opt, cpu, prism::IrRuntimeHooks{});
+  EXPECT_TRUE(cpu.trap_pending);
+  EXPECT_EQ(cpu.pending_trap.code, 2ULL);
 }
 
 TEST(IrTest, ReadWriteFprVerifierPrinterInterpreterAndOptimizerIncludingF0) {

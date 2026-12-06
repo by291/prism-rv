@@ -71,6 +71,7 @@ class IrBuilder {
   // Translation Block exit terminators.
   void EmitExitDirect(uint8_t exit_slot, Addr next_pc, uint16_t insns_executed);
   void EmitExitIndirect(IrTemp next_pc_temp, uint16_t insns_executed);
+  void EmitExitTrap(uint16_t insns_executed);
 
   // C-ABI helper invocation (`uint64_t fn(CpuState*, a0, a1, a2, a3)`).
   // Allocates and returns a destination temp iff `has_ret == true`.

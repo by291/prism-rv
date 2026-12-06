@@ -162,6 +162,13 @@ void IrBuilder::EmitExitIndirect(IrTemp next_pc_temp, uint16_t insns_executed) {
   block_.insts.push_back(inst);
 }
 
+void IrBuilder::EmitExitTrap(uint16_t insns_executed) {
+  IrInst inst = MakeBaseInst(IrOp::EXIT_TRAP);
+  inst.insns_so_far = insns_executed;
+  block_.guest_insn_count = std::max<uint32_t>(block_.guest_insn_count, insns_executed);
+  block_.insts.push_back(inst);
+}
+
 IrTemp IrBuilder::EmitCallHelper(void* fn, std::initializer_list<IrTemp> args, bool has_ret,
                                  CallHelperEffect effect) {
   const uint8_t argc = static_cast<uint8_t>(std::min<size_t>(args.size(), 255));

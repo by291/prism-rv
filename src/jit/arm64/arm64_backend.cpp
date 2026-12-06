@@ -1547,6 +1547,14 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
       return;
     }
 
+    case IrOp::EXIT_TRAP:
+      // Unchainable trap terminator: branch straight to the shared trap exit
+      // stub without allocating a direct-chaining patch slot or dead stub.
+      ctx.live_nzcv.Clear();
+      ctx.needs_trap_exit = true;
+      ctx.Check(a.b(ctx.exit_trap_label), "b exit_trap");
+      return;
+
     case IrOp::CALL_HELPER: {
       ctx.live_nzcv.Clear();
       EmitMoveArgsToCAbi(ctx, inst.helper_args, inst.helper_argc);

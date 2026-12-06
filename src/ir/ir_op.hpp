@@ -114,6 +114,7 @@ enum class IrOp : uint8_t {
   BRANCH_COND,    // If `eval_cond(CondCode(subop), src1, src2)` jump to IR idx `imm`
   EXIT_DIRECT,    // Exit TB to constant `next_pc = imm` via patch slot `subop` (`0` or `1`)
   EXIT_INDIRECT,  // Exit TB to dynamic `next_pc = src1` (probing `JumpCache` in JIT)
+  EXIT_TRAP,      // Exit TB immediately after a synchronous trap helper (no patch slot)
 
   // C-ABI runtime helper call: `uint64_t fn(CpuState*, a0, a1, a2, a3)`.
   CALL_HELPER,  // Invokes `imm` (`fn*`) with `helper_args[0..helper_argc-1]`; optional `dst`
@@ -221,6 +222,8 @@ inline constexpr std::array<IrOpDesc, static_cast<size_t>(IrOp::COUNT)> kIrOpTab
     {"exit_direct", 0, IrOpDstKind::NONE,
      ir_op_flag::kTerminator | ir_op_flag::kGprBarrier | ir_op_flag::kSideEffect},
     {"exit_indirect", 1, IrOpDstKind::NONE,
+     ir_op_flag::kTerminator | ir_op_flag::kGprBarrier | ir_op_flag::kSideEffect},
+    {"exit_trap", 0, IrOpDstKind::NONE,
      ir_op_flag::kTerminator | ir_op_flag::kGprBarrier | ir_op_flag::kSideEffect},
 
     // C-ABI runtime helper call (`helper_args[0..helper_argc-1]` visited separately).
