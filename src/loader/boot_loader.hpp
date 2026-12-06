@@ -24,10 +24,12 @@
 #include <string>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include "core/isa_config.hpp"
 #include "core/status.hpp"
 #include "core/types.hpp"
+#include "devices/virt_map.hpp"
 #include "mmu/address_space.hpp"
 
 namespace prism {
@@ -67,7 +69,7 @@ struct BootLoadRequest {
   std::string dtb_dump_path;
   uint32_t num_harts = 1U;
   IsaConfig isa;
-  bool has_virtio_blk = false;
+  std::vector<virt_map::VirtioMmioSlotDesc> virtio_mmio_slots;
 };
 
 // Resolved physical addresses returned to `Machine::Create` for hart reset.

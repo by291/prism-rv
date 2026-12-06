@@ -40,11 +40,58 @@ VirtBoard::VirtBoard(AddressSpace bus, const VirtBoardConfig& cfg)
       clint_(cfg.num_harts),
       plic_(cfg.num_harts, {}, virt_map::kPlicNumSources),
       sifive_test_(cfg.on_poweroff),
-      uart_(plic_, virt_map::kUartIrq) {
-  auto blk_backend = std::make_unique<VirtioBlkBackend>();
-  virtio_blk_backend_ = blk_backend.get();
-  virtio_blk_dev_ = std::make_unique<VirtioMmioDevice>(
-      bus_, plic_, virt_map::kVirtioBlkIrq, std::move(blk_backend), cfg.on_dma_code_page_write);
+      uart_(plic_, virt_map::kUartIrq),
+      on_dma_code_page_write_(cfg.on_dma_code_page_write) {}
+
+Status VirtBoard::AttachVirtioDevice(uint32_t slot, std::unique_ptr<VirtioDeviceBackend> backend) {
+  if (slot >= virt_map::kVirtioSlotCount) {
+    return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
+                          "VirtBoard: VirtIO slot {} out of range (0..{})", slot,
+                          virt_map::kVirtioSlotCount - 1U);
+  }
+  if (backend == nullptr) {
+    return Status::Error(ErrorCode::INVALID_ARGUMENT, "VirtBoard: VirtIO backend must not be null");
+  }
+  if (virtio_slots_[slot] != nullptr) {
+    return Status::Errorf(ErrorCode::INVALID_ARGUMENT, "VirtBoard: VirtIO slot {} already occupied",
+                          slot);
+  }
+
+  const virt_map::VirtioMmioSlotDesc desc = virt_map::MakeVirtioSlotDesc(slot);
+  auto dev = std::make_unique<VirtioMmioDevice>(bus_, plic_, desc.irq, std::move(backend),
+                                                on_dma_code_page_write_);
+  const Status st = bus_.RegisterMmio(desc.base, desc.size, dev.get());
+  if (!st.IsOk()) {
+    return st;
+  }
+
+  virtio_slots_[slot] = std::move(dev);
+  return Status::Ok();
+}
+
+std::vector<virt_map::VirtioMmioSlotDesc> VirtBoard::ActiveVirtioSlots() const {
+  std::vector<virt_map::VirtioMmioSlotDesc> active;
+  for (uint32_t slot = 0U; slot < virt_map::kVirtioSlotCount; ++slot) {
+    if (virtio_slots_[slot] != nullptr && virtio_slots_[slot]->DeviceId() != 0U) {
+      active.push_back(virt_map::MakeVirtioSlotDesc(slot));
+    }
+  }
+  return active;
+}
+
+void VirtBoard::ResetDevices() {
+  // Reset leaf peripherals first so they lower their PLIC lines before the PLIC
+  // itself is reset, then reset the PLIC and CLINT cleanly.
+  for (auto& dev : virtio_slots_) {
+    if (dev != nullptr) {
+      dev->Reset();
+    }
+  }
+
+  uart_.Reset();
+  sifive_test_.Reset();
+  plic_.Reset();
+  clint_.Reset();
 }
 
 Result<std::unique_ptr<VirtBoard>> VirtBoard::Create(const VirtBoardConfig& cfg) {
@@ -72,20 +119,26 @@ Result<std::unique_ptr<VirtBoard>> VirtBoard::Create(const VirtBoardConfig& cfg)
     board->plic_.SetIrqWakeCallback(cfg.on_irq_wake);
   }
 
-  // Register every QEMU `virt` MMIO peripheral strictly from `virt_map`.
-  const std::array<Status, 5> mmio_statuses = {
+  // Register every core QEMU `virt` MMIO peripheral strictly from `virt_map`.
+  const std::array<Status, 4> mmio_statuses = {
       board->bus_.RegisterMmio(virt_map::kSifiveTestBase, virt_map::kSifiveTestSize,
                                &board->sifive_test_),
       board->bus_.RegisterMmio(virt_map::kClintBase, virt_map::kClintSize, &board->clint_),
       board->bus_.RegisterMmio(virt_map::kPlicBase, virt_map::kPlicSize, &board->plic_),
       board->bus_.RegisterMmio(virt_map::kUartBase, virt_map::kUartSize, &board->uart_),
-      board->bus_.RegisterMmio(virt_map::kVirtioBlkBase, virt_map::kVirtioBlkSize,
-                               board->virtio_blk_dev_.get()),
   };
   for (const Status& st : mmio_statuses) {
     if (!st.IsOk()) {
       return st;
     }
+  }
+
+  // Install primary block backend into VirtIO-MMIO Slot 0 (`0x1000_1000`, IRQ 1).
+  auto blk_backend = std::make_unique<VirtioBlkBackend>();
+  board->virtio_blk_backend_ = blk_backend.get();
+  if (const Status st = board->AttachVirtioDevice(virt_map::kVirtioBlkSlot, std::move(blk_backend));
+      !st.IsOk()) {
+    return st;
   }
 
   if (cfg.uart_tx_callback) {
@@ -119,7 +172,7 @@ Result<std::unique_ptr<VirtBoard>> VirtBoard::Create(const VirtBoardConfig& cfg)
       boot_req.dtb_dump_path = cfg.dtb_dump_path;
       boot_req.num_harts = cfg.num_harts;
       boot_req.isa = cfg.isa;
-      boot_req.has_virtio_blk = board->virtio_blk_backend_->HasImage();
+      boot_req.virtio_mmio_slots = board->ActiveVirtioSlots();
 
       auto boot_res = LoadFirmwareBootImages(boot_req, board->bus_);
       if (!boot_res.IsOk()) {

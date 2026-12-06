@@ -19,12 +19,14 @@
 // and per-hart interrupt line routing (`SyncHartIrqLines`).
 // =============================================================================
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "core/isa_config.hpp"
 #include "core/status.hpp"
@@ -95,8 +97,29 @@ class VirtBoard {
   Uart16550& Uart() noexcept { return uart_; }
   const Uart16550& Uart() const noexcept { return uart_; }
 
-  VirtioMmioDevice& VirtioBlkDev() noexcept { return *virtio_blk_dev_; }
-  const VirtioMmioDevice& VirtioBlkDev() const noexcept { return *virtio_blk_dev_; }
+  // Attaches a `VirtioDeviceBackend` into QEMU `virt` MMIO slot `0..7`
+  // (`VirtioSlotBase(slot)`, `VirtioSlotIrq(slot)`) and registers its MMIO window.
+  Status AttachVirtioDevice(uint32_t slot, std::unique_ptr<VirtioDeviceBackend> backend);
+
+  // Returns descriptors for every populated VirtIO-MMIO slot (`DeviceId() != 0`),
+  // ordered by slot index, to feed directly into DTB generation.
+  std::vector<virt_map::VirtioMmioSlotDesc> ActiveVirtioSlots() const;
+
+  // Resets all board peripherals to power-on state in deterministic order
+  // (leaf MMIO devices first -> PLIC -> CLINT) while preserving static wiring.
+  void ResetDevices();
+
+  VirtioMmioDevice* VirtioSlot(uint32_t slot) noexcept {
+    return (slot < virt_map::kVirtioSlotCount) ? virtio_slots_[slot].get() : nullptr;
+  }
+  const VirtioMmioDevice* VirtioSlot(uint32_t slot) const noexcept {
+    return (slot < virt_map::kVirtioSlotCount) ? virtio_slots_[slot].get() : nullptr;
+  }
+
+  VirtioMmioDevice& VirtioBlkDev() noexcept { return *virtio_slots_[virt_map::kVirtioBlkSlot]; }
+  const VirtioMmioDevice& VirtioBlkDev() const noexcept {
+    return *virtio_slots_[virt_map::kVirtioBlkSlot];
+  }
 
   VirtioBlkBackend& VirtioBlk() noexcept { return *virtio_blk_backend_; }
   const VirtioBlkBackend& VirtioBlk() const noexcept { return *virtio_blk_backend_; }
@@ -111,8 +134,9 @@ class VirtBoard {
   Plic plic_;
   SifiveTest sifive_test_;
   Uart16550 uart_;
+  std::function<void(uint64_t paddr)> on_dma_code_page_write_;
+  std::array<std::unique_ptr<VirtioMmioDevice>, virt_map::kVirtioSlotCount> virtio_slots_{};
   VirtioBlkBackend* virtio_blk_backend_ = nullptr;
-  std::unique_ptr<VirtioMmioDevice> virtio_blk_dev_;
   VirtBootInfo boot_info_{};
 };
 

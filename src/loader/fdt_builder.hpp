@@ -40,6 +40,7 @@
 
 #include "core/isa_config.hpp"
 #include "core/status.hpp"
+#include "devices/virt_map.hpp"
 
 namespace prism {
 
@@ -93,7 +94,7 @@ struct VirtFdtConfig {
   IsaConfig isa;
   std::string bootargs;
   std::optional<std::pair<uint64_t, uint64_t>> initrd_range;  // `[start, end)` physical range.
-  bool has_virtio_blk = false;
+  std::vector<virt_map::VirtioMmioSlotDesc> virtio_mmio_slots;
 };
 
 // Generates a complete QEMU `virt`-compatible RISC-V DTB v17 binary image.

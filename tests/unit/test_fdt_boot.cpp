@@ -215,7 +215,7 @@ TEST(FdtBootTest, BuildVirtFdtSingleAndMultiHartValidatesWithDtc) {
     cfg.num_harts = 1U;
     cfg.isa = isa;
     cfg.bootargs = "console=ttyS0";
-    cfg.has_virtio_blk = false;
+    cfg.virtio_mmio_slots.clear();
 
     auto res = BuildVirtFdt(cfg);
     ASSERT_TRUE(res.IsOk()) << res.GetStatus().Message();
@@ -248,7 +248,7 @@ TEST(FdtBootTest, BuildVirtFdtSingleAndMultiHartValidatesWithDtc) {
     cfg.isa = isa;
     cfg.bootargs = "console=ttyS0 earlycon=sbi";
     cfg.initrd_range = std::make_pair(0x8400'0000ULL, 0x8480'0000ULL);
-    cfg.has_virtio_blk = true;
+    cfg.virtio_mmio_slots.push_back(prism::virt_map::MakeVirtioSlotDesc(0U));
 
     auto res = BuildVirtFdt(cfg);
     ASSERT_TRUE(res.IsOk()) << res.GetStatus().Message();
@@ -278,6 +278,49 @@ TEST(FdtBootTest, BuildVirtFdtSingleAndMultiHartValidatesWithDtc) {
     auto res = BuildVirtFdt(bad);
     ASSERT_FALSE(res.IsOk());
     EXPECT_EQ(res.GetStatus().Code(), ErrorCode::INVALID_ARGUMENT);
+  }
+
+  // 4. Multi-slot VirtIO-MMIO topology (slots 0, 1, 3) emits matching nodes and
+  //    validates cleanly under `dtc`.
+  {
+    VirtFdtConfig cfg{};
+    cfg.dram_base = 0x8000'0000ULL;
+    cfg.dram_size = 128ULL * 1024ULL * 1024ULL;
+    cfg.num_harts = 1U;
+    cfg.isa = isa;
+    cfg.virtio_mmio_slots = {
+        prism::virt_map::MakeVirtioSlotDesc(0U),
+        prism::virt_map::MakeVirtioSlotDesc(1U),
+        prism::virt_map::MakeVirtioSlotDesc(3U),
+    };
+
+    auto res = BuildVirtFdt(cfg);
+    ASSERT_TRUE(res.IsOk()) << res.GetStatus().Message();
+
+    std::string dts;
+    if (DecompileDtbWithDtc(res.Value(), "multi_virtio", dts)) {
+      EXPECT_NE(dts.find("virtio_mmio@10001000"), std::string::npos);
+      EXPECT_NE(dts.find("virtio_mmio@10002000"), std::string::npos);
+      EXPECT_EQ(dts.find("virtio_mmio@10003000"), std::string::npos);
+      EXPECT_NE(dts.find("virtio_mmio@10004000"), std::string::npos);
+    }
+  }
+
+  // 5. Invalid/duplicate VirtIO-MMIO slot descriptors are rejected cleanly.
+  {
+    VirtFdtConfig bad_irq{};
+    bad_irq.isa = isa;
+    bad_irq.virtio_mmio_slots.push_back(
+        {.slot = 0U, .base = 0x1000'1000ULL, .size = 0x1000ULL, .irq = 0U});
+    EXPECT_FALSE(BuildVirtFdt(bad_irq).IsOk());
+
+    VirtFdtConfig dup_slot{};
+    dup_slot.isa = isa;
+    dup_slot.virtio_mmio_slots = {
+        prism::virt_map::MakeVirtioSlotDesc(0U),
+        prism::virt_map::MakeVirtioSlotDesc(0U),
+    };
+    EXPECT_FALSE(BuildVirtFdt(dup_slot).IsOk());
   }
 }
 
@@ -326,7 +369,7 @@ TEST(FdtBootTest, LoadFirmwareBootImagesPlacesBiosKernelInitrdDtbAndFwDynamicInf
   req.dtb_dump_path = dtb_dump_path.string();
   req.num_harts = 3U;
   req.isa = IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
-  req.has_virtio_blk = true;
+  req.virtio_mmio_slots.push_back(prism::virt_map::MakeVirtioSlotDesc(0U));
 
   auto res = prism::LoadFirmwareBootImages(req, bus);
   ASSERT_TRUE(res.IsOk()) << res.GetStatus().Message();

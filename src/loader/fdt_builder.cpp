@@ -285,6 +285,27 @@ Result<std::vector<uint8_t>> BuildVirtFdt(const VirtFdtConfig& cfg) {
                          "BuildVirtFdt: initrd_range start exceeds end");
   }
 
+  // Validate active VirtIO-MMIO slot descriptors up front so malformed or
+  // colliding apertures fail cleanly instead of emitting broken Devicetrees.
+  for (size_t i = 0U; i < cfg.virtio_mmio_slots.size(); ++i) {
+    const virt_map::VirtioMmioSlotDesc& slot = cfg.virtio_mmio_slots[i];
+    if (slot.size == 0ULL || slot.irq == 0U || slot.irq > virt_map::kPlicNumSources) {
+      return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
+                            "BuildVirtFdt: invalid VirtIO-MMIO slot {} (base=0x{:x}, size=0x{:x}, "
+                            "irq={})",
+                            slot.slot, slot.base, slot.size, slot.irq);
+    }
+
+    for (size_t j = 0U; j < i; ++j) {
+      const virt_map::VirtioMmioSlotDesc& prev = cfg.virtio_mmio_slots[j];
+      if (prev.base == slot.base || prev.irq == slot.irq) {
+        return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
+                              "BuildVirtFdt: duplicate VirtIO-MMIO base/IRQ across slots {} and {}",
+                              prev.slot, slot.slot);
+      }
+    }
+  }
+
   std::string isa_str;
   std::vector<std::string_view> isa_extensions;
   cfg.isa.FormatFdtIsa(isa_str, isa_extensions);
@@ -457,14 +478,14 @@ Result<std::vector<uint8_t>> BuildVirtFdt(const VirtFdtConfig& cfg) {
     fdt.EndNode();
   }
 
-  // VirtIO-MMIO v2 block device when disk is attached.
-  if (cfg.has_virtio_blk) {
-    fdt.BeginNode(fmt::format("virtio_mmio@{:x}", virt_map::kVirtioBlkBase));
+  // Active VirtIO-MMIO v2 device slots emitted from the board's single-source topology.
+  for (const virt_map::VirtioMmioSlotDesc& slot : cfg.virtio_mmio_slots) {
+    fdt.BeginNode(fmt::format("virtio_mmio@{:x}", slot.base));
     fdt.PropString("compatible", "virtio,mmio");
-    const std::array<uint64_t, 2> reg{virt_map::kVirtioBlkBase, virt_map::kVirtioBlkSize};
+    const std::array<uint64_t, 2> reg{slot.base, slot.size};
     fdt.PropU64Array("reg", reg);
     fdt.PropU32("interrupt-parent", kPlicPhandle);
-    fdt.PropU32("interrupts", virt_map::kVirtioBlkIrq);
+    fdt.PropU32("interrupts", slot.irq);
     fdt.EndNode();
   }
 

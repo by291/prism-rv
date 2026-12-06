@@ -326,4 +326,73 @@ TEST(MachineComponentsTest, ExecutionEngineIrAndJitStepAndBreakpoints) {
   }
 }
 
+TEST(MachineComponentsTest, VirtBoardMultiSlotVirtioRegistryAndResetDevices) {
+  class DummyRngBackend final : public prism::VirtioDeviceBackend {
+   public:
+    uint32_t DeviceId() const noexcept override { return 4U; }
+    uint64_t DeviceFeatures() const noexcept override { return 0ULL; }
+    std::span<const prism::VirtqueueConfig> QueueConfigs() const noexcept override {
+      return queues_;
+    }
+    uint64_t ReadConfig(uint64_t, uint8_t) const override { return 0ULL; }
+    void OnQueueNotify(uint32_t, prism::VirtioTransportAccess&) override {}
+    void OnReset() override { ++reset_count; }
+
+    std::array<prism::VirtqueueConfig, 1> queues_{{prism::VirtqueueConfig{.max_size = 16U}}};
+    uint32_t reset_count = 0U;
+  };
+
+  prism::VirtBoardConfig cfg{};
+  cfg.ram_mb = 4;
+  cfg.num_harts = 1U;
+  cfg.isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+
+  auto board_res = prism::VirtBoard::Create(cfg);
+  ASSERT_TRUE(board_res.IsOk()) << board_res.GetStatus().Message();
+  prism::VirtBoard& board = *board_res.Value();
+
+  // Slot 0 is MMIO-mapped even with no disk attached, reporting DeviceID == 0 and
+  // omitted from `ActiveVirtioSlots()`.
+  uint64_t dev_id = 99ULL;
+  ASSERT_TRUE(board.Bus().ReadPhys(
+      prism::virt_map::VirtioSlotBase(0U) + prism::VirtioMmioDevice::kRegDeviceId, 4U, dev_id));
+  EXPECT_EQ(dev_id, 0ULL);
+  EXPECT_TRUE(board.ActiveVirtioSlots().empty());
+
+  // Attaching an image to Slot 0 and installing a backend in Slot 2 exposes both.
+  board.VirtioBlk().AttachMemoryImage(std::vector<uint8_t>(4096U, 0U));
+  auto rng = std::make_unique<DummyRngBackend>();
+  DummyRngBackend* rng_ptr = rng.get();
+  ASSERT_TRUE(board.AttachVirtioDevice(2U, std::move(rng)).IsOk());
+  EXPECT_FALSE(board.AttachVirtioDevice(2U, std::make_unique<DummyRngBackend>()).IsOk());
+  EXPECT_FALSE(board
+                   .AttachVirtioDevice(prism::virt_map::kVirtioSlotCount,
+                                       std::make_unique<DummyRngBackend>())
+                   .IsOk());
+
+  const auto active = board.ActiveVirtioSlots();
+  ASSERT_EQ(active.size(), 2U);
+  EXPECT_EQ(active[0].slot, 0U);
+  EXPECT_EQ(active[0].base, prism::virt_map::VirtioSlotBase(0U));
+  EXPECT_EQ(active[0].irq, prism::virt_map::VirtioSlotIrq(0U));
+  EXPECT_EQ(active[1].slot, 2U);
+  EXPECT_EQ(active[1].base, prism::virt_map::VirtioSlotBase(2U));
+  EXPECT_EQ(active[1].irq, prism::virt_map::VirtioSlotIrq(2U));
+
+  ASSERT_TRUE(board.Bus().ReadPhys(
+      prism::virt_map::VirtioSlotBase(2U) + prism::VirtioMmioDevice::kRegDeviceId, 4U, dev_id));
+  EXPECT_EQ(dev_id, 4ULL);
+
+  // `ResetDevices()` resets all VirtIO slots, UART, PLIC, and CLINT cleanly.
+  board.ClintDev().AdvanceTicks(1234ULL);
+  board.Uart().Write(prism::Uart16550::kRegScr, 1U, 0x5AU);
+  board.VirtioSlot(2U)->Write(prism::VirtioMmioDevice::kRegStatus, 4U, 3U);
+
+  board.ResetDevices();
+  EXPECT_EQ(board.ClintDev().Mtime(), 0ULL);
+  EXPECT_EQ(board.Uart().Read(prism::Uart16550::kRegScr, 1U), 0ULL);
+  EXPECT_EQ(board.VirtioSlot(2U)->Read(prism::VirtioMmioDevice::kRegStatus, 4U), 0ULL);
+  EXPECT_EQ(rng_ptr->reset_count, 1U);
+}
+
 }  // namespace

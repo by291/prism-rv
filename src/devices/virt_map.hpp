@@ -53,9 +53,46 @@ inline constexpr uint64_t kUartBase = 0x1000'0000ULL;
 inline constexpr uint64_t kUartSize = 0x100ULL;
 inline constexpr uint32_t kUartIrq = 10U;
 
-// VirtIO-MMIO v2 block device (`0x1000_1000`, 4 KiB, PLIC IRQ 1).
-inline constexpr uint64_t kVirtioBlkBase = 0x1000'1000ULL;
-inline constexpr uint64_t kVirtioBlkSize = 0x1000ULL;
-inline constexpr uint32_t kVirtioBlkIrq = 1U;
+// Standard QEMU `virt` 8-slot VirtIO-MMIO bus (`0x1000_1000..0x1000_8000`,
+// stride `4 KiB`, PLIC IRQs `1..8`). Slot 0 is permanently reserved for the
+// primary block device (`VirtioBlkBackend`), matching QEMU `virt` and `xv6`.
+inline constexpr uint32_t kVirtioSlotCount = 8U;
+inline constexpr uint64_t kVirtioMmioBase = 0x1000'1000ULL;
+inline constexpr uint64_t kVirtioMmioStride = 0x1000ULL;
+inline constexpr uint32_t kVirtioIrqBase = 1U;
+inline constexpr uint32_t kVirtioBlkSlot = 0U;
+
+constexpr uint64_t VirtioSlotBase(uint32_t slot) noexcept {
+  return kVirtioMmioBase + static_cast<uint64_t>(slot) * kVirtioMmioStride;
+}
+
+constexpr uint32_t VirtioSlotIrq(uint32_t slot) noexcept {
+  return kVirtioIrqBase + slot;
+}
+
+// Slot 0 aliases preserved for convenience across tests and platform code.
+inline constexpr uint64_t kVirtioBlkBase = VirtioSlotBase(kVirtioBlkSlot);
+inline constexpr uint64_t kVirtioBlkSize = kVirtioMmioStride;
+inline constexpr uint32_t kVirtioBlkIrq = VirtioSlotIrq(kVirtioBlkSlot);
+
+// Header-only VirtIO-MMIO slot descriptor passed from `VirtBoard` to
+// `prism_loader` (`BootLoadRequest` / `BuildVirtFdt`) so MMIO apertures and
+// Devicetree nodes always share a single source of truth without linking
+// `prism_loader` against `prism_devices`.
+struct VirtioMmioSlotDesc {
+  uint32_t slot = 0U;
+  uint64_t base = 0ULL;
+  uint64_t size = kVirtioMmioStride;
+  uint32_t irq = 0U;
+};
+
+constexpr VirtioMmioSlotDesc MakeVirtioSlotDesc(uint32_t slot) noexcept {
+  return VirtioMmioSlotDesc{
+      .slot = slot,
+      .base = VirtioSlotBase(slot),
+      .size = kVirtioMmioStride,
+      .irq = VirtioSlotIrq(slot),
+  };
+}
 
 }  // namespace prism::virt_map

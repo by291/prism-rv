@@ -203,7 +203,7 @@ Result<BootLoadResult> LoadFirmwareBootImages(const BootLoadRequest& req, Addres
   fdt_cfg.num_harts = req.num_harts;
   fdt_cfg.isa = req.isa;
   fdt_cfg.bootargs = req.cmdline;
-  fdt_cfg.has_virtio_blk = req.has_virtio_blk;
+  fdt_cfg.virtio_mmio_slots = req.virtio_mmio_slots;
   if (initrd_size > 0U) {
     // Fixed 64-bit placeholder keeps DTB byte size invariant across address calculation.
     fdt_cfg.initrd_range = std::make_pair(0ULL, 0ULL);

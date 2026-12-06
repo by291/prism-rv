@@ -139,7 +139,7 @@ class VirtioDeviceBackend {
 // VirtIO-MMIO v2 (modern) transport peripheral hosting one `VirtioDeviceBackend`.
 class VirtioMmioDevice final : public Device {
  public:
-  static constexpr uint64_t kSize = virt_map::kVirtioBlkSize;
+  static constexpr uint64_t kSize = virt_map::kVirtioMmioStride;
 
   // VirtIO-MMIO v2 register offsets (VirtIO 1.2 §4.2.2).
   static constexpr uint64_t kRegMagicValue = 0x000ULL;
@@ -255,7 +255,7 @@ class VirtioMmioDevice final : public Device {
 
   AddressSpace& bus_;
   Plic& plic_;
-  uint32_t irq_ = virt_map::kVirtioBlkIrq;
+  uint32_t irq_ = virt_map::kVirtioIrqBase;
   std::unique_ptr<VirtioDeviceBackend> backend_;
   std::function<void(uint64_t paddr)> on_code_page_write_;
   mutable std::mutex mu_;
