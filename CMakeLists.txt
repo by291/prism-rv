@@ -231,6 +231,7 @@ add_executable(prism_unit_tests
   tests/unit/test_machine_elf.cpp
   tests/unit/test_mmu_tlb.cpp
   tests/unit/test_reg_alloc.cpp
+  tests/unit/test_smp.cpp
   tests/unit/test_translator_tb.cpp
   tests/unit/test_translators.cpp
 )

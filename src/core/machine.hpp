@@ -1,32 +1,39 @@
 #pragma once
 
 // =============================================================================
-// core/machine.hpp — Full-System RISC-V Machine & Dispatcher Execution Loop
+// core/machine.hpp — Full-System Multi-Hart RISC-V Machine & Dispatcher Loop
 // =============================================================================
 //
 // Wires together every `prism-rv` subsystem into the QEMU `virt`-compatible
-// RV64 full-system emulator:
+// RV64 full-system emulator supporting 1..8 SMP harts (`--smp <N>`):
 //   - Physical memory map (`AddressSpace`):
 //       * DRAM:        `0x8000_0000` (`cfg.ram_mb` MiB, default 128 MiB)
-//       * CLINT:       `0x0200_0000` (64 KiB)
-//       * PLIC:        `0x0C00_0000` (64 MiB)
+//       * SiFive Test: `0x0010_0000` (4 KiB, poweroff / reset finisher)
+//       * CLINT:       `0x0200_0000` (64 KiB, multi-hart `msip` / `mtimecmp`)
+//       * PLIC:        `0x0C00_0000` (64 MiB, `2 * N` contexts)
 //       * UART0:       `0x1000_0000` (256 B, PLIC IRQ 10)
 //       * VirtIO-blk0: `0x1000_1000` (4 KiB, PLIC IRQ 1)
-//   - Two execution engines over identical `Translator` IR:
-//       * `ExecMode::Jit`: ARM64 native JIT (`Arm64Backend` + `CodeCache` +
-//         `TbCache` direct chaining + inline `JumpCache` + `SoftTlb`).
-//       * `ExecMode::IrInterp`: reference flat IR interpreter (`run_ir_block`).
-//   - Deterministic CLINT `mtime` progression, `MTIP`/`MSIP`/`MEIP`/`SEIP`/`STIP`
-//     arbitration, interactive non-blocking stdin + `WFI` wakeups, `termios`
-//     RAII raw-tty guard, SMC / `fence.i` / `sfence.vma` coherence, and HTIF
-//     `tohost` exit support for `riscv-tests`.
+//   - Per-hart independent execution state (`Machine::Hart`):
+//       * `alignas(64) CpuState`, `CsrBank`, `SoftTlb`, `Mmu`, `Translator`,
+//         `RuntimeEnv`, `ExecStats`, and `JitState` (`Arm64Trampoline`,
+//         `CodeCache`, `Arm64Backend`, `TbCache`).
+//       * Zero global JIT compilation locks; macOS per-thread `MAP_JIT` W^X
+//         runs natively on each hart thread.
+//   - Cross-hart coherence:
+//       * Atomic per-page hart bitmask in `AddressSpace` + wait-free Dekker
+//         remote `SoftTlbEntry::write_tag` shootdown + per-hart SMC queues.
+//       * Shared `condition_variable` coordinating multi-hart `WFI`, CLINT IPIs,
+//         PLIC IRQs, monotonic `mtime`, and clean shutdown.
 // =============================================================================
 
 #include <array>
+#include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -70,6 +77,7 @@ struct MachineConfig {
   std::string disk_path;
   std::string isa_str = "rv64gc_zicntr_sstc";
   size_t ram_mb = 128;
+  uint32_t num_harts = 1U;  // Number of guest RISC-V harts (`1..8`, default `1`).
 
   enum class ExecMode {
     JIT,
@@ -87,6 +95,7 @@ struct MachineConfig {
   // Optional GDB Remote Serial Protocol (RSP) TCP server configuration:
   // non-empty `gdb_listen` (`<port>` or `<host>:<port>`) enables the stub, and
   // `gdb_wait` pauses execution at the entry PC until a debugger attaches.
+  // Currently supported only with `num_harts == 1`.
   std::string gdb_listen;
   bool gdb_wait = true;
 
@@ -97,10 +106,11 @@ struct MachineConfig {
   std::function<void(uint8_t)> uart_tx_callback;
 };
 
-// Full-system RV64 machine owning CPU, CSRs, Sv39 MMU, devices, and JIT/IR runtime.
+// Full-system RV64 machine owning 1..8 harts, shared DRAM/MMIO devices, and JIT/IR runtime.
 class Machine {
  public:
   static constexpr uint64_t kDramBase = 0x8000'0000ULL;
+  static constexpr size_t kSmpCodeCacheBytes = 16ULL * 1024ULL * 1024ULL;
 
   static Result<std::unique_ptr<Machine>> Create(const MachineConfig& cfg);
   ~Machine();
@@ -108,8 +118,8 @@ class Machine {
   Machine(const Machine&) = delete;
   Machine& operator=(const Machine&) = delete;
 
-  // Executes until HTIF `tohost` termination, `--max-insns`, interactive
-  // `Ctrl-A x` / `SIGINT`, or an unrecoverable `WFI` halt. Returns process exit code.
+  // Executes until `SifiveTest` poweroff, HTIF `tohost`, `--max-insns`,
+  // interactive `Ctrl-A x` / `SIGINT`, or an unrecoverable `WFI` halt.
   Result<int> Run();
 
   const ExecStats& Stats() const noexcept { return stats_; }
@@ -118,9 +128,10 @@ class Machine {
   // Returns the bound TCP port of the active GDB stub, or `0` if `--gdb` is disabled.
   uint16_t GdbBoundPort() const noexcept;
 
+  uint32_t HartCount() const noexcept { return static_cast<uint32_t>(harts_.size()); }
   Uart16550& Uart() noexcept { return uart_; }
-  const CpuState& Cpu() const noexcept { return cpu_; }
-  const CsrBank& Csrs() const noexcept { return csrs_; }
+  const CpuState& Cpu(uint32_t hart_id = 0U) const noexcept { return harts_[hart_id]->cpu; }
+  const CsrBank& Csrs(uint32_t hart_id = 0U) const noexcept { return harts_[hart_id]->csrs; }
   const AddressSpace& Bus() const noexcept { return bus_; }
   AddressSpace& Bus() noexcept { return bus_; }
 
@@ -137,7 +148,8 @@ class Machine {
 
     static Result<std::unique_ptr<JitState>> Create(const RuntimeHelperTable& helpers,
                                                     ExecStats* stats,
-                                                    Arm64BackendConfig backend_cfg);
+                                                    Arm64BackendConfig backend_cfg,
+                                                    size_t code_cache_bytes);
 
     Arm64Trampoline trampoline;
     CodeCache code_cache;
@@ -151,25 +163,62 @@ class Machine {
              ExecStats* stats, Arm64BackendConfig backend_cfg);
   };
 
+  // Per-hart isolated execution context; allocated individually and cache-line
+  // padded at `CpuState` to prevent cross-core false sharing under SMP.
+  struct Hart {
+    alignas(64) CpuState cpu{};
+    uint32_t hart_id = 0;
+    SoftTlb tlb;
+    CsrBank csrs;
+    ExecStats stats{};
+    RuntimeEnv env{};
+    Translator translator;
+    Mmu mmu;
+    std::unique_ptr<JitState> jit;
+
+    // Cross-hart SMC invalidation queue populated by remote writers and drained
+    // exclusively on this hart's own thread at slice boundaries and `fence.i`.
+    std::mutex smc_mu;
+    std::vector<uint64_t> pending_smc_pages;
+    std::atomic<bool> has_pending_smc{false};
+
+    uint64_t last_instret = 0;
+    uint64_t tick_remainder = 0;
+
+    Hart(uint32_t id, const IsaConfig& isa, const RuntimeHelperTable& helpers, AddressSpace& bus,
+         std::function<void(uint64_t)> on_code_page_write, bool smp_mode);
+  };
+
   Machine(const MachineConfig& cfg, const IsaConfig& isa, AddressSpace bus);
 
   void ConfigureTracing();
-  void InvalidateCodePage(uint64_t paddr);
-  void FlushAllJit();
-  void FlushVaddrJit();
 
-  bool SyncAfterSlice(uint64_t max_expected_delta, int& exit_code);
-  void AdvanceClintFromRetired(uint64_t max_expected_delta);
-  void SyncIrqLines();
-  bool DeliverPendingIrq();
+  // Cross-hart SMC coherence and per-hart JIT cache management.
+  void MarkHartCodePage(Hart& hart, Addr paddr);
+  void ShootdownRemoteWriteTags(uint32_t self_hart_id);
+  void BroadcastCodePageWrite(uint64_t paddr, int32_t origin_hart_id);
+  void DrainPendingSmc(Hart& hart);
+  void InvalidateHartCodePage(Hart& hart, uint64_t paddr);
+  void FlushAllJit(Hart& hart);
+  void FlushVaddrJit(Hart& hart);
+
+  // Per-hart slice execution, timers, interrupts, and WFI coordination.
+  void RequestStop(int exit_code);
+  void NotifyWakeAll();
+  Status RunHartLoop(Hart& hart, bool is_primary, bool tty_active);
+  bool SyncAfterSlice(Hart& hart, uint64_t max_expected_delta, int& exit_code);
+  void AdvanceClintFromRetired(Hart& hart, uint64_t max_expected_delta);
+  void SyncIrqLines(Hart& hart);
+  bool DeliverPendingIrq(Hart& hart);
   bool PollStdin(int timeout_ms, bool tty_active);
-  bool HandleWfiIdle(bool tty_active);
+  bool HandleWfiIdleSingleHart(Hart& hart, bool tty_active);
+  bool HandleWfiIdleMultiHart(Hart& hart, bool tty_active);
 
-  void RunIrInterpStep(uint32_t max_insns_override = 0);
-  bool StepOneInstruction(int& exit_code);
-  Status RunJitSlice(uint64_t slice_budget);
-  Result<CompiledTb*> ResolveTb(Addr pc);
-  void RaiseImmediateTrap(const TrapCause& trap);
+  void RunIrInterpStep(Hart& hart, uint32_t max_insns_override = 0);
+  bool StepOneInstruction(Hart& hart, int& exit_code);
+  Status RunJitSlice(Hart& hart, uint64_t slice_budget);
+  Result<CompiledTb*> ResolveTb(Hart& hart, Addr pc);
+  void RaiseImmediateTrap(Hart& hart, const TrapCause& trap);
   void PrintStatsSummary() const;
   GdbStopReason BreakpointStopReason(Addr pc) const noexcept;
   void InitGdbCsrList();
@@ -182,24 +231,20 @@ class Machine {
   IsaConfig isa_;
 
   AddressSpace bus_;
-  SoftTlb tlb_;
-  CsrBank csrs_;
-  ExecStats stats_{};
-  RuntimeEnv env_{};
-  CpuState cpu_{};
   RuntimeHelperTable helpers_;
-  Translator translator_;
+  std::mutex mmio_amo_mutex_;
 
-  Clint clint_{};
-  Plic plic_{};
+  Clint clint_;
+  Plic plic_;
   SifiveTest sifive_test_;
   Uart16550 uart_;
   VirtioBlk virtio_blk_;
-  Mmu mmu_;
 
-  std::unique_ptr<JitState> jit_;
+  std::vector<std::unique_ptr<Hart>> harts_;
+  ExecStats stats_{};
   std::optional<Addr> tohost_addr_;
 
+  // Single-hart GDB stub state (only populated when `num_harts == 1` and `--gdb` set).
   std::unique_ptr<GdbAdapter> gdb_adapter_;
   std::unique_ptr<GdbStub> gdb_stub_;
   std::vector<GdbCsrEntry> gdb_csr_list_;
@@ -209,15 +254,24 @@ class Machine {
   bool gdb_hit_bp_ = false;
   bool gdb_wfi_interrupted_ = false;
 
-  uint64_t last_instret_ = 0;
+  // Multi-hart WFI / timer / shutdown coordination.
+  std::mutex wake_mu_;
+  std::condition_variable wake_cv_;
+  uint32_t sleeping_harts_ = 0;
+  std::array<uint64_t, Clint::kMaxHarts> hart_next_timer_{};
+  std::atomic<bool> stop_requested_{false};
+  std::atomic<int> final_exit_code_{0};
+  std::atomic<uint64_t> total_guest_insns_{0};
+
+  std::mutex worker_error_mu_;
+  std::atomic<bool> has_worker_error_{false};
+  Status worker_error_ = Status::Ok();
+
   uint64_t next_stdin_poll_insns_ = 0;
   uint64_t next_gdb_poll_insns_ = 0;
-  uint64_t tick_remainder_ = 0;
   uint64_t insns_per_tick_ = 1;
   double wall_seconds_ = 0.0;
 
-  bool poweroff_requested_ = false;  // Set by `SifiveTest` MMIO poweroff write.
-  int poweroff_exit_code_ = 0;       // Exit status decoded from `SifiveTest` command.
   bool stdin_eof_ = false;
   bool ctrl_a_pending_ = false;
   bool trace_tb_ = false;
