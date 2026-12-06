@@ -4,15 +4,16 @@
 // machine/execution_engine.hpp — Pluggable Hart Execution Engine (`JIT` / `IR`)
 // =============================================================================
 //
-// Extracts all guest instruction execution, TB resolution, ARM64 JIT slice
-// dispatch, `edge_hot` chaining heuristics, and IR-interpreter stepping out of
-// `Machine` behind a clean virtual `ExecutionEngine` boundary:
-//   - `CreateJitExecutionEngine(...)`: ARM64 JIT backend owning per-hart
-//     `Arm64Trampoline`, `CodeCache`, `Arm64Backend`, `TbCache`, and `edge_hot`.
+// Extracts all guest instruction execution, TB resolution, host-agnostic JIT
+// slice dispatch, `edge_hot` chaining heuristics, and IR-interpreter stepping
+// out of `Machine` behind a clean virtual `ExecutionEngine` boundary:
+//   - `CreateJitExecutionEngine(...)`: host JIT engine sharing the process-wide
+//     `JitTrampoline` while owning per-hart `CodeCache`, `JitBackend`, `TbCache`,
+//     and `edge_hot`.
 //   - `CreateIrInterpExecutionEngine(...)`: Reference flat-IR interpreter loop.
 //
-// HEADER HYGIENE: keeps `Arm64Backend`, `Arm64Trampoline`, `CodeCache`,
-// `TbCache`, and all `AsmJit` headers strictly private to `execution_engine.cpp`.
+// HEADER HYGIENE: keeps `JitBackend`, `JitTrampoline`, `CodeCache`, `TbCache`,
+// and all host ISA / AsmJit headers strictly private to `execution_engine.cpp`.
 // =============================================================================
 
 #include <cstddef>

@@ -179,6 +179,8 @@ endif()
 add_library(prism_jit STATIC
   src/jit/code_cache.cpp
   src/jit/jit_backend.cpp
+  src/jit/jit_target.cpp
+  src/jit/jit_trampoline.cpp
   ${PRISM_JIT_MEMORY_SRC}
   src/jit/reg_alloc.cpp
   src/jit/tb_cache.cpp

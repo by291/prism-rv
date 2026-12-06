@@ -314,6 +314,13 @@ TEST(DisassemblerTest, RepeatedAndMultiThreadedReuseProducesIdenticalOutput) {
       0xC0, 0x03, 0x5F, 0xD6,  // ret
   };
 
+  // x86_64 sample: `mov eax, 42` (B8 2A 00 00 00), `nop` (90), `ret` (C3).
+  const std::array<uint8_t, 7> x86_bytes{
+      0xB8, 0x2A, 0x00, 0x00, 0x00,  // mov eax, 0x2a
+      0x90,                          // nop
+      0xC3,                          // ret
+  };
+
   const auto baseline_rv =
       prism::Disassembler::DisassembleRv64(rv_bytes.data(), rv_bytes.size(), 0x8000'0000ULL);
   ASSERT_TRUE(baseline_rv.IsOk()) << baseline_rv.GetStatus().Message();
@@ -325,6 +332,24 @@ TEST(DisassemblerTest, RepeatedAndMultiThreadedReuseProducesIdenticalOutput) {
   ASSERT_TRUE(baseline_arm.IsOk()) << baseline_arm.GetStatus().Message();
   EXPECT_FALSE(baseline_arm.Value().empty());
   EXPECT_NE(baseline_arm.Value().find("0x0000000010000000:"), std::string::npos);
+
+  const auto baseline_x86 =
+      prism::Disassembler::DisassembleX86_64(x86_bytes.data(), x86_bytes.size(), 0x2000'0000ULL);
+  ASSERT_TRUE(baseline_x86.IsOk()) << baseline_x86.GetStatus().Message();
+  EXPECT_FALSE(baseline_x86.Value().empty());
+  EXPECT_NE(baseline_x86.Value().find("0x0000000020000000:"), std::string::npos);
+  EXPECT_NE(baseline_x86.Value().find("ret"), std::string::npos);
+
+  // `DisassembleHost` dispatches cleanly to the selected host architecture.
+  const auto host_arm = prism::Disassembler::DisassembleHost(
+      prism::HostArch::ARM64, arm_bytes.data(), arm_bytes.size(), 0x1000'0000ULL);
+  ASSERT_TRUE(host_arm.IsOk());
+  EXPECT_EQ(host_arm.Value(), baseline_arm.Value());
+
+  const auto host_x86 = prism::Disassembler::DisassembleHost(
+      prism::HostArch::X86_64, x86_bytes.data(), x86_bytes.size(), 0x2000'0000ULL);
+  ASSERT_TRUE(host_x86.IsOk());
+  EXPECT_EQ(host_x86.Value(), baseline_x86.Value());
 
   // Repeated single-thread invocations reuse the thread-local Capstone handles
   // without state drift across valid and SKIPDATA inputs.
@@ -338,6 +363,11 @@ TEST(DisassemblerTest, RepeatedAndMultiThreadedReuseProducesIdenticalOutput) {
         prism::Disassembler::DisassembleArm64(arm_bytes.data(), arm_bytes.size(), 0x1000'0000ULL);
     ASSERT_TRUE(arm_res.IsOk());
     EXPECT_EQ(arm_res.Value(), baseline_arm.Value());
+
+    const auto x86_res =
+        prism::Disassembler::DisassembleX86_64(x86_bytes.data(), x86_bytes.size(), 0x2000'0000ULL);
+    ASSERT_TRUE(x86_res.IsOk());
+    EXPECT_EQ(x86_res.Value(), baseline_x86.Value());
   }
 
   // Concurrent multi-threaded execution initializes independent thread-local
@@ -355,8 +385,11 @@ TEST(DisassemblerTest, RepeatedAndMultiThreadedReuseProducesIdenticalOutput) {
             prism::Disassembler::DisassembleRv64(rv_bytes.data(), rv_bytes.size(), 0x8000'0000ULL);
         const auto arm_res = prism::Disassembler::DisassembleArm64(
             arm_bytes.data(), arm_bytes.size(), 0x1000'0000ULL);
+        const auto x86_res = prism::Disassembler::DisassembleX86_64(
+            x86_bytes.data(), x86_bytes.size(), 0x2000'0000ULL);
         if (!rv_res.IsOk() || rv_res.Value() != baseline_rv.Value() || !arm_res.IsOk() ||
-            arm_res.Value() != baseline_arm.Value()) {
+            arm_res.Value() != baseline_arm.Value() || !x86_res.IsOk() ||
+            x86_res.Value() != baseline_x86.Value()) {
           ok = false;
           break;
         }

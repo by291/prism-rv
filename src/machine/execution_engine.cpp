@@ -24,9 +24,10 @@
 #include "debug/disassembler.hpp"
 #include "ir/ir_interpreter.hpp"
 #include "ir/ir_printer.hpp"
-#include "jit/arm64/arm64_backend.hpp"
-#include "jit/arm64/trampoline.hpp"
 #include "jit/code_cache.hpp"
+#include "jit/jit_backend.hpp"
+#include "jit/jit_target.hpp"
+#include "jit/jit_trampoline.hpp"
 #include "jit/tb_cache.hpp"
 #include "machine/hart_context.hpp"
 #include "mmu/address_space.hpp"
@@ -112,8 +113,9 @@ class IrInterpExecutionEngine final : public ExecutionEngine {
   ExecutionOptions opts_;
 };
 
-// ARM64 JIT execution engine owning per-hart `Arm64Trampoline`, `CodeCache`,
-// `Arm64Backend`, `TbCache`, and the `edge_hot` direct-chaining heuristic table.
+// Host-agnostic JIT execution engine borrowing the process-wide shared
+// `JitTrampoline` while owning per-hart `CodeCache`, `JitBackend`, `TbCache`,
+// and the `edge_hot` direct-chaining heuristic table.
 class JitExecutionEngine final : public ExecutionEngine {
  public:
   struct EdgeHotEntry {
@@ -125,18 +127,17 @@ class JitExecutionEngine final : public ExecutionEngine {
   static constexpr size_t kEdgeHotSize = 4096;
   static constexpr size_t kEdgeHotMask = kEdgeHotSize - 1U;
 
-  JitExecutionEngine(Arm64Trampoline tramp, CodeCache cache, const IsaConfig& isa,
-                     AddressSpace& bus, const RuntimeHelperTable& helpers, ExecStats* stats,
-                     Arm64BackendConfig backend_cfg, ExecutionOptions opts,
-                     ExecutionCallbacks callbacks)
+  JitExecutionEngine(const JitTrampoline& trampoline, CodeCache cache,
+                     std::unique_ptr<JitBackend> backend, const IsaConfig& isa, AddressSpace& bus,
+                     ExecStats* stats, ExecutionOptions opts, ExecutionCallbacks callbacks)
       : isa_(isa),
         bus_(bus),
         opts_(std::move(opts)),
         callbacks_(std::move(callbacks)),
-        trampoline_(std::move(tramp)),
+        trampoline_(trampoline),
         code_cache_(std::move(cache)),
-        backend_(trampoline_, helpers, backend_cfg),
-        tb_cache_(code_cache_, backend_, stats) {}
+        backend_(std::move(backend)),
+        tb_cache_(code_cache_, *backend_, stats) {}
 
   void BindInitialContext(HartContext& hart) noexcept {
     tb_cache_.SetActivePriv(PrivMode::MACHINE);
@@ -446,7 +447,7 @@ class JitExecutionEngine final : public ExecutionEngine {
       opts_.logger->info("[ir] hart={} pc=0x{:x}\n{}", hart.hart_id, pc, PrintIr(block));
     }
 
-    auto compiled_res = backend_.Compile(block, code_cache_);
+    auto compiled_res = backend_->Compile(block, code_cache_);
     if (!compiled_res.IsOk()) {
       return compiled_res.GetStatus();
     }
@@ -464,23 +465,22 @@ class JitExecutionEngine final : public ExecutionEngine {
         return static_cast<CachedTb*>(nullptr);
       }
       block = hart.translator.TranslateBlock(hart.cpu, hart.csrs, hart.mmu, pc, bps, 0U, spec);
-      compiled_res = backend_.Compile(block, code_cache_);
+      compiled_res = backend_->Compile(block, code_cache_);
       if (!compiled_res.IsOk()) {
         return compiled_res.GetStatus();
       }
       compiled = compiled_res.Value();
       if (compiled.entry == nullptr) {
-        return Status::Error(
-            ErrorCode::JIT_ERROR,
-            "JitExecutionEngine::ResolveTb: ARM64 CodeCache too small for single TB");
+        return Status::Error(ErrorCode::JIT_ERROR,
+                             "JitExecutionEngine::ResolveTb: CodeCache too small for single TB");
       }
     }
 
     ++hart.stats.tbs_compiled;
     if (opts_.dump_asm && opts_.logger != nullptr) {
-      auto asm_res = Disassembler::DisassembleArm64(static_cast<const uint8_t*>(compiled.entry),
-                                                    compiled.code_size,
-                                                    reinterpret_cast<uint64_t>(compiled.entry));
+      auto asm_res = Disassembler::DisassembleHost(
+          backend_->Arch(), static_cast<const uint8_t*>(compiled.entry), compiled.code_size,
+          reinterpret_cast<uint64_t>(compiled.entry));
       if (!asm_res.IsOk()) {
         return asm_res.GetStatus();
       }
@@ -495,9 +495,9 @@ class JitExecutionEngine final : public ExecutionEngine {
   ExecutionOptions opts_;
   ExecutionCallbacks callbacks_;
 
-  Arm64Trampoline trampoline_;
+  const JitTrampoline& trampoline_;
   CodeCache code_cache_;
-  Arm64Backend backend_;
+  std::unique_ptr<JitBackend> backend_;
   TbCache tb_cache_;
   std::array<EdgeHotEntry, kEdgeHotSize> edge_hot_{};
 };
@@ -527,10 +527,11 @@ void DeliverTrapToHart(HartContext& hart, const TrapCause& trap, bool trace_trap
 Result<std::unique_ptr<ExecutionEngine>> CreateJitExecutionEngine(
     HartContext& hart, const IsaConfig& isa, AddressSpace& bus, const RuntimeHelperTable& helpers,
     ExecutionOptions opts, ExecutionCallbacks callbacks) {
-  auto trampoline_res = Arm64Trampoline::Create();
+  auto trampoline_res = GetSharedHostTrampoline();
   if (!trampoline_res.IsOk()) {
     return trampoline_res.GetStatus();
   }
+  const JitTrampoline& shared_trampoline = *trampoline_res.Value();
 
   const size_t cache_bytes =
       (opts.code_cache_bytes > 0U) ? opts.code_cache_bytes : CodeCache::kDefaultCapacityBytes;
@@ -539,14 +540,18 @@ Result<std::unique_ptr<ExecutionEngine>> CreateJitExecutionEngine(
     return cache_res.GetStatus();
   }
 
-  const Arm64BackendConfig backend_cfg{
+  const JitBackendOptions backend_opts{
       .enable_inline_stats = opts.enable_inline_stats,
       .verify_ir = false,
   };
+  auto backend_res = CreateHostJitBackend(shared_trampoline, helpers, backend_opts);
+  if (!backend_res.IsOk()) {
+    return backend_res.GetStatus();
+  }
 
   auto engine = std::make_unique<JitExecutionEngine>(
-      std::move(trampoline_res).Value(), std::move(cache_res).Value(), isa, bus, helpers,
-      &hart.stats, backend_cfg, std::move(opts), std::move(callbacks));
+      shared_trampoline, std::move(cache_res).Value(), std::move(backend_res).Value(), isa, bus,
+      &hart.stats, std::move(opts), std::move(callbacks));
   engine->BindInitialContext(hart);
   return std::unique_ptr<ExecutionEngine>(std::move(engine));
 }

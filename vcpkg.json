@@ -11,7 +11,8 @@
       "default-features": false,
       "features": [
         "arm64",
-        "riscv"
+        "riscv",
+        "x86"
       ]
     },
     "cli11",

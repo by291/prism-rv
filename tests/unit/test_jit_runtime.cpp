@@ -23,6 +23,8 @@
 #include "jit/code_cache.hpp"
 #include "jit/jit_backend.hpp"
 #include "jit/jit_memory.hpp"
+#include "jit/jit_target.hpp"
+#include "jit/jit_trampoline.hpp"
 #include "jit/reg_alloc.hpp"
 #include "mmu/soft_tlb.hpp"
 
@@ -1119,6 +1121,48 @@ TEST(JitRuntimeTest, Arm64BackendLiveNzcvClearsAcrossNonWhitelistedOp) {
   ASSERT_TRUE(trampoline.Enter(cpu4, tb_keep.entry).IsOk());
   EXPECT_EQ(cpu4.gpr[6], 0ULL);
   EXPECT_EQ(cpu4.next_pc, 0x8000'2010ULL);
+}
+
+TEST(JitRuntimeTest, SharedHostTrampolineAndBackendFactoryCompileAndRun) {
+  // Process-wide shared trampoline returns the exact same singleton pointer on
+  // repeated queries and matches `CurrentHostArch()`.
+  const auto tramp_res1 = prism::GetSharedHostTrampoline();
+  const auto tramp_res2 = prism::GetSharedHostTrampoline();
+  ASSERT_TRUE(tramp_res1.IsOk()) << tramp_res1.GetStatus().Message();
+  ASSERT_TRUE(tramp_res2.IsOk()) << tramp_res2.GetStatus().Message();
+  ASSERT_NE(tramp_res1.Value(), nullptr);
+  EXPECT_EQ(tramp_res1.Value(), tramp_res2.Value());
+  EXPECT_EQ(tramp_res1.Value()->Arch(), prism::CurrentHostArch());
+
+  const prism::JitTrampoline& trampoline = *tramp_res1.Value();
+  const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
+  auto backend_res = prism::CreateHostJitBackend(trampoline, helpers);
+  ASSERT_TRUE(backend_res.IsOk()) << backend_res.GetStatus().Message();
+  std::unique_ptr<prism::JitBackend> backend = std::move(backend_res).Value();
+  ASSERT_NE(backend, nullptr);
+  EXPECT_EQ(backend->Arch(), prism::CurrentHostArch());
+
+  auto cache_res = prism::CodeCache::Create(64 * 1024);
+  ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
+  prism::CodeCache cache = std::move(cache_res).Value();
+
+  prism::IrBuilder b(0x8000'3000ULL);
+  const prism::IrTemp a = b.EmitReadGpr(1);
+  const prism::IrTemp c = b.EmitConst(41ULL);
+  const prism::IrTemp sum = b.EmitAlu(prism::IrOp::ADD, a, c);
+  b.EmitWriteGpr(2, sum);
+  b.EmitExitDirect(0, 0x8000'3004ULL, 1);
+
+  auto tb_res = backend->Compile(b.Block(), cache);
+  ASSERT_TRUE(tb_res.IsOk()) << tb_res.GetStatus().Message();
+
+  prism::CpuState cpu{};
+  cpu.gpr[1] = 1ULL;
+  cpu.exec_budget = 10;
+  ASSERT_TRUE(trampoline.Enter(cpu, tb_res.Value().entry).IsOk());
+  EXPECT_EQ(cpu.gpr[2], 42ULL);
+  EXPECT_EQ(cpu.instret, 1ULL);
+  EXPECT_EQ(cpu.exec_budget, 9);
 }
 
 }  // namespace

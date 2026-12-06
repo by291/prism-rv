@@ -27,12 +27,6 @@
 
 namespace prism {
 
-// Native host ISA targeted by a `JitBackend` / `JitTrampoline` / `Disassembler`.
-enum class HostArch : uint8_t {
-  ARM64 = 0,
-  X86_64 = 1,
-};
-
 // Reason code written to `CpuState::exit_reason` by compiled TBs before
 // branching to the shared trampoline exit epilogue.
 enum class JitExitReason : uint64_t {

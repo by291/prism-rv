@@ -20,6 +20,7 @@
 
 #include "ir/ir_verifier.hpp"
 #include "jit/arm64/arm64_emitter.hpp"
+#include "jit/arm64/trampoline.hpp"
 #include "jit/reg_alloc.hpp"
 #include "jit/target_reg_info.hpp"
 
@@ -44,7 +45,7 @@ struct Arm64Backend::CompileScratch {
   std::vector<uint8_t> emit_buf;
 };
 
-Arm64Backend::Arm64Backend(const Arm64Trampoline& trampoline, const RuntimeHelperTable& helpers,
+Arm64Backend::Arm64Backend(const JitTrampoline& trampoline, const RuntimeHelperTable& helpers,
                            Arm64BackendConfig cfg)
     : trampoline_(trampoline),
       helpers_(helpers),

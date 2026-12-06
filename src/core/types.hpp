@@ -42,6 +42,12 @@ enum class PrivMode : uint8_t {
   MACHINE = 3,
 };
 
+// Native host ISA targeted by a `JitBackend`, `JitTrampoline`, or `Disassembler`.
+enum class HostArch : uint8_t {
+  ARM64 = 0,
+  X86_64 = 1,
+};
+
 // Returns `true` iff `size` is a valid RISC-V / MMIO scalar bus access width
 // (`1`, `2`, `4`, or `8` bytes).
 constexpr bool IsValidAccessSize(uint8_t size) noexcept {

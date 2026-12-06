@@ -1,5 +1,5 @@
 // =============================================================================
-// debug/disassembler.cpp — Capstone RV64 & ARM64 Disassembler Implementation
+// debug/disassembler.cpp — Capstone RV64, ARM64, & x86_64 Disassembler
 // =============================================================================
 //
 // Caches one lazily initialized RAII Capstone handle per `(arch, mode)` inside
@@ -99,6 +99,25 @@ Result<std::string> Disassembler::DisassembleArm64(const uint8_t* code, size_t s
                                                    uint64_t start_addr) {
   thread_local const CapstoneHandleGuard kArm64Handle(CS_ARCH_ARM64, CS_MODE_ARM);
   return DisassembleWithHandle(kArm64Handle, code, size, start_addr);
+}
+
+Result<std::string> Disassembler::DisassembleX86_64(const uint8_t* code, size_t size,
+                                                    uint64_t start_addr) {
+  thread_local const CapstoneHandleGuard kX86_64Handle(CS_ARCH_X86, CS_MODE_64);
+  return DisassembleWithHandle(kX86_64Handle, code, size, start_addr);
+}
+
+Result<std::string> Disassembler::DisassembleHost(HostArch arch, const uint8_t* code, size_t size,
+                                                  uint64_t start_addr) {
+  switch (arch) {
+    case HostArch::ARM64:
+      return DisassembleArm64(code, size, start_addr);
+    case HostArch::X86_64:
+      return DisassembleX86_64(code, size, start_addr);
+  }
+
+  return Status::Errorf(ErrorCode::INVALID_ARGUMENT, "Disassembler: unsupported HostArch {}",
+                        static_cast<unsigned>(arch));
 }
 
 }  // namespace prism

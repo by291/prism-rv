@@ -23,9 +23,9 @@
 #include "core/runtime_helpers.hpp"
 #include "core/status.hpp"
 #include "ir/ir_block.hpp"
-#include "jit/arm64/trampoline.hpp"
 #include "jit/code_cache.hpp"
 #include "jit/jit_backend.hpp"
+#include "jit/jit_trampoline.hpp"
 
 namespace prism {
 
@@ -38,7 +38,7 @@ struct Arm64BackendConfig {
 // Apple Silicon / Darwin AAPCS64 JIT compilation backend.
 class Arm64Backend final : public JitBackend {
  public:
-  Arm64Backend(const Arm64Trampoline& trampoline, const RuntimeHelperTable& helpers,
+  Arm64Backend(const JitTrampoline& trampoline, const RuntimeHelperTable& helpers,
                Arm64BackendConfig cfg = {});
   ~Arm64Backend() override;
 
@@ -60,7 +60,7 @@ class Arm64Backend final : public JitBackend {
   // private to `arm64_backend.cpp`.
   struct CompileScratch;
 
-  const Arm64Trampoline& trampoline_;
+  const JitTrampoline& trampoline_;
   RuntimeHelperTable helpers_;
   Arm64BackendConfig cfg_;
   std::unique_ptr<CompileScratch> scratch_;
