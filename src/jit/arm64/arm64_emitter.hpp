@@ -38,6 +38,7 @@
 #include "core/types.hpp"
 #include "ir/ir_block.hpp"
 #include "ir/ir_op.hpp"
+#include "jit/jit_backend.hpp"
 #include "jit/reg_alloc.hpp"
 #include "jit/tb_cache.hpp"
 #include "mmu/soft_tlb.hpp"

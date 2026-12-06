@@ -238,8 +238,9 @@ void TbCache::RegisterPatchOwner(void* patch_addr, CompiledTb* tb, uint8_t slot)
     return;
   }
 
-  // Reclaim tombstones in place before growing so SMC-heavy workloads do not
-  // monotonically double `patch_owner_table_`.
+  // Keep `occupied + tombstones` strictly below 50% capacity so linear probing
+  // always terminates quickly. When live entries alone are below 50%, rehash
+  // in place to drop tombstones without doubling `patch_owner_table_`.
   if ((patch_owner_count_ + patch_owner_tombstones_ + 1U) * 2U >= patch_owner_table_.size()) {
     const size_t next_cap = (patch_owner_count_ * 2U >= patch_owner_table_.size())
                                 ? (patch_owner_table_.size() * 2U)
@@ -251,6 +252,9 @@ void TbCache::RegisterPatchOwner(void* patch_addr, CompiledTb* tb, uint8_t slot)
   size_t idx = PtrHash(patch_addr, mask);
   size_t first_tombstone = patch_owner_table_.size();
 
+  // Three-state linear probe: update in place if `patch_addr` already exists;
+  // otherwise reuse the earliest tombstone seen along the probe chain once an
+  // empty slot confirms the key is absent.
   while (true) {
     PatchOwnerSlot& entry = patch_owner_table_[idx];
     if (entry.state == kSlotEmpty) {
@@ -262,14 +266,17 @@ void TbCache::RegisterPatchOwner(void* patch_addr, CompiledTb* tb, uint8_t slot)
       ++patch_owner_count_;
       return;
     }
+
     if (entry.state == kSlotOccupied && entry.patch_addr == patch_addr) {
       entry.tb = tb;
       entry.slot = slot;
       return;
     }
+
     if (entry.state == kSlotTombstone && first_tombstone == patch_owner_table_.size()) {
       first_tombstone = idx;
     }
+
     idx = (idx + 1U) & mask;
   }
 }
@@ -281,11 +288,15 @@ void TbCache::ErasePatchOwner(void* patch_addr, const CompiledTb* expected_tb) n
 
   const size_t mask = patch_owner_table_.size() - 1U;
   size_t idx = PtrHash(patch_addr, mask);
+
+  // Convert the matching occupied slot into a tombstone so subsequent probes
+  // across the same cluster never terminate prematurely.
   while (true) {
     PatchOwnerSlot& entry = patch_owner_table_[idx];
     if (entry.state == kSlotEmpty) {
       return;
     }
+
     if (entry.state == kSlotOccupied && entry.patch_addr == patch_addr) {
       if (entry.tb == expected_tb) {
         entry.patch_addr = nullptr;
@@ -297,6 +308,7 @@ void TbCache::ErasePatchOwner(void* patch_addr, const CompiledTb* expected_tb) n
       }
       return;
     }
+
     idx = (idx + 1U) & mask;
   }
 }
@@ -427,12 +439,20 @@ CompiledTb* TbCache::Insert(const TbKey& key, uint64_t vaddr, const CompiledTb& 
     rec.tb.key_priv = key.priv;
     rec.tb.invalidated = false;
 
+    // Append the new live `TbRecord` into stable `std::deque` storage and
+    // publish it under `key`. Multiple non-`pcrel` VA aliases (e.g. `0x...FFE`
+    // straddle TBs spanning different second physical pages) may intentionally
+    // coexist across `vaddr_slots` / `page_tbs_` / `straddle_tbs_`, so
+    // `live_tb_count_` tracks every non-invalidated record independently of
+    // `phys_count_`.
     tbs_.push_back(rec);
     TbRecord* const rec_ptr = &tbs_.back();
     stored = &rec_ptr->tb;
     ++live_tb_count_;
     PhysInsertOrReplace(key, stored);
 
+    // Register reverse indices (`page0_idx`, optional `page1_idx`, optional
+    // `straddle_idx`) so subsequent invalidations detach in strict O(1).
     auto& list0 = page_tbs_[stored->phys_page0];
     rec_ptr->page0_idx = static_cast<uint32_t>(list0.size());
     list0.push_back(rec_ptr);
@@ -448,6 +468,8 @@ CompiledTb* TbCache::Insert(const TbKey& key, uint64_t vaddr, const CompiledTb& 
       straddle_tbs_.push_back(rec_ptr);
     }
 
+    // Index direct-chaining patch addresses back to `(stored, slot)` for O(1)
+    // lookup when chaining from an unchained direct-exit stub.
     for (uint8_t slot = 0U; slot < 2U; ++slot) {
       if (stored->exit_patch_addrs[slot] != nullptr) {
         RegisterPatchOwner(stored->exit_patch_addrs[slot], stored, slot);

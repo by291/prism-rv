@@ -72,6 +72,8 @@ Result<CompiledTb> Arm64Backend::Compile(const IrBlock& block, CodeCache& cache)
                          "Arm64Backend::Compile: trampoline exit epilogue is null");
   }
 
+  // Stage 1: Analyze immediate folding / branch targets and allocate registers
+  // into reusable per-backend scratch buffers.
   CompileScratch& s = *scratch_;
   AnalyzeArm64Folding(block, s.folding);
   AllocateRegisters(block, s.target_reg_info, &s.folding.elided_temps, s.regalloc_scratch,
@@ -83,7 +85,8 @@ Result<CompiledTb> Arm64Backend::Compile(const IrBlock& block, CodeCache& cache)
         s.regalloc_result.spill_bytes_needed);
   }
 
-  // Soft-reset keeps AsmJit's internal zone slabs allocated across TB compiles.
+  // Stage 2: Soft-reset AsmJit's zone slabs and emit TB entry budget guard,
+  // lowered IR body, and deferred slow-path / exit stubs.
   s.code.reset(asmjit::ResetPolicy::kSoft);
   if (const asmjit::Error init_err = s.code.init(asmjit::Environment::host());
       init_err != asmjit::kErrorOk) {
@@ -110,6 +113,10 @@ Result<CompiledTb> Arm64Backend::Compile(const IrBlock& block, CodeCache& cache)
     return ctx.error;
   }
 
+  // Stage 3: Flatten sections, resolve intra-TB labels, and relocate to base 0.
+  // All internal branches and `adr` references are PC-relative while external
+  // targets use explicit 64-bit `movz`/`movk` sequences, so the resulting bytes
+  // are position-independent and ready for `CodeCache::Emit`.
   ctx.Check(s.code.flatten(), "CodeHolder::flatten");
   ctx.Check(s.code.resolveUnresolvedLinks(), "CodeHolder::resolveUnresolvedLinks");
   if (!ctx.Ok()) {
@@ -122,9 +129,6 @@ Result<CompiledTb> Arm64Backend::Compile(const IrBlock& block, CodeCache& cache)
                          "Arm64Backend::Compile: empty generated machine code");
   }
 
-  // All internal branches and `adr` references are PC-relative; external targets
-  // use explicit 64-bit `movz`/`movk` sequences, so relocating to 0 yields
-  // position-independent code bytes ready for `CodeCache::Emit`.
   ctx.Check(s.code.relocateToBase(0), "CodeHolder::relocateToBase");
   if (!ctx.Ok()) {
     return ctx.error;
@@ -137,6 +141,8 @@ Result<CompiledTb> Arm64Backend::Compile(const IrBlock& block, CodeCache& cache)
     return ctx.error;
   }
 
+  // Stage 4: Copy executable bytes into `CodeCache` (16-byte aligned) and
+  // resolve the runtime addresses of any patchable direct-chaining `B` slots.
   uint8_t* const entry = cache.Emit(s.emit_buf.data(), code_size, 16);
   if (entry == nullptr) {
     return CompiledTb{};
@@ -148,6 +154,7 @@ Result<CompiledTb> Arm64Backend::Compile(const IrBlock& block, CodeCache& cache)
   tb.start_pc = block.start_pc;
   tb.guest_insns = block.guest_insn_count;
   tb.pcrel = block.pcrel;
+
   for (uint8_t slot = 0; slot < 2; ++slot) {
     if (ctx.direct_slot_used[slot]) {
       const size_t patch_off =

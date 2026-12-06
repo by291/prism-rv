@@ -24,10 +24,10 @@ namespace {
 class CapstoneHandleGuard {
  public:
   CapstoneHandleGuard(cs_arch arch, cs_mode mode) noexcept {
-    open_err_ = cs_open(arch, mode, &handle_);
-    if (open_err_ == CS_ERR_OK) {
+    init_err_ = cs_open(arch, mode, &handle_);
+    if (init_err_ == CS_ERR_OK) {
       // Keep disassembling across unrecognized words/padding rather than aborting early.
-      (void)cs_option(handle_, CS_OPT_SKIPDATA, CS_OPT_ON);
+      init_err_ = cs_option(handle_, CS_OPT_SKIPDATA, CS_OPT_ON);
     }
   }
 
@@ -43,11 +43,11 @@ class CapstoneHandleGuard {
   CapstoneHandleGuard& operator=(CapstoneHandleGuard&&) = delete;
 
   csh Handle() const noexcept { return handle_; }
-  cs_err OpenError() const noexcept { return open_err_; }
+  cs_err InitError() const noexcept { return init_err_; }
 
  private:
   csh handle_ = 0;
-  cs_err open_err_ = CS_ERR_OK;
+  cs_err init_err_ = CS_ERR_OK;
 };
 
 Result<std::string> DisassembleWithHandle(const CapstoneHandleGuard& guard, const uint8_t* code,
@@ -56,9 +56,9 @@ Result<std::string> DisassembleWithHandle(const CapstoneHandleGuard& guard, cons
     return std::string{};
   }
 
-  if (guard.OpenError() != CS_ERR_OK) {
-    return Status::Errorf(ErrorCode::INTERNAL_ERROR, "Disassembler: cs_open failed: {}",
-                          cs_strerror(guard.OpenError()));
+  if (guard.InitError() != CS_ERR_OK) {
+    return Status::Errorf(ErrorCode::INTERNAL_ERROR, "Disassembler: Capstone init failed: {}",
+                          cs_strerror(guard.InitError()));
   }
 
   cs_insn* insns = nullptr;

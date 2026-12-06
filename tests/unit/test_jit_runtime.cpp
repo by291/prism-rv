@@ -878,8 +878,8 @@ TEST(JitRuntimeTest, Arm64BackendSpilledSoftTlbFastPathAndEdgeMisses) {
   backend_cfg.enable_inline_stats = true;
   prism::Arm64Backend backend(trampoline, helpers, backend_cfg);
 
-  // Build an IR block with 25 simultaneously live temps so linear-scan regalloc
-  // is guaranteed to spill `vaddr` (the longest-lived temp spilled last) into a
+  // Build an IR block with 26 simultaneously live temps (24 pinned + `vaddr` +
+  // `store_val`) so linear-scan regalloc is guaranteed to spill `vaddr` into a
   // stack slot before `GUEST_LOAD` and `GUEST_STORE`.
   prism::IrBuilder b(0x8000'0000ULL);
   std::array<prism::IrTemp, 24> pinned{};
@@ -1005,9 +1005,10 @@ TEST(JitRuntimeTest, Arm64BackendLiveNzcvClearsAcrossNonWhitelistedOp) {
   const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
   prism::Arm64Backend backend(trampoline, helpers);
 
-  // Case A: Non-whitelisted `DIV` (which clobbers ARM64 NZCV internally) sits
-  // between `SET_COND` and `BRANCH_COND`. `LiveNzcv` must auto-clear so the
-  // branch tests the materialized boolean temp rather than stale `DIV` flags.
+  // Case A: Non-whitelisted `DIV` (which clobbers ARM64 NZCV internally via
+  // `cmp x, INT64_MIN`) sits between `SET_COND` and `BRANCH_COND`. `LiveNzcv`
+  // must auto-clear so the branch tests the materialized boolean temp rather
+  // than stale `DIV` flags.
   prism::IrBuilder b_div(0x8000'1000ULL);
   const prism::IrTemp a = b_div.EmitReadGpr(1);
   const prism::IrTemp b = b_div.EmitReadGpr(2);
@@ -1027,28 +1028,31 @@ TEST(JitRuntimeTest, Arm64BackendLiveNzcvClearsAcrossNonWhitelistedOp) {
   ASSERT_TRUE(tb_div_res.IsOk()) << tb_div_res.GetStatus().Message();
   const prism::CompiledTb tb_div = tb_div_res.Value();
 
-  // `a < b` is true (`1 < 5`), while `DIV(10, 0)` runs its divide-by-zero flag
-  // path right before `BRANCH_COND`; must still branch to `0x8000'1020`.
+  // Discriminating case 1: `a < b` is TRUE (`1 < 5`), while `DIV(-5, 2)`
+  // executes `cmp -5, INT64_MIN` leaving `N=0, V=0` (signed `LT` == FALSE!).
+  // If `LiveNzcv` had not been cleared across `DIV`, `b.lt` would wrongly fall
+  // through to `0x8000'1010` instead of branching to `0x8000'1020`.
   prism::CpuState cpu1{};
   cpu1.gpr[1] = 1ULL;
   cpu1.gpr[2] = 5ULL;
-  cpu1.gpr[3] = 10ULL;
-  cpu1.gpr[4] = 0ULL;
+  cpu1.gpr[3] = static_cast<uint64_t>(-5LL);
+  cpu1.gpr[4] = 2ULL;
   cpu1.exec_budget = 10;
   ASSERT_TRUE(trampoline.Enter(cpu1, tb_div.entry).IsOk());
-  EXPECT_EQ(cpu1.gpr[5], ~uint64_t{0});
+  EXPECT_EQ(cpu1.gpr[5], static_cast<uint64_t>(-2LL));
   EXPECT_EQ(cpu1.next_pc, 0x8000'1020ULL);
 
-  // `a < b` is false (`9 < 2`), while `DIV(10, 2)` leaves non-zero quotient;
-  // must fall through to `0x8000'1010`.
+  // Discriminating case 2: `a < b` is FALSE (`9 < 2`), while `DIV(INT64_MIN, 2)`
+  // executes `cmp INT64_MIN, INT64_MIN` (`Z=1, N=0, V=0`) and then `cmp 2, -1`
+  // leaving distinct flags; must still fall through to `0x8000'1010`.
   prism::CpuState cpu2{};
   cpu2.gpr[1] = 9ULL;
   cpu2.gpr[2] = 2ULL;
-  cpu2.gpr[3] = 10ULL;
+  cpu2.gpr[3] = uint64_t{1} << 63;
   cpu2.gpr[4] = 2ULL;
   cpu2.exec_budget = 10;
   ASSERT_TRUE(trampoline.Enter(cpu2, tb_div.entry).IsOk());
-  EXPECT_EQ(cpu2.gpr[5], 5ULL);
+  EXPECT_EQ(cpu2.gpr[5], static_cast<uint64_t>(INT64_MIN / 2));
   EXPECT_EQ(cpu2.next_pc, 0x8000'1010ULL);
 
   // Case B: Whitelisted flag-preserving ops (`WRITE_GPR`, `FENCE`) between

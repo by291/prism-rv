@@ -352,6 +352,8 @@ void EmitOutOfLineStubs(EmitCtx& ctx) {
     const uint64_t packed_arg = PackMemArg(width, inst.insns_so_far);
 
     if (inst.op == IrOp::GUEST_LOAD) {
+      // Skip zeroing unused C-ABI slots here because `x2..x4` are explicitly
+      // populated immediately below (`packed_arg`, `guest_pc`, and `0`).
       const IrTemp args[1] = {inst.src1};
       EmitMoveArgsToCAbi(ctx, args, 1, /*zero_unused=*/false);
       EmitMovU64(ctx, asmjit::a64::x2, packed_arg);
@@ -364,6 +366,8 @@ void EmitOutOfLineStubs(EmitCtx& ctx) {
       EmitHelperBlrAndTrapCheck(ctx, reinterpret_cast<uint64_t>(ctx.helpers.load_slow));
       ctx.CommitDst(inst.dst, asmjit::a64::x0);
     } else {
+      // Skip zeroing unused C-ABI slots here because `x3` (`packed_arg`) and
+      // `x4` (`guest_pc`) are explicitly populated immediately below.
       const IrTemp args[2] = {inst.src1, inst.src2};
       EmitMoveArgsToCAbi(ctx, args, 2, /*zero_unused=*/false);
       EmitMovU64(ctx, asmjit::a64::x3, packed_arg);

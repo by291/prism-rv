@@ -311,6 +311,8 @@ void EmitAddSubImm64(EmitCtx& ctx, const asmjit::a64::GpX& d, const asmjit::a64:
   }
 }
 
+namespace {
+
 // Explicit opt-in whitelist of IR opcodes whose ARM64 lowering is guaranteed
 // NEVER to clobber host NZCV flags. Every other opcode (including any future
 // `IrOp` added later) defaults to clearing `ctx.live_nzcv` automatically.
@@ -869,6 +871,8 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
       return;
   }
 }
+
+}  // namespace
 
 void EmitInst(EmitCtx& ctx, size_t idx) {
   const IrInst& inst = ctx.block.insts[idx];

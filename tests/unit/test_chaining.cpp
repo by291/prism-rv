@@ -1299,11 +1299,13 @@ TEST(ChainingTest, StraddleMultiVaAliasesInvalidateIndependentlyAcrossPageAndVad
   tb1.entry = code1;
   tb1.code_size = 16U;
   tb1.start_pc = kVa1;
+  tb1.exit_patch_addrs[0] = code1 + 4;
 
   CompiledTb tb2{};
   tb2.entry = code2;
   tb2.code_size = 16U;
   tb2.start_pc = kVa2;
+  tb2.exit_patch_addrs[0] = code2 + 4;
 
   // Insert two distinct `0x...FFE` straddling TBs sharing `shared_key` (`P0+0xFFE`),
   // spanning different second physical pages (`P1` vs `P2`).
@@ -1313,18 +1315,27 @@ TEST(ChainingTest, StraddleMultiVaAliasesInvalidateIndependentlyAcrossPageAndVad
   ASSERT_NE(stored1, nullptr);
   ASSERT_NE(stored2, nullptr);
   EXPECT_EQ(h.tb_cache.LookupPhys(shared_key), stored2);
+  EXPECT_EQ(h.tb_cache.TbCount(), 2U);
+  EXPECT_EQ(h.tb_cache.PatchOwnerCount(), 2U);
 
-  // Evicting `P1` invalidates `stored1` ONLY and must NOT remove `stored2` from
-  // `straddle_tbs_` or `phys_table_`.
+  // Evicting `P1` (the OLDER alias) invalidates `stored1` ONLY and must NOT
+  // remove `stored2` from `straddle_tbs_`, `phys_table_`, or `patch_owner_table_`.
   EXPECT_EQ(h.tb_cache.InvalidatePhysPage(kP1), 1U);
   EXPECT_TRUE(stored1->invalidated);
   EXPECT_FALSE(stored2->invalidated);
   EXPECT_EQ(h.tb_cache.LookupPhys(shared_key), stored2);
+  EXPECT_EQ(h.tb_cache.TbCount(), 1U);
+  EXPECT_EQ(h.tb_cache.PatchOwnerCount(), 1U);
+  EXPECT_EQ(h.tb_cache.LookupPatchOwner(code1 + 4).first, nullptr);
+  EXPECT_EQ(h.tb_cache.LookupPatchOwner(code2 + 4).first, stored2);
 
   // A subsequent `FlushVaddrCache` MUST still invalidate `stored2` and clear `shared_key`.
   h.tb_cache.FlushVaddrCache();
   EXPECT_TRUE(stored2->invalidated);
   EXPECT_EQ(h.tb_cache.LookupPhys(shared_key), nullptr);
+  EXPECT_EQ(h.tb_cache.TbCount(), 0U);
+  EXPECT_EQ(h.tb_cache.PatchOwnerCount(), 0U);
+  EXPECT_EQ(h.tb_cache.LookupPatchOwner(code2 + 4).first, nullptr);
 }
 
 TEST(ChainingTest, PcRelUserTbsReuseCodeAndSamePageChainsAcrossAslrVirtualAddresses) {
@@ -1650,6 +1661,37 @@ TEST(ChainingTest, PatchOwnerTombstonesLiveTbCountMultiVaAndClassifyChain) {
     EXPECT_EQ(h.tb_cache.InvalidatePhysPage(src_pa_base + 0x2000ULL), 1U);
     EXPECT_EQ(h.tb_cache.TbCount(), 0U);
     EXPECT_EQ(h.tb_cache.PatchOwnerCount(), 0U);
+  }
+
+  // 4. Stress >9,000 SMC insert + invalidate cycles across distinct patch
+  //    addresses to cross the `16384 / 2 = 8192` tombstone threshold and verify
+  //    in-place `RehashPatchOwners` reclaims tombstones cleanly without drift.
+  {
+    constexpr size_t kSmcCycles = 9000U;
+    constexpr uint64_t kSmcPage = kDramBase + 0x30000ULL;
+    const TbKey smc_key{kSmcPage, PrivMode::MACHINE, 0U};
+
+    // Synthetic distinct 4-byte-aligned addresses for each cycle so every
+    // insert probes a fresh `patch_addr` and every invalidate leaves a tombstone.
+    std::vector<uint32_t> fake_slots(kSmcCycles * 2U, 0U);
+
+    h.tb_cache.SetActivePriv(PrivMode::MACHINE);
+    for (size_t i = 0; i < kSmcCycles; ++i) {
+      CompiledTb synth{};
+      synth.entry = &fake_slots[i * 2U];
+      synth.code_size = 8U;
+      synth.start_pc = kSmcPage;
+      synth.exit_patch_addrs[0] = &fake_slots[i * 2U + 1U];
+
+      CompiledTb* const stored = h.tb_cache.Insert(smc_key, kSmcPage, synth);
+      ASSERT_NE(stored, nullptr);
+      ASSERT_EQ(h.tb_cache.LookupPatchOwner(synth.exit_patch_addrs[0]).first, stored);
+      ASSERT_EQ(h.tb_cache.InvalidatePhysPage(kSmcPage), 1U);
+    }
+
+    EXPECT_EQ(h.tb_cache.TbCount(), 0U);
+    EXPECT_EQ(h.tb_cache.PatchOwnerCount(), 0U);
+    EXPECT_EQ(h.tb_cache.LookupPatchOwner(&fake_slots.back()).first, nullptr);
   }
 }
 
