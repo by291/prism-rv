@@ -60,6 +60,14 @@ void RunIrBlock(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hooks
                 }
                 break;
 
+            case IrOp::READ_FPR:
+                temps[inst.dst] = cpu.fpr[inst.subop];
+                break;
+
+            case IrOp::WRITE_FPR:
+                cpu.fpr[inst.subop] = temps[inst.src1];
+                break;
+
             case IrOp::MOV:
             case IrOp::SEXT32:
             case IrOp::ZEXT32:

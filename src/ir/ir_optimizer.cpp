@@ -28,12 +28,12 @@ std::vector<uint32_t> CountTempDefs(const IrBlock& block) {
 }
 
 // Marks all instruction indices targeted by any `BranchCond` inside `block`.
-std::vector<bool> FindBranchTargets(const IrBlock& block) {
+std::vector<uint8_t> FindBranchTargets(const IrBlock& block) {
     const size_t n = block.insts.size();
-    std::vector<bool> targets(n, false);
+    std::vector<uint8_t> targets(n, 0U);
     for (const IrInst& inst : block.insts) {
         if (inst.op == IrOp::BRANCH_COND && inst.imm < n) {
-            targets[static_cast<size_t>(inst.imm)] = true;
+            targets[static_cast<size_t>(inst.imm)] = 1U;
         }
     }
     return targets;
@@ -311,67 +311,100 @@ void FoldAndSimplifyPass(IrBlock& block) {
     }
 }
 
-// Pass 2: Intra-TB guest GPR read/write caching with strict trap-precision
+// Pass 2: Intra-TB guest GPR & FPR read/write caching with strict trap-precision
 // flush barriers before `GuestLoad`, `GuestStore`, `CallHelper`, `BranchCond`,
 // and block exits, plus cache invalidation after `CallHelper`.
+// Note: `gpr[0]` (`x0`) is hardwired zero, whereas `fpr[0]` (`f0`) is a normal
+// read-write floating-point register and MUST be cached/flushed like `f1..f31`.
 void CoalesceGprsAndInsertBarriers(IrBlock& block) {
     const size_t n = block.insts.size();
-    const std::vector<bool> is_branch_target = FindBranchTargets(block);
+    const std::vector<uint8_t> is_branch_target = FindBranchTargets(block);
 
-    std::array<IrTemp, kNumGprs> cached_temp{};
-    cached_temp.fill(kInvalidTemp);
-    std::array<bool, kNumGprs> dirty{};
-    std::array<Addr, kNumGprs> dirty_pc{};
-    std::array<uint16_t, kNumGprs> dirty_insns{};
+    std::array<IrTemp, kNumGprs> cached_gpr{};
+    cached_gpr.fill(kInvalidTemp);
+    std::array<uint8_t, kNumGprs> dirty_gpr{};
+    std::array<Addr, kNumGprs> dirty_gpr_pc{};
+    std::array<uint16_t, kNumGprs> dirty_gpr_insns{};
+
+    std::array<IrTemp, kNumFprs> cached_fpr{};
+    cached_fpr.fill(kInvalidTemp);
+    std::array<uint8_t, kNumFprs> dirty_fpr{};
+    std::array<Addr, kNumFprs> dirty_fpr_pc{};
+    std::array<uint16_t, kNumFprs> dirty_fpr_insns{};
 
     std::vector<IrInst> out;
     out.reserve(n);
     std::vector<size_t> old_to_new(n + 1, 0);
 
-    auto flush_reg = [&](RegIdx reg) {
-        if (!dirty[reg]) {
+    auto flush_gpr = [&](RegIdx reg) {
+        if (dirty_gpr[reg] == 0U) {
             return;
         }
         IrInst wr{};
         wr.op = IrOp::WRITE_GPR;
-        wr.src1 = cached_temp[reg];
+        wr.src1 = cached_gpr[reg];
         wr.subop = reg;
-        wr.guest_pc = dirty_pc[reg];
-        wr.insns_so_far = dirty_insns[reg];
+        wr.guest_pc = dirty_gpr_pc[reg];
+        wr.insns_so_far = dirty_gpr_insns[reg];
         out.push_back(wr);
-        dirty[reg] = false;
+        dirty_gpr[reg] = 0U;
+    };
+
+    auto flush_fpr = [&](RegIdx reg) {
+        if (dirty_fpr[reg] == 0U) {
+            return;
+        }
+        IrInst wr{};
+        wr.op = IrOp::WRITE_FPR;
+        wr.src1 = cached_fpr[reg];
+        wr.subop = reg;
+        wr.guest_pc = dirty_fpr_pc[reg];
+        wr.insns_so_far = dirty_fpr_insns[reg];
+        out.push_back(wr);
+        dirty_fpr[reg] = 0U;
     };
 
     auto flush_dirty = [&]() {
         for (RegIdx reg = 1; reg < kNumGprs; ++reg) {
-            flush_reg(reg);
+            flush_gpr(reg);
+        }
+        for (RegIdx reg = 0; reg < kNumFprs; ++reg) {
+            flush_fpr(reg);
         }
     };
 
     auto invalidate_cache = [&]() {
-        cached_temp.fill(kInvalidTemp);
-        dirty.fill(false);
+        cached_gpr.fill(kInvalidTemp);
+        dirty_gpr.fill(0U);
+        cached_fpr.fill(kInvalidTemp);
+        dirty_fpr.fill(0U);
     };
 
     // For hand-built non-SSA blocks, redefining an `IrTemp` overwrites the value
-    // held in any matching `cached_temp[reg]`. Flush dirty entries using the
+    // held in any matching cached GPR/FPR slot. Flush dirty entries using the
     // prior value and drop stale read-cache entries before emitting `inst`.
     auto flush_and_invalidate_temp = [&](IrTemp temp) {
         if (temp == kInvalidTemp) {
             return;
         }
         for (RegIdx reg = 1; reg < kNumGprs; ++reg) {
-            if (cached_temp[reg] == temp) {
-                flush_reg(reg);
-                cached_temp[reg] = kInvalidTemp;
+            if (cached_gpr[reg] == temp) {
+                flush_gpr(reg);
+                cached_gpr[reg] = kInvalidTemp;
+            }
+        }
+        for (RegIdx reg = 0; reg < kNumFprs; ++reg) {
+            if (cached_fpr[reg] == temp) {
+                flush_fpr(reg);
+                cached_fpr[reg] = kInvalidTemp;
             }
         }
     };
 
     for (size_t i = 0; i < n; ++i) {
         // At any branch-target label, flush fallthrough writes BEFORE the label and
-        // reset the GPR cache so the taken control-flow path observes a clean slate.
-        if (is_branch_target[i]) {
+        // reset the register caches so the taken control-flow path observes a clean slate.
+        if (is_branch_target[i] != 0U) {
             flush_dirty();
             invalidate_cache();
         }
@@ -385,14 +418,14 @@ void CoalesceGprsAndInsertBarriers(IrBlock& block) {
                 if (inst.subop == 0) {
                     MakeConstInst(inst, 0ULL);
                     out.push_back(inst);
-                } else if (inst.subop < kNumGprs && cached_temp[inst.subop] != kInvalidTemp) {
-                    MakeUnaryInst(inst, IrOp::MOV, cached_temp[inst.subop]);
+                } else if (inst.subop < kNumGprs && cached_gpr[inst.subop] != kInvalidTemp) {
+                    MakeUnaryInst(inst, IrOp::MOV, cached_gpr[inst.subop]);
                     out.push_back(inst);
                 } else {
                     out.push_back(inst);
                     if (inst.subop < kNumGprs) {
-                        cached_temp[inst.subop] = inst.dst;
-                        dirty[inst.subop] = false;
+                        cached_gpr[inst.subop] = inst.dst;
+                        dirty_gpr[inst.subop] = 0U;
                     }
                 }
                 break;
@@ -402,25 +435,52 @@ void CoalesceGprsAndInsertBarriers(IrBlock& block) {
                     break;
                 }
                 // Writing back the exact temp already resident in `cpu.gpr[reg]` is a no-op.
-                if (!dirty[inst.subop] && cached_temp[inst.subop] == inst.src1) {
+                if (dirty_gpr[inst.subop] == 0U && cached_gpr[inst.subop] == inst.src1) {
                     break;
                 }
-                cached_temp[inst.subop] = inst.src1;
-                dirty[inst.subop] = true;
-                dirty_pc[inst.subop] = inst.guest_pc;
-                dirty_insns[inst.subop] = inst.insns_so_far;
+                cached_gpr[inst.subop] = inst.src1;
+                dirty_gpr[inst.subop] = 1U;
+                dirty_gpr_pc[inst.subop] = inst.guest_pc;
+                dirty_gpr_insns[inst.subop] = inst.insns_so_far;
+                break;
+
+            case IrOp::READ_FPR:
+                if (inst.subop < kNumFprs && cached_fpr[inst.subop] != kInvalidTemp) {
+                    MakeUnaryInst(inst, IrOp::MOV, cached_fpr[inst.subop]);
+                    out.push_back(inst);
+                } else {
+                    out.push_back(inst);
+                    if (inst.subop < kNumFprs) {
+                        cached_fpr[inst.subop] = inst.dst;
+                        dirty_fpr[inst.subop] = 0U;
+                    }
+                }
+                break;
+
+            case IrOp::WRITE_FPR:
+                if (inst.subop >= kNumFprs) {
+                    break;
+                }
+                // Writing back the exact temp already resident in `cpu.fpr[reg]` is a no-op.
+                if (dirty_fpr[inst.subop] == 0U && cached_fpr[inst.subop] == inst.src1) {
+                    break;
+                }
+                cached_fpr[inst.subop] = inst.src1;
+                dirty_fpr[inst.subop] = 1U;
+                dirty_fpr_pc[inst.subop] = inst.guest_pc;
+                dirty_fpr_insns[inst.subop] = inst.insns_so_far;
                 break;
 
             case IrOp::GUEST_LOAD:
             case IrOp::GUEST_STORE:
-                // Review Focus #3: Flush all modified GPRs before potentially trapping
-                // memory ops; cached read values remain valid if no trap occurs.
+                // Flush all modified GPRs/FPRs before potentially trapping memory ops;
+                // cached read values remain valid if no trap occurs.
                 flush_dirty();
                 out.push_back(inst);
                 break;
 
             case IrOp::CALL_HELPER:
-                // Helpers can both inspect and mutate arbitrary `CpuState::gpr` slots.
+                // Helpers can both inspect and mutate arbitrary `CpuState::{gpr,fpr}` slots.
                 flush_dirty();
                 out.push_back(inst);
                 invalidate_cache();

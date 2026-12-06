@@ -39,11 +39,13 @@ class IrBuilder {
     IrTemp AllocTemp();
     bool HasOverflow() const noexcept { return block_.temp_overflow; }
 
-    // Constants, moves, and guest GPR transfers.
+    // Constants, moves, and guest GPR/FPR transfers.
     IrTemp EmitConst(uint64_t value);
     IrTemp EmitMov(IrTemp src);
     IrTemp EmitReadGpr(RegIdx reg);
     void EmitWriteGpr(RegIdx reg, IrTemp val);
+    IrTemp EmitReadFpr(RegIdx reg);
+    void EmitWriteFpr(RegIdx reg, IrTemp val);
 
     // Integer ALU and 32-bit extension ops (`src2` ignored for unary ops).
     IrTemp EmitAlu(IrOp op, IrTemp src1, IrTemp src2 = kInvalidTemp);

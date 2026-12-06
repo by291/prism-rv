@@ -813,4 +813,78 @@ TEST(IrTest, OptimizerHandlesNonSsaTempRedefinitionsSafely) {
     }
 }
 
+TEST(IrTest, ReadWriteFprVerifierPrinterInterpreterAndOptimizerIncludingF0) {
+    // 1. Verifier rejects out-of-range FPR indices (>= 32).
+    {
+        prism::IrBuilder b(0x80000000ULL);
+        (void)b.EmitReadFpr(32);
+        b.EmitExitDirect(0, 0x80000004ULL, 1);
+        std::string err;
+        EXPECT_FALSE(prism::VerifyIr(b.Block(), &err));
+    }
+    {
+        prism::IrBuilder b(0x80000000ULL);
+        const prism::IrTemp v = b.EmitConst(0x1234ULL);
+        b.EmitWriteFpr(32, v);
+        b.EmitExitDirect(0, 0x80000004ULL, 1);
+        std::string err;
+        EXPECT_FALSE(prism::VerifyIr(b.Block(), &err));
+    }
+
+    // 2. Printer, interpreter, and optimizer preserve `f0` as a full read-write register
+    //    (unlike `x0`), coalesce `write_fpr f0 -> read_fpr f0`, and flush dirty FPRs before
+    //    trapping ops (`GUEST_LOAD`, `CALL_HELPER`) while invalidating read cache across calls.
+    static auto mutate_f0_helper =
+        +[](prism::CpuState* cpu, uint64_t, uint64_t, uint64_t, uint64_t) -> uint64_t {
+        // Confirm `f0` was flushed before the helper ran, then mutate `f0` inside the helper.
+        EXPECT_EQ(cpu->fpr[0], 0xFFFF'FFFF'3F80'0000ULL);
+        cpu->fpr[0] = 0xFFFF'FFFF'4000'0000ULL;
+        return 0ULL;
+    };
+
+    prism::IrBuilder b(0x80000000ULL);
+    const prism::IrTemp c1 = b.EmitConst(0xFFFF'FFFF'3F80'0000ULL);
+    b.EmitWriteFpr(0, c1);
+    const prism::IrTemp r0_cached = b.EmitReadFpr(0);
+    b.EmitWriteFpr(31, r0_cached);
+    (void)b.EmitCallHelper(reinterpret_cast<void*>(mutate_f0_helper), {}, false);
+    const prism::IrTemp r0_reloaded = b.EmitReadFpr(0);
+    b.EmitWriteFpr(1, r0_reloaded);
+    b.EmitExitDirect(0, 0x80000010ULL, 4);
+
+    std::string err;
+    ASSERT_TRUE(prism::VerifyIr(b.Block(), &err)) << err;
+    const std::string printed = prism::PrintIr(b.Block());
+    EXPECT_NE(printed.find("write_fpr f0"), std::string::npos);
+    EXPECT_NE(printed.find("read_fpr f0"), std::string::npos);
+    EXPECT_NE(printed.find("write_fpr f31"), std::string::npos);
+
+    prism::IrBlock opt = b.Block();
+    prism::OptimizeIr(opt);
+    ASSERT_TRUE(prism::VerifyIr(opt, &err)) << err;
+
+    // `r0_cached` before `CallHelper` should be coalesced away, leaving only 1 `READ_FPR` (after
+    // call).
+    size_t read_fpr_count = 0;
+    for (const prism::IrInst& inst : opt.insts) {
+        if (inst.op == prism::IrOp::READ_FPR) {
+            ++read_fpr_count;
+        }
+    }
+    EXPECT_EQ(read_fpr_count, 1U);
+
+    prism::CpuState cpu_unopt{};
+    prism::CpuState cpu_opt{};
+    prism::IrRuntimeHooks hooks{};
+    prism::RunIrBlock(b.Block(), cpu_unopt, hooks);
+    prism::RunIrBlock(opt, cpu_opt, hooks);
+
+    EXPECT_EQ(cpu_unopt.fpr[0], 0xFFFF'FFFF'4000'0000ULL);
+    EXPECT_EQ(cpu_unopt.fpr[1], 0xFFFF'FFFF'4000'0000ULL);
+    EXPECT_EQ(cpu_unopt.fpr[31], 0xFFFF'FFFF'3F80'0000ULL);
+    EXPECT_EQ(cpu_opt.fpr[0], cpu_unopt.fpr[0]);
+    EXPECT_EQ(cpu_opt.fpr[1], cpu_unopt.fpr[1]);
+    EXPECT_EQ(cpu_opt.fpr[31], cpu_unopt.fpr[31]);
+}
+
 }  // namespace

@@ -78,12 +78,14 @@ void VerifyAllocationInvariants(const prism::IrBlock& block, const prism::Target
         switch (inst.op) {
             case prism::IrOp::CONST_I64:
             case prism::IrOp::READ_GPR:
+            case prism::IrOp::READ_FPR:
             case prism::IrOp::EXIT_DIRECT:
                 break;
             case prism::IrOp::MOV:
             case prism::IrOp::SEXT32:
             case prism::IrOp::ZEXT32:
             case prism::IrOp::WRITE_GPR:
+            case prism::IrOp::WRITE_FPR:
             case prism::IrOp::GUEST_LOAD:
             case prism::IrOp::EXIT_INDIRECT:
                 touch(inst.src1, i);
@@ -655,6 +657,28 @@ TEST(RegAllocTest, ElidedTempsConsumeNoRegistersOrSpillSlots) {
         EXPECT_FALSE(res.locations[c].is_spilled) << "elided temp t" << c;
         EXPECT_EQ(res.locations[c].reg, prism::kNoPhysReg) << "elided temp t" << c;
     }
+}
+
+TEST(RegAllocTest, ReadWriteFprLiveIntervalsAndCallCrossing) {
+    const prism::TargetRegInfo target{
+        .caller_saved = {0, 1},
+        .callee_saved = {22, 23},
+        .spill_slot_bytes = 8,
+    };
+
+    prism::IrBuilder b(0x80000000ULL);
+    const prism::IrTemp f0_val = b.EmitReadFpr(0);
+    (void)b.EmitCallHelper(reinterpret_cast<void*>(&DummyHelper), {}, false);
+    b.EmitWriteFpr(31, f0_val);
+    b.EmitExitDirect(0, 0x80000008ULL, 2);
+
+    std::string err;
+    ASSERT_TRUE(prism::VerifyIr(b.Block(), &err)) << err;
+
+    const prism::RegAllocResult res = prism::AllocateRegisters(b.Block(), target);
+    VerifyAllocationInvariants(b.Block(), target, res);
+    EXPECT_FALSE(res.locations[f0_val].is_spilled);
+    EXPECT_TRUE(ContainsReg(target.callee_saved, res.locations[f0_val].reg));
 }
 
 }  // namespace

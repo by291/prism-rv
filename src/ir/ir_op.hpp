@@ -58,11 +58,13 @@ enum class MemWidth : uint8_t {
 
 // Platform-independent flat 3-address IR opcode set (Spec §5.3).
 enum class IrOp : uint8_t {
-    // Constants, moves, and architectural guest GPR transfers.
+    // Constants, moves, and architectural guest GPR/FPR transfers.
     CONST_I64 = 0,  // `dst = imm`
     MOV,            // `dst = src1`
     READ_GPR,       // `dst = cpu.gpr[subop]` (`x0` reads 0)
     WRITE_GPR,      // `cpu.gpr[subop] = src1` (`x0` writes dropped)
+    READ_FPR,       // `dst = cpu.fpr[subop]` (`f0` is normal R/W)
+    WRITE_FPR,      // `cpu.fpr[subop] = src1` (`f0` is normal R/W)
 
     // 64-bit integer ALU.
     ADD,      // `dst = src1 + src2`
@@ -125,6 +127,10 @@ constexpr std::string_view IrOpName(IrOp op) noexcept {
             return "read_gpr";
         case IrOp::WRITE_GPR:
             return "write_gpr";
+        case IrOp::READ_FPR:
+            return "read_fpr";
+        case IrOp::WRITE_FPR:
+            return "write_fpr";
         case IrOp::ADD:
             return "add";
         case IrOp::SUB:
@@ -280,8 +286,8 @@ constexpr bool IrOpIsUnaryAlu(IrOp op) noexcept {
 // (`CallHelper` optionally defines `dst` when `dst != kInvalidTemp`.)
 constexpr bool IrOpRequiresDst(IrOp op) noexcept {
     return op == IrOp::CONST_I64 || op == IrOp::MOV || op == IrOp::READ_GPR ||
-           IrOpIsBinaryAlu(op) || op == IrOp::SEXT32 || op == IrOp::ZEXT32 ||
-           op == IrOp::SET_COND || op == IrOp::GUEST_LOAD;
+           op == IrOp::READ_FPR || IrOpIsBinaryAlu(op) || op == IrOp::SEXT32 ||
+           op == IrOp::ZEXT32 || op == IrOp::SET_COND || op == IrOp::GUEST_LOAD;
 }
 
 // True for ops that can raise a synchronous trap or invoke C++ runtime code.
@@ -302,7 +308,7 @@ constexpr bool IrOpIsGprBarrier(IrOp op) noexcept {
 // True for ops that have observable side effects and must survive DCE even if
 // their `dst` is unused (`GuestLoad` can fault or trigger MMIO read effects).
 constexpr bool IrOpHasSideEffects(IrOp op) noexcept {
-    return op == IrOp::WRITE_GPR || IrOpIsGprBarrier(op);
+    return op == IrOp::WRITE_GPR || op == IrOp::WRITE_FPR || IrOpIsGprBarrier(op);
 }
 
 // Sign-extends the low 32 bits of `v` into a 64-bit unsigned representation.

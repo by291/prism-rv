@@ -88,6 +88,23 @@ bool VerifyIr(const IrBlock& block, std::string* err) {
                 }
                 break;
 
+            case IrOp::READ_FPR:
+                if (inst.subop >= kNumFprs) {
+                    return Fail(err,
+                                fmt::format("inst[{}]: invalid ReadFpr reg f{}", i, inst.subop));
+                }
+                break;
+
+            case IrOp::WRITE_FPR:
+                if (inst.subop >= kNumFprs) {
+                    return Fail(err,
+                                fmt::format("inst[{}]: invalid WriteFpr reg f{}", i, inst.subop));
+                }
+                if (!CheckTempDefined(inst.src1, i, block.temp_count, defined, "src1", err)) {
+                    return false;
+                }
+                break;
+
             case IrOp::SET_COND:
                 if (inst.subop > static_cast<uint8_t>(CondCode::GE_U)) {
                     return Fail(err, fmt::format("inst[{}]: invalid CondCode {}", i, inst.subop));

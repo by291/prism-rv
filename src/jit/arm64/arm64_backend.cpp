@@ -76,6 +76,7 @@ constexpr int32_t kNextPcOffset = static_cast<int32_t>(offsetof(CpuState, next_p
 constexpr int32_t kTlbHitsOffset = static_cast<int32_t>(offsetof(CpuState, tlb_hits));
 constexpr int32_t kIndirectCacheHitsOffset =
     static_cast<int32_t>(offsetof(CpuState, indirect_cache_hits));
+constexpr int32_t kFprOffset = static_cast<int32_t>(offsetof(CpuState, fpr));
 
 // Verified byte offsets into 32-byte `SoftTlbEntry`.
 constexpr int32_t kReadTagOffset = static_cast<int32_t>(offsetof(SoftTlbEntry, read_tag));
@@ -94,6 +95,8 @@ static_assert(kSliceStartBudgetOffset % 8 == 0 && kJumpCachePtrOffset % 8 == 0 &
               "CpuState budget/SoftTLB/JumpCache fields must remain 8-byte aligned");
 static_assert(kIndirectCacheHitsOffset + 8 <= 4096,
               "CpuState offsets must fit ARM64 single-insn ldr/str");
+static_assert(kFprOffset % 8 == 0 && kFprOffset + static_cast<int32_t>(kNumFprs) * 8 <= 4096,
+              "CpuState::fpr must be 8-byte aligned and fit ARM64 single-insn [x19, #off]");
 
 Status MakeAsmError(asmjit::Error err, const char* step) {
     return Status::Errorf(ErrorCode::JIT_ERROR, "Arm64Backend: AsmJit error at {} ({})", step,
@@ -190,6 +193,7 @@ Arm64FoldingPlan AnalyzeArm64Folding(const IrBlock& block) {
         switch (inst.op) {
             case IrOp::CONST_I64:
             case IrOp::READ_GPR:
+            case IrOp::READ_FPR:
             case IrOp::EXIT_DIRECT:
                 break;
 
@@ -197,6 +201,7 @@ Arm64FoldingPlan AnalyzeArm64Folding(const IrBlock& block) {
             case IrOp::SEXT32:
             case IrOp::ZEXT32:
             case IrOp::WRITE_GPR:
+            case IrOp::WRITE_FPR:
             case IrOp::GUEST_LOAD:
             case IrOp::EXIT_INDIRECT:
                 record_use(inst.src1);
@@ -1044,6 +1049,26 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
             ctx.Check(
                 a.str(s, asmjit::a64::ptr(asmjit::a64::x19, static_cast<int32_t>(inst.subop) * 8)),
                 "str gpr");
+            return;
+        }
+
+        case IrOp::READ_FPR: {
+            const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x16);
+            ctx.Check(a.ldr(d, asmjit::a64::ptr(asmjit::a64::x19,
+                                                kFprOffset + static_cast<int32_t>(inst.subop) * 8)),
+                      "ldr fpr");
+            ctx.CommitDst(inst.dst, d);
+            clear_nzcv_if_redefined(inst.dst);
+            return;
+        }
+
+        case IrOp::WRITE_FPR: {
+            // Unlike `WRITE_GPR`, `f0` is a normal read-write FP register; `str`
+            // also preserves live ARM64 NZCV flags just like `WRITE_GPR`.
+            const asmjit::a64::GpX s = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
+            ctx.Check(a.str(s, asmjit::a64::ptr(asmjit::a64::x19,
+                                                kFprOffset + static_cast<int32_t>(inst.subop) * 8)),
+                      "str fpr");
             return;
         }
 

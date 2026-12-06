@@ -70,6 +70,21 @@ void IrBuilder::EmitWriteGpr(RegIdx reg, IrTemp val) {
     block_.insts.push_back(inst);
 }
 
+IrTemp IrBuilder::EmitReadFpr(RegIdx reg) {
+    IrInst inst = MakeBaseInst(IrOp::READ_FPR);
+    inst.dst = AllocTemp();
+    inst.subop = reg;
+    block_.insts.push_back(inst);
+    return inst.dst;
+}
+
+void IrBuilder::EmitWriteFpr(RegIdx reg, IrTemp val) {
+    IrInst inst = MakeBaseInst(IrOp::WRITE_FPR);
+    inst.src1 = val;
+    inst.subop = reg;
+    block_.insts.push_back(inst);
+}
+
 IrTemp IrBuilder::EmitAlu(IrOp op, IrTemp src1, IrTemp src2) {
     IrInst inst = MakeBaseInst(op);
     inst.dst = AllocTemp();

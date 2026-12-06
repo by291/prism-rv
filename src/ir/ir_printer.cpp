@@ -64,6 +64,14 @@ std::string PrintIr(const IrBlock& block) {
                 out += fmt::format("write_gpr x{}, {}\n", inst.subop, FormatTemp(inst.src1));
                 break;
 
+            case IrOp::READ_FPR:
+                out += fmt::format("{} = read_fpr f{}\n", FormatTemp(inst.dst), inst.subop);
+                break;
+
+            case IrOp::WRITE_FPR:
+                out += fmt::format("write_fpr f{}, {}\n", inst.subop, FormatTemp(inst.src1));
+                break;
+
             case IrOp::SET_COND:
                 out += fmt::format("{} = set_cond.{} {}, {}\n", FormatTemp(inst.dst),
                                    FormatCond(inst.subop), FormatTemp(inst.src1),

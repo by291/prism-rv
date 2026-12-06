@@ -12,9 +12,13 @@
 #include <vector>
 
 #include "core/cpu_state.hpp"
+#include "core/runtime_helpers.hpp"
 #include "core/status.hpp"
 #include "core/types.hpp"
 #include "ir/ir_block.hpp"
+#include "ir/ir_builder.hpp"
+#include "ir/ir_verifier.hpp"
+#include "jit/arm64/arm64_backend.hpp"
 #include "jit/arm64/trampoline.hpp"
 #include "jit/code_cache.hpp"
 #include "jit/jit_backend.hpp"
@@ -575,6 +579,52 @@ TEST(JitRuntimeTest, TrampolinePinsX21TlbPtrWithNullFallbackAndLazyInstretOversh
     EXPECT_EQ(fallback_words[1], ~uint64_t{0});  // write_tag == kInvalidTlbTag
     EXPECT_EQ(cpu.instret, 108ULL);
     EXPECT_EQ(cpu.exec_budget, 6);
+}
+
+TEST(JitRuntimeTest, Arm64BackendReadWriteFprAndLiveNzcvPreservation) {
+    auto trampoline_res = prism::Arm64Trampoline::Create();
+    ASSERT_TRUE(trampoline_res.IsOk()) << trampoline_res.GetStatus().Message();
+    prism::Arm64Trampoline trampoline = std::move(trampoline_res).Value();
+
+    auto cache_res = prism::CodeCache::Create(1024 * 1024);
+    ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
+    prism::CodeCache cache = std::move(cache_res).Value();
+
+    const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
+    prism::Arm64Backend backend(trampoline, helpers);
+
+    // Build an IR block that reads `f0` (non-zero!), writes `f31`, computes a
+    // `SET_COND` comparison, writes `f0` (must preserve live NZCV flags!), and
+    // branches on `SET_COND` dst == 1 to slot 1 (`0x80000020`).
+    prism::IrBuilder b(0x80000000ULL);
+    const prism::IrTemp v0 = b.EmitReadFpr(0);
+    b.EmitWriteFpr(31, v0);
+    const prism::IrTemp c1 = b.EmitConst(10ULL);
+    const prism::IrTemp c2 = b.EmitConst(20ULL);
+    const prism::IrTemp cmp = b.EmitSetCond(prism::CondCode::LT, c1, c2);
+    const prism::IrTemp new_f0 = b.EmitConst(0x4009'21FB'5444'2D18ULL);  // pi (f64)
+    b.EmitWriteFpr(0, new_f0);
+    const prism::IrTemp zero = b.EmitConst(0ULL);
+    const size_t br = b.EmitBranchCond(prism::CondCode::NE, cmp, zero, 0);
+    b.EmitExitDirect(0, 0x80000010ULL, 1);
+    const size_t taken = b.NextInstIndex();
+    b.EmitExitDirect(1, 0x80000020ULL, 1);
+    b.PatchBranchTarget(br, taken);
+
+    std::string err;
+    ASSERT_TRUE(prism::VerifyIr(b.Block(), &err)) << err;
+
+    auto compiled_res = backend.Compile(b.Block(), cache);
+    ASSERT_TRUE(compiled_res.IsOk()) << compiled_res.GetStatus().Message();
+
+    prism::CpuState cpu{};
+    cpu.fpr[0] = 0xFFFF'FFFF'3F80'0000ULL;
+    cpu.exec_budget = 10;
+    ASSERT_TRUE(trampoline.Enter(cpu, compiled_res.Value().entry).IsOk());
+
+    EXPECT_EQ(cpu.fpr[31], 0xFFFF'FFFF'3F80'0000ULL);
+    EXPECT_EQ(cpu.fpr[0], 0x4009'21FB'5444'2D18ULL);
+    EXPECT_EQ(cpu.pc, 0x80000020ULL);
 }
 
 }  // namespace

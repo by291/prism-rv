@@ -47,6 +47,7 @@ void ForEachUse(const IrInst& inst, Fn&& fn) {
     switch (inst.op) {
         case IrOp::CONST_I64:
         case IrOp::READ_GPR:
+        case IrOp::READ_FPR:
         case IrOp::EXIT_DIRECT:
             return;
 
@@ -54,6 +55,7 @@ void ForEachUse(const IrInst& inst, Fn&& fn) {
         case IrOp::SEXT32:
         case IrOp::ZEXT32:
         case IrOp::WRITE_GPR:
+        case IrOp::WRITE_FPR:
         case IrOp::GUEST_LOAD:
         case IrOp::EXIT_INDIRECT:
             fn(inst.src1);
