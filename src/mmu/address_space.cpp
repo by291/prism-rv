@@ -185,6 +185,14 @@ void AddressSpace::MarkCodePage(uint64_t paddr) {
     }
 }
 
+void AddressSpace::UnmarkCodePage(uint64_t paddr) noexcept {
+    size_t word_idx = 0;
+    uint64_t bit_mask = 0;
+    if (CodePageSlot(paddr, word_idx, bit_mask)) {
+        code_page_words_[word_idx] &= ~bit_mask;
+    }
+}
+
 bool AddressSpace::IsCodePage(uint64_t paddr) const {
     size_t word_idx = 0;
     uint64_t bit_mask = 0;

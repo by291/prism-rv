@@ -993,4 +993,210 @@ TEST(ChainingTest, TbCacheEdgeCasesNullEntriesSlotBoundsAndExhaustionFlush) {
     EXPECT_NE(after_exhaust_res.Value().entry, nullptr);
 }
 
+TEST(ChainingTest, PageGranularInvalidationPreservesOtherPagesAndUnchainsIncoming) {
+    JitHarness h;
+
+    // Page P0 (`0x8000_0000`): TB_A jumps to TB_B on P1 (`0x8000_1000`).
+    const uint64_t p0 = kDramBase;
+    const uint64_t p1 = kDramBase + 0x1000ULL;
+    const uint64_t p2 = kDramBase + 0x2000ULL;
+
+    std::vector<uint8_t> tb_a_code;
+    PushU32(tb_a_code, EncodeJ(0x1000, 0, 0x6FU));
+    h.WriteBytes(p0, tb_a_code);
+
+    std::vector<uint8_t> tb_b_code;
+    PushU32(tb_b_code, EncodeI(11, 0, 0U, 10, 0x13U));
+    PushU32(tb_b_code, EncodeEcall());
+    h.WriteBytes(p1, tb_b_code);
+
+    // Page P2 (`0x8000_2000`): TB_C jumps to TB_D on the same page P2 (`0x8000_2010`).
+    std::vector<uint8_t> tb_c_code;
+    PushU32(tb_c_code, EncodeJ(0x10, 0, 0x6FU));
+    h.WriteBytes(p2, tb_c_code);
+
+    std::vector<uint8_t> tb_d_code;
+    PushU32(tb_d_code, EncodeI(42, 0, 0U, 11, 0x13U));
+    PushU32(tb_d_code, EncodeEcall());
+    h.WriteBytes(p2 + 0x10ULL, tb_d_code);
+
+    // Compile and direct-chain both `TB_A -> TB_B` and `TB_C -> TB_D`.
+    h.cpu.pc = p0;
+    h.RunSlice(50);
+    ASSERT_TRUE(h.cpu.trap_pending);
+    EXPECT_EQ(h.cpu.gpr[10], 11ULL);
+
+    h.cpu.trap_pending = false;
+    h.cpu.pc = p2;
+    h.RunSlice(50);
+    ASSERT_TRUE(h.cpu.trap_pending);
+    EXPECT_EQ(h.cpu.gpr[11], 42ULL);
+
+    const TbKey key_a{p0, PrivMode::MACHINE, 0};
+    const TbKey key_b{p1, PrivMode::MACHINE, 0};
+    const TbKey key_c{p2, PrivMode::MACHINE, 0};
+    const TbKey key_d{p2 + 0x10ULL, PrivMode::MACHINE, 0};
+
+    CompiledTb* const tb_a_before = h.tb_cache.LookupPhys(key_a);
+    CompiledTb* const tb_c_before = h.tb_cache.LookupPhys(key_c);
+    CompiledTb* const tb_d_before = h.tb_cache.LookupPhys(key_d);
+    ASSERT_NE(tb_a_before, nullptr);
+    ASSERT_NE(h.tb_cache.LookupPhys(key_b), nullptr);
+    ASSERT_NE(tb_c_before, nullptr);
+    ASSERT_NE(tb_d_before, nullptr);
+
+    // Capture the patched `B` word in `TB_C` so we verify `TB_C -> TB_D` stays chained.
+    uint32_t tb_c_branch_before = 0;
+    std::memcpy(&tb_c_branch_before, tb_c_before->exit_patch_addrs[0], sizeof(uint32_t));
+
+    // Invalidate ONLY P1 (`TB_B`), leaving P0 and P2 intact.
+    const size_t invalidated = h.tb_cache.InvalidatePhysPage(p1);
+    EXPECT_EQ(invalidated, 1U);
+    EXPECT_EQ(h.tb_cache.FlushCount(), 0ULL);
+    EXPECT_EQ(h.tb_cache.PageInvalidationCount(), 1ULL);
+    EXPECT_EQ(h.stats.page_invalidations, 1ULL);
+
+    EXPECT_EQ(h.tb_cache.LookupPhys(key_b), nullptr);
+    EXPECT_EQ(h.tb_cache.LookupPhys(key_a), tb_a_before);
+    EXPECT_EQ(h.tb_cache.LookupPhys(key_c), tb_c_before);
+    EXPECT_EQ(h.tb_cache.LookupPhys(key_d), tb_d_before);
+
+    // `TB_C -> TB_D` branch word must remain unchanged (still chained!).
+    uint32_t tb_c_branch_after = 0;
+    std::memcpy(&tb_c_branch_after, tb_c_before->exit_patch_addrs[0], sizeof(uint32_t));
+    EXPECT_EQ(tb_c_branch_after, tb_c_branch_before);
+
+    // Overwrite `TB_B` on P1 (`addi x10, x0, 99`) and re-run from `TB_A`:
+    // because `TB_A -> TB_B` was unchained, `TB_A` exits to dispatcher and runs `99`!
+    ASSERT_TRUE(h.bus.WritePhys(p1, 4, EncodeI(99, 0, 0U, 10, 0x13U)));
+    h.cpu.trap_pending = false;
+    h.cpu.pc = p0;
+    h.cpu.gpr[10] = 0;
+    h.RunSlice(50);
+    ASSERT_TRUE(h.cpu.trap_pending);
+    EXPECT_EQ(h.cpu.gpr[10], 99ULL);
+    EXPECT_EQ(h.tb_cache.FlushCount(), 0ULL);
+}
+
+TEST(ChainingTest, PageGranularInvalidationHandlesStraddleTbReviewFocus2) {
+    JitHarness h;
+
+    const uint64_t p0 = kDramBase;
+    const uint64_t p1 = kDramBase + 0x1000ULL;
+    const uint64_t straddle_pc = p0 + 0xFFEULL;
+
+    // 32-bit `addi x10, x0, 77` straddling `p0 + 0xFFE` into `p1 + 0x000`.
+    const uint32_t insn_77 = EncodeI(77, 0, 0U, 10, 0x13U);
+    std::vector<uint8_t> lo_bytes;
+    PushU16(lo_bytes, static_cast<uint16_t>(insn_77 & 0xFFFFU));
+    h.WriteBytes(straddle_pc, lo_bytes);
+
+    std::vector<uint8_t> hi_bytes;
+    PushU16(hi_bytes, static_cast<uint16_t>(insn_77 >> 16));
+    PushU32(hi_bytes, EncodeEcall());
+    h.WriteBytes(p1, hi_bytes);
+
+    const IrBlock ir = h.translator.TranslateBlock(h.cpu, h.csrs, h.mmu, straddle_pc);
+    const auto compiled_res = h.backend.Compile(ir, h.code_cache);
+    ASSERT_TRUE(compiled_res.IsOk());
+
+    const TbKey straddle_key{straddle_pc, PrivMode::MACHINE, 0};
+    CompiledTb* const stored =
+        h.tb_cache.Insert(straddle_key, straddle_pc, compiled_res.Value(), p1);
+    ASSERT_NE(stored, nullptr);
+    EXPECT_EQ(h.tb_cache.LookupPhys(straddle_key), stored);
+
+    // Invalidating the SECOND physical page (`p1`) MUST invalidate the straddling TB
+    // and cleanly detach it from `p0` so a subsequent `InvalidatePhysPage(p0)` returns 0.
+    EXPECT_EQ(h.tb_cache.InvalidatePhysPage(p1), 1U);
+    EXPECT_TRUE(stored->invalidated);
+    EXPECT_EQ(h.tb_cache.LookupPhys(straddle_key), nullptr);
+    EXPECT_EQ(h.tb_cache.InvalidatePhysPage(p0), 0U);
+}
+
+TEST(ChainingTest, SelfModifyingTbInvalidatesOnlyOwnPageReviewFocus1) {
+    JitHarness h;
+
+    // Rewire `mmu` callback to page-granular invalidation (mirroring Phase 2 `Machine`).
+    Mmu pg_mmu(h.bus, h.tlb, [&h](uint64_t paddr) {
+        h.tb_cache.InvalidatePhysPage(paddr);
+        h.bus.UnmarkCodePage(paddr);
+        h.cpu.exec_budget = 0;
+    });
+
+    const uint64_t p0 = kDramBase;
+    const uint64_t p2 = kDramBase + 0x2000ULL;
+
+    // Populate an unrelated TB on P2 to prove it survives P0's self-modification.
+    std::vector<uint8_t> p2_code;
+    PushU32(p2_code, EncodeI(55, 0, 0U, 11, 0x13U));
+    PushU32(p2_code, EncodeEcall());
+    h.WriteBytes(p2, p2_code);
+
+    const IrBlock p2_ir = h.translator.TranslateBlock(h.cpu, h.csrs, pg_mmu, p2);
+    const auto p2_tb_res = h.backend.Compile(p2_ir, h.code_cache);
+    ASSERT_TRUE(p2_tb_res.IsOk());
+    const TbKey key_p2{p2, PrivMode::MACHINE, 0};
+    CompiledTb* const tb_p2 = h.tb_cache.Insert(key_p2, p2, p2_tb_res.Value());
+    ASSERT_NE(tb_p2, nullptr);
+    h.bus.MarkCodePage(p2);
+
+    // Self-modifying TB on P0:
+    //   p0+0x00: sw x12, 0(x13)   -> overwrites `p0+0x08` with `addi x10, x0, 88`
+    //   p0+0x04: jal x0, +4       -> exits TB to `p0+0x08`
+    //   p0+0x08: addi x10, x0, 11 -> overwritten before execution!
+    //   p0+0x0C: ecall
+    std::vector<uint8_t> p0_code;
+    PushU32(p0_code, EncodeS(0, 12, 13, 2U, 0x23U));
+    PushU32(p0_code, EncodeJ(4, 0, 0x6FU));
+    PushU32(p0_code, EncodeI(11, 0, 0U, 10, 0x13U));
+    PushU32(p0_code, EncodeEcall());
+    h.WriteBytes(p0, p0_code);
+
+    // Pre-compile `p0+0x08` (`addi x10, x0, 11`) so the stale translation exists in cache!
+    const IrBlock stale_ir = h.translator.TranslateBlock(h.cpu, h.csrs, pg_mmu, p0 + 8ULL);
+    const auto stale_tb_res = h.backend.Compile(stale_ir, h.code_cache);
+    ASSERT_TRUE(stale_tb_res.IsOk());
+    const TbKey key_stale{p0 + 8ULL, PrivMode::MACHINE, 0};
+    ASSERT_NE(h.tb_cache.Insert(key_stale, p0 + 8ULL, stale_tb_res.Value()), nullptr);
+    h.bus.MarkCodePage(p0);
+    h.tlb.InvalidateAllWriteTags();
+
+    // Point `env.mmu` to `pg_mmu` and execute from `p0`.
+    h.env.mmu = &pg_mmu;
+    h.cpu.pc = p0;
+    h.cpu.gpr[10] = 0;
+    h.cpu.gpr[12] = EncodeI(88, 0, 0U, 10, 0x13U);
+    h.cpu.gpr[13] = p0 + 8ULL;
+
+    const IrBlock smc_ir = h.translator.TranslateBlock(h.cpu, h.csrs, pg_mmu, p0);
+    const auto smc_tb_res = h.backend.Compile(smc_ir, h.code_cache);
+    ASSERT_TRUE(smc_tb_res.IsOk());
+    const TbKey key_p0{p0, PrivMode::MACHINE, 0};
+    CompiledTb* const tb_p0 = h.tb_cache.Insert(key_p0, p0, smc_tb_res.Value());
+    ASSERT_NE(tb_p0, nullptr);
+
+    h.cpu.exec_budget = 50;
+    ASSERT_TRUE(h.trampoline.Enter(h.cpu, tb_p0->entry).IsOk());
+
+    // Self-modifying store invalidated P0, unmarked P0, zeroed `exec_budget`, and spared P2!
+    EXPECT_TRUE(tb_p0->invalidated);
+    EXPECT_EQ(h.tb_cache.LookupPhys(key_stale), nullptr);
+    EXPECT_EQ(h.tb_cache.LookupPhys(key_p2), tb_p2);
+    EXPECT_FALSE(tb_p2->invalidated);
+    EXPECT_FALSE(h.bus.IsCodePage(p0));
+    EXPECT_TRUE(h.bus.IsCodePage(p2));
+    EXPECT_EQ(h.tb_cache.FlushCount(), 0ULL);
+    EXPECT_EQ(h.tb_cache.PageInvalidationCount(), 1ULL);
+
+    // Re-translating `p0 + 8` now observes the newly stored `addi x10, x0, 88`!
+    const IrBlock fresh_ir = h.translator.TranslateBlock(h.cpu, h.csrs, pg_mmu, p0 + 8ULL);
+    const auto fresh_tb_res = h.backend.Compile(fresh_ir, h.code_cache);
+    ASSERT_TRUE(fresh_tb_res.IsOk());
+    h.cpu.exec_budget = 50;
+    ASSERT_TRUE(h.trampoline.Enter(h.cpu, fresh_tb_res.Value().entry).IsOk());
+    ASSERT_TRUE(h.cpu.trap_pending);
+    EXPECT_EQ(h.cpu.gpr[10], 88ULL);
+}
+
 }  // namespace

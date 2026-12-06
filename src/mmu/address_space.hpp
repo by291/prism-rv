@@ -76,6 +76,11 @@ class AddressSpace {
     // translated guest code so writes never bypass invalidation via SoftTLB.
     void MarkCodePage(uint64_t paddr);
 
+    // Clears the compiled code-page marker for the single 4 KiB physical DRAM
+    // page containing `paddr` after all TBs on that page have been invalidated.
+    // Reused data/stack pages then regain native SoftTLB write fast paths.
+    void UnmarkCodePage(uint64_t paddr) noexcept;
+
     // Returns `true` if the 4 KiB physical DRAM page containing `paddr` is marked
     // as a compiled code page.
     bool IsCodePage(uint64_t paddr) const;

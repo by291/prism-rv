@@ -4,6 +4,7 @@
 
 #include "jit/tb_cache.hpp"
 
+#include <algorithm>
 #include <cassert>
 #include <cstring>
 
@@ -114,7 +115,8 @@ void TbCache::BindVaddr(uint64_t vaddr, CompiledTb& tb) {
     jump_cache_dirty_ = true;
 }
 
-CompiledTb* TbCache::Insert(const TbKey& key, uint64_t vaddr, const CompiledTb& tb) {
+CompiledTb* TbCache::Insert(const TbKey& key, uint64_t vaddr, const CompiledTb& tb,
+                            uint64_t phys_page1) {
     if (tb.entry == nullptr) {
         return nullptr;
     }
@@ -125,9 +127,26 @@ CompiledTb* TbCache::Insert(const TbKey& key, uint64_t vaddr, const CompiledTb& 
         existing->second->entry == tb.entry) {
         stored = existing->second;
     } else {
-        tbs_.push_back(tb);
+        // Compute the 4 KiB physical page(s) covered by this TB so
+        // `InvalidatePhysPage` can evict it precisely without a full flush.
+        CompiledTb copy = tb;
+        copy.phys_page0 = key.phys_pc & ~kPageMask;
+        copy.phys_page1 =
+            (phys_page1 != kInvalidPhysPage && (phys_page1 & ~kPageMask) != copy.phys_page0)
+                ? (phys_page1 & ~kPageMask)
+                : kInvalidPhysPage;
+        copy.invalidated = false;
+
+        tbs_.push_back(copy);
         stored = &tbs_.back();
+        tb_keys_[stored] = key;
         phys_map_[key] = stored;
+
+        page_tbs_[stored->phys_page0].push_back(stored);
+        if (stored->phys_page1 != kInvalidPhysPage) {
+            page_tbs_[stored->phys_page1].push_back(stored);
+        }
+
         if ((tb.start_pc & kPageMask) == (kPageSize - 2ULL)) {
             straddle_phys_keys_.push_back(key);
         }
@@ -135,6 +154,32 @@ CompiledTb* TbCache::Insert(const TbKey& key, uint64_t vaddr, const CompiledTb& 
 
     BindVaddr(vaddr, *stored);
     return stored;
+}
+
+void TbCache::DetachIncomingPatch(void* target_entry, void* patch_addr) {
+    const auto it = incoming_patches_.find(target_entry);
+    if (it == incoming_patches_.end()) {
+        return;
+    }
+
+    auto& list = it->second;
+    list.erase(std::remove(list.begin(), list.end(), patch_addr), list.end());
+    if (list.empty()) {
+        incoming_patches_.erase(it);
+    }
+}
+
+void TbCache::DetachTbFromPage(uint64_t page_base, const CompiledTb* tb) {
+    const auto it = page_tbs_.find(page_base);
+    if (it == page_tbs_.end()) {
+        return;
+    }
+
+    auto& list = it->second;
+    list.erase(std::remove(list.begin(), list.end(), tb), list.end());
+    if (list.empty()) {
+        page_tbs_.erase(it);
+    }
 }
 
 Status TbCache::Chain(CompiledTb& from_tb, uint8_t slot, const CompiledTb& to_tb) {
@@ -177,14 +222,19 @@ Status TbCache::Chain(CompiledTb& from_tb, uint8_t slot, const CompiledTb& to_tb
                             ((to_tb.start_pc & kPageMask) == (kPageSize - 2ULL));
     if (have_orig) {
         if (existing != active_patches_.end()) {
+            void* const old_target = existing->second.target_entry;
             const bool was_cross_page = existing->second.cross_page;
+            DetachIncomingPatch(old_target, patch_addr);
+
             existing->second.target_entry = to_tb.entry;
             existing->second.cross_page = was_cross_page || cross_page;
+            incoming_patches_[to_tb.entry].push_back(patch_addr);
             if (!was_cross_page && cross_page) {
                 cross_page_addrs_.push_back(patch_addr);
             }
         } else {
             active_patches_.emplace(patch_addr, PatchedEdge{orig_insn, to_tb.entry, cross_page});
+            incoming_patches_[to_tb.entry].push_back(patch_addr);
             if (cross_page) {
                 cross_page_addrs_.push_back(patch_addr);
             }
@@ -207,7 +257,17 @@ void TbCache::FlushVaddrCache() {
     // them across Sv39 `satp` / `sfence.vma` switches.
     if (!straddle_phys_keys_.empty()) {
         for (const TbKey& key : straddle_phys_keys_) {
-            phys_map_.erase(key);
+            const auto pit = phys_map_.find(key);
+            if (pit != phys_map_.end() && pit->second != nullptr) {
+                CompiledTb* const tb = pit->second;
+                tb->invalidated = true;
+                DetachTbFromPage(tb->phys_page0, tb);
+                if (tb->phys_page1 != kInvalidPhysPage) {
+                    DetachTbFromPage(tb->phys_page1, tb);
+                }
+                tb_keys_.erase(tb);
+                phys_map_.erase(pit);
+            }
         }
         straddle_phys_keys_.clear();
     }
@@ -225,6 +285,7 @@ void TbCache::FlushVaddrCache() {
                 assert(unchain_st.IsOk());
                 (void)unchain_st;
             }
+            DetachIncomingPatch(it->second.target_entry, patch_addr);
             active_patches_.erase(it);
         }
         cross_page_addrs_.clear();
@@ -233,13 +294,119 @@ void TbCache::FlushVaddrCache() {
     ++vaddr_flush_count_;
 }
 
+size_t TbCache::InvalidatePhysPage(uint64_t paddr) {
+    const uint64_t page = paddr & ~kPageMask;
+    const auto page_it = page_tbs_.find(page);
+    if (page_it == page_tbs_.end()) {
+        return 0U;
+    }
+
+    // Move out the victim list before mutating `page_tbs_` so sibling-page
+    // detaches for straddling TBs never invalidate our iterator.
+    std::vector<CompiledTb*> victims = std::move(page_it->second);
+    page_tbs_.erase(page_it);
+
+    size_t invalidated_count = 0;
+
+    {
+        // Coalesce `MAP_JIT` write-protection toggles across all restored edges.
+        JitMemory::WriteScope write_scope;
+
+        for (CompiledTb* const tb : victims) {
+            if (tb == nullptr || tb->invalidated) {
+                continue;
+            }
+
+            tb->invalidated = true;
+            ++invalidated_count;
+
+            // Remove from physical lookup map and straddle tracking.
+            if (const auto kit = tb_keys_.find(tb); kit != tb_keys_.end()) {
+                const TbKey key = kit->second;
+                if (const auto pit = phys_map_.find(key);
+                    pit != phys_map_.end() && pit->second == tb) {
+                    phys_map_.erase(pit);
+                }
+                if ((tb->start_pc & kPageMask) == (kPageSize - 2ULL)) {
+                    straddle_phys_keys_.erase(
+                        std::remove(straddle_phys_keys_.begin(), straddle_phys_keys_.end(), key),
+                        straddle_phys_keys_.end());
+                }
+                tb_keys_.erase(kit);
+            }
+
+            // If this was a `0x...FFE` straddling TB, detach it from its sibling page.
+            if (tb->phys_page0 != page && tb->phys_page0 != kInvalidPhysPage) {
+                DetachTbFromPage(tb->phys_page0, tb);
+            }
+            if (tb->phys_page1 != page && tb->phys_page1 != kInvalidPhysPage) {
+                DetachTbFromPage(tb->phys_page1, tb);
+            }
+
+            // Unchain every incoming direct branch targeting `tb->entry` so live
+            // TBs on other pages fall back to their exit stub instead of jumping
+            // into stale machine code.
+            if (const auto inc_it = incoming_patches_.find(tb->entry);
+                inc_it != incoming_patches_.end()) {
+                std::vector<void*> incoming = std::move(inc_it->second);
+                incoming_patches_.erase(inc_it);
+
+                for (void* const patch_addr : incoming) {
+                    const auto act_it = active_patches_.find(patch_addr);
+                    if (act_it == active_patches_.end()) {
+                        continue;
+                    }
+                    if (IsActiveCodeU32(code_cache_, patch_addr)) {
+                        const Status st =
+                            code_cache_.PatchU32(patch_addr, act_it->second.orig_insn);
+                        assert(st.IsOk());
+                        (void)st;
+                    }
+                    active_patches_.erase(act_it);
+                }
+            }
+
+            // Detach `tb`'s own outgoing patches from target reverse lists so
+            // future invalidations of those targets do not touch dead slots.
+            for (uint8_t slot = 0; slot < 2U; ++slot) {
+                void* const out_patch = tb->exit_patch_addrs[slot];
+                if (out_patch == nullptr) {
+                    continue;
+                }
+                if (const auto act_it = active_patches_.find(out_patch);
+                    act_it != active_patches_.end()) {
+                    DetachIncomingPatch(act_it->second.target_entry, out_patch);
+                    active_patches_.erase(act_it);
+                }
+            }
+        }
+    }
+
+    if (invalidated_count > 0U) {
+        // O(1) generation bump for `vaddr_slots_` + 32 KiB `JumpCache` wipe
+        // ensures no stale VA alias or indirect jump can reach an evicted TB.
+        InvalidateVaddrSlots();
+        ClearJumpCache();
+
+        ++page_invalidation_count_;
+        if (stats_ != nullptr) {
+            ++stats_->page_invalidations;
+        }
+    }
+
+    return invalidated_count;
+}
+
 void TbCache::FlushAll() {
     code_cache_.Reset();
     phys_map_.clear();
+    tb_keys_.clear();
+    page_tbs_.clear();
     straddle_phys_keys_.clear();
     InvalidateVaddrSlots();
     tbs_.clear();
     active_patches_.clear();
+    incoming_patches_.clear();
     cross_page_addrs_.clear();
     ClearJumpCache();
 

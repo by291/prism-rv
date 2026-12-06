@@ -162,15 +162,8 @@ Machine::Machine(const MachineConfig& cfg, const IsaConfig& isa, AddressSpace bu
       translator_(isa_, helpers_),
       uart_(plic_, Uart16550::kDefaultIrq),
       virtio_blk_(bus_, plic_, VirtioBlk::kDefaultIrq,
-                  [this](uint64_t /*paddr*/) {
-                      FlushAllJit();
-                      cpu_.exec_budget = 0;
-                  }),
-      mmu_(bus_, tlb_,
-           [this](uint64_t /*paddr*/) {
-               FlushAllJit();
-               cpu_.exec_budget = 0;
-           }),
+                  [this](uint64_t paddr) { InvalidateCodePage(paddr); }),
+      mmu_(bus_, tlb_, [this](uint64_t paddr) { InvalidateCodePage(paddr); }),
       insns_per_tick_(std::max<uint64_t>(1ULL, cfg_.insns_per_tick)) {}
 
 Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
@@ -282,6 +275,17 @@ void Machine::ConfigureTracing() {
             trace_irq_ = true;
         }
     }
+}
+
+void Machine::InvalidateCodePage(uint64_t paddr) {
+    if (jit_) {
+        (void)jit_->tb_cache.InvalidatePhysPage(paddr);
+    }
+
+    // Unmark `paddr` so physical pages freed by the OS and reused for data/stack
+    // regain native SoftTLB write fast paths on the very next store.
+    bus_.UnmarkCodePage(paddr);
+    cpu_.exec_budget = 0;
 }
 
 void Machine::FlushAllJit() {
@@ -596,7 +600,8 @@ Result<CompiledTb*> Machine::ResolveTb(Addr pc) {
         logger_->info("[asm] pc=0x{:x}\n{}", pc, asm_res.Value());
     }
 
-    CompiledTb* const stored = jit_->tb_cache.Insert(key, pc, compiled);
+    CompiledTb* const stored =
+        jit_->tb_cache.Insert(key, pc, compiled, straddle_paddr2.value_or(kInvalidPhysPage));
     if (stored != nullptr) {
         for (uint8_t slot = 0; slot < 2U; ++slot) {
             if (stored->exit_patch_addrs[slot] != nullptr) {
@@ -636,6 +641,7 @@ Status Machine::RunJitSlice(uint64_t slice_budget) {
 
         const uint64_t flush_gen = jit_->tb_cache.FlushCount();
         const uint64_t vflush_gen = jit_->tb_cache.VaddrFlushCount();
+        const uint64_t page_inv_gen = jit_->tb_cache.PageInvalidationCount();
         const Status enter_st = jit_->trampoline.Enter(cpu_, tb->entry);
         if (!enter_st.IsOk()) {
             return enter_st;
@@ -663,7 +669,8 @@ Status Machine::RunJitSlice(uint64_t slice_budget) {
             uint8_t owner_slot = 0;
 
             if (jit_->tb_cache.FlushCount() == flush_gen &&
-                jit_->tb_cache.VaddrFlushCount() == vflush_gen) {
+                jit_->tb_cache.VaddrFlushCount() == vflush_gen &&
+                jit_->tb_cache.PageInvalidationCount() == page_inv_gen) {
                 if (const auto it = jit_->patch_slot_owners.find(exit_slot);
                     it != jit_->patch_slot_owners.end()) {
                     owner_tb = it->second.first;
@@ -680,10 +687,12 @@ Status Machine::RunJitSlice(uint64_t slice_budget) {
                 break;
             }
 
-            // Guard against stale `owner_tb` if `trampoline.enter` or `resolve_tb`
-            // triggered a `CodeCache` / `TbCache` flush.
-            if (owner_tb != nullptr && jit_->tb_cache.FlushCount() == flush_gen &&
-                jit_->tb_cache.VaddrFlushCount() == vflush_gen) {
+            // Guard against stale `owner_tb` if `trampoline.Enter` or `ResolveTb`
+            // triggered a `CodeCache` / `TbCache` flush or page invalidation.
+            if (owner_tb != nullptr && !owner_tb->invalidated && !target_tb->invalidated &&
+                jit_->tb_cache.FlushCount() == flush_gen &&
+                jit_->tb_cache.VaddrFlushCount() == vflush_gen &&
+                jit_->tb_cache.PageInvalidationCount() == page_inv_gen) {
                 const bool cross_page =
                     ((owner_tb->start_pc & ~kPageMask) != (target_tb->start_pc & ~kPageMask)) ||
                     ((owner_tb->start_pc & kPageMask) == kStraddlePageOffset) ||
@@ -715,7 +724,9 @@ Status Machine::RunJitSlice(uint64_t slice_budget) {
                 break;
             }
             if (jit_->tb_cache.FlushCount() == flush_gen &&
-                jit_->tb_cache.VaddrFlushCount() == vflush_gen && cpu_.pc == cpu_.next_pc) {
+                jit_->tb_cache.VaddrFlushCount() == vflush_gen &&
+                jit_->tb_cache.PageInvalidationCount() == page_inv_gen && !target_tb->invalidated &&
+                cpu_.pc == cpu_.next_pc) {
                 next_tb = target_tb;
             }
             continue;
@@ -776,10 +787,11 @@ void Machine::PrintStatsSummary() const {
                "tlb_misses={}\n"
                "direct_chain_hits={}\n"
                "indirect_cache_hits={}\n"
-               "code_cache_flushes={}\n",
+               "code_cache_flushes={}\n"
+               "page_invalidations={}\n",
                stats_.guest_insns, wall_seconds_, mips, stats_.tbs_compiled, stats_.tlb_hits,
                stats_.tlb_misses, stats_.direct_chain_hits, stats_.indirect_cache_hits,
-               stats_.code_cache_flushes);
+               stats_.code_cache_flushes, stats_.page_invalidations);
 }
 
 Result<int> Machine::Run() {

@@ -631,4 +631,38 @@ TEST(MmuTlbTest, CodePageWriteTrackingNeverInstallsWriteTagAndFiresCallback) {
     EXPECT_EQ(invalidated_pages[2], code_paddr);
 }
 
+TEST(MmuTlbTest, UnmarkCodePageClearsSinglePageAndRestoresWriteFastPath) {
+    AddressSpace bus(kDramBase, kDramSize);
+    SoftTlb tlb;
+    std::vector<uint64_t> invalidated_pages;
+    Mmu mmu(bus, tlb, [&invalidated_pages](uint64_t paddr) { invalidated_pages.push_back(paddr); });
+    CsrBank csrs(MakePhase1Isa());
+    CpuState cpu{};
+    cpu.priv = PrivMode::MACHINE;
+
+    const uint64_t page_a = kDramBase + 0x1000ULL;
+    const uint64_t page_b = kDramBase + 0x2000ULL;
+
+    bus.MarkCodePage(page_a);
+    bus.MarkCodePage(page_b);
+    EXPECT_TRUE(bus.IsCodePage(page_a));
+    EXPECT_TRUE(bus.IsCodePage(page_b));
+
+    // Unmarking `page_a` must leave `page_b` marked.
+    bus.UnmarkCodePage(page_a + 0x120ULL);
+    EXPECT_FALSE(bus.IsCodePage(page_a));
+    EXPECT_TRUE(bus.IsCodePage(page_b));
+
+    // Stores to unmarked `page_a` reinstall `SoftTlbEntry::write_tag` with no callback.
+    ASSERT_TRUE(mmu.Store(cpu, csrs, page_a + 0x10ULL, 4, 0x1122'3344ULL));
+    EXPECT_EQ(tlb.EntryFor(page_a).write_tag, page_a);
+    EXPECT_TRUE(invalidated_pages.empty());
+
+    // Stores to still-marked `page_b` continue taking the SMC invalidation path.
+    ASSERT_TRUE(mmu.Store(cpu, csrs, page_b + 0x10ULL, 4, 0x5566'7788ULL));
+    EXPECT_EQ(tlb.EntryFor(page_b).write_tag, prism::kInvalidTlbTag);
+    ASSERT_EQ(invalidated_pages.size(), 1U);
+    EXPECT_EQ(invalidated_pages[0], page_b);
+}
+
 }  // namespace

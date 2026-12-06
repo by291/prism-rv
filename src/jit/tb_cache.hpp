@@ -107,8 +107,11 @@ class TbCache {
     CompiledTb* LookupPhys(const TbKey& key) const;
 
     // Stores `tb` under `key` and binds `vaddr` in both `vaddr_slots_` and `jump_cache_`.
+    // When `tb` is a `0x...FFE` page-straddling 32-bit instruction, pass `phys_page1`
+    // (the second physical page) so `InvalidatePhysPage` on either page evicts it.
     // Returns `nullptr` if `tb.entry == nullptr`.
-    CompiledTb* Insert(const TbKey& key, uint64_t vaddr, const CompiledTb& tb);
+    CompiledTb* Insert(const TbKey& key, uint64_t vaddr, const CompiledTb& tb,
+                       uint64_t phys_page1 = kInvalidPhysPage);
 
     // Binds `vaddr` -> `tb` in `vaddr_slots_` and `jump_cache_` (e.g., after a `lookup_phys` hit).
     void BindVaddr(uint64_t vaddr, CompiledTb& tb);
@@ -121,17 +124,23 @@ class TbCache {
     // cross-4 KiB-page direct jumps (called on `satp` write or `sfence.vma`).
     void FlushVaddrCache();
 
+    // Invalidates and unchains ONLY the TBs whose physical bytes reside on the
+    // 4 KiB physical page containing `paddr`, leaving all other pages cached and
+    // chained in `CodeCache`. Returns the number of TBs invalidated.
+    size_t InvalidatePhysPage(uint64_t paddr);
+
     // Resets `CodeCache` and clears all TB maps, patch records, and `jump_cache_`
-    // (called on `fence.i`, self-modifying code writes, or cache exhaustion).
+    // (called on `CodeCache` exhaustion or explicit full reset).
     void FlushAll();
 
     JumpCacheEntry* JumpCacheData() noexcept { return jump_cache_.data(); }
     const JumpCacheEntry* JumpCacheData() const noexcept { return jump_cache_.data(); }
 
-    size_t TbCount() const noexcept { return tbs_.size(); }
+    size_t TbCount() const noexcept { return phys_map_.size(); }
     uint64_t ChainCount() const noexcept { return chain_count_; }
     uint64_t FlushCount() const noexcept { return flush_count_; }
     uint64_t VaddrFlushCount() const noexcept { return vaddr_flush_count_; }
+    uint64_t PageInvalidationCount() const noexcept { return page_invalidation_count_; }
 
     static constexpr size_t JumpCacheIndex(uint64_t vaddr) noexcept {
         return static_cast<size_t>((vaddr >> 1) & kJumpCacheIndexMask);
@@ -153,6 +162,8 @@ class TbCache {
     void ClearJumpCache() noexcept;
     void InvalidateVaddrSlots() noexcept;
     void RehashVaddrSlots(size_t new_capacity);
+    void DetachIncomingPatch(void* target_entry, void* patch_addr);
+    void DetachTbFromPage(uint64_t page_base, const CompiledTb* tb);
 
     CodeCache& code_cache_;
     JitBackend& backend_;
@@ -160,15 +171,19 @@ class TbCache {
 
     // Arena owning `CompiledTb` descriptors so pointers remain stable across inserts.
     std::deque<CompiledTb> tbs_;
+    std::unordered_map<const CompiledTb*, TbKey> tb_keys_;
     std::unordered_map<TbKey, CompiledTb*, TbKeyHash> phys_map_;
+    std::unordered_map<uint64_t, std::vector<CompiledTb*>> page_tbs_;
     std::vector<TbKey> straddle_phys_keys_;
     std::vector<VaddrSlot> vaddr_slots_;
     uint64_t vaddr_gen_ = 1;
     size_t vaddr_count_ = 0;
 
-    // Tracks patched direct-exit slots so double-chaining is idempotent and
-    // cross-page patches can be restored to their original stub on `flush_vaddr_cache()`.
+    // Tracks patched direct-exit slots (forward) and incoming edges per target
+    // entry (reverse) so both `FlushVaddrCache` and `InvalidatePhysPage` can
+    // restore original exit stubs without flushing the entire `CodeCache`.
     std::unordered_map<void*, PatchedEdge> active_patches_;
+    std::unordered_map<void*, std::vector<void*>> incoming_patches_;
     std::vector<void*> cross_page_addrs_;
 
     alignas(16) std::array<JumpCacheEntry, kJumpCacheSize> jump_cache_{};
@@ -177,6 +192,7 @@ class TbCache {
     uint64_t chain_count_ = 0;
     uint64_t flush_count_ = 0;
     uint64_t vaddr_flush_count_ = 0;
+    uint64_t page_invalidation_count_ = 0;
 };
 
 }  // namespace prism

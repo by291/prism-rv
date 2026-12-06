@@ -135,6 +135,7 @@ class Machine {
     Machine(const MachineConfig& cfg, const IsaConfig& isa, AddressSpace bus);
 
     void ConfigureTracing();
+    void InvalidateCodePage(uint64_t paddr);
     void FlushAllJit();
     void FlushVaddrJit();
 

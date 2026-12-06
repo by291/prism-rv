@@ -22,7 +22,8 @@ struct ExecStats {
     uint64_t tlb_misses = 0;           // SoftTLB slow-path misses (page walk / MMIO / cross-page)
     uint64_t direct_chain_hits = 0;    // Patched direct block-chaining edges installed
     uint64_t indirect_cache_hits = 0;  // Inline ARM64 JumpCache hits on ExitIndirect
-    uint64_t code_cache_flushes = 0;   // Full CodeCache flushes (SMC / exhaustion)
+    uint64_t code_cache_flushes = 0;   // Full CodeCache flushes (exhaustion / explicit reset)
+    uint64_t page_invalidations = 0;   // Page-granular TB invalidations on code-page writes
 
     double TlbHitRate() const noexcept {
         const uint64_t total = tlb_hits + tlb_misses;

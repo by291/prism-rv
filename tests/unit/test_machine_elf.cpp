@@ -758,7 +758,8 @@ TEST(MachineElfTest, Sv39PagingSmcAndFenceIInIrInterpAndJit) {
         EXPECT_EQ(run_res.Value(), 0);
         EXPECT_EQ(uart_out, "123");
         if (mode == MachineConfig::ExecMode::JIT) {
-            EXPECT_GE(machine.Stats().code_cache_flushes, 2ULL);
+            EXPECT_EQ(machine.Stats().code_cache_flushes, 0ULL);
+            EXPECT_GE(machine.Stats().page_invalidations, 2ULL);
         }
     }
 }

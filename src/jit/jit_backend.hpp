@@ -33,14 +33,20 @@ enum class JitExitReason : uint64_t {
     TRAP = 4,
 };
 
-// Host machine code descriptor produced by `JitBackend::compile`.
+// Sentinel physical page address indicating no second physical page is spanned.
+inline constexpr uint64_t kInvalidPhysPage = ~uint64_t{0};
+
+// Host machine code descriptor produced by `JitBackend::Compile`.
 struct CompiledTb {
-    void* entry = nullptr;     // Host entry pointer (starts with budget check).
-    size_t code_size = 0;      // Total emitted host bytes in `CodeCache`.
-    Addr start_pc = 0;         // Guest virtual start PC of this TB.
-    uint32_t guest_insns = 0;  // Retired guest instruction budget cost.
-    void* exit_patch_addrs[2] = {nullptr, nullptr};  // Host `B` patch slots for direct exits.
-    Addr exit_targets[2] = {0, 0};  // Corresponding guest target PCs (`0` if unused).
+    void* entry = nullptr;     // Host entry pointer (starts with budget check)
+    size_t code_size = 0;      // Total emitted host bytes in `CodeCache`
+    Addr start_pc = 0;         // Guest virtual start PC of this TB
+    uint32_t guest_insns = 0;  // Retired guest instruction budget cost
+    void* exit_patch_addrs[2] = {nullptr, nullptr};  // Host `B` patch slots for direct exits
+    Addr exit_targets[2] = {0, 0};           // Corresponding guest target PCs (`0` if unused)
+    uint64_t phys_page0 = kInvalidPhysPage;  // Primary 4 KiB physical page of this TB
+    uint64_t phys_page1 = kInvalidPhysPage;  // Secondary page for `0x...FFE` straddling TBs
+    bool invalidated = false;                // True once evicted by `InvalidatePhysPage`
 };
 
 // Target-specific JIT compiler backend interface.
