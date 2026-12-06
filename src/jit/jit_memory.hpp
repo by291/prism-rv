@@ -22,39 +22,39 @@ namespace prism {
 
 // Owns a page-aligned `MAP_JIT` executable memory region.
 class JitMemory {
- public:
-  // RAII guard disabling per-thread JIT write protection while in scope and
-  // restoring execute-only protection when the outermost scope exits.
-  class WriteScope {
-   public:
-    WriteScope() noexcept;
-    ~WriteScope() noexcept;
+public:
+    // RAII guard disabling per-thread JIT write protection while in scope and
+    // restoring execute-only protection when the outermost scope exits.
+    class WriteScope {
+    public:
+        WriteScope() noexcept;
+        ~WriteScope() noexcept;
 
-    WriteScope(const WriteScope&) = delete;
-    WriteScope& operator=(const WriteScope&) = delete;
-    WriteScope(WriteScope&&) = delete;
-    WriteScope& operator=(WriteScope&&) = delete;
-  };
+        WriteScope(const WriteScope&) = delete;
+        WriteScope& operator=(const WriteScope&) = delete;
+        WriteScope(WriteScope&&) = delete;
+        WriteScope& operator=(WriteScope&&) = delete;
+    };
 
-  // Allocates a `MAP_JIT` region rounded up to host OS page size (`0` yields
-  // an empty null region). Throws `std::runtime_error` on allocation failure.
-  explicit JitMemory(size_t size_bytes);
-  ~JitMemory();
+    // Allocates a `MAP_JIT` region rounded up to host OS page size (`0` yields
+    // an empty null region). Throws `std::runtime_error` on allocation failure.
+    explicit JitMemory(size_t size_bytes);
+    ~JitMemory();
 
-  JitMemory(const JitMemory&) = delete;
-  JitMemory& operator=(const JitMemory&) = delete;
-  JitMemory(JitMemory&& other) noexcept;
-  JitMemory& operator=(JitMemory&& other) noexcept;
+    JitMemory(const JitMemory&) = delete;
+    JitMemory& operator=(const JitMemory&) = delete;
+    JitMemory(JitMemory&& other) noexcept;
+    JitMemory& operator=(JitMemory&& other) noexcept;
 
-  uint8_t* base() const noexcept { return base_; }
-  size_t size() const noexcept { return size_; }
+    uint8_t* base() const noexcept { return base_; }
+    size_t size() const noexcept { return size_; }
 
-  // Synchronizes D-cache and invalidates I-cache over `[ptr, ptr + len)`.
-  static void invalidate_icache(void* ptr, size_t len) noexcept;
+    // Synchronizes D-cache and invalidates I-cache over `[ptr, ptr + len)`.
+    static void invalidate_icache(void* ptr, size_t len) noexcept;
 
- private:
-  uint8_t* base_ = nullptr;  // Base virtual address of the `MAP_JIT` mapping.
-  size_t size_ = 0;          // Page-aligned byte size of the mapping.
+private:
+    uint8_t* base_ = nullptr;  // Base virtual address of the `MAP_JIT` mapping.
+    size_t size_ = 0;          // Page-aligned byte size of the mapping.
 };
 
 }  // namespace prism

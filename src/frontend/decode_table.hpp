@@ -26,29 +26,29 @@ namespace prism {
 
 // Operand and immediate extraction layout for a 32-bit instruction entry.
 enum class InstFormat : uint8_t {
-  R = 0,    // rd, rs1, rs2
-  I,        // rd, rs1, sign-extended imm[11:0]
-  IShamt6,  // rd, rs1, unsigned shamt[5:0] (RV64I shifts)
-  IShamt5,  // rd, rs1, unsigned shamt[4:0] (RV64I `W` shifts)
-  S,        // rs1, rs2, sign-extended imm[11:0]
-  B,        // rs1, rs2, sign-extended byte offset imm[12:1|0]
-  U,        // rd, sign-extended shifted imm[31:12] << 12
-  J,        // rd, sign-extended byte offset imm[20:1|0]
-  Amo,      // rd, rs1, rs2, aq, rl
-  Csr,      // rd, rs1 (or 5-bit zimm), unsigned 12-bit CSR addr in imm
-  Fence,    // unsigned 12-bit `{fm, pred, succ}` in imm
-  Rs1Rs2,   // rs1, rs2 (`SFENCE.VMA`, where `rd == 0` is enforced by mask)
-  None,     // no register or immediate operands (ECALL, EBREAK, MRET, SRET, WFI, FENCE.I)
+    R = 0,    // rd, rs1, rs2
+    I,        // rd, rs1, sign-extended imm[11:0]
+    IShamt6,  // rd, rs1, unsigned shamt[5:0] (RV64I shifts)
+    IShamt5,  // rd, rs1, unsigned shamt[4:0] (RV64I `W` shifts)
+    S,        // rs1, rs2, sign-extended imm[11:0]
+    B,        // rs1, rs2, sign-extended byte offset imm[12:1|0]
+    U,        // rd, sign-extended shifted imm[31:12] << 12
+    J,        // rd, sign-extended byte offset imm[20:1|0]
+    Amo,      // rd, rs1, rs2, aq, rl
+    Csr,      // rd, rs1 (or 5-bit zimm), unsigned 12-bit CSR addr in imm
+    Fence,    // unsigned 12-bit `{fm, pred, succ}` in imm
+    Rs1Rs2,   // rs1, rs2 (`SFENCE.VMA`, where `rd == 0` is enforced by mask)
+    None,     // no register or immediate operands (ECALL, EBREAK, MRET, SRET, WFI, FENCE.I)
 };
 
 // Single declarative entry in a per-extension 32-bit decode table.
 struct DecodeEntry {
-  uint32_t mask;
-  uint32_t match;
-  RvOpcode op;
-  InstGroup group;
-  IsaExt ext;
-  InstFormat format;
+    uint32_t mask;
+    uint32_t match;
+    RvOpcode op;
+    InstGroup group;
+    IsaExt ext;
+    InstFormat format;
 };
 
 // -----------------------------------------------------------------------------

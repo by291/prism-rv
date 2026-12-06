@@ -71,103 +71,104 @@ static_assert(Arm64Trampoline::kSpillFrameBytes % 16U == 0U &&
               "kSpillFrameBytes must be 16-byte aligned and fit in ARM64 add/sub #imm12");
 
 void check_asm(asmjit::Error err, const char* step) {
-  if (err != asmjit::kErrorOk) {
-    throw std::runtime_error(std::string("Arm64Trampoline: AsmJit error at ") + step + " (" +
-                             asmjit::DebugUtils::errorAsString(err) + ")");
-  }
+    if (err != asmjit::kErrorOk) {
+        throw std::runtime_error(std::string("Arm64Trampoline: AsmJit error at ") + step + " (" +
+                                 asmjit::DebugUtils::errorAsString(err) + ")");
+    }
 }
 
 }  // namespace
 
 Arm64Trampoline::Arm64Trampoline() : memory_(kTrampolineAllocHintBytes) {
-  asmjit::CodeHolder code;
-  check_asm(code.init(asmjit::Environment::host()), "CodeHolder::init");
+    asmjit::CodeHolder code;
+    check_asm(code.init(asmjit::Environment::host()), "CodeHolder::init");
 
-  asmjit::a64::Assembler a(&code);
-  const asmjit::Label enter_label = a.newLabel();
-  const asmjit::Label exit_label = a.newLabel();
+    asmjit::a64::Assembler a(&code);
+    const asmjit::Label enter_label = a.newLabel();
+    const asmjit::Label exit_label = a.newLabel();
 
-  // -------------------------------------------------------------------------
-  // `enter_jit(CpuState* cpu /* x0 */, void* tb_entry /* x1 */)`
-  // -------------------------------------------------------------------------
-  check_asm(a.bind(enter_label), "bind(enter_label)");
+    // -------------------------------------------------------------------------
+    // `enter_jit(CpuState* cpu /* x0 */, void* tb_entry /* x1 */)`
+    // -------------------------------------------------------------------------
+    check_asm(a.bind(enter_label), "bind(enter_label)");
 
-  // Save AAPCS64 frame record (`x29`, `x30`) and allocate the 96-byte save frame,
-  // then chain `x29` directly to `{saved_x29, saved_x30}` for clean unwinding.
-  check_asm(a.stp(asmjit::a64::x29, asmjit::a64::x30,
-                  asmjit::a64::ptr_pre(asmjit::a64::sp, -kSavedFrameBytes)),
-            "stp x29, x30");
-  check_asm(a.mov(asmjit::a64::x29, asmjit::a64::sp), "mov x29, sp");
+    // Save AAPCS64 frame record (`x29`, `x30`) and allocate the 96-byte save frame,
+    // then chain `x29` directly to `{saved_x29, saved_x30}` for clean unwinding.
+    check_asm(a.stp(asmjit::a64::x29, asmjit::a64::x30,
+                    asmjit::a64::ptr_pre(asmjit::a64::sp, -kSavedFrameBytes)),
+              "stp x29, x30");
+    check_asm(a.mov(asmjit::a64::x29, asmjit::a64::sp), "mov x29, sp");
 
-  // Save callee-saved registers `x19`–`x28` (`x18` is NEVER touched on Darwin).
-  check_asm(a.stp(asmjit::a64::x19, asmjit::a64::x20, asmjit::a64::ptr(asmjit::a64::sp, 16)),
-            "stp x19, x20");
-  check_asm(a.stp(asmjit::a64::x21, asmjit::a64::x22, asmjit::a64::ptr(asmjit::a64::sp, 32)),
-            "stp x21, x22");
-  check_asm(a.stp(asmjit::a64::x23, asmjit::a64::x24, asmjit::a64::ptr(asmjit::a64::sp, 48)),
-            "stp x23, x24");
-  check_asm(a.stp(asmjit::a64::x25, asmjit::a64::x26, asmjit::a64::ptr(asmjit::a64::sp, 64)),
-            "stp x25, x26");
-  check_asm(a.stp(asmjit::a64::x27, asmjit::a64::x28, asmjit::a64::ptr(asmjit::a64::sp, 80)),
-            "stp x27, x28");
+    // Save callee-saved registers `x19`–`x28` (`x18` is NEVER touched on Darwin).
+    check_asm(a.stp(asmjit::a64::x19, asmjit::a64::x20, asmjit::a64::ptr(asmjit::a64::sp, 16)),
+              "stp x19, x20");
+    check_asm(a.stp(asmjit::a64::x21, asmjit::a64::x22, asmjit::a64::ptr(asmjit::a64::sp, 32)),
+              "stp x21, x22");
+    check_asm(a.stp(asmjit::a64::x23, asmjit::a64::x24, asmjit::a64::ptr(asmjit::a64::sp, 48)),
+              "stp x23, x24");
+    check_asm(a.stp(asmjit::a64::x25, asmjit::a64::x26, asmjit::a64::ptr(asmjit::a64::sp, 64)),
+              "stp x25, x26");
+    check_asm(a.stp(asmjit::a64::x27, asmjit::a64::x28, asmjit::a64::ptr(asmjit::a64::sp, 80)),
+              "stp x27, x28");
 
-  // Reserve the fixed 16-byte-aligned spill area `[sp, #0..#504]`.
-  check_asm(a.sub(asmjit::a64::sp, asmjit::a64::sp, kSpillFrameBytes), "sub sp, spill");
+    // Reserve the fixed 16-byte-aligned spill area `[sp, #0..#504]`.
+    check_asm(a.sub(asmjit::a64::sp, asmjit::a64::sp, kSpillFrameBytes), "sub sp, spill");
 
-  // Pin `x19 = CpuState*`, load `x20 = cpu->exec_budget`, and tail-jump to TB.
-  check_asm(a.mov(asmjit::a64::x19, asmjit::a64::x0), "mov x19, x0");
-  check_asm(a.ldr(asmjit::a64::x20, asmjit::a64::ptr(asmjit::a64::x19, kExecBudgetOffset)),
-            "ldr x20, exec_budget");
-  check_asm(a.br(asmjit::a64::x1), "br x1");
+    // Pin `x19 = CpuState*`, load `x20 = cpu->exec_budget`, and tail-jump to TB.
+    check_asm(a.mov(asmjit::a64::x19, asmjit::a64::x0), "mov x19, x0");
+    check_asm(a.ldr(asmjit::a64::x20, asmjit::a64::ptr(asmjit::a64::x19, kExecBudgetOffset)),
+              "ldr x20, exec_budget");
+    check_asm(a.br(asmjit::a64::x1), "br x1");
 
-  // -------------------------------------------------------------------------
-  // `exit_jit` — Shared Epilogue branched to by compiled TBs via `br x16`
-  // -------------------------------------------------------------------------
-  check_asm(a.bind(exit_label), "bind(exit_label)");
+    // -------------------------------------------------------------------------
+    // `exit_jit` — Shared Epilogue branched to by compiled TBs via `br x16`
+    // -------------------------------------------------------------------------
+    check_asm(a.bind(exit_label), "bind(exit_label)");
 
-  // Flush updated remaining `exec_budget` back into `CpuState`.
-  check_asm(a.str(asmjit::a64::x20, asmjit::a64::ptr(asmjit::a64::x19, kExecBudgetOffset)),
-            "str x20, exec_budget");
+    // Flush updated remaining `exec_budget` back into `CpuState`.
+    check_asm(a.str(asmjit::a64::x20, asmjit::a64::ptr(asmjit::a64::x19, kExecBudgetOffset)),
+              "str x20, exec_budget");
 
-  // Pop the spill area and restore `x19`–`x30` in reverse order.
-  check_asm(a.add(asmjit::a64::sp, asmjit::a64::sp, kSpillFrameBytes), "add sp, spill");
-  check_asm(a.ldp(asmjit::a64::x19, asmjit::a64::x20, asmjit::a64::ptr(asmjit::a64::sp, 16)),
-            "ldp x19, x20");
-  check_asm(a.ldp(asmjit::a64::x21, asmjit::a64::x22, asmjit::a64::ptr(asmjit::a64::sp, 32)),
-            "ldp x21, x22");
-  check_asm(a.ldp(asmjit::a64::x23, asmjit::a64::x24, asmjit::a64::ptr(asmjit::a64::sp, 48)),
-            "ldp x23, x24");
-  check_asm(a.ldp(asmjit::a64::x25, asmjit::a64::x26, asmjit::a64::ptr(asmjit::a64::sp, 64)),
-            "ldp x25, x26");
-  check_asm(a.ldp(asmjit::a64::x27, asmjit::a64::x28, asmjit::a64::ptr(asmjit::a64::sp, 80)),
-            "ldp x27, x28");
-  check_asm(a.ldp(asmjit::a64::x29, asmjit::a64::x30,
-                  asmjit::a64::ptr_post(asmjit::a64::sp, kSavedFrameBytes)),
-            "ldp x29, x30");
-  check_asm(a.ret(asmjit::a64::x30), "ret x30");
+    // Pop the spill area and restore `x19`–`x30` in reverse order.
+    check_asm(a.add(asmjit::a64::sp, asmjit::a64::sp, kSpillFrameBytes), "add sp, spill");
+    check_asm(a.ldp(asmjit::a64::x19, asmjit::a64::x20, asmjit::a64::ptr(asmjit::a64::sp, 16)),
+              "ldp x19, x20");
+    check_asm(a.ldp(asmjit::a64::x21, asmjit::a64::x22, asmjit::a64::ptr(asmjit::a64::sp, 32)),
+              "ldp x21, x22");
+    check_asm(a.ldp(asmjit::a64::x23, asmjit::a64::x24, asmjit::a64::ptr(asmjit::a64::sp, 48)),
+              "ldp x23, x24");
+    check_asm(a.ldp(asmjit::a64::x25, asmjit::a64::x26, asmjit::a64::ptr(asmjit::a64::sp, 64)),
+              "ldp x25, x26");
+    check_asm(a.ldp(asmjit::a64::x27, asmjit::a64::x28, asmjit::a64::ptr(asmjit::a64::sp, 80)),
+              "ldp x27, x28");
+    check_asm(a.ldp(asmjit::a64::x29, asmjit::a64::x30,
+                    asmjit::a64::ptr_post(asmjit::a64::sp, kSavedFrameBytes)),
+              "ldp x29, x30");
+    check_asm(a.ret(asmjit::a64::x30), "ret x30");
 
-  check_asm(code.flatten(), "CodeHolder::flatten");
-  check_asm(code.resolveUnresolvedLinks(), "CodeHolder::resolveUnresolvedLinks");
+    check_asm(code.flatten(), "CodeHolder::flatten");
+    check_asm(code.resolveUnresolvedLinks(), "CodeHolder::resolveUnresolvedLinks");
 
-  code_size_ = code.codeSize();
-  if (code_size_ == 0 || code_size_ > memory_.size()) {
-    throw std::runtime_error("Arm64Trampoline: generated stub exceeds dedicated JitMemory page");
-  }
+    code_size_ = code.codeSize();
+    if (code_size_ == 0 || code_size_ > memory_.size()) {
+        throw std::runtime_error(
+            "Arm64Trampoline: generated stub exceeds dedicated JitMemory page");
+    }
 
-  check_asm(code.relocateToBase(reinterpret_cast<uint64_t>(memory_.base())),
-            "CodeHolder::relocateToBase");
+    check_asm(code.relocateToBase(reinterpret_cast<uint64_t>(memory_.base())),
+              "CodeHolder::relocateToBase");
 
-  std::vector<uint8_t> buf(code_size_);
-  check_asm(code.copyFlattenedData(buf.data(), code_size_), "CodeHolder::copyFlattenedData");
+    std::vector<uint8_t> buf(code_size_);
+    check_asm(code.copyFlattenedData(buf.data(), code_size_), "CodeHolder::copyFlattenedData");
 
-  {
-    JitMemory::WriteScope write_scope;
-    std::memcpy(memory_.base(), buf.data(), code_size_);
-  }
-  JitMemory::invalidate_icache(memory_.base(), code_size_);
+    {
+        JitMemory::WriteScope write_scope;
+        std::memcpy(memory_.base(), buf.data(), code_size_);
+    }
+    JitMemory::invalidate_icache(memory_.base(), code_size_);
 
-  enter_addr_ = memory_.base() + code.labelOffsetFromBase(enter_label);
-  exit_addr_ = memory_.base() + code.labelOffsetFromBase(exit_label);
+    enter_addr_ = memory_.base() + code.labelOffsetFromBase(enter_label);
+    exit_addr_ = memory_.base() + code.labelOffsetFromBase(exit_label);
 }
 
 Arm64Trampoline::Arm64Trampoline(Arm64Trampoline&& other) noexcept
@@ -175,35 +176,35 @@ Arm64Trampoline::Arm64Trampoline(Arm64Trampoline&& other) noexcept
       enter_addr_(other.enter_addr_),
       exit_addr_(other.exit_addr_),
       code_size_(other.code_size_) {
-  other.enter_addr_ = nullptr;
-  other.exit_addr_ = nullptr;
-  other.code_size_ = 0;
+    other.enter_addr_ = nullptr;
+    other.exit_addr_ = nullptr;
+    other.code_size_ = 0;
 }
 
 Arm64Trampoline& Arm64Trampoline::operator=(Arm64Trampoline&& other) noexcept {
-  if (this == &other) {
+    if (this == &other) {
+        return *this;
+    }
+    memory_ = std::move(other.memory_);
+    enter_addr_ = other.enter_addr_;
+    exit_addr_ = other.exit_addr_;
+    code_size_ = other.code_size_;
+    other.enter_addr_ = nullptr;
+    other.exit_addr_ = nullptr;
+    other.code_size_ = 0;
     return *this;
-  }
-  memory_ = std::move(other.memory_);
-  enter_addr_ = other.enter_addr_;
-  exit_addr_ = other.exit_addr_;
-  code_size_ = other.code_size_;
-  other.enter_addr_ = nullptr;
-  other.exit_addr_ = nullptr;
-  other.code_size_ = 0;
-  return *this;
 }
 
 void Arm64Trampoline::enter(CpuState& cpu, void* tb_entry) const {
-  if (enter_addr_ == nullptr) {
-    throw std::runtime_error("Arm64Trampoline::enter: trampoline has been moved from");
-  }
-  if (tb_entry == nullptr) {
-    throw std::invalid_argument("Arm64Trampoline::enter: tb_entry must not be null");
-  }
-  using EnterFn = void (*)(CpuState*, void*);
-  const auto fn = reinterpret_cast<EnterFn>(enter_addr_);
-  fn(&cpu, tb_entry);
+    if (enter_addr_ == nullptr) {
+        throw std::runtime_error("Arm64Trampoline::enter: trampoline has been moved from");
+    }
+    if (tb_entry == nullptr) {
+        throw std::invalid_argument("Arm64Trampoline::enter: tb_entry must not be null");
+    }
+    using EnterFn = void (*)(CpuState*, void*);
+    const auto fn = reinterpret_cast<EnterFn>(enter_addr_);
+    fn(&cpu, tb_entry);
 }
 
 }  // namespace prism

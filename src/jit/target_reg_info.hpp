@@ -38,21 +38,21 @@ inline constexpr PhysReg kNoPhysReg = 0xFF;
 // Target-agnostic physical register pool and spill slot geometry consumed by
 // `allocate_registers`.
 struct TargetRegInfo {
-  std::vector<PhysReg> caller_saved;  // Clobbered across C-ABI helper / slow-path calls.
-  std::vector<PhysReg> callee_saved;  // Preserved across C-ABI helper / slow-path calls.
-  uint32_t spill_slot_bytes = 8;      // Byte size of one 64-bit stack spill slot.
+    std::vector<PhysReg> caller_saved;  // Clobbered across C-ABI helper / slow-path calls.
+    std::vector<PhysReg> callee_saved;  // Preserved across C-ABI helper / slow-path calls.
+    uint32_t spill_slot_bytes = 8;      // Byte size of one 64-bit stack spill slot.
 };
 
 // Returns the Phase 1 Apple Silicon (Darwin ARM64) register pool per Spec §5.4.
 inline TargetRegInfo make_arm64_target_reg_info() {
-  return TargetRegInfo{
-      // `x0`–`x15`: AAPCS64 caller-saved / temporary GPRs.
-      .caller_saved = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
-      // `x21`–`x27`: AAPCS64 callee-saved GPRs (`x18` platform-reserved,
-      // `x19` = `CpuState*`, `x20` = `exec_budget`, `x28` reserved, `x29`/`x30` fp/lr).
-      .callee_saved = {21, 22, 23, 24, 25, 26, 27},
-      .spill_slot_bytes = 8,
-  };
+    return TargetRegInfo{
+        // `x0`–`x15`: AAPCS64 caller-saved / temporary GPRs.
+        .caller_saved = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
+        // `x21`–`x27`: AAPCS64 callee-saved GPRs (`x18` platform-reserved,
+        // `x19` = `CpuState*`, `x20` = `exec_budget`, `x28` reserved, `x29`/`x30` fp/lr).
+        .callee_saved = {21, 22, 23, 24, 25, 26, 27},
+        .spill_slot_bytes = 8,
+    };
 }
 
 }  // namespace prism

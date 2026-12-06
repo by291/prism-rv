@@ -57,125 +57,125 @@ namespace prism {
 
 // Configuration parameters controlling `Machine` instantiation and execution.
 struct MachineConfig {
-  std::string kernel_path;
-  std::string disk_path;
-  std::string isa_str = "rv64imac_zicsr_zifencei_zicntr_sstc";
-  size_t ram_mb = 128;
+    std::string kernel_path;
+    std::string disk_path;
+    std::string isa_str = "rv64imac_zicsr_zifencei_zicntr_sstc";
+    size_t ram_mb = 128;
 
-  enum class ExecMode {
-    Jit,
-    IrInterp,
-  } exec_mode = ExecMode::Jit;
+    enum class ExecMode {
+        Jit,
+        IrInterp,
+    } exec_mode = ExecMode::Jit;
 
-  bool dump_ir = false;
-  bool dump_asm = false;
-  bool print_stats = false;
-  bool enable_htif = false;
-  uint64_t max_insns = 0;
-  std::string trace_channels;
+    bool dump_ir = false;
+    bool dump_asm = false;
+    bool print_stats = false;
+    bool enable_htif = false;
+    uint64_t max_insns = 0;
+    std::string trace_channels;
 
-  // Optional runtime knobs used by tests and custom embeddings (safe defaults
-  // match production CLI behavior).
-  bool enable_stdin = true;
-  uint64_t insns_per_tick = 1;
-  std::function<void(uint8_t)> uart_tx_callback;
+    // Optional runtime knobs used by tests and custom embeddings (safe defaults
+    // match production CLI behavior).
+    bool enable_stdin = true;
+    uint64_t insns_per_tick = 1;
+    std::function<void(uint8_t)> uart_tx_callback;
 };
 
 // Full-system RV64 machine owning CPU, CSRs, Sv39 MMU, devices, and JIT/IR runtime.
 class Machine {
- public:
-  static constexpr uint64_t kDramBase = 0x8000'0000ULL;
+public:
+    static constexpr uint64_t kDramBase = 0x8000'0000ULL;
 
-  explicit Machine(const MachineConfig& cfg);
-  ~Machine();
+    explicit Machine(const MachineConfig& cfg);
+    ~Machine();
 
-  Machine(const Machine&) = delete;
-  Machine& operator=(const Machine&) = delete;
+    Machine(const Machine&) = delete;
+    Machine& operator=(const Machine&) = delete;
 
-  // Executes until HTIF `tohost` termination, `--max-insns`, interactive
-  // `Ctrl-A x` / `SIGINT`, or an unrecoverable `WFI` halt. Returns process exit code.
-  int run();
+    // Executes until HTIF `tohost` termination, `--max-insns`, interactive
+    // `Ctrl-A x` / `SIGINT`, or an unrecoverable `WFI` halt. Returns process exit code.
+    int run();
 
-  const ExecStats& stats() const noexcept { return stats_; }
-  double wall_seconds() const noexcept { return wall_seconds_; }
+    const ExecStats& stats() const noexcept { return stats_; }
+    double wall_seconds() const noexcept { return wall_seconds_; }
 
-  Uart16550& uart() noexcept { return uart_; }
-  const CpuState& cpu() const noexcept { return cpu_; }
-  const CsrBank& csrs() const noexcept { return csrs_; }
-  const AddressSpace& bus() const noexcept { return bus_; }
-  AddressSpace& bus() noexcept { return bus_; }
+    Uart16550& uart() noexcept { return uart_; }
+    const CpuState& cpu() const noexcept { return cpu_; }
+    const CsrBank& csrs() const noexcept { return csrs_; }
+    const AddressSpace& bus() const noexcept { return bus_; }
+    AddressSpace& bus() noexcept { return bus_; }
 
- private:
-  struct JitState {
-    struct CrossPageHotEntry {
-      uintptr_t slot_addr = 0;
-      uint64_t flush_gen = 0;
-      uint64_t vflush_gen = 0;
-      uint32_t hits = 0;
+private:
+    struct JitState {
+        struct CrossPageHotEntry {
+            uintptr_t slot_addr = 0;
+            uint64_t flush_gen = 0;
+            uint64_t vflush_gen = 0;
+            uint32_t hits = 0;
+        };
+        static constexpr size_t kCrossPageHotSize = 1024;
+        static constexpr size_t kCrossPageHotMask = kCrossPageHotSize - 1U;
+
+        JitState(const RuntimeHelperTable& helpers, ExecStats* stats);
+
+        Arm64Trampoline trampoline;
+        CodeCache code_cache;
+        Arm64Backend backend;
+        TbCache tb_cache;
+        std::unordered_map<void*, std::pair<CompiledTb*, uint8_t>> patch_slot_owners;
+        std::array<CrossPageHotEntry, kCrossPageHotSize> cross_page_hot{};
     };
-    static constexpr size_t kCrossPageHotSize = 1024;
-    static constexpr size_t kCrossPageHotMask = kCrossPageHotSize - 1U;
 
-    JitState(const RuntimeHelperTable& helpers, ExecStats* stats);
+    void configure_tracing();
+    void flush_all_jit();
+    void flush_vaddr_jit();
 
-    Arm64Trampoline trampoline;
-    CodeCache code_cache;
-    Arm64Backend backend;
-    TbCache tb_cache;
-    std::unordered_map<void*, std::pair<CompiledTb*, uint8_t>> patch_slot_owners;
-    std::array<CrossPageHotEntry, kCrossPageHotSize> cross_page_hot{};
-  };
+    bool sync_after_slice(uint64_t max_expected_delta, int& exit_code);
+    void advance_clint_from_retired(uint64_t max_expected_delta);
+    void sync_irq_lines();
+    bool deliver_pending_irq();
+    bool poll_stdin(int timeout_ms, bool tty_active);
+    bool handle_wfi_idle(bool tty_active);
 
-  void configure_tracing();
-  void flush_all_jit();
-  void flush_vaddr_jit();
+    void run_ir_interp_step();
+    void run_jit_slice(uint64_t slice_budget);
+    CompiledTb* resolve_tb(Addr pc);
+    void raise_immediate_trap(const TrapCause& trap);
+    void print_stats_summary() const;
 
-  bool sync_after_slice(uint64_t max_expected_delta, int& exit_code);
-  void advance_clint_from_retired(uint64_t max_expected_delta);
-  void sync_irq_lines();
-  bool deliver_pending_irq();
-  bool poll_stdin(int timeout_ms, bool tty_active);
-  bool handle_wfi_idle(bool tty_active);
+    MachineConfig cfg_;
+    std::shared_ptr<spdlog::logger> logger_;
+    IsaConfig isa_;
 
-  void run_ir_interp_step();
-  void run_jit_slice(uint64_t slice_budget);
-  CompiledTb* resolve_tb(Addr pc);
-  void raise_immediate_trap(const TrapCause& trap);
-  void print_stats_summary() const;
+    AddressSpace bus_;
+    SoftTlb tlb_;
+    CsrBank csrs_;
+    ExecStats stats_{};
+    RuntimeEnv env_{};
+    CpuState cpu_{};
+    RuntimeHelperTable helpers_;
+    Translator translator_;
 
-  MachineConfig cfg_;
-  std::shared_ptr<spdlog::logger> logger_;
-  IsaConfig isa_;
+    Clint clint_{};
+    Plic plic_{};
+    Uart16550 uart_;
+    VirtioBlk virtio_blk_;
+    Mmu mmu_;
 
-  AddressSpace bus_;
-  SoftTlb tlb_;
-  CsrBank csrs_;
-  ExecStats stats_{};
-  RuntimeEnv env_{};
-  CpuState cpu_{};
-  RuntimeHelperTable helpers_;
-  Translator translator_;
+    std::unique_ptr<JitState> jit_;
+    std::optional<Addr> tohost_addr_;
 
-  Clint clint_{};
-  Plic plic_{};
-  Uart16550 uart_;
-  VirtioBlk virtio_blk_;
-  Mmu mmu_;
+    uint64_t last_instret_ = 0;
+    uint64_t next_stdin_poll_insns_ = 0;
+    uint64_t tick_remainder_ = 0;
+    uint64_t insns_per_tick_ = 1;
+    double wall_seconds_ = 0.0;
 
-  std::unique_ptr<JitState> jit_;
-  std::optional<Addr> tohost_addr_;
-
-  uint64_t last_instret_ = 0;
-  uint64_t next_stdin_poll_insns_ = 0;
-  uint64_t tick_remainder_ = 0;
-  uint64_t insns_per_tick_ = 1;
-  double wall_seconds_ = 0.0;
-
-  bool stdin_eof_ = false;
-  bool ctrl_a_pending_ = false;
-  bool trace_tb_ = false;
-  bool trace_trap_ = false;
-  bool trace_irq_ = false;
+    bool stdin_eof_ = false;
+    bool ctrl_a_pending_ = false;
+    bool trace_tb_ = false;
+    bool trace_trap_ = false;
+    bool trace_irq_ = false;
 };
 
 }  // namespace prism

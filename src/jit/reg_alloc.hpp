@@ -41,16 +41,16 @@ namespace prism {
 
 // Physical assignment for a single `IrTemp` inside an `IrBlock`.
 struct TempLocation {
-  bool is_spilled = false;   // True iff `IrTemp` resides in the stack spill area.
-  PhysReg reg = kNoPhysReg;  // Assigned host `PhysReg` when `!is_spilled`.
-  int32_t spill_offset = 0;  // Byte offset inside the stack spill frame when `is_spilled`.
+    bool is_spilled = false;   // True iff `IrTemp` resides in the stack spill area.
+    PhysReg reg = kNoPhysReg;  // Assigned host `PhysReg` when `!is_spilled`.
+    int32_t spill_offset = 0;  // Byte offset inside the stack spill frame when `is_spilled`.
 };
 
 // Complete register and stack-spill allocation plan for one `IrBlock`.
 struct RegAllocResult {
-  std::vector<TempLocation> locations;  // Indexed by `IrTemp` (`0..block.temp_count-1`).
-  uint32_t spill_bytes_needed = 0;      // Total spill frame bytes, 16-byte aligned.
-  uint32_t used_callee_saved_mask = 0;  // Bit `r` set iff callee-saved `PhysReg r` (< 32) used.
+    std::vector<TempLocation> locations;  // Indexed by `IrTemp` (`0..block.temp_count-1`).
+    uint32_t spill_bytes_needed = 0;      // Total spill frame bytes, 16-byte aligned.
+    uint32_t used_callee_saved_mask = 0;  // Bit `r` set iff callee-saved `PhysReg r` (< 32) used.
 };
 
 // Performs intra-TB linear-scan register allocation over `block` for `target`.

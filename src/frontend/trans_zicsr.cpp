@@ -27,61 +27,62 @@ namespace prism {
 namespace {
 
 struct CsrSpec {
-  CsrOp op;
-  bool is_imm;
+    CsrOp op;
+    bool is_imm;
 };
 
 std::optional<CsrSpec> map_csr_spec(RvOpcode op) noexcept {
-  switch (op) {
-    case RvOpcode::Csrrw:
-      return CsrSpec{CsrOp::Write, false};
-    case RvOpcode::Csrrs:
-      return CsrSpec{CsrOp::Set, false};
-    case RvOpcode::Csrrc:
-      return CsrSpec{CsrOp::Clear, false};
-    case RvOpcode::Csrrwi:
-      return CsrSpec{CsrOp::Write, true};
-    case RvOpcode::Csrrsi:
-      return CsrSpec{CsrOp::Set, true};
-    case RvOpcode::Csrrci:
-      return CsrSpec{CsrOp::Clear, true};
-    default:
-      return std::nullopt;
-  }
+    switch (op) {
+        case RvOpcode::Csrrw:
+            return CsrSpec{CsrOp::Write, false};
+        case RvOpcode::Csrrs:
+            return CsrSpec{CsrOp::Set, false};
+        case RvOpcode::Csrrc:
+            return CsrSpec{CsrOp::Clear, false};
+        case RvOpcode::Csrrwi:
+            return CsrSpec{CsrOp::Write, true};
+        case RvOpcode::Csrrsi:
+            return CsrSpec{CsrOp::Set, true};
+        case RvOpcode::Csrrci:
+            return CsrSpec{CsrOp::Clear, true};
+        default:
+            return std::nullopt;
+    }
 }
 
 }  // namespace
 
 TransStatus translate_zicsr(TransContext& ctx, const DecodedInst& inst) {
-  const std::optional<CsrSpec> spec = map_csr_spec(inst.op);
-  if (!spec.has_value()) {
-    return emit_trap_exit(ctx, static_cast<uint64_t>(ExceptionCode::IllegalInstruction), inst.raw);
-  }
+    const std::optional<CsrSpec> spec = map_csr_spec(inst.op);
+    if (!spec.has_value()) {
+        return emit_trap_exit(ctx, static_cast<uint64_t>(ExceptionCode::IllegalInstruction),
+                              inst.raw);
+    }
 
-  // For immediate CSR variants (`CSRRWI`/`CSRRSI`/`CSRRCI`), `inst.rs1` holds
-  // the 5-bit unsigned zero-extended `zimm` (`0..31`), NOT a GPR index.
-  const IrTemp t_src = spec->is_imm ? ctx.ir.emit_const(static_cast<uint64_t>(inst.rs1))
-                                    : ctx.ir.emit_read_gpr(inst.rs1);
-  const IrTemp t_packed = ctx.ir.emit_const(
-      pack_csr_arg(spec->op, static_cast<uint16_t>(inst.imm), inst.rd, inst.rs1, ctx.insns_so_far));
-  const IrTemp t_pc = ctx.ir.emit_const(ctx.pc);
-  const IrTemp t_raw = ctx.ir.emit_const(inst.raw);
+    // For immediate CSR variants (`CSRRWI`/`CSRRSI`/`CSRRCI`), `inst.rs1` holds
+    // the 5-bit unsigned zero-extended `zimm` (`0..31`), NOT a GPR index.
+    const IrTemp t_src = spec->is_imm ? ctx.ir.emit_const(static_cast<uint64_t>(inst.rs1))
+                                      : ctx.ir.emit_read_gpr(inst.rs1);
+    const IrTemp t_packed = ctx.ir.emit_const(pack_csr_arg(
+        spec->op, static_cast<uint16_t>(inst.imm), inst.rd, inst.rs1, ctx.insns_so_far));
+    const IrTemp t_pc = ctx.ir.emit_const(ctx.pc);
+    const IrTemp t_raw = ctx.ir.emit_const(inst.raw);
 
-  const bool write_rd = (inst.rd != 0);
-  const IrTemp t_old = ctx.ir.emit_call_helper(reinterpret_cast<void*>(ctx.helpers.csr),
-                                               {t_packed, t_src, t_pc, t_raw}, write_rd);
-  if (write_rd) {
-    ctx.ir.emit_write_gpr(inst.rd, t_old);
-  }
+    const bool write_rd = (inst.rd != 0);
+    const IrTemp t_old = ctx.ir.emit_call_helper(reinterpret_cast<void*>(ctx.helpers.csr),
+                                                 {t_packed, t_src, t_pc, t_raw}, write_rd);
+    if (write_rd) {
+        ctx.ir.emit_write_gpr(inst.rd, t_old);
+    }
 
-  // End the TB with an unchainable ExitIndirect on any CSR write (`CSRRW`/
-  // `CSRRWI` always write; set/clear write iff `rs1/zimm != 0`).
-  const bool performs_write = (spec->op == CsrOp::Write) || (inst.rs1 != 0);
-  if (performs_write) {
-    return emit_serialized_exit(ctx, inst.len);
-  }
+    // End the TB with an unchainable ExitIndirect on any CSR write (`CSRRW`/
+    // `CSRRWI` always write; set/clear write iff `rs1/zimm != 0`).
+    const bool performs_write = (spec->op == CsrOp::Write) || (inst.rs1 != 0);
+    if (performs_write) {
+        return emit_serialized_exit(ctx, inst.len);
+    }
 
-  return TransStatus::Continue;
+    return TransStatus::Continue;
 }
 
 }  // namespace prism

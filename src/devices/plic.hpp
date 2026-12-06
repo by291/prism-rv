@@ -35,48 +35,48 @@ namespace prism {
 
 // QEMU `virt` Platform-Level Interrupt Controller driving `MEIP` and `SEIP`.
 class Plic final : public Device {
- public:
-  static constexpr uint64_t kBaseAddr = 0x0C00'0000ULL;
-  static constexpr uint64_t kSize = 0x0400'0000ULL;
+public:
+    static constexpr uint64_t kBaseAddr = 0x0C00'0000ULL;
+    static constexpr uint64_t kSize = 0x0400'0000ULL;
 
-  static constexpr uint32_t kMaxIrqs = 1024U;
-  static constexpr uint32_t kNumWords = kMaxIrqs / 32U;
-  static constexpr uint32_t kNumContexts = 2U;
+    static constexpr uint32_t kMaxIrqs = 1024U;
+    static constexpr uint32_t kNumWords = kMaxIrqs / 32U;
+    static constexpr uint32_t kNumContexts = 2U;
 
-  static constexpr uint32_t kContextMMode = 0U;
-  static constexpr uint32_t kContextSMode = 1U;
+    static constexpr uint32_t kContextMMode = 0U;
+    static constexpr uint32_t kContextSMode = 1U;
 
-  static constexpr uint64_t kPriorityBase = 0x000000ULL;
-  static constexpr uint64_t kPendingBase = 0x001000ULL;
-  static constexpr uint64_t kEnableBase = 0x002000ULL;
-  static constexpr uint64_t kEnableStride = 0x80ULL;
-  static constexpr uint64_t kContextBase = 0x200000ULL;
-  static constexpr uint64_t kContextStride = 0x1000ULL;
+    static constexpr uint64_t kPriorityBase = 0x000000ULL;
+    static constexpr uint64_t kPendingBase = 0x001000ULL;
+    static constexpr uint64_t kEnableBase = 0x002000ULL;
+    static constexpr uint64_t kEnableStride = 0x80ULL;
+    static constexpr uint64_t kContextBase = 0x200000ULL;
+    static constexpr uint64_t kContextStride = 0x1000ULL;
 
-  Plic() = default;
+    Plic() = default;
 
-  // Updates the external level-triggered interrupt line for `irq` (`1..1023`).
-  void set_irq(uint32_t irq, bool level) noexcept;
+    // Updates the external level-triggered interrupt line for `irq` (`1..1023`).
+    void set_irq(uint32_t irq, bool level) noexcept;
 
-  bool meip_pending() const noexcept { return context_pending_[kContextMMode]; }
-  bool seip_pending() const noexcept { return context_pending_[kContextSMode]; }
+    bool meip_pending() const noexcept { return context_pending_[kContextMMode]; }
+    bool seip_pending() const noexcept { return context_pending_[kContextSMode]; }
 
-  uint64_t read(uint64_t offset, uint8_t size) override;
-  void write(uint64_t offset, uint8_t size, uint64_t value) override;
+    uint64_t read(uint64_t offset, uint8_t size) override;
+    void write(uint64_t offset, uint8_t size, uint64_t value) override;
 
- private:
-  uint32_t highest_pending_irq(uint32_t ctx) const noexcept;
-  uint32_t claim_irq(uint32_t ctx) noexcept;
-  void complete_irq(uint32_t ctx, uint32_t irq) noexcept;
-  void update_context_outputs() noexcept;
+private:
+    uint32_t highest_pending_irq(uint32_t ctx) const noexcept;
+    uint32_t claim_irq(uint32_t ctx) noexcept;
+    void complete_irq(uint32_t ctx, uint32_t irq) noexcept;
+    void update_context_outputs() noexcept;
 
-  std::array<uint32_t, kMaxIrqs> priorities_{};
-  std::array<uint32_t, kNumWords> level_words_{};
-  std::array<uint32_t, kNumWords> pending_words_{};
-  std::array<uint32_t, kNumWords> claimed_words_{};
-  std::array<std::array<uint32_t, kNumWords>, kNumContexts> enable_words_{};
-  std::array<uint32_t, kNumContexts> thresholds_{};
-  std::array<bool, kNumContexts> context_pending_{};
+    std::array<uint32_t, kMaxIrqs> priorities_{};
+    std::array<uint32_t, kNumWords> level_words_{};
+    std::array<uint32_t, kNumWords> pending_words_{};
+    std::array<uint32_t, kNumWords> claimed_words_{};
+    std::array<std::array<uint32_t, kNumWords>, kNumContexts> enable_words_{};
+    std::array<uint32_t, kNumContexts> thresholds_{};
+    std::array<bool, kNumContexts> context_pending_{};
 };
 
 }  // namespace prism

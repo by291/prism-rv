@@ -94,16 +94,16 @@ constexpr uint64_t kPteA = 1ULL << 6;
 constexpr uint64_t kPteD = 1ULL << 7;
 
 constexpr uint64_t make_pte(uint64_t paddr, uint64_t flags) noexcept {
-  return ((paddr >> 12) << 10) | flags;
+    return ((paddr >> 12) << 10) | flags;
 }
 
 constexpr uint64_t make_sv39_satp(uint64_t root_pt_paddr, uint16_t asid = 0) noexcept {
-  return (prism::csr::kSatpModeSv39 << prism::csr::kSatpModeShift) |
-         (static_cast<uint64_t>(asid) << 44) | (root_pt_paddr >> 12);
+    return (prism::csr::kSatpModeSv39 << prism::csr::kSatpModeShift) |
+           (static_cast<uint64_t>(asid) << 44) | (root_pt_paddr >> 12);
 }
 
 IsaConfig make_phase1_isa() {
-  return IsaConfig::parse("rv64imac_zicsr_zifencei_zicntr_sstc");
+    return IsaConfig::parse("rv64imac_zicsr_zifencei_zicntr_sstc");
 }
 
 // -----------------------------------------------------------------------------
@@ -112,1253 +112,1260 @@ IsaConfig make_phase1_isa() {
 
 constexpr uint32_t encode_r(uint32_t funct7, RegIdx rs2, RegIdx rs1, uint32_t funct3, RegIdx rd,
                             uint32_t opcode) {
-  return ((funct7 & 0x7FU) << 25) | (uint32_t{rs2 & 0x1FU} << 20) | (uint32_t{rs1 & 0x1FU} << 15) |
-         ((funct3 & 0x7U) << 12) | (uint32_t{rd & 0x1FU} << 7) | (opcode & 0x7FU);
+    return ((funct7 & 0x7FU) << 25) | (uint32_t{rs2 & 0x1FU} << 20) |
+           (uint32_t{rs1 & 0x1FU} << 15) | ((funct3 & 0x7U) << 12) | (uint32_t{rd & 0x1FU} << 7) |
+           (opcode & 0x7FU);
 }
 
 constexpr uint32_t encode_i(int32_t imm12, RegIdx rs1, uint32_t funct3, RegIdx rd,
                             uint32_t opcode) {
-  return ((static_cast<uint32_t>(imm12) & 0xFFFU) << 20) | (uint32_t{rs1 & 0x1FU} << 15) |
-         ((funct3 & 0x7U) << 12) | (uint32_t{rd & 0x1FU} << 7) | (opcode & 0x7FU);
+    return ((static_cast<uint32_t>(imm12) & 0xFFFU) << 20) | (uint32_t{rs1 & 0x1FU} << 15) |
+           ((funct3 & 0x7U) << 12) | (uint32_t{rd & 0x1FU} << 7) | (opcode & 0x7FU);
 }
 
 constexpr uint32_t encode_s(int32_t imm12, RegIdx rs2, RegIdx rs1, uint32_t funct3,
                             uint32_t opcode) {
-  const uint32_t u = static_cast<uint32_t>(imm12);
-  return (((u >> 5) & 0x7FU) << 25) | (uint32_t{rs2 & 0x1FU} << 20) |
-         (uint32_t{rs1 & 0x1FU} << 15) | ((funct3 & 0x7U) << 12) | ((u & 0x1FU) << 7) |
-         (opcode & 0x7FU);
+    const uint32_t u = static_cast<uint32_t>(imm12);
+    return (((u >> 5) & 0x7FU) << 25) | (uint32_t{rs2 & 0x1FU} << 20) |
+           (uint32_t{rs1 & 0x1FU} << 15) | ((funct3 & 0x7U) << 12) | ((u & 0x1FU) << 7) |
+           (opcode & 0x7FU);
 }
 
 constexpr uint32_t encode_b(int32_t imm13, RegIdx rs2, RegIdx rs1, uint32_t funct3,
                             uint32_t opcode) {
-  const uint32_t u = static_cast<uint32_t>(imm13);
-  return (((u >> 12) & 1U) << 31) | (((u >> 5) & 0x3FU) << 25) | (uint32_t{rs2 & 0x1FU} << 20) |
-         (uint32_t{rs1 & 0x1FU} << 15) | ((funct3 & 0x7U) << 12) | (((u >> 1) & 0xFU) << 8) |
-         (((u >> 11) & 1U) << 7) | (opcode & 0x7FU);
+    const uint32_t u = static_cast<uint32_t>(imm13);
+    return (((u >> 12) & 1U) << 31) | (((u >> 5) & 0x3FU) << 25) | (uint32_t{rs2 & 0x1FU} << 20) |
+           (uint32_t{rs1 & 0x1FU} << 15) | ((funct3 & 0x7U) << 12) | (((u >> 1) & 0xFU) << 8) |
+           (((u >> 11) & 1U) << 7) | (opcode & 0x7FU);
 }
 
 constexpr uint32_t encode_u(uint32_t imm20, RegIdx rd, uint32_t opcode) {
-  return ((imm20 & 0xFFFFFU) << 12) | (uint32_t{rd & 0x1FU} << 7) | (opcode & 0x7FU);
+    return ((imm20 & 0xFFFFFU) << 12) | (uint32_t{rd & 0x1FU} << 7) | (opcode & 0x7FU);
 }
 
 constexpr uint32_t encode_j(int32_t imm21, RegIdx rd, uint32_t opcode) {
-  const uint32_t u = static_cast<uint32_t>(imm21);
-  return (((u >> 20) & 1U) << 31) | (((u >> 1) & 0x3FFU) << 21) | (((u >> 11) & 1U) << 20) |
-         (((u >> 12) & 0xFFU) << 12) | (uint32_t{rd & 0x1FU} << 7) | (opcode & 0x7FU);
+    const uint32_t u = static_cast<uint32_t>(imm21);
+    return (((u >> 20) & 1U) << 31) | (((u >> 1) & 0x3FFU) << 21) | (((u >> 11) & 1U) << 20) |
+           (((u >> 12) & 0xFFU) << 12) | (uint32_t{rd & 0x1FU} << 7) | (opcode & 0x7FU);
 }
 
 constexpr uint32_t encode_amo(uint32_t funct5, bool aq, bool rl, RegIdx rs2, RegIdx rs1,
                               uint32_t funct3, RegIdx rd) {
-  return ((funct5 & 0x1FU) << 27) | (uint32_t{aq ? 1U : 0U} << 26) |
-         (uint32_t{rl ? 1U : 0U} << 25) | (uint32_t{rs2 & 0x1FU} << 20) |
-         (uint32_t{rs1 & 0x1FU} << 15) | ((funct3 & 0x7U) << 12) | (uint32_t{rd & 0x1FU} << 7) |
-         0x2FU;
+    return ((funct5 & 0x1FU) << 27) | (uint32_t{aq ? 1U : 0U} << 26) |
+           (uint32_t{rl ? 1U : 0U} << 25) | (uint32_t{rs2 & 0x1FU} << 20) |
+           (uint32_t{rs1 & 0x1FU} << 15) | ((funct3 & 0x7U) << 12) | (uint32_t{rd & 0x1FU} << 7) |
+           0x2FU;
 }
 
 constexpr uint32_t encode_csrrw(RegIdx rd, uint16_t csr, RegIdx rs1) {
-  return encode_i(static_cast<int32_t>(csr), rs1, 1U, rd, 0x73U);
+    return encode_i(static_cast<int32_t>(csr), rs1, 1U, rd, 0x73U);
 }
 
 constexpr uint32_t encode_csrrs(RegIdx rd, uint16_t csr, RegIdx rs1) {
-  return encode_i(static_cast<int32_t>(csr), rs1, 2U, rd, 0x73U);
+    return encode_i(static_cast<int32_t>(csr), rs1, 2U, rd, 0x73U);
 }
 
 constexpr uint32_t encode_csrrwi(RegIdx rd, uint16_t csr, uint8_t zimm) {
-  return encode_i(static_cast<int32_t>(csr), zimm, 5U, rd, 0x73U);
+    return encode_i(static_cast<int32_t>(csr), zimm, 5U, rd, 0x73U);
 }
 
 constexpr uint32_t encode_sfence_vma(RegIdx rs1, RegIdx rs2) {
-  return encode_r(0x09U, rs2, rs1, 0U, 0, 0x73U);
+    return encode_r(0x09U, rs2, rs1, 0U, 0, 0x73U);
 }
 
 // Compact RVC encoders.
 constexpr uint16_t encode_c_nop() {
-  return 0x0001U;
+    return 0x0001U;
 }
 
 constexpr uint16_t encode_c_li(RegIdx rd, int imm6) {
-  const uint32_t u = static_cast<uint32_t>(imm6);
-  return static_cast<uint16_t>((0b010U << 13) | (((u >> 5) & 1U) << 12) |
-                               ((uint32_t{rd} & 0x1FU) << 7) | ((u & 0x1FU) << 2) | 0b01U);
+    const uint32_t u = static_cast<uint32_t>(imm6);
+    return static_cast<uint16_t>((0b010U << 13) | (((u >> 5) & 1U) << 12) |
+                                 ((uint32_t{rd} & 0x1FU) << 7) | ((u & 0x1FU) << 2) | 0b01U);
 }
 
 constexpr uint16_t encode_c_addi(RegIdx rd, int imm6) {
-  const uint32_t u = static_cast<uint32_t>(imm6);
-  return static_cast<uint16_t>((0b000U << 13) | (((u >> 5) & 1U) << 12) |
-                               ((uint32_t{rd} & 0x1FU) << 7) | ((u & 0x1FU) << 2) | 0b01U);
+    const uint32_t u = static_cast<uint32_t>(imm6);
+    return static_cast<uint16_t>((0b000U << 13) | (((u >> 5) & 1U) << 12) |
+                                 ((uint32_t{rd} & 0x1FU) << 7) | ((u & 0x1FU) << 2) | 0b01U);
 }
 
 constexpr uint16_t encode_c_addi16sp(int nzimm) {
-  const uint32_t u = static_cast<uint32_t>(nzimm);
-  return static_cast<uint16_t>((0b011U << 13) | (((u >> 9) & 1U) << 12) | (2U << 7) |
-                               (((u >> 4) & 1U) << 6) | (((u >> 6) & 1U) << 5) |
-                               (((u >> 7) & 0x3U) << 3) | (((u >> 5) & 1U) << 2) | 0b01U);
+    const uint32_t u = static_cast<uint32_t>(nzimm);
+    return static_cast<uint16_t>((0b011U << 13) | (((u >> 9) & 1U) << 12) | (2U << 7) |
+                                 (((u >> 4) & 1U) << 6) | (((u >> 6) & 1U) << 5) |
+                                 (((u >> 7) & 0x3U) << 3) | (((u >> 5) & 1U) << 2) | 0b01U);
 }
 
 constexpr uint16_t encode_c_mv(RegIdx rd, RegIdx rs2) {
-  return static_cast<uint16_t>((0b100U << 13) | (0U << 12) | ((uint32_t{rd} & 0x1FU) << 7) |
-                               ((uint32_t{rs2} & 0x1FU) << 2) | 0b10U);
+    return static_cast<uint16_t>((0b100U << 13) | (0U << 12) | ((uint32_t{rd} & 0x1FU) << 7) |
+                                 ((uint32_t{rs2} & 0x1FU) << 2) | 0b10U);
 }
 
 constexpr uint16_t encode_c_add(RegIdx rd, RegIdx rs2) {
-  return static_cast<uint16_t>((0b100U << 13) | (1U << 12) | ((uint32_t{rd} & 0x1FU) << 7) |
-                               ((uint32_t{rs2} & 0x1FU) << 2) | 0b10U);
+    return static_cast<uint16_t>((0b100U << 13) | (1U << 12) | ((uint32_t{rd} & 0x1FU) << 7) |
+                                 ((uint32_t{rs2} & 0x1FU) << 2) | 0b10U);
 }
 
 constexpr uint16_t encode_c_sub(RegIdx rd, RegIdx rs2) {
-  const uint16_t rdp = static_cast<uint16_t>((rd - 8U) & 0x7U);
-  const uint16_t rs2p = static_cast<uint16_t>((rs2 - 8U) & 0x7U);
-  return static_cast<uint16_t>((0b100U << 13) | (0U << 12) | (0b11U << 10) | (rdp << 7) |
-                               (0b00U << 5) | (rs2p << 2) | 0b01U);
+    const uint16_t rdp = static_cast<uint16_t>((rd - 8U) & 0x7U);
+    const uint16_t rs2p = static_cast<uint16_t>((rs2 - 8U) & 0x7U);
+    return static_cast<uint16_t>((0b100U << 13) | (0U << 12) | (0b11U << 10) | (rdp << 7) |
+                                 (0b00U << 5) | (rs2p << 2) | 0b01U);
 }
 
 constexpr uint16_t encode_c_ldsp(RegIdx rd, uint32_t uimm) {
-  return static_cast<uint16_t>((0b011U << 13) | (((uimm >> 5) & 1U) << 12) |
-                               ((uint32_t{rd} & 0x1FU) << 7) | (((uimm >> 3) & 0x3U) << 5) |
-                               (((uimm >> 6) & 0x7U) << 2) | 0b10U);
+    return static_cast<uint16_t>((0b011U << 13) | (((uimm >> 5) & 1U) << 12) |
+                                 ((uint32_t{rd} & 0x1FU) << 7) | (((uimm >> 3) & 0x3U) << 5) |
+                                 (((uimm >> 6) & 0x7U) << 2) | 0b10U);
 }
 
 constexpr uint16_t encode_c_sdsp(RegIdx rs2, uint32_t uimm) {
-  return static_cast<uint16_t>((0b111U << 13) | (((uimm >> 3) & 0x7U) << 10) |
-                               (((uimm >> 6) & 0x7U) << 7) | ((uint32_t{rs2} & 0x1FU) << 2) |
-                               0b10U);
+    return static_cast<uint16_t>((0b111U << 13) | (((uimm >> 3) & 0x7U) << 10) |
+                                 (((uimm >> 6) & 0x7U) << 7) | ((uint32_t{rs2} & 0x1FU) << 2) |
+                                 0b10U);
 }
 
 constexpr uint16_t encode_c_bnez(RegIdx rs1, int offset) {
-  const uint16_t u = static_cast<uint16_t>(offset);
-  const uint16_t rs1p = static_cast<uint16_t>((rs1 - 8U) & 0x7U);
-  return static_cast<uint16_t>((0b111U << 13) | (((u >> 8) & 1U) << 12) |
-                               (((u >> 3) & 0x3U) << 10) | (rs1p << 7) | (((u >> 6) & 0x3U) << 5) |
-                               (((u >> 1) & 0x3U) << 3) | (((u >> 5) & 1U) << 2) | 0b01U);
+    const uint16_t u = static_cast<uint16_t>(offset);
+    const uint16_t rs1p = static_cast<uint16_t>((rs1 - 8U) & 0x7U);
+    return static_cast<uint16_t>(
+        (0b111U << 13) | (((u >> 8) & 1U) << 12) | (((u >> 3) & 0x3U) << 10) | (rs1p << 7) |
+        (((u >> 6) & 0x3U) << 5) | (((u >> 1) & 0x3U) << 3) | (((u >> 5) & 1U) << 2) | 0b01U);
 }
 
 constexpr uint16_t encode_c_j(int offset) {
-  const uint16_t u = static_cast<uint16_t>(offset);
-  return static_cast<uint16_t>((0b101U << 13) | (((u >> 11) & 1U) << 12) | (((u >> 4) & 1U) << 11) |
-                               (((u >> 8) & 0x3U) << 9) | (((u >> 10) & 1U) << 8) |
-                               (((u >> 6) & 1U) << 7) | (((u >> 7) & 1U) << 6) |
-                               (((u >> 1) & 0x7U) << 3) | (((u >> 5) & 1U) << 2) | 0b01U);
+    const uint16_t u = static_cast<uint16_t>(offset);
+    return static_cast<uint16_t>(
+        (0b101U << 13) | (((u >> 11) & 1U) << 12) | (((u >> 4) & 1U) << 11) |
+        (((u >> 8) & 0x3U) << 9) | (((u >> 10) & 1U) << 8) | (((u >> 6) & 1U) << 7) |
+        (((u >> 7) & 1U) << 6) | (((u >> 1) & 0x7U) << 3) | (((u >> 5) & 1U) << 2) | 0b01U);
 }
 
 constexpr uint16_t encode_c_jr(RegIdx rs1) {
-  return static_cast<uint16_t>((0b100U << 13) | (0U << 12) | ((uint32_t{rs1} & 0x1FU) << 7) |
-                               0b10U);
+    return static_cast<uint16_t>((0b100U << 13) | (0U << 12) | ((uint32_t{rs1} & 0x1FU) << 7) |
+                                 0b10U);
 }
 
 constexpr uint16_t encode_c_jalr(RegIdx rs1) {
-  return static_cast<uint16_t>((0b100U << 13) | (1U << 12) | ((uint32_t{rs1} & 0x1FU) << 7) |
-                               0b10U);
+    return static_cast<uint16_t>((0b100U << 13) | (1U << 12) | ((uint32_t{rs1} & 0x1FU) << 7) |
+                                 0b10U);
 }
 
 void push_u16(std::vector<uint8_t>& out, uint16_t v) {
-  out.push_back(static_cast<uint8_t>(v & 0xFFU));
-  out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFU));
+    out.push_back(static_cast<uint8_t>(v & 0xFFU));
+    out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFU));
 }
 
 void push_u32(std::vector<uint8_t>& out, uint32_t v) {
-  out.push_back(static_cast<uint8_t>(v & 0xFFU));
-  out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFU));
-  out.push_back(static_cast<uint8_t>((v >> 16) & 0xFFU));
-  out.push_back(static_cast<uint8_t>((v >> 24) & 0xFFU));
+    out.push_back(static_cast<uint8_t>(v & 0xFFU));
+    out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFU));
+    out.push_back(static_cast<uint8_t>((v >> 16) & 0xFFU));
+    out.push_back(static_cast<uint8_t>((v >> 24) & 0xFFU));
 }
 
 void map_sv39_4k(AddressSpace& bus, uint64_t l2_pt, uint64_t l1_pt, uint64_t l0_pt, uint64_t vaddr,
                  uint64_t paddr, uint64_t leaf_flags) {
-  const uint64_t vpn2 = (vaddr >> 30) & 0x1FFULL;
-  const uint64_t vpn1 = (vaddr >> 21) & 0x1FFULL;
-  const uint64_t vpn0 = (vaddr >> 12) & 0x1FFULL;
+    const uint64_t vpn2 = (vaddr >> 30) & 0x1FFULL;
+    const uint64_t vpn1 = (vaddr >> 21) & 0x1FFULL;
+    const uint64_t vpn0 = (vaddr >> 12) & 0x1FFULL;
 
-  ASSERT_TRUE(bus.write_phys(l2_pt + vpn2 * 8, 8, make_pte(l1_pt, kPteV)));
-  ASSERT_TRUE(bus.write_phys(l1_pt + vpn1 * 8, 8, make_pte(l0_pt, kPteV)));
-  ASSERT_TRUE(bus.write_phys(l0_pt + vpn0 * 8, 8, make_pte(paddr, leaf_flags)));
+    ASSERT_TRUE(bus.write_phys(l2_pt + vpn2 * 8, 8, make_pte(l1_pt, kPteV)));
+    ASSERT_TRUE(bus.write_phys(l1_pt + vpn1 * 8, 8, make_pte(l0_pt, kPteV)));
+    ASSERT_TRUE(bus.write_phys(l0_pt + vpn0 * 8, 8, make_pte(paddr, leaf_flags)));
 }
 
 class MockMmioDevice final : public Device {
- public:
-  uint64_t read(uint64_t offset, uint8_t size) override {
-    reads.push_back({offset, size});
-    uint64_t val = 0;
-    const size_t idx = static_cast<size_t>(offset % 64);
-    std::memcpy(&val, regs.data() + idx, std::min<size_t>(size, 64 - idx));
-    return val;
-  }
+public:
+    uint64_t read(uint64_t offset, uint8_t size) override {
+        reads.push_back({offset, size});
+        uint64_t val = 0;
+        const size_t idx = static_cast<size_t>(offset % 64);
+        std::memcpy(&val, regs.data() + idx, std::min<size_t>(size, 64 - idx));
+        return val;
+    }
 
-  void write(uint64_t offset, uint8_t size, uint64_t value) override {
-    writes.push_back({offset, size, value});
-    const size_t idx = static_cast<size_t>(offset % 64);
-    std::memcpy(regs.data() + idx, &value, std::min<size_t>(size, 64 - idx));
-  }
+    void write(uint64_t offset, uint8_t size, uint64_t value) override {
+        writes.push_back({offset, size, value});
+        const size_t idx = static_cast<size_t>(offset % 64);
+        std::memcpy(regs.data() + idx, &value, std::min<size_t>(size, 64 - idx));
+    }
 
-  struct ReadOp {
-    uint64_t offset = 0;
-    uint8_t size = 0;
-    bool operator==(const ReadOp&) const = default;
-  };
-  struct WriteOp {
-    uint64_t offset = 0;
-    uint8_t size = 0;
-    uint64_t value = 0;
-    bool operator==(const WriteOp&) const = default;
-  };
+    struct ReadOp {
+        uint64_t offset = 0;
+        uint8_t size = 0;
+        bool operator==(const ReadOp&) const = default;
+    };
+    struct WriteOp {
+        uint64_t offset = 0;
+        uint8_t size = 0;
+        uint64_t value = 0;
+        bool operator==(const WriteOp&) const = default;
+    };
 
-  std::array<uint8_t, 64> regs{};
-  std::vector<ReadOp> reads;
-  std::vector<WriteOp> writes;
+    std::array<uint8_t, 64> regs{};
+    std::vector<ReadOp> reads;
+    std::vector<WriteOp> writes;
 };
 
 IrRuntimeHooks make_real_ir_hooks() {
-  IrRuntimeHooks hooks{};
-  hooks.guest_load = [](CpuState& cpu, uint64_t vaddr, MemWidth width, uint64_t pc, uint16_t insns,
-                        uint64_t& out) -> bool {
-    out = prism::helper_load_slow(&cpu, vaddr, prism::pack_mem_arg(width, insns), pc, 0);
-    return !cpu.trap_pending;
-  };
-  hooks.guest_store = [](CpuState& cpu, uint64_t vaddr, uint64_t val, MemWidth width, uint64_t pc,
-                         uint16_t insns) -> bool {
-    (void)prism::helper_store_slow(&cpu, vaddr, val, prism::pack_mem_arg(width, insns), pc);
-    return !cpu.trap_pending;
-  };
-  return hooks;
+    IrRuntimeHooks hooks{};
+    hooks.guest_load = [](CpuState& cpu, uint64_t vaddr, MemWidth width, uint64_t pc,
+                          uint16_t insns, uint64_t& out) -> bool {
+        out = prism::helper_load_slow(&cpu, vaddr, prism::pack_mem_arg(width, insns), pc, 0);
+        return !cpu.trap_pending;
+    };
+    hooks.guest_store = [](CpuState& cpu, uint64_t vaddr, uint64_t val, MemWidth width, uint64_t pc,
+                           uint16_t insns) -> bool {
+        (void)prism::helper_store_slow(&cpu, vaddr, val, prism::pack_mem_arg(width, insns), pc);
+        return !cpu.trap_pending;
+    };
+    return hooks;
 }
 
 // Isolated emulator instance supporting either IR-interpreter or ARM64-JIT execution.
 struct ExecEnv {
-  IsaConfig isa = make_phase1_isa();
-  AddressSpace bus{kDramBase, kDramSize};
-  SoftTlb tlb{};
-  Mmu mmu{bus, tlb};
-  CsrBank csrs{isa};
-  ExecStats stats{};
-  RuntimeEnv env{};
-  CpuState cpu{};
-  RuntimeHelperTable helpers = prism::make_default_runtime_helpers();
-  IrRuntimeHooks ir_hooks = make_real_ir_hooks();
-  Translator translator{isa, helpers};
-  Arm64Trampoline trampoline{};
-  CodeCache code_cache{4ULL * 1024ULL * 1024ULL};
-  Arm64Backend backend{trampoline, helpers};
-  int vaddr_flushes = 0;
-  int all_tb_flushes = 0;
+    IsaConfig isa = make_phase1_isa();
+    AddressSpace bus{kDramBase, kDramSize};
+    SoftTlb tlb{};
+    Mmu mmu{bus, tlb};
+    CsrBank csrs{isa};
+    ExecStats stats{};
+    RuntimeEnv env{};
+    CpuState cpu{};
+    RuntimeHelperTable helpers = prism::make_default_runtime_helpers();
+    IrRuntimeHooks ir_hooks = make_real_ir_hooks();
+    Translator translator{isa, helpers};
+    Arm64Trampoline trampoline{};
+    CodeCache code_cache{4ULL * 1024ULL * 1024ULL};
+    Arm64Backend backend{trampoline, helpers};
+    int vaddr_flushes = 0;
+    int all_tb_flushes = 0;
 
-  ExecEnv() {
-    env.csrs = &csrs;
-    env.mmu = &mmu;
-    env.tlb = &tlb;
-    env.stats = &stats;
-    env.on_flush_vaddr_cache = [this]() { ++vaddr_flushes; };
-    env.on_flush_all_tbs = [this]() { ++all_tb_flushes; };
-    cpu.machine_ptr = &env;
-    cpu.tlb_ptr = tlb.data();
-    cpu.priv = PrivMode::Machine;
-  }
+    ExecEnv() {
+        env.csrs = &csrs;
+        env.mmu = &mmu;
+        env.tlb = &tlb;
+        env.stats = &stats;
+        env.on_flush_vaddr_cache = [this]() { ++vaddr_flushes; };
+        env.on_flush_all_tbs = [this]() { ++all_tb_flushes; };
+        cpu.machine_ptr = &env;
+        cpu.tlb_ptr = tlb.data();
+        cpu.priv = PrivMode::Machine;
+    }
 
-  void write_bytes(Addr paddr, const std::vector<uint8_t>& bytes) {
-    uint8_t* dst = bus.dram_host_ptr(paddr, bytes.size());
-    ASSERT_NE(dst, nullptr);
-    std::memcpy(dst, bytes.data(), bytes.size());
-  }
+    void write_bytes(Addr paddr, const std::vector<uint8_t>& bytes) {
+        uint8_t* dst = bus.dram_host_ptr(paddr, bytes.size());
+        ASSERT_NE(dst, nullptr);
+        std::memcpy(dst, bytes.data(), bytes.size());
+    }
 
-  void step_ir_tb() {
-    IrBlock block = translator.translate_block(cpu, csrs, mmu, cpu.pc);
-    prism::run_ir_block(block, cpu, ir_hooks);
-  }
+    void step_ir_tb() {
+        IrBlock block = translator.translate_block(cpu, csrs, mmu, cpu.pc);
+        prism::run_ir_block(block, cpu, ir_hooks);
+    }
 
-  CompiledTb step_jit_tb(uint64_t budget = 1000) {
-    cpu.exec_budget = budget;
-    IrBlock block = translator.translate_block(cpu, csrs, mmu, cpu.pc);
-    CompiledTb tb = backend.compile(block, code_cache);
-    EXPECT_NE(tb.entry, nullptr);
-    trampoline.enter(cpu, tb.entry);
-    return tb;
-  }
+    CompiledTb step_jit_tb(uint64_t budget = 1000) {
+        cpu.exec_budget = budget;
+        IrBlock block = translator.translate_block(cpu, csrs, mmu, cpu.pc);
+        CompiledTb tb = backend.compile(block, code_cache);
+        EXPECT_NE(tb.entry, nullptr);
+        trampoline.enter(cpu, tb.entry);
+        return tb;
+    }
 };
 
 void assert_states_identical(const ExecEnv& ir_env, const ExecEnv& jit_env, const char* context) {
-  for (size_t r = 0; r < prism::kNumGprs; ++r) {
-    EXPECT_EQ(jit_env.cpu.gpr[r], ir_env.cpu.gpr[r]) << context << " gpr[" << r << "]";
-  }
-  EXPECT_EQ(jit_env.cpu.pc, ir_env.cpu.pc) << context << " pc";
-  EXPECT_EQ(jit_env.cpu.priv, ir_env.cpu.priv) << context << " priv";
-  EXPECT_EQ(jit_env.cpu.instret, ir_env.cpu.instret) << context << " instret";
-  EXPECT_EQ(jit_env.cpu.trap_pending, ir_env.cpu.trap_pending) << context << " trap_pending";
-  EXPECT_EQ(jit_env.cpu.pending_trap.is_interrupt, ir_env.cpu.pending_trap.is_interrupt)
-      << context << " pending_trap.is_interrupt";
-  EXPECT_EQ(jit_env.cpu.pending_trap.code, ir_env.cpu.pending_trap.code)
-      << context << " pending_trap.code";
-  EXPECT_EQ(jit_env.cpu.pending_trap.tval, ir_env.cpu.pending_trap.tval)
-      << context << " pending_trap.tval";
-  EXPECT_EQ(jit_env.cpu.reservation_valid, ir_env.cpu.reservation_valid)
-      << context << " reservation_valid";
-  EXPECT_EQ(jit_env.cpu.reservation_paddr, ir_env.cpu.reservation_paddr)
-      << context << " reservation_paddr";
+    for (size_t r = 0; r < prism::kNumGprs; ++r) {
+        EXPECT_EQ(jit_env.cpu.gpr[r], ir_env.cpu.gpr[r]) << context << " gpr[" << r << "]";
+    }
+    EXPECT_EQ(jit_env.cpu.pc, ir_env.cpu.pc) << context << " pc";
+    EXPECT_EQ(jit_env.cpu.priv, ir_env.cpu.priv) << context << " priv";
+    EXPECT_EQ(jit_env.cpu.instret, ir_env.cpu.instret) << context << " instret";
+    EXPECT_EQ(jit_env.cpu.trap_pending, ir_env.cpu.trap_pending) << context << " trap_pending";
+    EXPECT_EQ(jit_env.cpu.pending_trap.is_interrupt, ir_env.cpu.pending_trap.is_interrupt)
+        << context << " pending_trap.is_interrupt";
+    EXPECT_EQ(jit_env.cpu.pending_trap.code, ir_env.cpu.pending_trap.code)
+        << context << " pending_trap.code";
+    EXPECT_EQ(jit_env.cpu.pending_trap.tval, ir_env.cpu.pending_trap.tval)
+        << context << " pending_trap.tval";
+    EXPECT_EQ(jit_env.cpu.reservation_valid, ir_env.cpu.reservation_valid)
+        << context << " reservation_valid";
+    EXPECT_EQ(jit_env.cpu.reservation_paddr, ir_env.cpu.reservation_paddr)
+        << context << " reservation_paddr";
 
-  const uint8_t* ir_dram = ir_env.bus.dram_host_ptr(kDramBase, kDramSize);
-  const uint8_t* jit_dram = jit_env.bus.dram_host_ptr(kDramBase, kDramSize);
-  ASSERT_NE(ir_dram, nullptr);
-  ASSERT_NE(jit_dram, nullptr);
-  EXPECT_EQ(std::memcmp(jit_dram, ir_dram, kDramSize), 0) << context << " DRAM mismatch";
+    const uint8_t* ir_dram = ir_env.bus.dram_host_ptr(kDramBase, kDramSize);
+    const uint8_t* jit_dram = jit_env.bus.dram_host_ptr(kDramBase, kDramSize);
+    ASSERT_NE(ir_dram, nullptr);
+    ASSERT_NE(jit_dram, nullptr);
+    EXPECT_EQ(std::memcmp(jit_dram, ir_dram, kDramSize), 0) << context << " DRAM mismatch";
 }
 
 // Translates and runs `rv64_program_bytes` step-by-step under BOTH `IrInterpreter`
 // and `Arm64Backend` JIT until `trap_pending` or `max_tbs` is reached.
 struct DiffResult {
-  uint32_t tbs_run = 0;
-  std::vector<CompiledTb> compiled_tbs;
+    uint32_t tbs_run = 0;
+    std::vector<CompiledTb> compiled_tbs;
 };
 
 DiffResult run_and_compare(const std::vector<uint8_t>& rv64_program_bytes,
                            const CpuState& initial_cpu,
                            const std::function<void(ExecEnv&)>& ram_setup = {},
                            uint32_t max_tbs = 256, bool stop_on_trap = true) {
-  ExecEnv ir_env;
-  ExecEnv jit_env;
+    ExecEnv ir_env;
+    ExecEnv jit_env;
 
-  ir_env.cpu = initial_cpu;
-  ir_env.cpu.machine_ptr = &ir_env.env;
-  ir_env.cpu.tlb_ptr = ir_env.tlb.data();
+    ir_env.cpu = initial_cpu;
+    ir_env.cpu.machine_ptr = &ir_env.env;
+    ir_env.cpu.tlb_ptr = ir_env.tlb.data();
 
-  jit_env.cpu = initial_cpu;
-  jit_env.cpu.machine_ptr = &jit_env.env;
-  jit_env.cpu.tlb_ptr = jit_env.tlb.data();
+    jit_env.cpu = initial_cpu;
+    jit_env.cpu.machine_ptr = &jit_env.env;
+    jit_env.cpu.tlb_ptr = jit_env.tlb.data();
 
-  if (!rv64_program_bytes.empty()) {
-    ir_env.write_bytes(initial_cpu.pc, rv64_program_bytes);
-    jit_env.write_bytes(initial_cpu.pc, rv64_program_bytes);
-  }
-  if (ram_setup) {
-    ram_setup(ir_env);
-    ram_setup(jit_env);
-  }
-
-  DiffResult result{};
-  for (uint32_t step = 0; step < max_tbs; ++step) {
-    ir_env.step_ir_tb();
-    result.compiled_tbs.push_back(jit_env.step_jit_tb(1000));
-    ++result.tbs_run;
-
-    assert_states_identical(ir_env, jit_env, ("step " + std::to_string(step)).c_str());
-
-    if (ir_env.cpu.trap_pending) {
-      if (stop_on_trap) {
-        break;
-      }
-      prism::take_trap(ir_env.cpu, ir_env.csrs, ir_env.cpu.pending_trap);
-      prism::take_trap(jit_env.cpu, jit_env.csrs, jit_env.cpu.pending_trap);
+    if (!rv64_program_bytes.empty()) {
+        ir_env.write_bytes(initial_cpu.pc, rv64_program_bytes);
+        jit_env.write_bytes(initial_cpu.pc, rv64_program_bytes);
     }
-  }
-  return result;
+    if (ram_setup) {
+        ram_setup(ir_env);
+        ram_setup(jit_env);
+    }
+
+    DiffResult result{};
+    for (uint32_t step = 0; step < max_tbs; ++step) {
+        ir_env.step_ir_tb();
+        result.compiled_tbs.push_back(jit_env.step_jit_tb(1000));
+        ++result.tbs_run;
+
+        assert_states_identical(ir_env, jit_env, ("step " + std::to_string(step)).c_str());
+
+        if (ir_env.cpu.trap_pending) {
+            if (stop_on_trap) {
+                break;
+            }
+            prism::take_trap(ir_env.cpu, ir_env.csrs, ir_env.cpu.pending_trap);
+            prism::take_trap(jit_env.cpu, jit_env.csrs, jit_env.cpu.pending_trap);
+        }
+    }
+    return result;
 }
 
 TEST(IrVsJitDiffTest, Rv64iAluShiftsWopsBranchesJumpsAndRvc) {
-  // Exercise RV64I arithmetic, shifts (including >=64 & 5-bit W shifts),
-  // 32-bit W sign-extension, all 6 branch predicates, JAL/JALR (rd==rs1 & odd target),
-  // all 7 load/store widths, and a multi-TB RVI+RVC loop summing 1..20.
-  std::vector<uint8_t> prog;
-  // +0:   lui x5, 0x80000           (x5 = 0xFFFF_FFFF_8000_0000)
-  push_u32(prog, encode_u(0x80000U, 5, 0x37U));
-  // +4:   auipc x6, 0               (x6 = kDramBase + 4)
-  push_u32(prog, encode_u(0x00000U, 6, 0x17U));
-  // +8:   addiw x7, x5, 0x123       (x7 = 0xFFFF_FFFF_8000_0123)
-  push_u32(prog, encode_i(0x123, 5, 0U, 7, 0x1BU));
-  // +12:  slli x8, x7, 65           (6-bit mask -> shift by 1)
-  push_u32(prog, encode_i(1, 7, 1U, 8, 0x13U));
-  // +16:  addi x9, x0, 33           (shift amt = 33 -> W-ops mask to 1, 64-bit to 33)
-  push_u32(prog, encode_i(33, 0, 0U, 9, 0x13U));
-  // +20:  sllw x10, x7, x9          (32-bit shift by (33 & 31 = 1), sign-extended!)
-  push_u32(prog, encode_r(0x00U, 9, 7, 1U, 10, 0x3BU));
-  // +24:  srlw x11, x7, x9          (32-bit logical shift by 1 -> 0x40000091)
-  push_u32(prog, encode_r(0x00U, 9, 7, 5U, 11, 0x3BU));
-  // +28:  sraw x12, x7, x9          (32-bit arithmetic shift by 1 -> 0xFFFFFFFF_C0000091)
-  push_u32(prog, encode_r(0x20U, 9, 7, 5U, 12, 0x3BU));
-  // +32:  srl x13, x7, x9           (64-bit logical shift by 33)
-  push_u32(prog, encode_r(0x00U, 9, 7, 5U, 13, 0x33U));
-  // +36:  sra x14, x7, x9           (64-bit arithmetic shift by 33)
-  push_u32(prog, encode_r(0x20U, 9, 7, 5U, 14, 0x33U));
-  // +40:  slt x15, x7, x11          (signed: neg < pos -> 1)
-  push_u32(prog, encode_r(0x00U, 11, 7, 2U, 15, 0x33U));
-  // +44:  sltu x16, x7, x11         (unsigned: 0xFFFF... > 0x4000... -> 0)
-  push_u32(prog, encode_r(0x00U, 11, 7, 3U, 16, 0x33U));
-  // +48:  xor x17, x7, x11
-  push_u32(prog, encode_r(0x00U, 11, 7, 4U, 17, 0x33U));
-  // +52:  or x18, x17, x12
-  push_u32(prog, encode_r(0x00U, 12, 17, 6U, 18, 0x33U));
-  // +56:  and x19, x18, x7
-  push_u32(prog, encode_r(0x00U, 7, 18, 7U, 19, 0x33U));
-  // +60:  addw x20, x7, x11
-  push_u32(prog, encode_r(0x00U, 11, 7, 0U, 20, 0x3BU));
-  // +64:  subw x21, x11, x7
-  push_u32(prog, encode_r(0x20U, 7, 11, 0U, 21, 0x3BU));
+    // Exercise RV64I arithmetic, shifts (including >=64 & 5-bit W shifts),
+    // 32-bit W sign-extension, all 6 branch predicates, JAL/JALR (rd==rs1 & odd target),
+    // all 7 load/store widths, and a multi-TB RVI+RVC loop summing 1..20.
+    std::vector<uint8_t> prog;
+    // +0:   lui x5, 0x80000           (x5 = 0xFFFF_FFFF_8000_0000)
+    push_u32(prog, encode_u(0x80000U, 5, 0x37U));
+    // +4:   auipc x6, 0               (x6 = kDramBase + 4)
+    push_u32(prog, encode_u(0x00000U, 6, 0x17U));
+    // +8:   addiw x7, x5, 0x123       (x7 = 0xFFFF_FFFF_8000_0123)
+    push_u32(prog, encode_i(0x123, 5, 0U, 7, 0x1BU));
+    // +12:  slli x8, x7, 65           (6-bit mask -> shift by 1)
+    push_u32(prog, encode_i(1, 7, 1U, 8, 0x13U));
+    // +16:  addi x9, x0, 33           (shift amt = 33 -> W-ops mask to 1, 64-bit to 33)
+    push_u32(prog, encode_i(33, 0, 0U, 9, 0x13U));
+    // +20:  sllw x10, x7, x9          (32-bit shift by (33 & 31 = 1), sign-extended!)
+    push_u32(prog, encode_r(0x00U, 9, 7, 1U, 10, 0x3BU));
+    // +24:  srlw x11, x7, x9          (32-bit logical shift by 1 -> 0x40000091)
+    push_u32(prog, encode_r(0x00U, 9, 7, 5U, 11, 0x3BU));
+    // +28:  sraw x12, x7, x9          (32-bit arithmetic shift by 1 -> 0xFFFFFFFF_C0000091)
+    push_u32(prog, encode_r(0x20U, 9, 7, 5U, 12, 0x3BU));
+    // +32:  srl x13, x7, x9           (64-bit logical shift by 33)
+    push_u32(prog, encode_r(0x00U, 9, 7, 5U, 13, 0x33U));
+    // +36:  sra x14, x7, x9           (64-bit arithmetic shift by 33)
+    push_u32(prog, encode_r(0x20U, 9, 7, 5U, 14, 0x33U));
+    // +40:  slt x15, x7, x11          (signed: neg < pos -> 1)
+    push_u32(prog, encode_r(0x00U, 11, 7, 2U, 15, 0x33U));
+    // +44:  sltu x16, x7, x11         (unsigned: 0xFFFF... > 0x4000... -> 0)
+    push_u32(prog, encode_r(0x00U, 11, 7, 3U, 16, 0x33U));
+    // +48:  xor x17, x7, x11
+    push_u32(prog, encode_r(0x00U, 11, 7, 4U, 17, 0x33U));
+    // +52:  or x18, x17, x12
+    push_u32(prog, encode_r(0x00U, 12, 17, 6U, 18, 0x33U));
+    // +56:  and x19, x18, x7
+    push_u32(prog, encode_r(0x00U, 7, 18, 7U, 19, 0x33U));
+    // +60:  addw x20, x7, x11
+    push_u32(prog, encode_r(0x00U, 11, 7, 0U, 20, 0x3BU));
+    // +64:  subw x21, x11, x7
+    push_u32(prog, encode_r(0x20U, 7, 11, 0U, 21, 0x3BU));
 
-  // Load & store all widths using `x22 = kDramBase + 0x2000` (note: `lui 0x80002`
-  // sign-extends to `0xFFFF_FFFF_8000_2000` on RV64, so compute relative to `x6`).
-  // +68:  addi x22, x6, 0x7FC       (kDramBase + 4 + 0x7FC = kDramBase + 0x800)
-  push_u32(prog, encode_i(0x7FC, 6, 0U, 22, 0x13U));
-  // +72:  sd x7, 0(x22)
-  push_u32(prog, encode_s(0, 7, 22, 3U, 0x23U));
-  // +76:  sw x12, 8(x22)
-  push_u32(prog, encode_s(8, 12, 22, 2U, 0x23U));
-  // +80:  sh x7, 12(x22)
-  push_u32(prog, encode_s(12, 7, 22, 1U, 0x23U));
-  // +84:  sb x7, 14(x22)
-  push_u32(prog, encode_s(14, 7, 22, 0U, 0x23U));
-  // +88:  lb x23, 14(x22)
-  push_u32(prog, encode_i(14, 22, 0U, 23, 0x03U));
-  // +92:  lbu x24, 14(x22)
-  push_u32(prog, encode_i(14, 22, 4U, 24, 0x03U));
-  // +96:  lh x25, 12(x22)
-  push_u32(prog, encode_i(12, 22, 1U, 25, 0x03U));
-  // +100: lhu x26, 12(x22)
-  push_u32(prog, encode_i(12, 22, 5U, 26, 0x03U));
-  // +104: lw x27, 8(x22)
-  push_u32(prog, encode_i(8, 22, 2U, 27, 0x03U));
-  // +108: lwu x28, 8(x22)
-  push_u32(prog, encode_i(8, 22, 6U, 28, 0x03U));
-  // +112: ld x29, 0(x22)
-  push_u32(prog, encode_i(0, 22, 3U, 29, 0x03U));
+    // Load & store all widths using `x22 = kDramBase + 0x2000` (note: `lui 0x80002`
+    // sign-extends to `0xFFFF_FFFF_8000_2000` on RV64, so compute relative to `x6`).
+    // +68:  addi x22, x6, 0x7FC       (kDramBase + 4 + 0x7FC = kDramBase + 0x800)
+    push_u32(prog, encode_i(0x7FC, 6, 0U, 22, 0x13U));
+    // +72:  sd x7, 0(x22)
+    push_u32(prog, encode_s(0, 7, 22, 3U, 0x23U));
+    // +76:  sw x12, 8(x22)
+    push_u32(prog, encode_s(8, 12, 22, 2U, 0x23U));
+    // +80:  sh x7, 12(x22)
+    push_u32(prog, encode_s(12, 7, 22, 1U, 0x23U));
+    // +84:  sb x7, 14(x22)
+    push_u32(prog, encode_s(14, 7, 22, 0U, 0x23U));
+    // +88:  lb x23, 14(x22)
+    push_u32(prog, encode_i(14, 22, 0U, 23, 0x03U));
+    // +92:  lbu x24, 14(x22)
+    push_u32(prog, encode_i(14, 22, 4U, 24, 0x03U));
+    // +96:  lh x25, 12(x22)
+    push_u32(prog, encode_i(12, 22, 1U, 25, 0x03U));
+    // +100: lhu x26, 12(x22)
+    push_u32(prog, encode_i(12, 22, 5U, 26, 0x03U));
+    // +104: lw x27, 8(x22)
+    push_u32(prog, encode_i(8, 22, 2U, 27, 0x03U));
+    // +108: lwu x28, 8(x22)
+    push_u32(prog, encode_i(8, 22, 6U, 28, 0x03U));
+    // +112: ld x29, 0(x22)
+    push_u32(prog, encode_i(0, 22, 3U, 29, 0x03U));
 
-  // Exercise all 6 RV64I conditional branches (`beq`, `bne`, `blt`, `bge`, `bltu`, `bgeu`).
-  // +116: beq x7, x7, +8 (taken -> +124)
-  push_u32(prog, encode_b(8, 7, 7, 0U, 0x63U));
-  // +120: addi x23, x0, 1 (skipped)
-  push_u32(prog, encode_i(1, 0, 0U, 23, 0x13U));
-  // +124: bne x7, x7, +8 (not taken -> +128)
-  push_u32(prog, encode_b(8, 7, 7, 1U, 0x63U));
-  // +128: blt x7, x11, +8 (taken: signed neg < pos -> +136)
-  push_u32(prog, encode_b(8, 11, 7, 4U, 0x63U));
-  // +132: addi x24, x0, 1 (skipped)
-  push_u32(prog, encode_i(1, 0, 0U, 24, 0x13U));
-  // +136: bge x11, x7, +8 (taken: pos >= neg -> +144)
-  push_u32(prog, encode_b(8, 7, 11, 5U, 0x63U));
-  // +140: addi x25, x0, 1 (skipped)
-  push_u32(prog, encode_i(1, 0, 0U, 25, 0x13U));
-  // +144: bltu x11, x7, +8 (taken: 0x4000... < 0xFFFF... -> +152)
-  push_u32(prog, encode_b(8, 7, 11, 6U, 0x63U));
-  // +148: addi x26, x0, 1 (skipped)
-  push_u32(prog, encode_i(1, 0, 0U, 26, 0x13U));
-  // +152: bgeu x7, x11, +8 (taken: 0xFFFF... >= 0x4000... -> +160)
-  push_u32(prog, encode_b(8, 11, 7, 7U, 0x63U));
-  // +156: addi x27, x0, 1 (skipped)
-  push_u32(prog, encode_i(1, 0, 0U, 27, 0x13U));
+    // Exercise all 6 RV64I conditional branches (`beq`, `bne`, `blt`, `bge`, `bltu`, `bgeu`).
+    // +116: beq x7, x7, +8 (taken -> +124)
+    push_u32(prog, encode_b(8, 7, 7, 0U, 0x63U));
+    // +120: addi x23, x0, 1 (skipped)
+    push_u32(prog, encode_i(1, 0, 0U, 23, 0x13U));
+    // +124: bne x7, x7, +8 (not taken -> +128)
+    push_u32(prog, encode_b(8, 7, 7, 1U, 0x63U));
+    // +128: blt x7, x11, +8 (taken: signed neg < pos -> +136)
+    push_u32(prog, encode_b(8, 11, 7, 4U, 0x63U));
+    // +132: addi x24, x0, 1 (skipped)
+    push_u32(prog, encode_i(1, 0, 0U, 24, 0x13U));
+    // +136: bge x11, x7, +8 (taken: pos >= neg -> +144)
+    push_u32(prog, encode_b(8, 7, 11, 5U, 0x63U));
+    // +140: addi x25, x0, 1 (skipped)
+    push_u32(prog, encode_i(1, 0, 0U, 25, 0x13U));
+    // +144: bltu x11, x7, +8 (taken: 0x4000... < 0xFFFF... -> +152)
+    push_u32(prog, encode_b(8, 7, 11, 6U, 0x63U));
+    // +148: addi x26, x0, 1 (skipped)
+    push_u32(prog, encode_i(1, 0, 0U, 26, 0x13U));
+    // +152: bgeu x7, x11, +8 (taken: 0xFFFF... >= 0x4000... -> +160)
+    push_u32(prog, encode_b(8, 11, 7, 7U, 0x63U));
+    // +156: addi x27, x0, 1 (skipped)
+    push_u32(prog, encode_i(1, 0, 0U, 27, 0x13U));
 
-  // RVC stack + compressed arithmetic + loop + JAL/JALR/C.JR/C.JALR (clearing bit 0 & rd == rs1).
-  // +160: c.addi16sp -32 (x2 = sp)
-  push_u16(prog, encode_c_addi16sp(-32));
-  // +162: c.sdsp x29, 8(sp)
-  push_u16(prog, encode_c_sdsp(29, 8));
-  // +164: c.ldsp x30, 8(sp)
-  push_u16(prog, encode_c_ldsp(30, 8));
-  // +166: c.mv x8, x30
-  push_u16(prog, encode_c_mv(8, 30));
-  // +168: c.sub x8, x9
-  push_u16(prog, encode_c_sub(8, 9));
-  // +170: c.nop
-  push_u16(prog, encode_c_nop());
-  // +172: c.li x10, 0      (sum)
-  push_u16(prog, encode_c_li(10, 0));
-  // +174: c.li x11, 20     (n)
-  push_u16(prog, encode_c_li(11, 20));
-  // +176: c.add x10, x11   <-- loop head
-  push_u16(prog, encode_c_add(10, 11));
-  // +178: c.addi x11, -1
-  push_u16(prog, encode_c_addi(11, -1));
-  // +180: c.bnez x11, -4   (back to +176)
-  push_u16(prog, encode_c_bnez(11, -4));
-  // +182: c.j +4           (to +186)
-  push_u16(prog, encode_c_j(4));
-  // +184: c.addi x10, 99   (skipped!)
-  push_u16(prog, encode_c_addi(10, 99));
-  // +186: jal x1, +12      (jumps to +198, x1 = kDramBase + 190)
-  push_u32(prog, encode_j(12, 1, 0x6FU));
-  // +190: c.mv x5, x1      (save return pc)
-  push_u16(prog, encode_c_mv(5, 1));
-  // +192: c.addi x5, 2     (skip over c.jalr below -> +194? wait: +190+4=+194)
-  // Actually let's jump to +194 (`ecall`) cleanly:
-  // +190: jal x0, +4       -> +194 (ecall)
-  prog.resize(prog.size() - 2);  // replace c.mv above
-  push_u32(prog, encode_j(4, 0, 0x6FU));
-  // +194: ecall            (halt target!)
-  push_u32(prog, 0x00000073U);
-  // +198: addi x31, x1, 1  (odd target address!)
-  push_u32(prog, encode_i(1, 1, 0U, 31, 0x13U));
-  // +202: jalr x31, -1(x31) (rd == rs1! jumps to x1 = +190 -> +194 ecall)
-  // Wait: let's also chain through c.jalr + c.jr!
-  // +202: addi x4, x6, 206 (target = kDramBase + 210: `auipc x6, 0` was at +4, so x6 + 206 = +210!)
-  prog.resize(prog.size() - 4);
-  push_u32(prog, encode_i(1, 1, 0U, 31, 0x13U));  // +198: addi x31, x1, 1
-  prog.resize(prog.size() - 4);
-  // Let's keep offsets crystal clear with labels or explicit math:
-  // +198: addi x4, x6, 210 (kDramBase + 4 + 210 = kDramBase + 214)
-  push_u32(prog, encode_i(210, 6, 0U, 4, 0x13U));
-  // +202: c.jalr x4        (calls +214, x1 = +204)
-  push_u16(prog, encode_c_jalr(4));
-  // +204: addi x31, x1, 1  (odd target pointing back to +190 + 1 -> wait: x1 here is +204; let's
-  // target +194) Compute x31 = x6 + 191 (kDramBase + 4 + 191 = kDramBase + 195, odd! -1 -> +194
-  // ecall)
-  push_u32(prog, encode_i(191, 6, 0U, 31, 0x13U));
-  // +208: jalr x31, -1(x31) (rd == rs1! jumps to +194 ecall)
-  push_u32(prog, encode_i(-1, 31, 0U, 31, 0x67U));
-  // +212: c.nop            (alignment filler)
-  push_u16(prog, encode_c_nop());
-  // +214: c.addi x10, 5    (inside c.jalr callee!)
-  push_u16(prog, encode_c_addi(10, 5));
-  // +216: c.jr x1          (returns to +204!)
-  push_u16(prog, encode_c_jr(1));
+    // RVC stack + compressed arithmetic + loop + JAL/JALR/C.JR/C.JALR (clearing bit 0 & rd == rs1).
+    // +160: c.addi16sp -32 (x2 = sp)
+    push_u16(prog, encode_c_addi16sp(-32));
+    // +162: c.sdsp x29, 8(sp)
+    push_u16(prog, encode_c_sdsp(29, 8));
+    // +164: c.ldsp x30, 8(sp)
+    push_u16(prog, encode_c_ldsp(30, 8));
+    // +166: c.mv x8, x30
+    push_u16(prog, encode_c_mv(8, 30));
+    // +168: c.sub x8, x9
+    push_u16(prog, encode_c_sub(8, 9));
+    // +170: c.nop
+    push_u16(prog, encode_c_nop());
+    // +172: c.li x10, 0      (sum)
+    push_u16(prog, encode_c_li(10, 0));
+    // +174: c.li x11, 20     (n)
+    push_u16(prog, encode_c_li(11, 20));
+    // +176: c.add x10, x11   <-- loop head
+    push_u16(prog, encode_c_add(10, 11));
+    // +178: c.addi x11, -1
+    push_u16(prog, encode_c_addi(11, -1));
+    // +180: c.bnez x11, -4   (back to +176)
+    push_u16(prog, encode_c_bnez(11, -4));
+    // +182: c.j +4           (to +186)
+    push_u16(prog, encode_c_j(4));
+    // +184: c.addi x10, 99   (skipped!)
+    push_u16(prog, encode_c_addi(10, 99));
+    // +186: jal x1, +12      (jumps to +198, x1 = kDramBase + 190)
+    push_u32(prog, encode_j(12, 1, 0x6FU));
+    // +190: c.mv x5, x1      (save return pc)
+    push_u16(prog, encode_c_mv(5, 1));
+    // +192: c.addi x5, 2     (skip over c.jalr below -> +194? wait: +190+4=+194)
+    // Actually let's jump to +194 (`ecall`) cleanly:
+    // +190: jal x0, +4       -> +194 (ecall)
+    prog.resize(prog.size() - 2);  // replace c.mv above
+    push_u32(prog, encode_j(4, 0, 0x6FU));
+    // +194: ecall            (halt target!)
+    push_u32(prog, 0x00000073U);
+    // +198: addi x31, x1, 1  (odd target address!)
+    push_u32(prog, encode_i(1, 1, 0U, 31, 0x13U));
+    // +202: jalr x31, -1(x31) (rd == rs1! jumps to x1 = +190 -> +194 ecall)
+    // Wait: let's also chain through c.jalr + c.jr!
+    // +202: addi x4, x6, 206 (target = kDramBase + 210: `auipc x6, 0` was at +4, so x6 + 206 =
+    // +210!)
+    prog.resize(prog.size() - 4);
+    push_u32(prog, encode_i(1, 1, 0U, 31, 0x13U));  // +198: addi x31, x1, 1
+    prog.resize(prog.size() - 4);
+    // Let's keep offsets crystal clear with labels or explicit math:
+    // +198: addi x4, x6, 210 (kDramBase + 4 + 210 = kDramBase + 214)
+    push_u32(prog, encode_i(210, 6, 0U, 4, 0x13U));
+    // +202: c.jalr x4        (calls +214, x1 = +204)
+    push_u16(prog, encode_c_jalr(4));
+    // +204: addi x31, x1, 1  (odd target pointing back to +190 + 1 -> wait: x1 here is +204; let's
+    // target +194) Compute x31 = x6 + 191 (kDramBase + 4 + 191 = kDramBase + 195, odd! -1 -> +194
+    // ecall)
+    push_u32(prog, encode_i(191, 6, 0U, 31, 0x13U));
+    // +208: jalr x31, -1(x31) (rd == rs1! jumps to +194 ecall)
+    push_u32(prog, encode_i(-1, 31, 0U, 31, 0x67U));
+    // +212: c.nop            (alignment filler)
+    push_u16(prog, encode_c_nop());
+    // +214: c.addi x10, 5    (inside c.jalr callee!)
+    push_u16(prog, encode_c_addi(10, 5));
+    // +216: c.jr x1          (returns to +204!)
+    push_u16(prog, encode_c_jr(1));
 
-  CpuState init{};
-  init.pc = kDramBase;
-  init.gpr[2] = kDramBase + 0x4000ULL;
+    CpuState init{};
+    init.pc = kDramBase;
+    init.gpr[2] = kDramBase + 0x4000ULL;
 
-  const DiffResult res = run_and_compare(prog, init, {}, /*max_tbs=*/128);
-  EXPECT_GT(res.tbs_run, 20U);
+    const DiffResult res = run_and_compare(prog, init, {}, /*max_tbs=*/128);
+    EXPECT_GT(res.tbs_run, 20U);
 }
 
 TEST(IrVsJitDiffTest, Rv64mEdgeCasesReviewFocus4) {
-  struct DivRemInput {
-    uint64_t a;
-    uint64_t b;
-  };
-  const std::vector<DivRemInput> inputs = {
-      {0ULL, 0ULL},
-      {42ULL, 0ULL},
-      {static_cast<uint64_t>(-42LL), 0ULL},
-      {static_cast<uint64_t>(std::numeric_limits<int64_t>::min()), 0ULL},
-      {static_cast<uint64_t>(std::numeric_limits<int64_t>::min()), ~uint64_t{0}},
-      {static_cast<uint64_t>(std::numeric_limits<int64_t>::min()), 2ULL},
-      {static_cast<uint64_t>(std::numeric_limits<int64_t>::min()), static_cast<uint64_t>(-3LL)},
-      {0x12345678'80000000ULL, 0xABCDEF01'FFFFFFFFULL},  // INT32_MIN / -1 with dirty high bits
-      {0x12345678'80000000ULL, 0xABCDEF01'00000000ULL},  // divw/remw by 0 with dirty high bits
-      {0x12345678'FFFFFFFFULL, 0xABCDEF01'00000002ULL},
-      {0x80000000'00000000ULL, 0xFFFFFFFF'FFFFFFFFULL},
-      {0xFFFF0000'12345678ULL, 0x0000FFFF'87654321ULL},
-      {0x7FFFFFFF'FFFFFFFFULL, 0x00000001'00000003ULL},
-  };
+    struct DivRemInput {
+        uint64_t a;
+        uint64_t b;
+    };
+    const std::vector<DivRemInput> inputs = {
+        {0ULL, 0ULL},
+        {42ULL, 0ULL},
+        {static_cast<uint64_t>(-42LL), 0ULL},
+        {static_cast<uint64_t>(std::numeric_limits<int64_t>::min()), 0ULL},
+        {static_cast<uint64_t>(std::numeric_limits<int64_t>::min()), ~uint64_t{0}},
+        {static_cast<uint64_t>(std::numeric_limits<int64_t>::min()), 2ULL},
+        {static_cast<uint64_t>(std::numeric_limits<int64_t>::min()), static_cast<uint64_t>(-3LL)},
+        {0x12345678'80000000ULL, 0xABCDEF01'FFFFFFFFULL},  // INT32_MIN / -1 with dirty high bits
+        {0x12345678'80000000ULL, 0xABCDEF01'00000000ULL},  // divw/remw by 0 with dirty high bits
+        {0x12345678'FFFFFFFFULL, 0xABCDEF01'00000002ULL},
+        {0x80000000'00000000ULL, 0xFFFFFFFF'FFFFFFFFULL},
+        {0xFFFF0000'12345678ULL, 0x0000FFFF'87654321ULL},
+        {0x7FFFFFFF'FFFFFFFFULL, 0x00000001'00000003ULL},
+    };
 
-  // Program executing all 13 RV64M instructions in one TB:
-  // Inputs in x10 (a), x11 (b); outputs in x12..x24; then ecall.
-  std::vector<uint8_t> prog;
-  push_u32(prog, encode_r(0x01U, 11, 10, 0U, 12, 0x33U));  // mul
-  push_u32(prog, encode_r(0x01U, 11, 10, 1U, 13, 0x33U));  // mulh
-  push_u32(prog, encode_r(0x01U, 11, 10, 2U, 14, 0x33U));  // mulhsu
-  push_u32(prog, encode_r(0x01U, 11, 10, 3U, 15, 0x33U));  // mulhu
-  push_u32(prog, encode_r(0x01U, 11, 10, 4U, 16, 0x33U));  // div
-  push_u32(prog, encode_r(0x01U, 11, 10, 5U, 17, 0x33U));  // divu
-  push_u32(prog, encode_r(0x01U, 11, 10, 6U, 18, 0x33U));  // rem
-  push_u32(prog, encode_r(0x01U, 11, 10, 7U, 19, 0x33U));  // remu
-  push_u32(prog, encode_r(0x01U, 11, 10, 0U, 20, 0x3BU));  // mulw
-  push_u32(prog, encode_r(0x01U, 11, 10, 4U, 21, 0x3BU));  // divw
-  push_u32(prog, encode_r(0x01U, 11, 10, 5U, 22, 0x3BU));  // divuw
-  push_u32(prog, encode_r(0x01U, 11, 10, 6U, 23, 0x3BU));  // remw
-  push_u32(prog, encode_r(0x01U, 11, 10, 7U, 24, 0x3BU));  // remuw
-  push_u32(prog, 0x00000073U);                             // ecall
+    // Program executing all 13 RV64M instructions in one TB:
+    // Inputs in x10 (a), x11 (b); outputs in x12..x24; then ecall.
+    std::vector<uint8_t> prog;
+    push_u32(prog, encode_r(0x01U, 11, 10, 0U, 12, 0x33U));  // mul
+    push_u32(prog, encode_r(0x01U, 11, 10, 1U, 13, 0x33U));  // mulh
+    push_u32(prog, encode_r(0x01U, 11, 10, 2U, 14, 0x33U));  // mulhsu
+    push_u32(prog, encode_r(0x01U, 11, 10, 3U, 15, 0x33U));  // mulhu
+    push_u32(prog, encode_r(0x01U, 11, 10, 4U, 16, 0x33U));  // div
+    push_u32(prog, encode_r(0x01U, 11, 10, 5U, 17, 0x33U));  // divu
+    push_u32(prog, encode_r(0x01U, 11, 10, 6U, 18, 0x33U));  // rem
+    push_u32(prog, encode_r(0x01U, 11, 10, 7U, 19, 0x33U));  // remu
+    push_u32(prog, encode_r(0x01U, 11, 10, 0U, 20, 0x3BU));  // mulw
+    push_u32(prog, encode_r(0x01U, 11, 10, 4U, 21, 0x3BU));  // divw
+    push_u32(prog, encode_r(0x01U, 11, 10, 5U, 22, 0x3BU));  // divuw
+    push_u32(prog, encode_r(0x01U, 11, 10, 6U, 23, 0x3BU));  // remw
+    push_u32(prog, encode_r(0x01U, 11, 10, 7U, 24, 0x3BU));  // remuw
+    push_u32(prog, 0x00000073U);                             // ecall
 
-  for (const auto& tc : inputs) {
-    CpuState init{};
-    init.pc = kDramBase;
-    init.gpr[10] = tc.a;
-    init.gpr[11] = tc.b;
-    run_and_compare(prog, init, {}, /*max_tbs=*/4);
-  }
+    for (const auto& tc : inputs) {
+        CpuState init{};
+        init.pc = kDramBase;
+        init.gpr[10] = tc.a;
+        init.gpr[11] = tc.b;
+        run_and_compare(prog, init, {}, /*max_tbs=*/4);
+    }
 }
 
 TEST(IrVsJitDiffTest, InlineSoftTlbHitMissMmioAndCrossPageReviewFocus1) {
-  // 1. Bare M-mode warm SoftTLB hit (0 misses on pass 2), cold miss (pass 1), and MMIO.
-  {
-    std::vector<uint8_t> prog;
-    // x10 = DRAM data ptr, x11 = MMIO base ptr, x12 = test value
-    push_u32(prog, encode_s(0, 12, 10, 3U, 0x23U));  // sd x12, 0(x10)
-    push_u32(prog, encode_i(0, 10, 3U, 13, 0x03U));  // ld x13, 0(x10)
-    push_u32(prog, encode_i(2, 10, 1U, 14, 0x03U));  // lh x14, 2(x10)
-    push_u32(prog, encode_s(0, 12, 11, 2U, 0x23U));  // sw x12, 0(x11) (MMIO)
-    push_u32(prog, encode_i(0, 11, 6U, 15, 0x03U));  // lwu x15, 0(x11) (MMIO)
-    push_u32(prog, encode_j(-20, 0, 0x6FU));         // j start -> kDramBase (re-run TB!)
+    // 1. Bare M-mode warm SoftTLB hit (0 misses on pass 2), cold miss (pass 1), and MMIO.
+    {
+        std::vector<uint8_t> prog;
+        // x10 = DRAM data ptr, x11 = MMIO base ptr, x12 = test value
+        push_u32(prog, encode_s(0, 12, 10, 3U, 0x23U));  // sd x12, 0(x10)
+        push_u32(prog, encode_i(0, 10, 3U, 13, 0x03U));  // ld x13, 0(x10)
+        push_u32(prog, encode_i(2, 10, 1U, 14, 0x03U));  // lh x14, 2(x10)
+        push_u32(prog, encode_s(0, 12, 11, 2U, 0x23U));  // sw x12, 0(x11) (MMIO)
+        push_u32(prog, encode_i(0, 11, 6U, 15, 0x03U));  // lwu x15, 0(x11) (MMIO)
+        push_u32(prog, encode_j(-20, 0, 0x6FU));         // j start -> kDramBase (re-run TB!)
 
-    ExecEnv ir_env;
-    ExecEnv jit_env;
-    MockMmioDevice ir_mmio;
-    MockMmioDevice jit_mmio;
-    ir_env.bus.register_mmio(kMmioBase, 0x1000ULL, &ir_mmio);
-    jit_env.bus.register_mmio(kMmioBase, 0x1000ULL, &jit_mmio);
+        ExecEnv ir_env;
+        ExecEnv jit_env;
+        MockMmioDevice ir_mmio;
+        MockMmioDevice jit_mmio;
+        ir_env.bus.register_mmio(kMmioBase, 0x1000ULL, &ir_mmio);
+        jit_env.bus.register_mmio(kMmioBase, 0x1000ULL, &jit_mmio);
 
-    auto init_state = [](CpuState& c) {
-      c.pc = kDramBase;
-      c.gpr[10] = kDramBase + 0x4000ULL;
-      c.gpr[11] = kMmioBase;
-      c.gpr[12] = 0xCAFE'BABE'DEAD'BEEFULL;
-    };
-    init_state(ir_env.cpu);
-    init_state(jit_env.cpu);
-    ir_env.write_bytes(kDramBase, prog);
-    jit_env.write_bytes(kDramBase, prog);
+        auto init_state = [](CpuState& c) {
+            c.pc = kDramBase;
+            c.gpr[10] = kDramBase + 0x4000ULL;
+            c.gpr[11] = kMmioBase;
+            c.gpr[12] = 0xCAFE'BABE'DEAD'BEEFULL;
+        };
+        init_state(ir_env.cpu);
+        init_state(jit_env.cpu);
+        ir_env.write_bytes(kDramBase, prog);
+        jit_env.write_bytes(kDramBase, prog);
 
-    // Pass 1 (cold SoftTLB): DRAM sd + ld miss once each (lh hits!), MMIO sw + lwu miss.
-    ir_env.step_ir_tb();
-    jit_env.step_jit_tb();
-    assert_states_identical(ir_env, jit_env, "pass1");
-    EXPECT_EQ(jit_env.stats.tlb_misses, 4ULL);  // sd, ld, mmio sw, mmio lwu
+        // Pass 1 (cold SoftTLB): DRAM sd + ld miss once each (lh hits!), MMIO sw + lwu miss.
+        ir_env.step_ir_tb();
+        jit_env.step_jit_tb();
+        assert_states_identical(ir_env, jit_env, "pass1");
+        EXPECT_EQ(jit_env.stats.tlb_misses, 4ULL);  // sd, ld, mmio sw, mmio lwu
 
-    // Pass 2 (warm SoftTLB for DRAM): DRAM sd, ld, lh ALL hit fast path! Only 2 MMIO misses.
-    jit_env.stats.tlb_misses = 0;
-    ir_env.step_ir_tb();
-    jit_env.step_jit_tb();
-    assert_states_identical(ir_env, jit_env, "pass2");
-    EXPECT_EQ(jit_env.stats.tlb_misses, 2ULL);
-    EXPECT_EQ(jit_mmio.writes, ir_mmio.writes);
-    EXPECT_EQ(jit_mmio.reads, ir_mmio.reads);
+        // Pass 2 (warm SoftTLB for DRAM): DRAM sd, ld, lh ALL hit fast path! Only 2 MMIO misses.
+        jit_env.stats.tlb_misses = 0;
+        ir_env.step_ir_tb();
+        jit_env.step_jit_tb();
+        assert_states_identical(ir_env, jit_env, "pass2");
+        EXPECT_EQ(jit_env.stats.tlb_misses, 2ULL);
+        EXPECT_EQ(jit_mmio.writes, ir_mmio.writes);
+        EXPECT_EQ(jit_mmio.reads, ir_mmio.reads);
 
-    // Pure-DRAM TB (without MMIO) must incur ZERO tlb_misses once SoftTLB is warm!
-    std::vector<uint8_t> dram_only;
-    push_u32(dram_only, encode_s(16, 12, 10, 3U, 0x23U));  // sd x12, 16(x10)
-    push_u32(dram_only, encode_i(16, 10, 3U, 16, 0x03U));  // ld x16, 16(x10)
-    push_u32(dram_only, encode_i(16, 10, 0U, 17, 0x03U));  // lb x17, 16(x10)
-    push_u32(dram_only, encode_s(24, 12, 10, 0U, 0x23U));  // sb x12, 24(x10)
-    push_u32(dram_only, 0x00000073U);                      // ecall
+        // Pure-DRAM TB (without MMIO) must incur ZERO tlb_misses once SoftTLB is warm!
+        std::vector<uint8_t> dram_only;
+        push_u32(dram_only, encode_s(16, 12, 10, 3U, 0x23U));  // sd x12, 16(x10)
+        push_u32(dram_only, encode_i(16, 10, 3U, 16, 0x03U));  // ld x16, 16(x10)
+        push_u32(dram_only, encode_i(16, 10, 0U, 17, 0x03U));  // lb x17, 16(x10)
+        push_u32(dram_only, encode_s(24, 12, 10, 0U, 0x23U));  // sb x12, 24(x10)
+        push_u32(dram_only, 0x00000073U);                      // ecall
 
-    ir_env.write_bytes(kDramBase + 0x100ULL, dram_only);
-    jit_env.write_bytes(kDramBase + 0x100ULL, dram_only);
-    ir_env.cpu.pc = kDramBase + 0x100ULL;
-    jit_env.cpu.pc = kDramBase + 0x100ULL;
+        ir_env.write_bytes(kDramBase + 0x100ULL, dram_only);
+        jit_env.write_bytes(kDramBase + 0x100ULL, dram_only);
+        ir_env.cpu.pc = kDramBase + 0x100ULL;
+        jit_env.cpu.pc = kDramBase + 0x100ULL;
 
-    jit_env.stats.tlb_misses = 0;
-    ir_env.step_ir_tb();
-    jit_env.step_jit_tb();
-    assert_states_identical(ir_env, jit_env, "warm_dram_only");
-    EXPECT_EQ(jit_env.stats.tlb_misses, 0ULL);
-  }
+        jit_env.stats.tlb_misses = 0;
+        ir_env.step_ir_tb();
+        jit_env.step_jit_tb();
+        assert_states_identical(ir_env, jit_env, "warm_dram_only");
+        EXPECT_EQ(jit_env.stats.tlb_misses, 0ULL);
+    }
 
-  // 2. Sv39 high-half canonical VA + discontiguous cross-page access at 0x...ffc (Review Focus #1).
-  {
-    const uint64_t l2_pt = kDramBase + 0x10000ULL;
-    const uint64_t l1_pt = kDramBase + 0x11000ULL;
-    const uint64_t l0_pt = kDramBase + 0x12000ULL;
-    const uint64_t l1_hi_pt = kDramBase + 0x13000ULL;
-    const uint64_t l0_hi_pt = kDramBase + 0x14000ULL;
+    // 2. Sv39 high-half canonical VA + discontiguous cross-page access at 0x...ffc (Review Focus
+    // #1).
+    {
+        const uint64_t l2_pt = kDramBase + 0x10000ULL;
+        const uint64_t l1_pt = kDramBase + 0x11000ULL;
+        const uint64_t l0_pt = kDramBase + 0x12000ULL;
+        const uint64_t l1_hi_pt = kDramBase + 0x13000ULL;
+        const uint64_t l0_hi_pt = kDramBase + 0x14000ULL;
 
-    const uint64_t code_va = 0x10000ULL;
-    const uint64_t page1_va = 0x01000ULL;
-    const uint64_t page2_va = 0x02000ULL;
-    const uint64_t hi_va = 0xFFFF'FFFF'8000'2000ULL;  // Canonical Sv39 high-half VA!
+        const uint64_t code_va = 0x10000ULL;
+        const uint64_t page1_va = 0x01000ULL;
+        const uint64_t page2_va = 0x02000ULL;
+        const uint64_t hi_va = 0xFFFF'FFFF'8000'2000ULL;  // Canonical Sv39 high-half VA!
 
-    const uint64_t code_pa = kDramBase;
-    const uint64_t page1_pa = kDramBase + 0x20000ULL;
-    const uint64_t page2_pa = kDramBase + 0x25000ULL;  // Discontiguous!
-    const uint64_t hi_pa = kDramBase + 0x28000ULL;
+        const uint64_t code_pa = kDramBase;
+        const uint64_t page1_pa = kDramBase + 0x20000ULL;
+        const uint64_t page2_pa = kDramBase + 0x25000ULL;  // Discontiguous!
+        const uint64_t hi_pa = kDramBase + 0x28000ULL;
 
-    std::vector<uint8_t> prog;
-    // Touch page1 and page2 inside bounds first so BOTH pages are warm in SoftTLB,
-    // then test discontiguous cross-page accesses at `page1_va + 0xFFC` (`x14`) and
-    // high-half canonical Sv39 VA at `x15`.
-    push_u32(prog, encode_s(0, 12, 10, 3U, 0x23U));  // sd x12, 0(x10)  (warm page1)
-    push_u32(prog, encode_s(0, 12, 11, 3U, 0x23U));  // sd x12, 0(x11)  (warm page2)
-    push_u32(prog, encode_s(0, 13, 14, 3U, 0x23U));  // sd x13, 0(x14)  (cross-page at 0x1ffc!)
-    push_u32(prog, encode_i(0, 14, 3U, 16, 0x03U));  // ld x16, 0(x14)  (cross-page 8B load!)
-    push_u32(prog,
-             encode_i(2, 14, 6U, 17, 0x03U));  // lwu x17, 2(x14) (cross-page 4B load at 0x1ffe!)
-    push_u32(prog,
-             encode_i(3, 14, 1U, 18, 0x03U));  // lh x18, 3(x14)  (cross-page 2B load at 0x1fff!)
-    push_u32(prog, encode_s(0x10, 13, 15, 3U, 0x23U));  // sd x13, 16(x15) (high-half VA store)
-    push_u32(prog, encode_i(0x10, 15, 3U, 19, 0x03U));  // ld x19, 16(x15) (high-half VA load)
-    push_u32(prog, 0x00000073U);                        // ecall
+        std::vector<uint8_t> prog;
+        // Touch page1 and page2 inside bounds first so BOTH pages are warm in SoftTLB,
+        // then test discontiguous cross-page accesses at `page1_va + 0xFFC` (`x14`) and
+        // high-half canonical Sv39 VA at `x15`.
+        push_u32(prog, encode_s(0, 12, 10, 3U, 0x23U));  // sd x12, 0(x10)  (warm page1)
+        push_u32(prog, encode_s(0, 12, 11, 3U, 0x23U));  // sd x12, 0(x11)  (warm page2)
+        push_u32(prog, encode_s(0, 13, 14, 3U, 0x23U));  // sd x13, 0(x14)  (cross-page at 0x1ffc!)
+        push_u32(prog, encode_i(0, 14, 3U, 16, 0x03U));  // ld x16, 0(x14)  (cross-page 8B load!)
+        push_u32(prog, encode_i(2, 14, 6U, 17,
+                                0x03U));  // lwu x17, 2(x14) (cross-page 4B load at 0x1ffe!)
+        push_u32(prog, encode_i(3, 14, 1U, 18,
+                                0x03U));  // lh x18, 3(x14)  (cross-page 2B load at 0x1fff!)
+        push_u32(prog, encode_s(0x10, 13, 15, 3U, 0x23U));  // sd x13, 16(x15) (high-half VA store)
+        push_u32(prog, encode_i(0x10, 15, 3U, 19, 0x03U));  // ld x19, 16(x15) (high-half VA load)
+        push_u32(prog, 0x00000073U);                        // ecall
 
-    auto setup_sv39 = [&](ExecEnv& e) {
-      map_sv39_4k(e.bus, l2_pt, l1_pt, l0_pt, code_va, code_pa,
-                  kPteV | kPteR | kPteW | kPteX | kPteA | kPteD);
-      map_sv39_4k(e.bus, l2_pt, l1_pt, l0_pt, page1_va, page1_pa,
-                  kPteV | kPteR | kPteW | kPteA | kPteD);
-      map_sv39_4k(e.bus, l2_pt, l1_pt, l0_pt, page2_va, page2_pa,
-                  kPteV | kPteR | kPteW | kPteA | kPteD);
-      map_sv39_4k(e.bus, l2_pt, l1_hi_pt, l0_hi_pt, hi_va, hi_pa,
-                  kPteV | kPteR | kPteW | kPteU | kPteA | kPteD);
-      // Enable sstatus.SUM so S-mode accesses to `kPteU` page succeed via SoftTLB.
-      bool changed = false;
-      ASSERT_TRUE(e.csrs.write(prism::csr::kSstatus, e.cpu, prism::csr::kSstatusSum, changed));
-      ASSERT_TRUE(e.csrs.write(prism::csr::kSatp, e.cpu, make_sv39_satp(l2_pt), changed));
-      e.write_bytes(code_pa, prog);
-    };
+        auto setup_sv39 = [&](ExecEnv& e) {
+            map_sv39_4k(e.bus, l2_pt, l1_pt, l0_pt, code_va, code_pa,
+                        kPteV | kPteR | kPteW | kPteX | kPteA | kPteD);
+            map_sv39_4k(e.bus, l2_pt, l1_pt, l0_pt, page1_va, page1_pa,
+                        kPteV | kPteR | kPteW | kPteA | kPteD);
+            map_sv39_4k(e.bus, l2_pt, l1_pt, l0_pt, page2_va, page2_pa,
+                        kPteV | kPteR | kPteW | kPteA | kPteD);
+            map_sv39_4k(e.bus, l2_pt, l1_hi_pt, l0_hi_pt, hi_va, hi_pa,
+                        kPteV | kPteR | kPteW | kPteU | kPteA | kPteD);
+            // Enable sstatus.SUM so S-mode accesses to `kPteU` page succeed via SoftTLB.
+            bool changed = false;
+            ASSERT_TRUE(
+                e.csrs.write(prism::csr::kSstatus, e.cpu, prism::csr::kSstatusSum, changed));
+            ASSERT_TRUE(e.csrs.write(prism::csr::kSatp, e.cpu, make_sv39_satp(l2_pt), changed));
+            e.write_bytes(code_pa, prog);
+        };
 
-    ExecEnv ir_env;
-    ExecEnv jit_env;
-    setup_sv39(ir_env);
-    setup_sv39(jit_env);
+        ExecEnv ir_env;
+        ExecEnv jit_env;
+        setup_sv39(ir_env);
+        setup_sv39(jit_env);
 
-    auto init_sv39_cpu = [&](ExecEnv& e) {
-      e.cpu.priv = PrivMode::Supervisor;
-      e.cpu.pc = code_va;
-      e.cpu.gpr[10] = page1_va;
-      e.cpu.gpr[11] = page2_va;
-      e.cpu.gpr[12] = 0x1122334455667788ULL;
-      e.cpu.gpr[13] = 0x8877665544332211ULL;
-      e.cpu.gpr[14] = page1_va + 0xFFCULL;
-      e.cpu.gpr[15] = hi_va;
-    };
-    init_sv39_cpu(ir_env);
-    init_sv39_cpu(jit_env);
+        auto init_sv39_cpu = [&](ExecEnv& e) {
+            e.cpu.priv = PrivMode::Supervisor;
+            e.cpu.pc = code_va;
+            e.cpu.gpr[10] = page1_va;
+            e.cpu.gpr[11] = page2_va;
+            e.cpu.gpr[12] = 0x1122334455667788ULL;
+            e.cpu.gpr[13] = 0x8877665544332211ULL;
+            e.cpu.gpr[14] = page1_va + 0xFFCULL;
+            e.cpu.gpr[15] = hi_va;
+        };
+        init_sv39_cpu(ir_env);
+        init_sv39_cpu(jit_env);
 
-    ir_env.step_ir_tb();
-    jit_env.step_jit_tb();
-    assert_states_identical(ir_env, jit_env, "sv39_cross_page_and_high_half");
-    EXPECT_EQ(jit_env.cpu.gpr[16], 0x8877665544332211ULL);
-    EXPECT_EQ(jit_env.cpu.gpr[19], 0x8877665544332211ULL);
+        ir_env.step_ir_tb();
+        jit_env.step_jit_tb();
+        assert_states_identical(ir_env, jit_env, "sv39_cross_page_and_high_half");
+        EXPECT_EQ(jit_env.cpu.gpr[16], 0x8877665544332211ULL);
+        EXPECT_EQ(jit_env.cpu.gpr[19], 0x8877665544332211ULL);
 
-    // Re-running high-half VA load/store alone must hit warm SoftTLB with 0 misses!
-    std::vector<uint8_t> hi_only;
-    push_u32(hi_only, encode_s(0x20, 12, 15, 3U, 0x23U));
-    push_u32(hi_only, encode_i(0x20, 15, 3U, 20, 0x03U));
-    push_u32(hi_only, 0x00000073U);
-    ir_env.write_bytes(code_pa + 0x200ULL, hi_only);
-    jit_env.write_bytes(code_pa + 0x200ULL, hi_only);
-    ir_env.cpu.trap_pending = false;
-    jit_env.cpu.trap_pending = false;
-    ir_env.cpu.pc = code_va + 0x200ULL;
-    jit_env.cpu.pc = code_va + 0x200ULL;
+        // Re-running high-half VA load/store alone must hit warm SoftTLB with 0 misses!
+        std::vector<uint8_t> hi_only;
+        push_u32(hi_only, encode_s(0x20, 12, 15, 3U, 0x23U));
+        push_u32(hi_only, encode_i(0x20, 15, 3U, 20, 0x03U));
+        push_u32(hi_only, 0x00000073U);
+        ir_env.write_bytes(code_pa + 0x200ULL, hi_only);
+        jit_env.write_bytes(code_pa + 0x200ULL, hi_only);
+        ir_env.cpu.trap_pending = false;
+        jit_env.cpu.trap_pending = false;
+        ir_env.cpu.pc = code_va + 0x200ULL;
+        jit_env.cpu.pc = code_va + 0x200ULL;
 
-    jit_env.stats.tlb_misses = 0;
-    ir_env.step_ir_tb();
-    jit_env.step_jit_tb();
-    assert_states_identical(ir_env, jit_env, "sv39_high_half_warm_tlb");
-    EXPECT_EQ(jit_env.stats.tlb_misses, 0ULL);
+        jit_env.stats.tlb_misses = 0;
+        ir_env.step_ir_tb();
+        jit_env.step_jit_tb();
+        assert_states_identical(ir_env, jit_env, "sv39_high_half_warm_tlb");
+        EXPECT_EQ(jit_env.stats.tlb_misses, 0ULL);
 
-    // Unmap page2_va and run cross-page load at 0x1FFC -> must fault on page2_va (0x2000)!
-    ASSERT_TRUE(ir_env.bus.write_phys(l0_pt + ((page2_va >> 12) & 0x1FFULL) * 8, 8, 0));
-    ASSERT_TRUE(jit_env.bus.write_phys(l0_pt + ((page2_va >> 12) & 0x1FFULL) * 8, 8, 0));
-    ir_env.tlb.flush_all();
-    jit_env.tlb.flush_all();
+        // Unmap page2_va and run cross-page load at 0x1FFC -> must fault on page2_va (0x2000)!
+        ASSERT_TRUE(ir_env.bus.write_phys(l0_pt + ((page2_va >> 12) & 0x1FFULL) * 8, 8, 0));
+        ASSERT_TRUE(jit_env.bus.write_phys(l0_pt + ((page2_va >> 12) & 0x1FFULL) * 8, 8, 0));
+        ir_env.tlb.flush_all();
+        jit_env.tlb.flush_all();
 
-    std::vector<uint8_t> cross_fault;
-    push_u32(cross_fault, encode_i(0, 14, 3U, 21, 0x03U));  // ld x21, 0(x14)
-    push_u32(cross_fault, 0x00000073U);
-    ir_env.write_bytes(code_pa + 0x300ULL, cross_fault);
-    jit_env.write_bytes(code_pa + 0x300ULL, cross_fault);
-    ir_env.cpu.trap_pending = false;
-    jit_env.cpu.trap_pending = false;
-    ir_env.cpu.pc = code_va + 0x300ULL;
-    jit_env.cpu.pc = code_va + 0x300ULL;
+        std::vector<uint8_t> cross_fault;
+        push_u32(cross_fault, encode_i(0, 14, 3U, 21, 0x03U));  // ld x21, 0(x14)
+        push_u32(cross_fault, 0x00000073U);
+        ir_env.write_bytes(code_pa + 0x300ULL, cross_fault);
+        jit_env.write_bytes(code_pa + 0x300ULL, cross_fault);
+        ir_env.cpu.trap_pending = false;
+        jit_env.cpu.trap_pending = false;
+        ir_env.cpu.pc = code_va + 0x300ULL;
+        jit_env.cpu.pc = code_va + 0x300ULL;
 
-    ir_env.step_ir_tb();
-    jit_env.step_jit_tb();
-    assert_states_identical(ir_env, jit_env, "sv39_cross_page_fault");
-    EXPECT_TRUE(jit_env.cpu.trap_pending);
-    EXPECT_EQ(jit_env.cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::LoadPageFault));
-    EXPECT_EQ(jit_env.cpu.pending_trap.tval, page2_va);
-  }
+        ir_env.step_ir_tb();
+        jit_env.step_jit_tb();
+        assert_states_identical(ir_env, jit_env, "sv39_cross_page_fault");
+        EXPECT_TRUE(jit_env.cpu.trap_pending);
+        EXPECT_EQ(jit_env.cpu.pending_trap.code,
+                  static_cast<uint64_t>(ExceptionCode::LoadPageFault));
+        EXPECT_EQ(jit_env.cpu.pending_trap.tval, page2_va);
+    }
 }
 
 TEST(IrVsJitDiffTest, MidTbTrapPrecisionReviewFocus3) {
-  const uint64_t l2_pt = kDramBase + 0x10000ULL;
-  const uint64_t l1_pt = kDramBase + 0x11000ULL;
-  const uint64_t l0_pt = kDramBase + 0x12000ULL;
-  const uint64_t code_va = 0x8000'0000ULL;
-  const uint64_t data_va = 0x8000'1000ULL;
-  const uint64_t unmapped_va = 0x8000'9000ULL;
+    const uint64_t l2_pt = kDramBase + 0x10000ULL;
+    const uint64_t l1_pt = kDramBase + 0x11000ULL;
+    const uint64_t l0_pt = kDramBase + 0x12000ULL;
+    const uint64_t code_va = 0x8000'0000ULL;
+    const uint64_t data_va = 0x8000'1000ULL;
+    const uint64_t unmapped_va = 0x8000'9000ULL;
 
-  // Straight-line TB:
-  //   +0:  addi x10, x0, 0x111
-  //   +4:  sd x10, 0(x12)
-  //   +8:  ld x11, 0(x13)       <-- mid-TB LoadPageFault!
-  //   +12: addi x10, x0, 0x222  <-- MUST NOT execute
-  //   +16: addi x14, x0, 0x333  <-- MUST NOT execute
-  std::vector<uint8_t> prog;
-  push_u32(prog, encode_i(0x111, 0, 0U, 10, 0x13U));
-  push_u32(prog, encode_s(0, 10, 12, 3U, 0x23U));
-  push_u32(prog, encode_i(0, 13, 3U, 11, 0x03U));
-  push_u32(prog, encode_i(0x222, 0, 0U, 10, 0x13U));
-  push_u32(prog, encode_i(0x333, 0, 0U, 14, 0x13U));
+    // Straight-line TB:
+    //   +0:  addi x10, x0, 0x111
+    //   +4:  sd x10, 0(x12)
+    //   +8:  ld x11, 0(x13)       <-- mid-TB LoadPageFault!
+    //   +12: addi x10, x0, 0x222  <-- MUST NOT execute
+    //   +16: addi x14, x0, 0x333  <-- MUST NOT execute
+    std::vector<uint8_t> prog;
+    push_u32(prog, encode_i(0x111, 0, 0U, 10, 0x13U));
+    push_u32(prog, encode_s(0, 10, 12, 3U, 0x23U));
+    push_u32(prog, encode_i(0, 13, 3U, 11, 0x03U));
+    push_u32(prog, encode_i(0x222, 0, 0U, 10, 0x13U));
+    push_u32(prog, encode_i(0x333, 0, 0U, 14, 0x13U));
 
-  auto setup = [&](ExecEnv& e) {
-    map_sv39_4k(e.bus, l2_pt, l1_pt, l0_pt, code_va, kDramBase,
-                kPteV | kPteR | kPteW | kPteX | kPteA | kPteD);
-    map_sv39_4k(e.bus, l2_pt, l1_pt, l0_pt, data_va, kDramBase + 0x2000ULL,
-                kPteV | kPteR | kPteW | kPteA | kPteD);
-    bool changed = false;
-    ASSERT_TRUE(e.csrs.write(prism::csr::kSatp, e.cpu, make_sv39_satp(l2_pt), changed));
-    ASSERT_TRUE(e.csrs.write(prism::csr::kStvec, e.cpu, 0x8000'0400ULL, changed));
-    ASSERT_TRUE(e.csrs.write(prism::csr::kMedeleg, e.cpu, ~uint64_t{0}, changed));
-    e.write_bytes(kDramBase, prog);
-  };
+    auto setup = [&](ExecEnv& e) {
+        map_sv39_4k(e.bus, l2_pt, l1_pt, l0_pt, code_va, kDramBase,
+                    kPteV | kPteR | kPteW | kPteX | kPteA | kPteD);
+        map_sv39_4k(e.bus, l2_pt, l1_pt, l0_pt, data_va, kDramBase + 0x2000ULL,
+                    kPteV | kPteR | kPteW | kPteA | kPteD);
+        bool changed = false;
+        ASSERT_TRUE(e.csrs.write(prism::csr::kSatp, e.cpu, make_sv39_satp(l2_pt), changed));
+        ASSERT_TRUE(e.csrs.write(prism::csr::kStvec, e.cpu, 0x8000'0400ULL, changed));
+        ASSERT_TRUE(e.csrs.write(prism::csr::kMedeleg, e.cpu, ~uint64_t{0}, changed));
+        e.write_bytes(kDramBase, prog);
+    };
 
-  ExecEnv ir_env;
-  ExecEnv jit_env;
-  setup(ir_env);
-  setup(jit_env);
+    ExecEnv ir_env;
+    ExecEnv jit_env;
+    setup(ir_env);
+    setup(jit_env);
 
-  auto init_cpu = [&](ExecEnv& e) {
-    e.cpu.priv = PrivMode::Supervisor;
-    e.cpu.pc = code_va;
-    e.cpu.gpr[10] = 0xAAAAULL;
-    e.cpu.gpr[11] = 0xBBBBULL;
-    e.cpu.gpr[12] = data_va;
-    e.cpu.gpr[13] = unmapped_va;
-    e.cpu.gpr[14] = 0xCCCCULL;
-  };
-  init_cpu(ir_env);
-  init_cpu(jit_env);
+    auto init_cpu = [&](ExecEnv& e) {
+        e.cpu.priv = PrivMode::Supervisor;
+        e.cpu.pc = code_va;
+        e.cpu.gpr[10] = 0xAAAAULL;
+        e.cpu.gpr[11] = 0xBBBBULL;
+        e.cpu.gpr[12] = data_va;
+        e.cpu.gpr[13] = unmapped_va;
+        e.cpu.gpr[14] = 0xCCCCULL;
+    };
+    init_cpu(ir_env);
+    init_cpu(jit_env);
 
-  ir_env.step_ir_tb();
-  jit_env.step_jit_tb();
+    ir_env.step_ir_tb();
+    jit_env.step_jit_tb();
 
-  assert_states_identical(ir_env, jit_env, "mid_tb_fault_raw");
-  EXPECT_TRUE(jit_env.cpu.trap_pending);
-  EXPECT_EQ(jit_env.cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::LoadPageFault));
-  EXPECT_EQ(jit_env.cpu.pending_trap.tval, unmapped_va);
-  EXPECT_EQ(jit_env.cpu.pc, code_va + 8ULL);
-  EXPECT_EQ(jit_env.cpu.instret, 2ULL);
-  EXPECT_EQ(jit_env.cpu.gpr[10], 0x111ULL);
-  EXPECT_EQ(jit_env.cpu.gpr[11], 0xBBBBULL);
-  EXPECT_EQ(jit_env.cpu.gpr[14], 0xCCCCULL);
-  EXPECT_EQ(jit_env.cpu.exit_reason, static_cast<uint64_t>(JitExitReason::Trap));
+    assert_states_identical(ir_env, jit_env, "mid_tb_fault_raw");
+    EXPECT_TRUE(jit_env.cpu.trap_pending);
+    EXPECT_EQ(jit_env.cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::LoadPageFault));
+    EXPECT_EQ(jit_env.cpu.pending_trap.tval, unmapped_va);
+    EXPECT_EQ(jit_env.cpu.pc, code_va + 8ULL);
+    EXPECT_EQ(jit_env.cpu.instret, 2ULL);
+    EXPECT_EQ(jit_env.cpu.gpr[10], 0x111ULL);
+    EXPECT_EQ(jit_env.cpu.gpr[11], 0xBBBBULL);
+    EXPECT_EQ(jit_env.cpu.gpr[14], 0xCCCCULL);
+    EXPECT_EQ(jit_env.cpu.exit_reason, static_cast<uint64_t>(JitExitReason::Trap));
 
-  // Deliver trap and verify sepc / stval match across both harnesses.
-  prism::take_trap(ir_env.cpu, ir_env.csrs, ir_env.cpu.pending_trap);
-  prism::take_trap(jit_env.cpu, jit_env.csrs, jit_env.cpu.pending_trap);
-  EXPECT_EQ(jit_env.csrs.sepc(), ir_env.csrs.sepc());
-  EXPECT_EQ(jit_env.csrs.sepc(), code_va + 8ULL);
-  EXPECT_EQ(jit_env.csrs.read(prism::csr::kStval, jit_env.cpu).value, unmapped_va);
-  EXPECT_EQ(jit_env.cpu.pc, 0x8000'0400ULL);
+    // Deliver trap and verify sepc / stval match across both harnesses.
+    prism::take_trap(ir_env.cpu, ir_env.csrs, ir_env.cpu.pending_trap);
+    prism::take_trap(jit_env.cpu, jit_env.csrs, jit_env.cpu.pending_trap);
+    EXPECT_EQ(jit_env.csrs.sepc(), ir_env.csrs.sepc());
+    EXPECT_EQ(jit_env.csrs.sepc(), code_va + 8ULL);
+    EXPECT_EQ(jit_env.csrs.read(prism::csr::kStval, jit_env.cpu).value, unmapped_va);
+    EXPECT_EQ(jit_env.cpu.pc, 0x8000'0400ULL);
 }
 
 // Custom 4-arg C-ABI helper that clobbers caller-saved registers and returns a
 // deterministic mix of all 4 arguments to stress-test `CallHelper` argument shuffling.
 extern "C" uint64_t diff_test_four_arg_helper(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2,
                                               uint64_t a3) {
-  if (cpu != nullptr) {
-    cpu->gpr[29] = a0 ^ a3;
-  }
-  return (a0 * 3ULL) + (a1 * 5ULL) + (a2 * 7ULL) + (a3 * 11ULL);
+    if (cpu != nullptr) {
+        cpu->gpr[29] = a0 ^ a3;
+    }
+    return (a0 * 3ULL) + (a1 * 5ULL) + (a2 * 7ULL) + (a3 * 11ULL);
 }
 
 TEST(IrVsJitDiffTest, HighRegisterPressureSpillingAndFourArgHelperCall) {
-  // Build an IR block with 32 simultaneously live temporaries across a 4-arg
-  // `CallHelper`, forcing callee-saved exhaustion -> stack spill slots AND
-  // permuting `helper_args` so parallel-move shuffling is exercised.
-  IrBuilder b(kDramBase);
-  b.set_current_guest_pc(kDramBase, 0);
+    // Build an IR block with 32 simultaneously live temporaries across a 4-arg
+    // `CallHelper`, forcing callee-saved exhaustion -> stack spill slots AND
+    // permuting `helper_args` so parallel-move shuffling is exercised.
+    IrBuilder b(kDramBase);
+    b.set_current_guest_pc(kDramBase, 0);
 
-  constexpr int kLiveCount = 32;
-  std::array<IrTemp, kLiveCount> live{};
-  for (int i = 0; i < kLiveCount; ++i) {
-    const IrTemp gpr = b.emit_read_gpr(static_cast<RegIdx>(1 + (i % 15)));
-    const IrTemp k = b.emit_const(0x100ULL + static_cast<uint64_t>(i) * 17ULL);
-    live[i] = b.emit_alu(IrOp::Add, gpr, k);
-  }
+    constexpr int kLiveCount = 32;
+    std::array<IrTemp, kLiveCount> live{};
+    for (int i = 0; i < kLiveCount; ++i) {
+        const IrTemp gpr = b.emit_read_gpr(static_cast<RegIdx>(1 + (i % 15)));
+        const IrTemp k = b.emit_const(0x100ULL + static_cast<uint64_t>(i) * 17ULL);
+        live[i] = b.emit_alu(IrOp::Add, gpr, k);
+    }
 
-  // First 4-arg call using `live[0..3]`.
-  const IrTemp call1 = b.emit_call_helper(reinterpret_cast<void*>(&diff_test_four_arg_helper),
-                                          {live[0], live[1], live[2], live[3]}, true);
-  // Second 4-arg call with reversed/permuted args (`live[3], live[0], live[2], live[1]`).
-  const IrTemp call2 = b.emit_call_helper(reinterpret_cast<void*>(&diff_test_four_arg_helper),
-                                          {live[3], live[0], live[2], live[1]}, true);
+    // First 4-arg call using `live[0..3]`.
+    const IrTemp call1 = b.emit_call_helper(reinterpret_cast<void*>(&diff_test_four_arg_helper),
+                                            {live[0], live[1], live[2], live[3]}, true);
+    // Second 4-arg call with reversed/permuted args (`live[3], live[0], live[2], live[1]`).
+    const IrTemp call2 = b.emit_call_helper(reinterpret_cast<void*>(&diff_test_four_arg_helper),
+                                            {live[3], live[0], live[2], live[1]}, true);
 
-  // Combine ALL 32 live temps + both call outputs after the calls so every one
-  // of the 32 temps has `crosses_call == true` and must survive in callee-saved
-  // registers or stack spill slots!
-  IrTemp acc = b.emit_alu(IrOp::Xor, call1, call2);
-  for (int i = 0; i < kLiveCount; ++i) {
-    acc = b.emit_alu(IrOp::Add, acc, live[i]);
-  }
-  b.emit_write_gpr(10, acc);
-  b.emit_exit_direct(0, kDramBase + 4ULL, 1);
+    // Combine ALL 32 live temps + both call outputs after the calls so every one
+    // of the 32 temps has `crosses_call == true` and must survive in callee-saved
+    // registers or stack spill slots!
+    IrTemp acc = b.emit_alu(IrOp::Xor, call1, call2);
+    for (int i = 0; i < kLiveCount; ++i) {
+        acc = b.emit_alu(IrOp::Add, acc, live[i]);
+    }
+    b.emit_write_gpr(10, acc);
+    b.emit_exit_direct(0, kDramBase + 4ULL, 1);
 
-  IrBlock block = b.take_block();
-  prism::optimize_ir(block);
-  std::string err;
-  ASSERT_TRUE(prism::verify_ir(block, &err)) << err;
+    IrBlock block = b.take_block();
+    prism::optimize_ir(block);
+    std::string err;
+    ASSERT_TRUE(prism::verify_ir(block, &err)) << err;
 
-  const RegAllocResult ra = prism::allocate_registers(block, prism::make_arm64_target_reg_info());
-  EXPECT_GT(ra.spill_bytes_needed, 0U) << "Expected stack spill slots under 32-live pressure";
-  EXPECT_LE(ra.spill_bytes_needed, Arm64Trampoline::kSpillFrameBytes);
+    const RegAllocResult ra = prism::allocate_registers(block, prism::make_arm64_target_reg_info());
+    EXPECT_GT(ra.spill_bytes_needed, 0U) << "Expected stack spill slots under 32-live pressure";
+    EXPECT_LE(ra.spill_bytes_needed, Arm64Trampoline::kSpillFrameBytes);
 
-  ExecEnv ir_env;
-  ExecEnv jit_env;
-  for (uint32_t r = 1; r <= 15; ++r) {
-    const uint64_t val = 0x1000'0000'0000'0000ULL + (r * 0x12345ULL);
-    ir_env.cpu.gpr[r] = val;
-    jit_env.cpu.gpr[r] = val;
-  }
-  ir_env.cpu.pc = kDramBase;
-  jit_env.cpu.pc = kDramBase;
-  jit_env.cpu.exec_budget = 100;
+    ExecEnv ir_env;
+    ExecEnv jit_env;
+    for (uint32_t r = 1; r <= 15; ++r) {
+        const uint64_t val = 0x1000'0000'0000'0000ULL + (r * 0x12345ULL);
+        ir_env.cpu.gpr[r] = val;
+        jit_env.cpu.gpr[r] = val;
+    }
+    ir_env.cpu.pc = kDramBase;
+    jit_env.cpu.pc = kDramBase;
+    jit_env.cpu.exec_budget = 100;
 
-  prism::run_ir_block(block, ir_env.cpu, ir_env.ir_hooks);
-  const CompiledTb tb = jit_env.backend.compile(block, jit_env.code_cache);
-  ASSERT_NE(tb.entry, nullptr);
-  jit_env.trampoline.enter(jit_env.cpu, tb.entry);
+    prism::run_ir_block(block, ir_env.cpu, ir_env.ir_hooks);
+    const CompiledTb tb = jit_env.backend.compile(block, jit_env.code_cache);
+    ASSERT_NE(tb.entry, nullptr);
+    jit_env.trampoline.enter(jit_env.cpu, tb.entry);
 
-  assert_states_identical(ir_env, jit_env, "high_pressure_spill_4arg_helper");
-  EXPECT_EQ(jit_env.cpu.exec_budget, 99ULL);
+    assert_states_identical(ir_env, jit_env, "high_pressure_spill_4arg_helper");
+    EXPECT_EQ(jit_env.cpu.exec_budget, 99ULL);
 }
 
 TEST(IrVsJitDiffTest, TbBudgetExhaustionPatchDirectJumpAndLrScStoreInvalidation) {
-  // 1. Entry with exec_budget == 0 exits immediately without retiring any instruction.
-  {
-    ExecEnv jit_env;
-    std::vector<uint8_t> prog;
-    push_u32(prog, encode_i(42, 0, 0U, 10, 0x13U));  // addi x10, x0, 42
-    push_u32(prog, encode_j(0, 0, 0x6FU));           // j .
-    jit_env.write_bytes(kDramBase, prog);
-    jit_env.cpu.pc = kDramBase;
-    jit_env.cpu.instret = 7;
+    // 1. Entry with exec_budget == 0 exits immediately without retiring any instruction.
+    {
+        ExecEnv jit_env;
+        std::vector<uint8_t> prog;
+        push_u32(prog, encode_i(42, 0, 0U, 10, 0x13U));  // addi x10, x0, 42
+        push_u32(prog, encode_j(0, 0, 0x6FU));           // j .
+        jit_env.write_bytes(kDramBase, prog);
+        jit_env.cpu.pc = kDramBase;
+        jit_env.cpu.instret = 7;
 
-    IrBlock block =
-        jit_env.translator.translate_block(jit_env.cpu, jit_env.csrs, jit_env.mmu, jit_env.cpu.pc);
-    CompiledTb tb = jit_env.backend.compile(block, jit_env.code_cache);
-    ASSERT_NE(tb.entry, nullptr);
+        IrBlock block = jit_env.translator.translate_block(jit_env.cpu, jit_env.csrs, jit_env.mmu,
+                                                           jit_env.cpu.pc);
+        CompiledTb tb = jit_env.backend.compile(block, jit_env.code_cache);
+        ASSERT_NE(tb.entry, nullptr);
 
-    jit_env.cpu.exec_budget = 0;
-    jit_env.trampoline.enter(jit_env.cpu, tb.entry);
-    EXPECT_EQ(jit_env.cpu.gpr[10], 0ULL);
-    EXPECT_EQ(jit_env.cpu.instret, 7ULL);
-    EXPECT_EQ(jit_env.cpu.pc, kDramBase);
-    EXPECT_EQ(jit_env.cpu.exit_reason, static_cast<uint64_t>(JitExitReason::BudgetExpired));
-    EXPECT_EQ(jit_env.cpu.exec_budget, 0ULL);
-  }
+        jit_env.cpu.exec_budget = 0;
+        jit_env.trampoline.enter(jit_env.cpu, tb.entry);
+        EXPECT_EQ(jit_env.cpu.gpr[10], 0ULL);
+        EXPECT_EQ(jit_env.cpu.instret, 7ULL);
+        EXPECT_EQ(jit_env.cpu.pc, kDramBase);
+        EXPECT_EQ(jit_env.cpu.exit_reason, static_cast<uint64_t>(JitExitReason::BudgetExpired));
+        EXPECT_EQ(jit_env.cpu.exec_budget, 0ULL);
+    }
 
-  // 2. Patch direct jump TB1 -> TB2 with budget = 1 (TB1 executes, TB2 exits on budget == 0).
-  {
-    ExecEnv jit_env;
-    std::vector<uint8_t> prog1;
-    push_u32(prog1, encode_i(11, 0, 0U, 10, 0x13U));  // addi x10, x0, 11
-    push_u32(prog1, encode_j(8, 0, 0x6FU));           // j +8 -> kDramBase + 12
-    jit_env.write_bytes(kDramBase, prog1);
+    // 2. Patch direct jump TB1 -> TB2 with budget = 1 (TB1 executes, TB2 exits on budget == 0).
+    {
+        ExecEnv jit_env;
+        std::vector<uint8_t> prog1;
+        push_u32(prog1, encode_i(11, 0, 0U, 10, 0x13U));  // addi x10, x0, 11
+        push_u32(prog1, encode_j(8, 0, 0x6FU));           // j +8 -> kDramBase + 12
+        jit_env.write_bytes(kDramBase, prog1);
 
-    std::vector<uint8_t> prog2;
-    push_u32(prog2, encode_i(22, 0, 0U, 10, 0x13U));  // addi x10, x0, 22
-    push_u32(prog2, encode_j(0, 0, 0x6FU));
-    jit_env.write_bytes(kDramBase + 12ULL, prog2);
+        std::vector<uint8_t> prog2;
+        push_u32(prog2, encode_i(22, 0, 0U, 10, 0x13U));  // addi x10, x0, 22
+        push_u32(prog2, encode_j(0, 0, 0x6FU));
+        jit_env.write_bytes(kDramBase + 12ULL, prog2);
 
-    IrBlock b1 =
-        jit_env.translator.translate_block(jit_env.cpu, jit_env.csrs, jit_env.mmu, kDramBase);
-    IrBlock b2 = jit_env.translator.translate_block(jit_env.cpu, jit_env.csrs, jit_env.mmu,
-                                                    kDramBase + 12ULL);
-    CompiledTb tb1 = jit_env.backend.compile(b1, jit_env.code_cache);
-    CompiledTb tb2 = jit_env.backend.compile(b2, jit_env.code_cache);
-    ASSERT_NE(tb1.entry, nullptr);
-    ASSERT_NE(tb2.entry, nullptr);
-    ASSERT_NE(tb1.exit_patch_addrs[0], nullptr);
-    EXPECT_EQ(tb1.exit_targets[0], kDramBase + 12ULL);
+        IrBlock b1 =
+            jit_env.translator.translate_block(jit_env.cpu, jit_env.csrs, jit_env.mmu, kDramBase);
+        IrBlock b2 = jit_env.translator.translate_block(jit_env.cpu, jit_env.csrs, jit_env.mmu,
+                                                        kDramBase + 12ULL);
+        CompiledTb tb1 = jit_env.backend.compile(b1, jit_env.code_cache);
+        CompiledTb tb2 = jit_env.backend.compile(b2, jit_env.code_cache);
+        ASSERT_NE(tb1.entry, nullptr);
+        ASSERT_NE(tb2.entry, nullptr);
+        ASSERT_NE(tb1.exit_patch_addrs[0], nullptr);
+        EXPECT_EQ(tb1.exit_targets[0], kDramBase + 12ULL);
 
-    jit_env.backend.patch_direct_jump(jit_env.code_cache, tb1.exit_patch_addrs[0], tb2.entry);
+        jit_env.backend.patch_direct_jump(jit_env.code_cache, tb1.exit_patch_addrs[0], tb2.entry);
 
-    jit_env.cpu.pc = kDramBase;
-    jit_env.cpu.exec_budget = 1;  // > 0 on TB1 entry; clamped to 0 after TB1's 2 insns!
-    jit_env.trampoline.enter(jit_env.cpu, tb1.entry);
+        jit_env.cpu.pc = kDramBase;
+        jit_env.cpu.exec_budget = 1;  // > 0 on TB1 entry; clamped to 0 after TB1's 2 insns!
+        jit_env.trampoline.enter(jit_env.cpu, tb1.entry);
 
-    EXPECT_EQ(jit_env.cpu.gpr[10], 11ULL);  // TB1 executed, TB2 did NOT execute!
-    EXPECT_EQ(jit_env.cpu.instret, 2ULL);
-    EXPECT_EQ(jit_env.cpu.pc, kDramBase + 12ULL);
-    EXPECT_EQ(jit_env.cpu.exec_budget, 0ULL);
-    EXPECT_EQ(jit_env.cpu.exit_reason, static_cast<uint64_t>(JitExitReason::BudgetExpired));
-  }
+        EXPECT_EQ(jit_env.cpu.gpr[10], 11ULL);  // TB1 executed, TB2 did NOT execute!
+        EXPECT_EQ(jit_env.cpu.instret, 2ULL);
+        EXPECT_EQ(jit_env.cpu.pc, kDramBase + 12ULL);
+        EXPECT_EQ(jit_env.cpu.exec_budget, 0ULL);
+        EXPECT_EQ(jit_env.cpu.exit_reason, static_cast<uint64_t>(JitExitReason::BudgetExpired));
+    }
 
-  // 3. LR.D + normal SD (with warm SoftTLB!) + SC.D must clear reservation & fail SC.
-  {
-    std::vector<uint8_t> prog;
-    push_u32(prog, encode_s(0, 12, 11, 3U, 0x23U));  // sd x12, 0(x11) (warms write_tag!)
-    push_u32(prog, encode_amo(0x02U, false, false, 0, 11, 3U, 10));  // lr.d x10, (x11)
-    push_u32(prog, encode_s(0, 13, 11, 3U, 0x23U));  // sd x13, 0(x11) (must clear res!)
-    push_u32(prog, encode_amo(0x03U, false, false, 14, 11, 3U, 15));  // sc.d x15, x14, (x11) -> 1!
-    push_u32(prog, 0x00000073U);                                      // ecall
+    // 3. LR.D + normal SD (with warm SoftTLB!) + SC.D must clear reservation & fail SC.
+    {
+        std::vector<uint8_t> prog;
+        push_u32(prog, encode_s(0, 12, 11, 3U, 0x23U));  // sd x12, 0(x11) (warms write_tag!)
+        push_u32(prog, encode_amo(0x02U, false, false, 0, 11, 3U, 10));  // lr.d x10, (x11)
+        push_u32(prog, encode_s(0, 13, 11, 3U, 0x23U));  // sd x13, 0(x11) (must clear res!)
+        push_u32(prog,
+                 encode_amo(0x03U, false, false, 14, 11, 3U, 15));  // sc.d x15, x14, (x11) -> 1!
+        push_u32(prog, 0x00000073U);                                // ecall
 
-    CpuState init{};
-    init.pc = kDramBase;
-    init.gpr[11] = kDramBase + 0x4000ULL;
-    init.gpr[12] = 100ULL;
-    init.gpr[13] = 200ULL;
-    init.gpr[14] = 300ULL;
+        CpuState init{};
+        init.pc = kDramBase;
+        init.gpr[11] = kDramBase + 0x4000ULL;
+        init.gpr[12] = 100ULL;
+        init.gpr[13] = 200ULL;
+        init.gpr[14] = 300ULL;
 
-    // Run twice: once cold, once warm SoftTLB.
-    run_and_compare(prog, init, {}, /*max_tbs=*/2);
-  }
+        // Run twice: once cold, once warm SoftTLB.
+        run_and_compare(prog, init, {}, /*max_tbs=*/2);
+    }
 }
 
 TEST(IrVsJitDiffTest, CsrAndPrivilegedHelpersCompareWithIrInterpreter) {
-  std::vector<uint8_t> prog;
-  // +0:  csrrwi x5, mscratch, 9
-  push_u32(prog, encode_csrrwi(5, prism::csr::kMscratch, 9));
-  // +4:  csrrs x6, instret, x0
-  push_u32(prog, encode_csrrs(6, prism::csr::kInstret, 0));
-  // +8:  csrrwi x0, minstret, 42
-  push_u32(prog, encode_csrrwi(0, prism::csr::kMinstret, 21));
-  // +12: csrrs x7, instret, x0
-  push_u32(prog, encode_csrrs(7, prism::csr::kInstret, 0));
-  // +16: csrrw x0, mepc, x10
-  push_u32(prog, encode_csrrw(0, prism::csr::kMepc, 10));
-  // +20: csrrs x0, mstatus, x11 (MPP=S)
-  push_u32(prog, encode_csrrs(0, prism::csr::kMstatus, 11));
-  // +24: mret
-  push_u32(prog, 0x30200073U);
-  // +28: sfence.vma x0, x0
-  push_u32(prog, encode_sfence_vma(0, 0));
-  // +32: wfi
-  push_u32(prog, 0x10500073U);
-  // +36: ecall
-  push_u32(prog, 0x00000073U);
+    std::vector<uint8_t> prog;
+    // +0:  csrrwi x5, mscratch, 9
+    push_u32(prog, encode_csrrwi(5, prism::csr::kMscratch, 9));
+    // +4:  csrrs x6, instret, x0
+    push_u32(prog, encode_csrrs(6, prism::csr::kInstret, 0));
+    // +8:  csrrwi x0, minstret, 42
+    push_u32(prog, encode_csrrwi(0, prism::csr::kMinstret, 21));
+    // +12: csrrs x7, instret, x0
+    push_u32(prog, encode_csrrs(7, prism::csr::kInstret, 0));
+    // +16: csrrw x0, mepc, x10
+    push_u32(prog, encode_csrrw(0, prism::csr::kMepc, 10));
+    // +20: csrrs x0, mstatus, x11 (MPP=S)
+    push_u32(prog, encode_csrrs(0, prism::csr::kMstatus, 11));
+    // +24: mret
+    push_u32(prog, 0x30200073U);
+    // +28: sfence.vma x0, x0
+    push_u32(prog, encode_sfence_vma(0, 0));
+    // +32: wfi
+    push_u32(prog, 0x10500073U);
+    // +36: ecall
+    push_u32(prog, 0x00000073U);
 
-  CpuState init{};
-  init.pc = kDramBase;
-  init.gpr[10] = kDramBase + 28ULL;
-  init.gpr[11] = (1ULL << prism::csr::kMstatusMppShift) | prism::csr::kMstatusMpie;
+    CpuState init{};
+    init.pc = kDramBase;
+    init.gpr[10] = kDramBase + 28ULL;
+    init.gpr[11] = (1ULL << prism::csr::kMstatusMppShift) | prism::csr::kMstatusMpie;
 
-  ExecEnv ir_env;
-  ExecEnv jit_env;
-  ir_env.cpu = init;
-  ir_env.cpu.machine_ptr = &ir_env.env;
-  ir_env.cpu.tlb_ptr = ir_env.tlb.data();
-  jit_env.cpu = init;
-  jit_env.cpu.machine_ptr = &jit_env.env;
-  jit_env.cpu.tlb_ptr = jit_env.tlb.data();
-  ir_env.write_bytes(kDramBase, prog);
-  jit_env.write_bytes(kDramBase, prog);
+    ExecEnv ir_env;
+    ExecEnv jit_env;
+    ir_env.cpu = init;
+    ir_env.cpu.machine_ptr = &ir_env.env;
+    ir_env.cpu.tlb_ptr = ir_env.tlb.data();
+    jit_env.cpu = init;
+    jit_env.cpu.machine_ptr = &jit_env.env;
+    jit_env.cpu.tlb_ptr = jit_env.tlb.data();
+    ir_env.write_bytes(kDramBase, prog);
+    jit_env.write_bytes(kDramBase, prog);
 
-  for (int step = 0; step < 12; ++step) {
-    ir_env.cpu.exec_budget = 100;
-    ir_env.step_ir_tb();
-    jit_env.step_jit_tb(100);
-    assert_states_identical(ir_env, jit_env, ("csr_priv_step_" + std::to_string(step)).c_str());
-    // Ensure exec_budget == 0 propagation across CallHelper -> ExitIndirect matches!
-    if (ir_env.cpu.exec_budget == 0ULL && !ir_env.cpu.trap_pending) {
-      EXPECT_EQ(jit_env.cpu.exec_budget, 0ULL) << "step " << step;
+    for (int step = 0; step < 12; ++step) {
+        ir_env.cpu.exec_budget = 100;
+        ir_env.step_ir_tb();
+        jit_env.step_jit_tb(100);
+        assert_states_identical(ir_env, jit_env, ("csr_priv_step_" + std::to_string(step)).c_str());
+        // Ensure exec_budget == 0 propagation across CallHelper -> ExitIndirect matches!
+        if (ir_env.cpu.exec_budget == 0ULL && !ir_env.cpu.trap_pending) {
+            EXPECT_EQ(jit_env.cpu.exec_budget, 0ULL) << "step " << step;
+        }
+        if (ir_env.cpu.trap_pending) {
+            break;
+        }
     }
-    if (ir_env.cpu.trap_pending) {
-      break;
-    }
-  }
-  EXPECT_TRUE(jit_env.cpu.trap_pending);
-  EXPECT_EQ(jit_env.cpu.priv, PrivMode::Supervisor);
-  EXPECT_EQ(jit_env.cpu.gpr[7], 21ULL);
-  EXPECT_EQ(jit_env.cpu.instret, 27ULL);
+    EXPECT_TRUE(jit_env.cpu.trap_pending);
+    EXPECT_EQ(jit_env.cpu.priv, PrivMode::Supervisor);
+    EXPECT_EQ(jit_env.cpu.gpr[7], 21ULL);
+    EXPECT_EQ(jit_env.cpu.instret, 27ULL);
 }
 
 TEST(IrVsJitDiffTest, CapstoneDisassemblerProducesReadableArm64AndRv64) {
-  std::vector<uint8_t> rv_prog;
-  push_u32(rv_prog, encode_i(42, 0, 0U, 10, 0x13U));  // addi a0, zero, 42
-  push_u32(rv_prog, encode_s(0, 10, 11, 3U, 0x23U));  // sd a0, 0(a1)
-  push_u16(rv_prog, encode_c_addi(10, 1));            // c.addi a0, 1
-  push_u32(rv_prog, encode_j(0, 0, 0x6FU));           // j .
+    std::vector<uint8_t> rv_prog;
+    push_u32(rv_prog, encode_i(42, 0, 0U, 10, 0x13U));  // addi a0, zero, 42
+    push_u32(rv_prog, encode_s(0, 10, 11, 3U, 0x23U));  // sd a0, 0(a1)
+    push_u16(rv_prog, encode_c_addi(10, 1));            // c.addi a0, 1
+    push_u32(rv_prog, encode_j(0, 0, 0x6FU));           // j .
 
-  const std::string rv_asm =
-      Disassembler::disassemble_rv64(rv_prog.data(), rv_prog.size(), kDramBase);
-  EXPECT_FALSE(rv_asm.empty());
-  EXPECT_NE(rv_asm.find("addi"), std::string::npos) << rv_asm;
-  EXPECT_NE(rv_asm.find("sd"), std::string::npos) << rv_asm;
+    const std::string rv_asm =
+        Disassembler::disassemble_rv64(rv_prog.data(), rv_prog.size(), kDramBase);
+    EXPECT_FALSE(rv_asm.empty());
+    EXPECT_NE(rv_asm.find("addi"), std::string::npos) << rv_asm;
+    EXPECT_NE(rv_asm.find("sd"), std::string::npos) << rv_asm;
 
-  ExecEnv jit_env;
-  jit_env.write_bytes(kDramBase, rv_prog);
-  IrBlock block =
-      jit_env.translator.translate_block(jit_env.cpu, jit_env.csrs, jit_env.mmu, kDramBase);
-  const CompiledTb tb = jit_env.backend.compile(block, jit_env.code_cache);
-  ASSERT_NE(tb.entry, nullptr);
-  ASSERT_GT(tb.code_size, 0U);
+    ExecEnv jit_env;
+    jit_env.write_bytes(kDramBase, rv_prog);
+    IrBlock block =
+        jit_env.translator.translate_block(jit_env.cpu, jit_env.csrs, jit_env.mmu, kDramBase);
+    const CompiledTb tb = jit_env.backend.compile(block, jit_env.code_cache);
+    ASSERT_NE(tb.entry, nullptr);
+    ASSERT_GT(tb.code_size, 0U);
 
-  const std::string arm_asm = Disassembler::disassemble_arm64(
-      static_cast<const uint8_t*>(tb.entry), tb.code_size, reinterpret_cast<uint64_t>(tb.entry));
-  EXPECT_FALSE(arm_asm.empty());
-  EXPECT_NE(arm_asm.find("cbz"), std::string::npos) << arm_asm;
-  EXPECT_NE(arm_asm.find("str"), std::string::npos) << arm_asm;
+    const std::string arm_asm = Disassembler::disassemble_arm64(
+        static_cast<const uint8_t*>(tb.entry), tb.code_size, reinterpret_cast<uint64_t>(tb.entry));
+    EXPECT_FALSE(arm_asm.empty());
+    EXPECT_NE(arm_asm.find("cbz"), std::string::npos) << arm_asm;
+    EXPECT_NE(arm_asm.find("str"), std::string::npos) << arm_asm;
 }
 
 TEST(IrVsJitDiffTest, SpilledOperandsAcrossGuestMemoryDivRemSetCondAndIndirectExit) {
-  // Force >25 live temps across a `CallHelper` so all 7 callee-saved regs fill
-  // and later temps spill to `[sp, #offset]`, then use those SPILLED temps in
-  // `GuestStore`, `GuestLoad` (cold & warm), `Div*`, `Rem*`, `MulHSU`,
-  // all 6 `SetCond` codes, `Sext32`, `Zext32`, and `ExitIndirect`.
-  IrBuilder b(kDramBase);
-  b.set_current_guest_pc(kDramBase, 0);
+    // Force >25 live temps across a `CallHelper` so all 7 callee-saved regs fill
+    // and later temps spill to `[sp, #offset]`, then use those SPILLED temps in
+    // `GuestStore`, `GuestLoad` (cold & warm), `Div*`, `Rem*`, `MulHSU`,
+    // all 6 `SetCond` codes, `Sext32`, `Zext32`, and `ExitIndirect`.
+    IrBuilder b(kDramBase);
+    b.set_current_guest_pc(kDramBase, 0);
 
-  const IrTemp t_addr = b.emit_read_gpr(10);
-  const IrTemp t_next_pc = b.emit_read_gpr(11);
-  const IrTemp t_lhs = b.emit_read_gpr(12);
-  const IrTemp t_rhs = b.emit_read_gpr(13);
-  const IrTemp t_val = b.emit_read_gpr(14);
+    const IrTemp t_addr = b.emit_read_gpr(10);
+    const IrTemp t_next_pc = b.emit_read_gpr(11);
+    const IrTemp t_lhs = b.emit_read_gpr(12);
+    const IrTemp t_rhs = b.emit_read_gpr(13);
+    const IrTemp t_val = b.emit_read_gpr(14);
 
-  // Create 20 additional live anchor temps so total live across calls >> 7 callee-saved regs.
-  std::array<IrTemp, 20> anchors{};
-  for (size_t i = 0; i < anchors.size(); ++i) {
-    const IrTemp r = b.emit_read_gpr(static_cast<RegIdx>(1 + (i % 7)));
-    const IrTemp k = b.emit_const(0x200ULL + i * 31ULL);
-    anchors[i] = b.emit_alu(IrOp::Add, r, k);
-  }
-
-  // Cross a `CallHelper` so `t_addr`, `t_next_pc`, `t_lhs`, `t_rhs`, `t_val`
-  // are pushed to spill slots when the 7 callee-saved slots are occupied by anchors.
-  const IrTemp h0 = b.emit_call_helper(reinterpret_cast<void*>(&diff_test_four_arg_helper),
-                                       {anchors[0], anchors[1], anchors[2], anchors[3]}, true);
-
-  b.emit_guest_store(MemWidth::U64, t_addr, t_val);
-  const IrTemp loaded = b.emit_guest_load(MemWidth::U64, t_addr);
-
-  const IrTemp d_mulhsu = b.emit_alu(IrOp::MulHSU, t_lhs, t_rhs);
-  const IrTemp d_div = b.emit_alu(IrOp::Div, t_lhs, t_rhs);
-  const IrTemp d_divu = b.emit_alu(IrOp::DivU, t_lhs, t_rhs);
-  const IrTemp d_rem = b.emit_alu(IrOp::Rem, t_lhs, t_rhs);
-  const IrTemp d_remu = b.emit_alu(IrOp::RemU, t_lhs, t_rhs);
-  const IrTemp d_divw = b.emit_alu(IrOp::DivW, t_lhs, t_rhs);
-  const IrTemp d_divuw = b.emit_alu(IrOp::DivUW, t_lhs, t_rhs);
-  const IrTemp d_remw = b.emit_alu(IrOp::RemW, t_lhs, t_rhs);
-  const IrTemp d_remuw = b.emit_alu(IrOp::RemUW, t_lhs, t_rhs);
-  const IrTemp d_sext = b.emit_alu(IrOp::Sext32, t_lhs);
-  const IrTemp d_zext = b.emit_alu(IrOp::Zext32, t_lhs);
-
-  const IrTemp c_eq = b.emit_set_cond(CondCode::Eq, t_lhs, t_rhs);
-  const IrTemp c_ne = b.emit_set_cond(CondCode::Ne, t_lhs, t_rhs);
-  const IrTemp c_lt = b.emit_set_cond(CondCode::Lt, t_lhs, t_rhs);
-  const IrTemp c_ltu = b.emit_set_cond(CondCode::LtU, t_lhs, t_rhs);
-  const IrTemp c_ge = b.emit_set_cond(CondCode::Ge, t_lhs, t_rhs);
-  const IrTemp c_geu = b.emit_set_cond(CondCode::GeU, t_lhs, t_rhs);
-
-  // Use every anchor after all ops above so all 20 anchors + t_* stay live!
-  IrTemp mix = h0;
-  for (IrTemp a : anchors) {
-    mix = b.emit_alu(IrOp::Xor, mix, a);
-  }
-  const std::array<IrTemp, 18> outputs = {
-      loaded,  d_mulhsu, d_div,  d_divu, d_rem, d_remu, d_divw, d_divuw, d_remw,
-      d_remuw, d_sext,   d_zext, c_eq,   c_ne,  c_lt,   c_ltu,  c_ge,    c_geu,
-  };
-  for (size_t i = 0; i < outputs.size(); ++i) {
-    const IrTemp s = b.emit_const(i * 3ULL + 1ULL);
-    const IrTemp shifted = b.emit_alu(IrOp::Xor, outputs[i], s);
-    mix = b.emit_alu(IrOp::Add, mix, shifted);
-  }
-  b.emit_write_gpr(15, mix);
-  b.emit_write_gpr(16, loaded);
-  b.emit_write_gpr(17, d_div);
-  b.emit_write_gpr(18, d_rem);
-  b.emit_write_gpr(19, c_eq);
-  b.emit_write_gpr(20, c_lt);
-  b.emit_write_gpr(21, c_ltu);
-  b.emit_write_gpr(22, c_ge);
-  b.emit_write_gpr(23, c_geu);
-  b.emit_exit_indirect(t_next_pc, 1);
-
-  IrBlock block = b.take_block();
-  prism::optimize_ir(block);
-  std::string err;
-  ASSERT_TRUE(prism::verify_ir(block, &err)) << err;
-
-  const RegAllocResult ra = prism::allocate_registers(block, prism::make_arm64_target_reg_info());
-  EXPECT_GT(ra.spill_bytes_needed, 0U);
-  EXPECT_TRUE(ra.locations[t_addr].is_spilled || ra.locations[t_next_pc].is_spilled ||
-              ra.locations[t_lhs].is_spilled);
-
-  ExecEnv ir_env;
-  ExecEnv jit_env;
-  auto seed = [](ExecEnv& e) {
-    for (uint32_t r = 1; r <= 7; ++r) {
-      e.cpu.gpr[r] = 0x1000ULL * r + 7ULL;
+    // Create 20 additional live anchor temps so total live across calls >> 7 callee-saved regs.
+    std::array<IrTemp, 20> anchors{};
+    for (size_t i = 0; i < anchors.size(); ++i) {
+        const IrTemp r = b.emit_read_gpr(static_cast<RegIdx>(1 + (i % 7)));
+        const IrTemp k = b.emit_const(0x200ULL + i * 31ULL);
+        anchors[i] = b.emit_alu(IrOp::Add, r, k);
     }
-    e.cpu.gpr[10] = kDramBase + 0x5000ULL;
-    e.cpu.gpr[11] = kDramBase + 0x100ULL;
-    e.cpu.gpr[12] = 0x12345678'80000000ULL;
-    e.cpu.gpr[13] = 0xFFFFFFFF'FFFFFFFFULL;
-    e.cpu.gpr[14] = 0xDEAD'BEEF'1234'5678ULL;
-    e.cpu.pc = kDramBase;
-  };
-  seed(ir_env);
-  seed(jit_env);
 
-  const CompiledTb tb = jit_env.backend.compile(block, jit_env.code_cache);
-  ASSERT_NE(tb.entry, nullptr);
+    // Cross a `CallHelper` so `t_addr`, `t_next_pc`, `t_lhs`, `t_rhs`, `t_val`
+    // are pushed to spill slots when the 7 callee-saved slots are occupied by anchors.
+    const IrTemp h0 = b.emit_call_helper(reinterpret_cast<void*>(&diff_test_four_arg_helper),
+                                         {anchors[0], anchors[1], anchors[2], anchors[3]}, true);
 
-  // Pass 1: cold SoftTLB (spilled slow path).
-  prism::run_ir_block(block, ir_env.cpu, ir_env.ir_hooks);
-  jit_env.cpu.exec_budget = 100;
-  jit_env.trampoline.enter(jit_env.cpu, tb.entry);
-  assert_states_identical(ir_env, jit_env, "spilled_mem_cold");
+    b.emit_guest_store(MemWidth::U64, t_addr, t_val);
+    const IrTemp loaded = b.emit_guest_load(MemWidth::U64, t_addr);
 
-  // Pass 2: warm SoftTLB (spilled fast path, zero tlb_misses!).
-  jit_env.stats.tlb_misses = 0;
-  ir_env.cpu.pc = kDramBase;
-  jit_env.cpu.pc = kDramBase;
-  ir_env.cpu.gpr[14] = 0x0102'0304'0506'0708ULL;
-  jit_env.cpu.gpr[14] = 0x0102'0304'0506'0708ULL;
-  prism::run_ir_block(block, ir_env.cpu, ir_env.ir_hooks);
-  jit_env.cpu.exec_budget = 100;
-  jit_env.trampoline.enter(jit_env.cpu, tb.entry);
-  assert_states_identical(ir_env, jit_env, "spilled_mem_warm");
-  EXPECT_EQ(jit_env.stats.tlb_misses, 0ULL);
+    const IrTemp d_mulhsu = b.emit_alu(IrOp::MulHSU, t_lhs, t_rhs);
+    const IrTemp d_div = b.emit_alu(IrOp::Div, t_lhs, t_rhs);
+    const IrTemp d_divu = b.emit_alu(IrOp::DivU, t_lhs, t_rhs);
+    const IrTemp d_rem = b.emit_alu(IrOp::Rem, t_lhs, t_rhs);
+    const IrTemp d_remu = b.emit_alu(IrOp::RemU, t_lhs, t_rhs);
+    const IrTemp d_divw = b.emit_alu(IrOp::DivW, t_lhs, t_rhs);
+    const IrTemp d_divuw = b.emit_alu(IrOp::DivUW, t_lhs, t_rhs);
+    const IrTemp d_remw = b.emit_alu(IrOp::RemW, t_lhs, t_rhs);
+    const IrTemp d_remuw = b.emit_alu(IrOp::RemUW, t_lhs, t_rhs);
+    const IrTemp d_sext = b.emit_alu(IrOp::Sext32, t_lhs);
+    const IrTemp d_zext = b.emit_alu(IrOp::Zext32, t_lhs);
+
+    const IrTemp c_eq = b.emit_set_cond(CondCode::Eq, t_lhs, t_rhs);
+    const IrTemp c_ne = b.emit_set_cond(CondCode::Ne, t_lhs, t_rhs);
+    const IrTemp c_lt = b.emit_set_cond(CondCode::Lt, t_lhs, t_rhs);
+    const IrTemp c_ltu = b.emit_set_cond(CondCode::LtU, t_lhs, t_rhs);
+    const IrTemp c_ge = b.emit_set_cond(CondCode::Ge, t_lhs, t_rhs);
+    const IrTemp c_geu = b.emit_set_cond(CondCode::GeU, t_lhs, t_rhs);
+
+    // Use every anchor after all ops above so all 20 anchors + t_* stay live!
+    IrTemp mix = h0;
+    for (IrTemp a : anchors) {
+        mix = b.emit_alu(IrOp::Xor, mix, a);
+    }
+    const std::array<IrTemp, 18> outputs = {
+        loaded,  d_mulhsu, d_div,  d_divu, d_rem, d_remu, d_divw, d_divuw, d_remw,
+        d_remuw, d_sext,   d_zext, c_eq,   c_ne,  c_lt,   c_ltu,  c_ge,    c_geu,
+    };
+    for (size_t i = 0; i < outputs.size(); ++i) {
+        const IrTemp s = b.emit_const(i * 3ULL + 1ULL);
+        const IrTemp shifted = b.emit_alu(IrOp::Xor, outputs[i], s);
+        mix = b.emit_alu(IrOp::Add, mix, shifted);
+    }
+    b.emit_write_gpr(15, mix);
+    b.emit_write_gpr(16, loaded);
+    b.emit_write_gpr(17, d_div);
+    b.emit_write_gpr(18, d_rem);
+    b.emit_write_gpr(19, c_eq);
+    b.emit_write_gpr(20, c_lt);
+    b.emit_write_gpr(21, c_ltu);
+    b.emit_write_gpr(22, c_ge);
+    b.emit_write_gpr(23, c_geu);
+    b.emit_exit_indirect(t_next_pc, 1);
+
+    IrBlock block = b.take_block();
+    prism::optimize_ir(block);
+    std::string err;
+    ASSERT_TRUE(prism::verify_ir(block, &err)) << err;
+
+    const RegAllocResult ra = prism::allocate_registers(block, prism::make_arm64_target_reg_info());
+    EXPECT_GT(ra.spill_bytes_needed, 0U);
+    EXPECT_TRUE(ra.locations[t_addr].is_spilled || ra.locations[t_next_pc].is_spilled ||
+                ra.locations[t_lhs].is_spilled);
+
+    ExecEnv ir_env;
+    ExecEnv jit_env;
+    auto seed = [](ExecEnv& e) {
+        for (uint32_t r = 1; r <= 7; ++r) {
+            e.cpu.gpr[r] = 0x1000ULL * r + 7ULL;
+        }
+        e.cpu.gpr[10] = kDramBase + 0x5000ULL;
+        e.cpu.gpr[11] = kDramBase + 0x100ULL;
+        e.cpu.gpr[12] = 0x12345678'80000000ULL;
+        e.cpu.gpr[13] = 0xFFFFFFFF'FFFFFFFFULL;
+        e.cpu.gpr[14] = 0xDEAD'BEEF'1234'5678ULL;
+        e.cpu.pc = kDramBase;
+    };
+    seed(ir_env);
+    seed(jit_env);
+
+    const CompiledTb tb = jit_env.backend.compile(block, jit_env.code_cache);
+    ASSERT_NE(tb.entry, nullptr);
+
+    // Pass 1: cold SoftTLB (spilled slow path).
+    prism::run_ir_block(block, ir_env.cpu, ir_env.ir_hooks);
+    jit_env.cpu.exec_budget = 100;
+    jit_env.trampoline.enter(jit_env.cpu, tb.entry);
+    assert_states_identical(ir_env, jit_env, "spilled_mem_cold");
+
+    // Pass 2: warm SoftTLB (spilled fast path, zero tlb_misses!).
+    jit_env.stats.tlb_misses = 0;
+    ir_env.cpu.pc = kDramBase;
+    jit_env.cpu.pc = kDramBase;
+    ir_env.cpu.gpr[14] = 0x0102'0304'0506'0708ULL;
+    jit_env.cpu.gpr[14] = 0x0102'0304'0506'0708ULL;
+    prism::run_ir_block(block, ir_env.cpu, ir_env.ir_hooks);
+    jit_env.cpu.exec_budget = 100;
+    jit_env.trampoline.enter(jit_env.cpu, tb.entry);
+    assert_states_identical(ir_env, jit_env, "spilled_mem_warm");
+    EXPECT_EQ(jit_env.stats.tlb_misses, 0ULL);
 }
 
 TEST(IrVsJitDiffTest, MidTbFaultingStoreAndHelperCallPrecision) {
-  const uint64_t l2_pt = kDramBase + 0x10000ULL;
-  const uint64_t l1_pt = kDramBase + 0x11000ULL;
-  const uint64_t l0_pt = kDramBase + 0x12000ULL;
-  const uint64_t code_va = 0x8000'0000ULL;
-  const uint64_t ro_va = 0x8000'1000ULL;
+    const uint64_t l2_pt = kDramBase + 0x10000ULL;
+    const uint64_t l1_pt = kDramBase + 0x11000ULL;
+    const uint64_t l0_pt = kDramBase + 0x12000ULL;
+    const uint64_t code_va = 0x8000'0000ULL;
+    const uint64_t ro_va = 0x8000'1000ULL;
 
-  // 1. Mid-TB GuestStore page fault on read-only page:
-  //    +0: addi x10, x0, 0x55
-  //    +4: sd x11, 0(x12)       <-- StoreAmoPageFault!
-  //    +8: addi x10, x0, 0x99   <-- MUST NOT run
-  std::vector<uint8_t> store_fault_prog;
-  push_u32(store_fault_prog, encode_i(0x55, 0, 0U, 10, 0x13U));
-  push_u32(store_fault_prog, encode_s(0, 11, 12, 3U, 0x23U));
-  push_u32(store_fault_prog, encode_i(0x99, 0, 0U, 10, 0x13U));
+    // 1. Mid-TB GuestStore page fault on read-only page:
+    //    +0: addi x10, x0, 0x55
+    //    +4: sd x11, 0(x12)       <-- StoreAmoPageFault!
+    //    +8: addi x10, x0, 0x99   <-- MUST NOT run
+    std::vector<uint8_t> store_fault_prog;
+    push_u32(store_fault_prog, encode_i(0x55, 0, 0U, 10, 0x13U));
+    push_u32(store_fault_prog, encode_s(0, 11, 12, 3U, 0x23U));
+    push_u32(store_fault_prog, encode_i(0x99, 0, 0U, 10, 0x13U));
 
-  // 2. Mid-TB CallHelper fault (`csrrw` to read-only `mhartid` mid-TB after prior addi):
-  //    +0x100: addi x10, x0, 0x77
-  //    +0x104: csrrw x13, mhartid, x11  <-- IllegalInstruction!
-  //    +0x108: addi x10, x0, 0x88       <-- MUST NOT run
-  std::vector<uint8_t> helper_fault_prog;
-  push_u32(helper_fault_prog, encode_i(0x77, 0, 0U, 10, 0x13U));
-  push_u32(helper_fault_prog, encode_csrrw(13, prism::csr::kMhartid, 11));
-  push_u32(helper_fault_prog, encode_i(0x88, 0, 0U, 10, 0x13U));
+    // 2. Mid-TB CallHelper fault (`csrrw` to read-only `mhartid` mid-TB after prior addi):
+    //    +0x100: addi x10, x0, 0x77
+    //    +0x104: csrrw x13, mhartid, x11  <-- IllegalInstruction!
+    //    +0x108: addi x10, x0, 0x88       <-- MUST NOT run
+    std::vector<uint8_t> helper_fault_prog;
+    push_u32(helper_fault_prog, encode_i(0x77, 0, 0U, 10, 0x13U));
+    push_u32(helper_fault_prog, encode_csrrw(13, prism::csr::kMhartid, 11));
+    push_u32(helper_fault_prog, encode_i(0x88, 0, 0U, 10, 0x13U));
 
-  auto setup = [&](ExecEnv& e) {
-    map_sv39_4k(e.bus, l2_pt, l1_pt, l0_pt, code_va, kDramBase,
-                kPteV | kPteR | kPteW | kPteX | kPteA | kPteD);
-    map_sv39_4k(e.bus, l2_pt, l1_pt, l0_pt, ro_va, kDramBase + 0x2000ULL,
-                kPteV | kPteR | kPteA);  // Read-only!
-    bool changed = false;
-    ASSERT_TRUE(e.csrs.write(prism::csr::kSatp, e.cpu, make_sv39_satp(l2_pt), changed));
-    e.write_bytes(kDramBase, store_fault_prog);
-    e.write_bytes(kDramBase + 0x100ULL, helper_fault_prog);
-  };
+    auto setup = [&](ExecEnv& e) {
+        map_sv39_4k(e.bus, l2_pt, l1_pt, l0_pt, code_va, kDramBase,
+                    kPteV | kPteR | kPteW | kPteX | kPteA | kPteD);
+        map_sv39_4k(e.bus, l2_pt, l1_pt, l0_pt, ro_va, kDramBase + 0x2000ULL,
+                    kPteV | kPteR | kPteA);  // Read-only!
+        bool changed = false;
+        ASSERT_TRUE(e.csrs.write(prism::csr::kSatp, e.cpu, make_sv39_satp(l2_pt), changed));
+        e.write_bytes(kDramBase, store_fault_prog);
+        e.write_bytes(kDramBase + 0x100ULL, helper_fault_prog);
+    };
 
-  ExecEnv ir_env;
-  ExecEnv jit_env;
-  setup(ir_env);
-  setup(jit_env);
+    ExecEnv ir_env;
+    ExecEnv jit_env;
+    setup(ir_env);
+    setup(jit_env);
 
-  auto init_store = [&](ExecEnv& e) {
-    e.cpu.priv = PrivMode::Supervisor;
-    e.cpu.pc = code_va;
-    e.cpu.gpr[10] = 1ULL;
-    e.cpu.gpr[11] = 0xCAFEULL;
-    e.cpu.gpr[12] = ro_va;
-  };
-  init_store(ir_env);
-  init_store(jit_env);
+    auto init_store = [&](ExecEnv& e) {
+        e.cpu.priv = PrivMode::Supervisor;
+        e.cpu.pc = code_va;
+        e.cpu.gpr[10] = 1ULL;
+        e.cpu.gpr[11] = 0xCAFEULL;
+        e.cpu.gpr[12] = ro_va;
+    };
+    init_store(ir_env);
+    init_store(jit_env);
 
-  ir_env.step_ir_tb();
-  jit_env.step_jit_tb();
-  assert_states_identical(ir_env, jit_env, "mid_tb_store_fault");
-  EXPECT_TRUE(jit_env.cpu.trap_pending);
-  EXPECT_EQ(jit_env.cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::StoreAmoPageFault));
-  EXPECT_EQ(jit_env.cpu.gpr[10], 0x55ULL);
-  EXPECT_EQ(jit_env.cpu.instret, 1ULL);
+    ir_env.step_ir_tb();
+    jit_env.step_jit_tb();
+    assert_states_identical(ir_env, jit_env, "mid_tb_store_fault");
+    EXPECT_TRUE(jit_env.cpu.trap_pending);
+    EXPECT_EQ(jit_env.cpu.pending_trap.code,
+              static_cast<uint64_t>(ExceptionCode::StoreAmoPageFault));
+    EXPECT_EQ(jit_env.cpu.gpr[10], 0x55ULL);
+    EXPECT_EQ(jit_env.cpu.instret, 1ULL);
 
-  auto init_helper = [&](ExecEnv& e) {
-    e.cpu.trap_pending = false;
-    e.cpu.pending_trap = {};
-    e.cpu.priv = PrivMode::Machine;
-    e.cpu.pc = code_va + 0x100ULL;
-    e.cpu.gpr[10] = 2ULL;
-    e.cpu.gpr[11] = 99ULL;
-    e.cpu.gpr[13] = 0xDEADULL;
-    e.cpu.instret = 0ULL;
-  };
-  init_helper(ir_env);
-  init_helper(jit_env);
+    auto init_helper = [&](ExecEnv& e) {
+        e.cpu.trap_pending = false;
+        e.cpu.pending_trap = {};
+        e.cpu.priv = PrivMode::Machine;
+        e.cpu.pc = code_va + 0x100ULL;
+        e.cpu.gpr[10] = 2ULL;
+        e.cpu.gpr[11] = 99ULL;
+        e.cpu.gpr[13] = 0xDEADULL;
+        e.cpu.instret = 0ULL;
+    };
+    init_helper(ir_env);
+    init_helper(jit_env);
 
-  ir_env.step_ir_tb();
-  jit_env.step_jit_tb();
-  assert_states_identical(ir_env, jit_env, "mid_tb_helper_fault");
-  EXPECT_TRUE(jit_env.cpu.trap_pending);
-  EXPECT_EQ(jit_env.cpu.pending_trap.code,
-            static_cast<uint64_t>(ExceptionCode::IllegalInstruction));
-  EXPECT_EQ(jit_env.cpu.gpr[10], 0x77ULL);
-  EXPECT_EQ(jit_env.cpu.gpr[13], 0xDEADULL);
-  EXPECT_EQ(jit_env.cpu.instret, 1ULL);
+    ir_env.step_ir_tb();
+    jit_env.step_jit_tb();
+    assert_states_identical(ir_env, jit_env, "mid_tb_helper_fault");
+    EXPECT_TRUE(jit_env.cpu.trap_pending);
+    EXPECT_EQ(jit_env.cpu.pending_trap.code,
+              static_cast<uint64_t>(ExceptionCode::IllegalInstruction));
+    EXPECT_EQ(jit_env.cpu.gpr[10], 0x77ULL);
+    EXPECT_EQ(jit_env.cpu.gpr[13], 0xDEADULL);
+    EXPECT_EQ(jit_env.cpu.instret, 1ULL);
 }
 
 }  // namespace

@@ -26,34 +26,34 @@ struct CpuState;
 
 // Generates and owns the shared ARM64 C++ <-> JIT execution trampoline.
 class Arm64Trampoline {
- public:
-  // Fixed 16-byte-aligned stack spill area reserved below saved callee-saved
-  // registers (`64` 8-byte slots at `[sp, #0]` .. `[sp, #504]`).
-  static constexpr uint32_t kSpillFrameBytes = 512;
+public:
+    // Fixed 16-byte-aligned stack spill area reserved below saved callee-saved
+    // registers (`64` 8-byte slots at `[sp, #0]` .. `[sp, #504]`).
+    static constexpr uint32_t kSpillFrameBytes = 512;
 
-  Arm64Trampoline();
+    Arm64Trampoline();
 
-  Arm64Trampoline(const Arm64Trampoline&) = delete;
-  Arm64Trampoline& operator=(const Arm64Trampoline&) = delete;
-  Arm64Trampoline(Arm64Trampoline&& other) noexcept;
-  Arm64Trampoline& operator=(Arm64Trampoline&& other) noexcept;
+    Arm64Trampoline(const Arm64Trampoline&) = delete;
+    Arm64Trampoline& operator=(const Arm64Trampoline&) = delete;
+    Arm64Trampoline(Arm64Trampoline&& other) noexcept;
+    Arm64Trampoline& operator=(Arm64Trampoline&& other) noexcept;
 
-  // Enters compiled JIT machine code at `tb_entry` with `x19 = &cpu` and
-  // `x20 = cpu.exec_budget`, returning when the TB jumps to `exit_epilogue_addr()`.
-  void enter(CpuState& cpu, void* tb_entry) const;
+    // Enters compiled JIT machine code at `tb_entry` with `x19 = &cpu` and
+    // `x20 = cpu.exec_budget`, returning when the TB jumps to `exit_epilogue_addr()`.
+    void enter(CpuState& cpu, void* tb_entry) const;
 
-  // Host address of the shared `exit_jit` epilogue branched to by exiting TBs.
-  void* exit_epilogue_addr() const noexcept { return exit_addr_; }
+    // Host address of the shared `exit_jit` epilogue branched to by exiting TBs.
+    void* exit_epilogue_addr() const noexcept { return exit_addr_; }
 
-  // Host address of the `enter_jit` stub and its total emitted byte size.
-  void* enter_entry_addr() const noexcept { return enter_addr_; }
-  size_t code_size() const noexcept { return code_size_; }
+    // Host address of the `enter_jit` stub and its total emitted byte size.
+    void* enter_entry_addr() const noexcept { return enter_addr_; }
+    size_t code_size() const noexcept { return code_size_; }
 
- private:
-  JitMemory memory_;            // Dedicated 1-page `MAP_JIT` buffer (isolated from `CodeCache`).
-  void* enter_addr_ = nullptr;  // Entry point for `enter_jit(CpuState*, void*)`.
-  void* exit_addr_ = nullptr;   // Shared `exit_jit` epilogue branched to by TBs.
-  size_t code_size_ = 0;        // Emitted trampoline machine-code size in bytes.
+private:
+    JitMemory memory_;            // Dedicated 1-page `MAP_JIT` buffer (isolated from `CodeCache`).
+    void* enter_addr_ = nullptr;  // Entry point for `enter_jit(CpuState*, void*)`.
+    void* exit_addr_ = nullptr;   // Shared `exit_jit` epilogue branched to by TBs.
+    size_t code_size_ = 0;        // Emitted trampoline machine-code size in bytes.
 };
 
 }  // namespace prism

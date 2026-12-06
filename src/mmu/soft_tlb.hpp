@@ -44,10 +44,10 @@ inline constexpr uint64_t kInvalidTlbTag = ~uint64_t{0};
 
 // Direct-mapped SoftTLB entry read inline by ARM64 JIT load/store/fetch fast paths.
 struct alignas(32) SoftTlbEntry {
-  uint64_t read_tag = kInvalidTlbTag;
-  uint64_t write_tag = kInvalidTlbTag;
-  uint64_t exec_tag = kInvalidTlbTag;
-  uintptr_t host_addend = 0;
+    uint64_t read_tag = kInvalidTlbTag;
+    uint64_t write_tag = kInvalidTlbTag;
+    uint64_t exec_tag = kInvalidTlbTag;
+    uintptr_t host_addend = 0;
 };
 
 static_assert(std::is_standard_layout_v<SoftTlbEntry>,
@@ -64,50 +64,50 @@ static_assert(offsetof(SoftTlbEntry, host_addend) == 24);
 
 // Fixed 1024-entry direct-mapped software TLB caching 4 KiB guest RAM pages.
 class SoftTlb {
- public:
-  static constexpr size_t kSize = 1024;
-  static constexpr size_t kIndexMask = kSize - 1U;
+public:
+    static constexpr size_t kSize = 1024;
+    static constexpr size_t kIndexMask = kSize - 1U;
 
-  SoftTlb() noexcept;
+    SoftTlb() noexcept;
 
-  // Invalidates every entry in the SoftTLB (e.g., on `satp` switch or `sfence.vma x0`).
-  void flush_all() noexcept;
+    // Invalidates every entry in the SoftTLB (e.g., on `satp` switch or `sfence.vma x0`).
+    void flush_all() noexcept;
 
-  // Invalidates any cached entry matching the 4 KiB virtual page containing `vaddr`.
-  void flush_vaddr(uint64_t vaddr) noexcept;
+    // Invalidates any cached entry matching the 4 KiB virtual page containing `vaddr`.
+    void flush_vaddr(uint64_t vaddr) noexcept;
 
-  // Clears `write_tag` for the 4 KiB virtual page containing `vaddr` while
-  // preserving `read_tag` and `exec_tag` (used when marking a code page).
-  void invalidate_write_tag(uint64_t vaddr) noexcept;
+    // Clears `write_tag` for the 4 KiB virtual page containing `vaddr` while
+    // preserving `read_tag` and `exec_tag` (used when marking a code page).
+    void invalidate_write_tag(uint64_t vaddr) noexcept;
 
-  // Clears `write_tag` across all 1024 entries (safe against virtual aliases
-  // when a physical page is marked as JIT-compiled code).
-  void invalidate_all_write_tags() noexcept;
+    // Clears `write_tag` across all 1024 entries (safe against virtual aliases
+    // when a physical page is marked as JIT-compiled code).
+    void invalidate_all_write_tags() noexcept;
 
-  // Installs `read_tag`, `write_tag`, or `exec_tag` for the 4 KiB virtual page
-  // containing `vaddr`, backed by byte 0 of the host RAM page `page_host_ptr`.
-  void install_read(uint64_t vaddr, uint8_t* page_host_ptr) noexcept;
-  void install_write(uint64_t vaddr, uint8_t* page_host_ptr) noexcept;
-  void install_exec(uint64_t vaddr, uint8_t* page_host_ptr) noexcept;
+    // Installs `read_tag`, `write_tag`, or `exec_tag` for the 4 KiB virtual page
+    // containing `vaddr`, backed by byte 0 of the host RAM page `page_host_ptr`.
+    void install_read(uint64_t vaddr, uint8_t* page_host_ptr) noexcept;
+    void install_write(uint64_t vaddr, uint8_t* page_host_ptr) noexcept;
+    void install_exec(uint64_t vaddr, uint8_t* page_host_ptr) noexcept;
 
-  SoftTlbEntry* data() noexcept { return entries_.data(); }
-  const SoftTlbEntry* data() const noexcept { return entries_.data(); }
+    SoftTlbEntry* data() noexcept { return entries_.data(); }
+    const SoftTlbEntry* data() const noexcept { return entries_.data(); }
 
-  SoftTlbEntry& entry_for(uint64_t vaddr) noexcept { return entries_[index_for(vaddr)]; }
-  const SoftTlbEntry& entry_for(uint64_t vaddr) const noexcept {
-    return entries_[index_for(vaddr)];
-  }
+    SoftTlbEntry& entry_for(uint64_t vaddr) noexcept { return entries_[index_for(vaddr)]; }
+    const SoftTlbEntry& entry_for(uint64_t vaddr) const noexcept {
+        return entries_[index_for(vaddr)];
+    }
 
-  static constexpr size_t index_for(uint64_t vaddr) noexcept {
-    return static_cast<size_t>((vaddr >> kPageShift) & kIndexMask);
-  }
+    static constexpr size_t index_for(uint64_t vaddr) noexcept {
+        return static_cast<size_t>((vaddr >> kPageShift) & kIndexMask);
+    }
 
- private:
-  void install_tag(uint64_t vaddr, uint8_t* page_host_ptr,
-                   uint64_t SoftTlbEntry::* tag_field) noexcept;
+private:
+    void install_tag(uint64_t vaddr, uint8_t* page_host_ptr,
+                     uint64_t SoftTlbEntry::* tag_field) noexcept;
 
-  alignas(32) std::array<SoftTlbEntry, kSize> entries_{};
-  bool dirty_ = true;
+    alignas(32) std::array<SoftTlbEntry, kSize> entries_{};
+    bool dirty_ = true;
 };
 
 }  // namespace prism

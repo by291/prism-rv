@@ -19,14 +19,14 @@ namespace prism {
 
 // Abstract interface for memory-mapped I/O peripherals attached to `AddressSpace`.
 class Device {
- public:
-  virtual ~Device() = default;
+public:
+    virtual ~Device() = default;
 
-  // Reads `size` bytes (`1`, `2`, `4`, or `8`) at byte `offset` within the device.
-  virtual uint64_t read(uint64_t offset, uint8_t size) = 0;
+    // Reads `size` bytes (`1`, `2`, `4`, or `8`) at byte `offset` within the device.
+    virtual uint64_t read(uint64_t offset, uint8_t size) = 0;
 
-  // Writes the low `size` bytes (`1`, `2`, `4`, or `8`) of `value` at byte `offset`.
-  virtual void write(uint64_t offset, uint8_t size, uint64_t value) = 0;
+    // Writes the low `size` bytes (`1`, `2`, `4`, or `8`) of `value` at byte `offset`.
+    virtual void write(uint64_t offset, uint8_t size, uint64_t value) = 0;
 };
 
 }  // namespace prism

@@ -144,120 +144,120 @@ inline constexpr uint64_t kSatpModeSv39 = 8;
 
 // Result of an architectural CSR read attempt.
 struct CsrResult {
-  bool ok = false;     // `false` if CSR access is illegal at current priv/ISA state.
-  uint64_t value = 0;  // CSR value read when `ok == true`.
+    bool ok = false;     // `false` if CSR access is illegal at current priv/ISA state.
+    uint64_t value = 0;  // CSR value read when `ok == true`.
 };
 
 // Declarative registration entry for a single 12-bit RISC-V CSR.
 struct CsrDescriptor {
-  uint16_t addr = 0;                                  // 12-bit CSR address (`0x000..0xFFF`).
-  PrivMode min_priv = PrivMode::Machine;              // Minimum privilege required to access.
-  bool read_only = false;                             // True for `addr[11:10] == 0b11` CSRs.
-  std::optional<IsaExt> required_ext = std::nullopt;  // Optional gating ISA extension.
-  std::function<uint64_t(const CsrBank&, const CpuState&)> read;  // Read callback.
-  std::function<void(CsrBank&, CpuState&, uint64_t)> write;  // Write callback (optional if RO).
+    uint16_t addr = 0;                                  // 12-bit CSR address (`0x000..0xFFF`).
+    PrivMode min_priv = PrivMode::Machine;              // Minimum privilege required to access.
+    bool read_only = false;                             // True for `addr[11:10] == 0b11` CSRs.
+    std::optional<IsaExt> required_ext = std::nullopt;  // Optional gating ISA extension.
+    std::function<uint64_t(const CsrBank&, const CpuState&)> read;  // Read callback.
+    std::function<void(CsrBank&, CpuState&, uint64_t)> write;  // Write callback (optional if RO).
 };
 
 // Architectural CSR storage and privilege-checked dispatch registry for one hart.
 class CsrBank {
- public:
-  // Total 12-bit CSR address space (`2^12 = 4096` entries).
-  static constexpr std::size_t kCsrSpaceSize = 4096;
+public:
+    // Total 12-bit CSR address space (`2^12 = 4096` entries).
+    static constexpr std::size_t kCsrSpaceSize = 4096;
 
-  explicit CsrBank(const IsaConfig& isa);
+    explicit CsrBank(const IsaConfig& isa);
 
-  // Registers (or replaces) a CSR descriptor for a 12-bit CSR address.
-  void register_csr(CsrDescriptor desc);
+    // Registers (or replaces) a CSR descriptor for a 12-bit CSR address.
+    void register_csr(CsrDescriptor desc);
 
-  // Attempts a privilege- and extension-checked CSR read.
-  CsrResult read(uint16_t addr, const CpuState& cpu) const;
+    // Attempts a privilege- and extension-checked CSR read.
+    CsrResult read(uint16_t addr, const CpuState& cpu) const;
 
-  // Attempts a privilege- and extension-checked CSR write. Sets `context_changed`
-  // to `true` on writes to translation/privilege-context CSRs (`satp`, `mstatus`,
-  // `sstatus`, `menvcfg`, `stimecmp`) and `false` otherwise.
-  bool write(uint16_t addr, CpuState& cpu, uint64_t val, bool& context_changed);
+    // Attempts a privilege- and extension-checked CSR write. Sets `context_changed`
+    // to `true` on writes to translation/privilege-context CSRs (`satp`, `mstatus`,
+    // `sstatus`, `menvcfg`, `stimecmp`) and `false` otherwise.
+    bool write(uint16_t addr, CpuState& cpu, uint64_t val, bool& context_changed);
 
-  // Binds the CLINT `mtime` callback used by `time` (`Zicntr`) and `stimecmp` (`Sstc`).
-  void set_mtime_source(std::function<uint64_t()> fn);
+    // Binds the CLINT `mtime` callback used by `time` (`Zicntr`) and `stimecmp` (`Sstc`).
+    void set_mtime_source(std::function<uint64_t()> fn);
 
-  // Asserts or clears hardware-driven interrupt pending bits (`MSIP`, `MTIP`,
-  // `MEIP`, `SEIP`) without overwriting software-writable `mip` bits.
-  void set_irq_bits(uint64_t mask, bool asserted);
+    // Asserts or clears hardware-driven interrupt pending bits (`MSIP`, `MTIP`,
+    // `MEIP`, `SEIP`) without overwriting software-writable `mip` bits.
+    void set_irq_bits(uint64_t mask, bool asserted);
 
-  // Returns the architectural `mip` value, dynamically ORing `STIP` (bit 5) when
-  // `Sstc` is enabled, `menvcfg.STCE == 1`, and `mtime >= stimecmp`.
-  uint64_t effective_mip() const;
+    // Returns the architectural `mip` value, dynamically ORing `STIP` (bit 5) when
+    // `Sstc` is enabled, `menvcfg.STCE == 1`, and `mtime >= stimecmp`.
+    uint64_t effective_mip() const;
 
-  // Direct fast getters for MMU, trap handling, and JIT control loops.
-  uint64_t satp() const noexcept { return satp_; }
-  uint64_t mstatus() const noexcept { return mstatus_; }
-  uint64_t sstatus() const noexcept;
-  uint64_t stvec() const noexcept { return stvec_; }
-  uint64_t mtvec() const noexcept { return mtvec_; }
-  uint64_t medeleg() const noexcept { return medeleg_; }
-  uint64_t mideleg() const noexcept { return mideleg_; }
-  uint64_t mie() const noexcept { return mie_; }
-  uint64_t stimecmp() const noexcept { return stimecmp_; }
-  uint64_t menvcfg() const noexcept { return menvcfg_; }
-  uint64_t mepc() const noexcept { return mepc_; }
-  uint64_t sepc() const noexcept { return sepc_; }
-  const IsaConfig& isa() const noexcept { return isa_; }
+    // Direct fast getters for MMU, trap handling, and JIT control loops.
+    uint64_t satp() const noexcept { return satp_; }
+    uint64_t mstatus() const noexcept { return mstatus_; }
+    uint64_t sstatus() const noexcept;
+    uint64_t stvec() const noexcept { return stvec_; }
+    uint64_t mtvec() const noexcept { return mtvec_; }
+    uint64_t medeleg() const noexcept { return medeleg_; }
+    uint64_t mideleg() const noexcept { return mideleg_; }
+    uint64_t mie() const noexcept { return mie_; }
+    uint64_t stimecmp() const noexcept { return stimecmp_; }
+    uint64_t menvcfg() const noexcept { return menvcfg_; }
+    uint64_t mepc() const noexcept { return mepc_; }
+    uint64_t sepc() const noexcept { return sepc_; }
+    const IsaConfig& isa() const noexcept { return isa_; }
 
- private:
-  friend void take_trap(CpuState& cpu, CsrBank& csrs, const TrapCause& trap);
-  friend bool exec_mret(CpuState& cpu, CsrBank& csrs);
-  friend bool exec_sret(CpuState& cpu, CsrBank& csrs);
+private:
+    friend void take_trap(CpuState& cpu, CsrBank& csrs, const TrapCause& trap);
+    friend bool exec_mret(CpuState& cpu, CsrBank& csrs);
+    friend bool exec_sret(CpuState& cpu, CsrBank& csrs);
 
-  const CsrDescriptor* find_descriptor(uint16_t addr) const noexcept;
-  bool can_access(const CsrDescriptor& desc, const CpuState& cpu) const noexcept;
-  bool is_dynamic_access_allowed(uint16_t addr, const CpuState& cpu) const noexcept;
-  uint64_t read_mtime() const;
-  bool sstc_timer_active() const noexcept;
+    const CsrDescriptor* find_descriptor(uint16_t addr) const noexcept;
+    bool can_access(const CsrDescriptor& desc, const CpuState& cpu) const noexcept;
+    bool is_dynamic_access_allowed(uint16_t addr, const CpuState& cpu) const noexcept;
+    uint64_t read_mtime() const;
+    bool sstc_timer_active() const noexcept;
 
-  void register_unprivileged_csrs();
-  void register_supervisor_csrs();
-  void register_machine_csrs();
+    void register_unprivileged_csrs();
+    void register_supervisor_csrs();
+    void register_machine_csrs();
 
-  IsaConfig isa_;
+    IsaConfig isa_;
 
-  // O(1) lookup table mapping 12-bit CSR addresses to indices in `descriptors_`,
-  // initialized to `-1` for unregistered slots.
-  std::array<int16_t, kCsrSpaceSize> index_by_addr_{};
-  std::vector<CsrDescriptor> descriptors_;
+    // O(1) lookup table mapping 12-bit CSR addresses to indices in `descriptors_`,
+    // initialized to `-1` for unregistered slots.
+    std::array<int16_t, kCsrSpaceSize> index_by_addr_{};
+    std::vector<CsrDescriptor> descriptors_;
 
-  std::function<uint64_t()> mtime_source_;
+    std::function<uint64_t()> mtime_source_;
 
-  // Architectural CSR state (zero-initialized except reset `UXL`/`SXL` in `mstatus_`).
-  uint64_t mstatus_ = 0;
-  uint64_t misa_ = 0;
-  uint64_t medeleg_ = 0;
-  uint64_t mideleg_ = 0;
-  uint64_t mie_ = 0;
-  uint64_t mtvec_ = 0;
-  uint64_t mcounteren_ = 0;
-  uint64_t menvcfg_ = 0;
-  uint64_t mscratch_ = 0;
-  uint64_t mepc_ = 0;
-  uint64_t mcause_ = 0;
-  uint64_t mtval_ = 0;
-  uint64_t mip_ = 0;             // Software-writable `mip` bits (`SSIP`, `SEIP`, legacy `STIP`).
-  uint64_t hw_irq_pending_ = 0;  // Device-driven `MSIP`, `MTIP`, `MEIP`, `SEIP` lines.
-  uint64_t mcycle_offset_ = 0;
+    // Architectural CSR state (zero-initialized except reset `UXL`/`SXL` in `mstatus_`).
+    uint64_t mstatus_ = 0;
+    uint64_t misa_ = 0;
+    uint64_t medeleg_ = 0;
+    uint64_t mideleg_ = 0;
+    uint64_t mie_ = 0;
+    uint64_t mtvec_ = 0;
+    uint64_t mcounteren_ = 0;
+    uint64_t menvcfg_ = 0;
+    uint64_t mscratch_ = 0;
+    uint64_t mepc_ = 0;
+    uint64_t mcause_ = 0;
+    uint64_t mtval_ = 0;
+    uint64_t mip_ = 0;             // Software-writable `mip` bits (`SSIP`, `SEIP`, legacy `STIP`).
+    uint64_t hw_irq_pending_ = 0;  // Device-driven `MSIP`, `MTIP`, `MEIP`, `SEIP` lines.
+    uint64_t mcycle_offset_ = 0;
 
-  uint64_t stvec_ = 0;
-  uint64_t scounteren_ = 0;
-  uint64_t sscratch_ = 0;
-  uint64_t sepc_ = 0;
-  uint64_t scause_ = 0;
-  uint64_t stval_ = 0;
-  uint64_t stimecmp_ = 0;
-  uint64_t satp_ = 0;
+    uint64_t stvec_ = 0;
+    uint64_t scounteren_ = 0;
+    uint64_t sscratch_ = 0;
+    uint64_t sepc_ = 0;
+    uint64_t scause_ = 0;
+    uint64_t stval_ = 0;
+    uint64_t stimecmp_ = 0;
+    uint64_t satp_ = 0;
 
-  // Minimal non-enforcing PMP storage (`pmpcfg0`, `pmpcfg2`, `pmpaddr0..15`).
-  static constexpr std::size_t kNumPmpRegions = 16;
-  uint64_t pmpcfg0_ = 0;
-  uint64_t pmpcfg2_ = 0;
-  std::array<uint64_t, kNumPmpRegions> pmpaddr_{};
+    // Minimal non-enforcing PMP storage (`pmpcfg0`, `pmpcfg2`, `pmpaddr0..15`).
+    static constexpr std::size_t kNumPmpRegions = 16;
+    uint64_t pmpcfg0_ = 0;
+    uint64_t pmpcfg2_ = 0;
+    std::array<uint64_t, kNumPmpRegions> pmpaddr_{};
 };
 
 }  // namespace prism

@@ -54,8 +54,8 @@ inline constexpr size_t kJumpCacheIndexMask = kJumpCacheSize - 1U;
 
 // Direct-mapped indirect-branch cache entry read inline by ARM64 `ExitIndirect`.
 struct alignas(16) JumpCacheEntry {
-  uint64_t vaddr = kInvalidJumpVaddr;
-  void* tb_entry = nullptr;
+    uint64_t vaddr = kInvalidJumpVaddr;
+    void* tb_entry = nullptr;
 };
 
 static_assert(std::is_standard_layout_v<JumpCacheEntry>,
@@ -70,112 +70,112 @@ static_assert(offsetof(JumpCacheEntry, tb_entry) == 8);
 
 // Physical Translation Block cache key identifying code independent of VA alias.
 struct TbKey {
-  uint64_t phys_pc = 0;
-  PrivMode priv = PrivMode::Machine;
-  uint32_t flags = 0;
+    uint64_t phys_pc = 0;
+    PrivMode priv = PrivMode::Machine;
+    uint32_t flags = 0;
 
-  bool operator==(const TbKey&) const noexcept = default;
+    bool operator==(const TbKey&) const noexcept = default;
 };
 
 // Hash functor for `TbKey` used by `TbCache::phys_map_`.
 struct TbKeyHash {
-  size_t operator()(const TbKey& key) const noexcept {
-    uint64_t h = key.phys_pc;
-    h ^= (static_cast<uint64_t>(key.priv) << 56) | static_cast<uint64_t>(key.flags);
-    h ^= h >> 30;
-    h *= 0xbf58476d1ce4e5b9ULL;
-    h ^= h >> 27;
-    h *= 0x94d049bb133111ebULL;
-    h ^= h >> 31;
-    return static_cast<size_t>(h);
-  }
+    size_t operator()(const TbKey& key) const noexcept {
+        uint64_t h = key.phys_pc;
+        h ^= (static_cast<uint64_t>(key.priv) << 56) | static_cast<uint64_t>(key.flags);
+        h ^= h >> 30;
+        h *= 0xbf58476d1ce4e5b9ULL;
+        h ^= h >> 27;
+        h *= 0x94d049bb133111ebULL;
+        h ^= h >> 31;
+        return static_cast<size_t>(h);
+    }
 };
 
 // Manages compiled Translation Blocks, direct branch chaining, and `JumpCache`.
 class TbCache {
- public:
-  explicit TbCache(CodeCache& code_cache, JitBackend& backend, ExecStats* stats = nullptr);
+public:
+    explicit TbCache(CodeCache& code_cache, JitBackend& backend, ExecStats* stats = nullptr);
 
-  TbCache(const TbCache&) = delete;
-  TbCache& operator=(const TbCache&) = delete;
+    TbCache(const TbCache&) = delete;
+    TbCache& operator=(const TbCache&) = delete;
 
-  // Fast virtual-address lookup cleared on `flush_vaddr_cache()` / `flush_all()`.
-  CompiledTb* lookup_vaddr(uint64_t vaddr) const;
+    // Fast virtual-address lookup cleared on `flush_vaddr_cache()` / `flush_all()`.
+    CompiledTb* lookup_vaddr(uint64_t vaddr) const;
 
-  // Physical-address lookup preserved across `satp` switches / `sfence.vma`.
-  CompiledTb* lookup_phys(const TbKey& key) const;
+    // Physical-address lookup preserved across `satp` switches / `sfence.vma`.
+    CompiledTb* lookup_phys(const TbKey& key) const;
 
-  // Stores `tb` under `key` and binds `vaddr` in both `vaddr_slots_` and `jump_cache_`.
-  // Returns `nullptr` if `tb.entry == nullptr`.
-  CompiledTb* insert(const TbKey& key, uint64_t vaddr, const CompiledTb& tb);
+    // Stores `tb` under `key` and binds `vaddr` in both `vaddr_slots_` and `jump_cache_`.
+    // Returns `nullptr` if `tb.entry == nullptr`.
+    CompiledTb* insert(const TbKey& key, uint64_t vaddr, const CompiledTb& tb);
 
-  // Binds `vaddr` -> `tb` in `vaddr_slots_` and `jump_cache_` (e.g., after a `lookup_phys` hit).
-  void bind_vaddr(uint64_t vaddr, CompiledTb& tb);
+    // Binds `vaddr` -> `tb` in `vaddr_slots_` and `jump_cache_` (e.g., after a `lookup_phys` hit).
+    void bind_vaddr(uint64_t vaddr, CompiledTb& tb);
 
-  // Patches `from_tb.exit_patch_addrs[slot]` to jump directly to `to_tb.entry`.
-  // Records cross-page patches so `flush_vaddr_cache()` can unchain them safely.
-  void chain(CompiledTb& from_tb, uint8_t slot, const CompiledTb& to_tb);
+    // Patches `from_tb.exit_patch_addrs[slot]` to jump directly to `to_tb.entry`.
+    // Records cross-page patches so `flush_vaddr_cache()` can unchain them safely.
+    void chain(CompiledTb& from_tb, uint8_t slot, const CompiledTb& to_tb);
 
-  // Clears virtual-address mappings, invalidates `jump_cache_`, and unchains any
-  // cross-4 KiB-page direct jumps (called on `satp` write or `sfence.vma`).
-  void flush_vaddr_cache();
+    // Clears virtual-address mappings, invalidates `jump_cache_`, and unchains any
+    // cross-4 KiB-page direct jumps (called on `satp` write or `sfence.vma`).
+    void flush_vaddr_cache();
 
-  // Resets `CodeCache` and clears all TB maps, patch records, and `jump_cache_`
-  // (called on `fence.i`, self-modifying code writes, or cache exhaustion).
-  void flush_all();
+    // Resets `CodeCache` and clears all TB maps, patch records, and `jump_cache_`
+    // (called on `fence.i`, self-modifying code writes, or cache exhaustion).
+    void flush_all();
 
-  JumpCacheEntry* jump_cache_data() noexcept { return jump_cache_.data(); }
-  const JumpCacheEntry* jump_cache_data() const noexcept { return jump_cache_.data(); }
+    JumpCacheEntry* jump_cache_data() noexcept { return jump_cache_.data(); }
+    const JumpCacheEntry* jump_cache_data() const noexcept { return jump_cache_.data(); }
 
-  size_t tb_count() const noexcept { return tbs_.size(); }
-  uint64_t chain_count() const noexcept { return chain_count_; }
-  uint64_t flush_count() const noexcept { return flush_count_; }
-  uint64_t vaddr_flush_count() const noexcept { return vaddr_flush_count_; }
+    size_t tb_count() const noexcept { return tbs_.size(); }
+    uint64_t chain_count() const noexcept { return chain_count_; }
+    uint64_t flush_count() const noexcept { return flush_count_; }
+    uint64_t vaddr_flush_count() const noexcept { return vaddr_flush_count_; }
 
-  static constexpr size_t jump_cache_index(uint64_t vaddr) noexcept {
-    return static_cast<size_t>((vaddr >> 1) & kJumpCacheIndexMask);
-  }
+    static constexpr size_t jump_cache_index(uint64_t vaddr) noexcept {
+        return static_cast<size_t>((vaddr >> 1) & kJumpCacheIndexMask);
+    }
 
- private:
-  struct VaddrSlot {
-    uint64_t vaddr = 0;
-    uint64_t gen = 0;
-    CompiledTb* tb = nullptr;
-  };
+private:
+    struct VaddrSlot {
+        uint64_t vaddr = 0;
+        uint64_t gen = 0;
+        CompiledTb* tb = nullptr;
+    };
 
-  struct PatchedEdge {
-    uint32_t orig_insn = 0;
-    void* target_entry = nullptr;
-    bool cross_page = false;
-  };
+    struct PatchedEdge {
+        uint32_t orig_insn = 0;
+        void* target_entry = nullptr;
+        bool cross_page = false;
+    };
 
-  void clear_jump_cache() noexcept;
-  void invalidate_vaddr_slots() noexcept;
-  void rehash_vaddr_slots(size_t new_capacity);
+    void clear_jump_cache() noexcept;
+    void invalidate_vaddr_slots() noexcept;
+    void rehash_vaddr_slots(size_t new_capacity);
 
-  CodeCache& code_cache_;
-  JitBackend& backend_;
-  ExecStats* stats_ = nullptr;
+    CodeCache& code_cache_;
+    JitBackend& backend_;
+    ExecStats* stats_ = nullptr;
 
-  // Arena owning `CompiledTb` descriptors so pointers remain stable across inserts.
-  std::deque<CompiledTb> tbs_;
-  std::unordered_map<TbKey, CompiledTb*, TbKeyHash> phys_map_;
-  std::vector<TbKey> straddle_phys_keys_;
-  std::vector<VaddrSlot> vaddr_slots_;
-  uint64_t vaddr_gen_ = 1;
-  size_t vaddr_count_ = 0;
+    // Arena owning `CompiledTb` descriptors so pointers remain stable across inserts.
+    std::deque<CompiledTb> tbs_;
+    std::unordered_map<TbKey, CompiledTb*, TbKeyHash> phys_map_;
+    std::vector<TbKey> straddle_phys_keys_;
+    std::vector<VaddrSlot> vaddr_slots_;
+    uint64_t vaddr_gen_ = 1;
+    size_t vaddr_count_ = 0;
 
-  // Tracks patched direct-exit slots so double-chaining is idempotent and
-  // cross-page patches can be restored to their original stub on `flush_vaddr_cache()`.
-  std::unordered_map<void*, PatchedEdge> active_patches_;
-  std::vector<void*> cross_page_addrs_;
+    // Tracks patched direct-exit slots so double-chaining is idempotent and
+    // cross-page patches can be restored to their original stub on `flush_vaddr_cache()`.
+    std::unordered_map<void*, PatchedEdge> active_patches_;
+    std::vector<void*> cross_page_addrs_;
 
-  alignas(16) std::array<JumpCacheEntry, kJumpCacheSize> jump_cache_{};
-  bool jump_cache_dirty_ = true;
+    alignas(16) std::array<JumpCacheEntry, kJumpCacheSize> jump_cache_{};
+    bool jump_cache_dirty_ = true;
 
-  uint64_t chain_count_ = 0;
-  uint64_t flush_count_ = 0;
-  uint64_t vaddr_flush_count_ = 0;
+    uint64_t chain_count_ = 0;
+    uint64_t flush_count_ = 0;
+    uint64_t vaddr_flush_count_ = 0;
 };
 
 }  // namespace prism

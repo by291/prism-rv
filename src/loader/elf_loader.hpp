@@ -20,8 +20,8 @@ namespace prism {
 
 // Entry point and optional HTIF `tohost` address extracted from an RV64 ELF64.
 struct LoadedElf {
-  Addr entry_pc = 0;
-  std::optional<Addr> tohost_addr;
+    Addr entry_pc = 0;
+    std::optional<Addr> tohost_addr;
 };
 
 // Validates and loads an RV64 little-endian ELF64 file at `path` into `bus`,

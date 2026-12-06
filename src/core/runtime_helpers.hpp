@@ -39,13 +39,13 @@ enum class MemWidth : uint8_t;
 // C-ABI helpers uniform access to CSRs, Sv39 MMU, SoftTLB, stats, and cache
 // invalidation hooks across both `IrInterpreter` and compiled ARM64 JIT code.
 struct RuntimeEnv {
-  CsrBank* csrs = nullptr;
-  Mmu* mmu = nullptr;
-  SoftTlb* tlb = nullptr;
-  ExecStats* stats = nullptr;
-  std::function<void()> on_flush_vaddr_cache;
-  std::function<void()> on_flush_all_tbs;
-  bool wfi_requested = false;
+    CsrBank* csrs = nullptr;
+    Mmu* mmu = nullptr;
+    SoftTlb* tlb = nullptr;
+    ExecStats* stats = nullptr;
+    std::function<void()> on_flush_vaddr_cache;
+    std::function<void()> on_flush_all_tbs;
+    bool wfi_requested = false;
 };
 
 // Unified C-ABI signature shared by every runtime helper callable from both
@@ -59,24 +59,24 @@ inline constexpr uint64_t kTrapCauseEcall = ~uint64_t{0};
 
 // CSR read-modify-write operation kind passed to `RuntimeHelperTable::csr`.
 enum class CsrOp : uint8_t {
-  Write = 0,  // `CSRRW` / `CSRRWI` (skip read side-effects iff `rd == 0`)
-  Set = 1,    // `CSRRS` / `CSRRSI` (skip write side-effects iff `rs1/zimm == 0`)
-  Clear = 2,  // `CSRRC` / `CSRRCI` (skip write side-effects iff `rs1/zimm == 0`)
+    Write = 0,  // `CSRRW` / `CSRRWI` (skip read side-effects iff `rd == 0`)
+    Set = 1,    // `CSRRS` / `CSRRSI` (skip write side-effects iff `rs1/zimm == 0`)
+    Clear = 2,  // `CSRRC` / `CSRRCI` (skip write side-effects iff `rs1/zimm == 0`)
 };
 
 // RV64A atomic operation kind passed to `RuntimeHelperTable::{lr,sc,amo}`.
 enum class AmoOp : uint8_t {
-  Lr = 0,
-  Sc,
-  Swap,
-  Add,
-  Xor,
-  And,
-  Or,
-  Min,
-  Max,
-  MinU,
-  MaxU,
+    Lr = 0,
+    Sc,
+    Swap,
+    Add,
+    Xor,
+    And,
+    Or,
+    Min,
+    Max,
+    MinU,
+    MaxU,
 };
 
 // -----------------------------------------------------------------------------
@@ -91,15 +91,15 @@ enum class AmoOp : uint8_t {
 // -----------------------------------------------------------------------------
 
 constexpr uint64_t pack_mem_arg(MemWidth width, uint16_t insns_so_far = 0) noexcept {
-  return (static_cast<uint64_t>(width) & 0xFFULL) | (static_cast<uint64_t>(insns_so_far) << 8);
+    return (static_cast<uint64_t>(width) & 0xFFULL) | (static_cast<uint64_t>(insns_so_far) << 8);
 }
 
 constexpr MemWidth unpack_mem_width(uint64_t packed) noexcept {
-  return static_cast<MemWidth>(packed & 0xFFULL);
+    return static_cast<MemWidth>(packed & 0xFFULL);
 }
 
 constexpr uint16_t unpack_mem_insns(uint64_t packed) noexcept {
-  return static_cast<uint16_t>((packed >> 8) & 0xFFFFULL);
+    return static_cast<uint16_t>((packed >> 8) & 0xFFFFULL);
 }
 
 // -----------------------------------------------------------------------------
@@ -117,30 +117,30 @@ constexpr uint16_t unpack_mem_insns(uint64_t packed) noexcept {
 
 constexpr uint64_t pack_csr_arg(CsrOp op, uint16_t addr, RegIdx rd, RegIdx rs1,
                                 uint16_t insns_so_far = 0) noexcept {
-  return (static_cast<uint64_t>(op) & 0x3ULL) | ((static_cast<uint64_t>(addr) & 0xFFFULL) << 8) |
-         ((static_cast<uint64_t>(rd) & 0x1FULL) << 20) |
-         ((static_cast<uint64_t>(rs1) & 0x1FULL) << 25) |
-         (static_cast<uint64_t>(insns_so_far) << 32);
+    return (static_cast<uint64_t>(op) & 0x3ULL) | ((static_cast<uint64_t>(addr) & 0xFFFULL) << 8) |
+           ((static_cast<uint64_t>(rd) & 0x1FULL) << 20) |
+           ((static_cast<uint64_t>(rs1) & 0x1FULL) << 25) |
+           (static_cast<uint64_t>(insns_so_far) << 32);
 }
 
 constexpr CsrOp unpack_csr_op(uint64_t packed) noexcept {
-  return static_cast<CsrOp>(packed & 0x3ULL);
+    return static_cast<CsrOp>(packed & 0x3ULL);
 }
 
 constexpr uint16_t unpack_csr_addr(uint64_t packed) noexcept {
-  return static_cast<uint16_t>((packed >> 8) & 0xFFFULL);
+    return static_cast<uint16_t>((packed >> 8) & 0xFFFULL);
 }
 
 constexpr RegIdx unpack_csr_rd(uint64_t packed) noexcept {
-  return static_cast<RegIdx>((packed >> 20) & 0x1FULL);
+    return static_cast<RegIdx>((packed >> 20) & 0x1FULL);
 }
 
 constexpr RegIdx unpack_csr_rs1(uint64_t packed) noexcept {
-  return static_cast<RegIdx>((packed >> 25) & 0x1FULL);
+    return static_cast<RegIdx>((packed >> 25) & 0x1FULL);
 }
 
 constexpr uint16_t unpack_csr_insns(uint64_t packed) noexcept {
-  return static_cast<uint16_t>((packed >> 32) & 0xFFFFULL);
+    return static_cast<uint16_t>((packed >> 32) & 0xFFFFULL);
 }
 
 // -----------------------------------------------------------------------------
@@ -160,29 +160,29 @@ constexpr uint16_t unpack_csr_insns(uint64_t packed) noexcept {
 
 constexpr uint64_t pack_amo_arg(AmoOp op, MemWidth width, bool aq, bool rl,
                                 uint16_t insns_so_far = 0) noexcept {
-  return (static_cast<uint64_t>(op) & 0xFFULL) | ((static_cast<uint64_t>(width) & 0xFFULL) << 8) |
-         (aq ? (uint64_t{1} << 16) : 0ULL) | (rl ? (uint64_t{1} << 17) : 0ULL) |
-         (static_cast<uint64_t>(insns_so_far) << 32);
+    return (static_cast<uint64_t>(op) & 0xFFULL) | ((static_cast<uint64_t>(width) & 0xFFULL) << 8) |
+           (aq ? (uint64_t{1} << 16) : 0ULL) | (rl ? (uint64_t{1} << 17) : 0ULL) |
+           (static_cast<uint64_t>(insns_so_far) << 32);
 }
 
 constexpr AmoOp unpack_amo_op(uint64_t packed) noexcept {
-  return static_cast<AmoOp>(packed & 0xFFULL);
+    return static_cast<AmoOp>(packed & 0xFFULL);
 }
 
 constexpr MemWidth unpack_amo_width(uint64_t packed) noexcept {
-  return static_cast<MemWidth>((packed >> 8) & 0xFFULL);
+    return static_cast<MemWidth>((packed >> 8) & 0xFFULL);
 }
 
 constexpr bool unpack_amo_aq(uint64_t packed) noexcept {
-  return ((packed >> 16) & 0x1ULL) != 0ULL;
+    return ((packed >> 16) & 0x1ULL) != 0ULL;
 }
 
 constexpr bool unpack_amo_rl(uint64_t packed) noexcept {
-  return ((packed >> 17) & 0x1ULL) != 0ULL;
+    return ((packed >> 17) & 0x1ULL) != 0ULL;
 }
 
 constexpr uint16_t unpack_amo_insns(uint64_t packed) noexcept {
-  return static_cast<uint16_t>((packed >> 32) & 0xFFFFULL);
+    return static_cast<uint16_t>((packed >> 32) & 0xFFFFULL);
 }
 
 // -----------------------------------------------------------------------------
@@ -201,24 +201,24 @@ constexpr uint16_t unpack_amo_insns(uint64_t packed) noexcept {
 
 constexpr uint64_t pack_sfence_arg(RegIdx rs1, RegIdx rs2, uint16_t insns_so_far,
                                    uint32_t raw) noexcept {
-  return (static_cast<uint64_t>(rs1) & 0x1FULL) | ((static_cast<uint64_t>(rs2) & 0x1FULL) << 5) |
-         (static_cast<uint64_t>(insns_so_far) << 10) | (static_cast<uint64_t>(raw) << 32);
+    return (static_cast<uint64_t>(rs1) & 0x1FULL) | ((static_cast<uint64_t>(rs2) & 0x1FULL) << 5) |
+           (static_cast<uint64_t>(insns_so_far) << 10) | (static_cast<uint64_t>(raw) << 32);
 }
 
 constexpr RegIdx unpack_sfence_rs1(uint64_t packed) noexcept {
-  return static_cast<RegIdx>(packed & 0x1FULL);
+    return static_cast<RegIdx>(packed & 0x1FULL);
 }
 
 constexpr RegIdx unpack_sfence_rs2(uint64_t packed) noexcept {
-  return static_cast<RegIdx>((packed >> 5) & 0x1FULL);
+    return static_cast<RegIdx>((packed >> 5) & 0x1FULL);
 }
 
 constexpr uint16_t unpack_sfence_insns(uint64_t packed) noexcept {
-  return static_cast<uint16_t>((packed >> 10) & 0xFFFFULL);
+    return static_cast<uint16_t>((packed >> 10) & 0xFFFFULL);
 }
 
 constexpr uint32_t unpack_sfence_raw(uint64_t packed) noexcept {
-  return static_cast<uint32_t>(packed >> 32);
+    return static_cast<uint32_t>(packed >> 32);
 }
 
 // -----------------------------------------------------------------------------
@@ -232,18 +232,18 @@ constexpr uint32_t unpack_sfence_raw(uint64_t packed) noexcept {
 //   - `wfi`:        `(cpu, next_pc, pc, insns_so_far, raw) -> 0`
 // -----------------------------------------------------------------------------
 struct RuntimeHelperTable {
-  HelperFn load_slow = nullptr;
-  HelperFn store_slow = nullptr;
-  HelperFn csr = nullptr;
-  HelperFn amo = nullptr;
-  HelperFn lr = nullptr;
-  HelperFn sc = nullptr;
-  HelperFn trap = nullptr;
-  HelperFn mret = nullptr;
-  HelperFn sret = nullptr;
-  HelperFn sfence_vma = nullptr;
-  HelperFn fence_i = nullptr;
-  HelperFn wfi = nullptr;
+    HelperFn load_slow = nullptr;
+    HelperFn store_slow = nullptr;
+    HelperFn csr = nullptr;
+    HelperFn amo = nullptr;
+    HelperFn lr = nullptr;
+    HelperFn sc = nullptr;
+    HelperFn trap = nullptr;
+    HelperFn mret = nullptr;
+    HelperFn sret = nullptr;
+    HelperFn sfence_vma = nullptr;
+    HelperFn fence_i = nullptr;
+    HelperFn wfi = nullptr;
 };
 
 // Default C-ABI runtime helper functions (implemented in `runtime_helpers.cpp`).

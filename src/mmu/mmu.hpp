@@ -51,76 +51,77 @@ namespace prism {
 
 // Memory operation class governing Sv39 permission checks and fault codes.
 enum class AccessType : uint8_t {
-  Fetch,
-  Load,
-  Store,
+    Fetch,
+    Load,
+    Store,
 };
 
 // Output of a single-page virtual-to-physical translation (`Mmu::translate`).
 struct TranslateResult {
-  bool ok = false;
-  uint64_t paddr = 0;
-  TrapCause fault{};
+    bool ok = false;
+    uint64_t paddr = 0;
+    TrapCause fault{};
 };
 
 // RISC-V Sv39 MMU coordinating `AddressSpace`, `SoftTlb`, and SMC callbacks.
 class Mmu {
- public:
-  Mmu(AddressSpace& bus, SoftTlb& tlb, std::function<void(uint64_t paddr)> on_code_page_write = {});
+public:
+    Mmu(AddressSpace& bus, SoftTlb& tlb,
+        std::function<void(uint64_t paddr)> on_code_page_write = {});
 
-  // Translates `vaddr` under current architectural state (`cpu.priv`, `satp`,
-  // `mstatus.MPRV`/`MPP`, `sstatus.SUM`/`MXR`), performing hardware `A`/`D`
-  // PTE updates when required. Does not populate `SoftTlb` or set `cpu.trap_pending`.
-  TranslateResult translate(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr,
-                            AccessType type);
+    // Translates `vaddr` under current architectural state (`cpu.priv`, `satp`,
+    // `mstatus.MPRV`/`MPP`, `sstatus.SUM`/`MXR`), performing hardware `A`/`D`
+    // PTE updates when required. Does not populate `SoftTlb` or set `cpu.trap_pending`.
+    TranslateResult translate(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr,
+                              AccessType type);
 
-  // Performs a `size`-byte (`1`, `2`, `4`, or `8`) guest load, store, or
-  // instruction fetch, splitting across 4 KiB page boundaries when unaligned.
-  // On failure, sets `cpu.trap_pending = true` and `cpu.pending_trap` and
-  // returns `false`.
-  bool load(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size, uint64_t& out);
-  bool store(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size, uint64_t val);
-  bool fetch(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size, uint64_t& out);
+    // Performs a `size`-byte (`1`, `2`, `4`, or `8`) guest load, store, or
+    // instruction fetch, splitting across 4 KiB page boundaries when unaligned.
+    // On failure, sets `cpu.trap_pending = true` and `cpu.pending_trap` and
+    // returns `false`.
+    bool load(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size, uint64_t& out);
+    bool store(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size, uint64_t val);
+    bool fetch(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size, uint64_t& out);
 
- private:
-  struct TlbContext {
-    uint64_t satp = 0;
-    PrivMode data_priv = PrivMode::Machine;
-    bool sum = false;
-    bool mxr = false;
-    bool valid = false;
+private:
+    struct TlbContext {
+        uint64_t satp = 0;
+        PrivMode data_priv = PrivMode::Machine;
+        bool sum = false;
+        bool mxr = false;
+        bool valid = false;
 
-    bool operator==(const TlbContext&) const = default;
-  };
+        bool operator==(const TlbContext&) const = default;
+    };
 
-  struct WalkResult {
-    TranslateResult translate;
-    uint64_t pte_addr = 0;
-    uint64_t updated_pte = 0;
-    bool needs_ad_write = false;
-  };
+    struct WalkResult {
+        TranslateResult translate;
+        uint64_t pte_addr = 0;
+        uint64_t updated_pte = 0;
+        bool needs_ad_write = false;
+    };
 
-  WalkResult walk_sv39(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr,
-                       AccessType type) const;
-  bool commit_ad_update(const WalkResult& walk);
+    WalkResult walk_sv39(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr,
+                         AccessType type) const;
+    bool commit_ad_update(const WalkResult& walk);
 
-  // Returns `true` when `SoftTlb` applies to this access, flushing `tlb_` if
-  // `(satp, effective_data_priv, SUM, MXR)` changed since the prior access.
-  bool sync_tlb_context(const CpuState& cpu, const CsrBank& csrs, AccessType type) noexcept;
+    // Returns `true` when `SoftTlb` applies to this access, flushing `tlb_` if
+    // `(satp, effective_data_priv, SUM, MXR)` changed since the prior access.
+    bool sync_tlb_context(const CpuState& cpu, const CsrBank& csrs, AccessType type) noexcept;
 
-  bool read_mem(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size, AccessType type,
-                uint64_t& out);
-  bool read_single_page_slice(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, size_t len,
-                              AccessType type, uint8_t* dst);
+    bool read_mem(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size, AccessType type,
+                  uint64_t& out);
+    bool read_single_page_slice(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, size_t len,
+                                AccessType type, uint8_t* dst);
 
-  bool read_phys_bytes(uint64_t paddr, size_t len, uint8_t* dst);
-  bool write_phys_bytes(uint64_t paddr, size_t len, const uint8_t* src);
-  void handle_store_tlb_and_smc(uint64_t vaddr, uint64_t paddr, bool use_tlb);
+    bool read_phys_bytes(uint64_t paddr, size_t len, uint8_t* dst);
+    bool write_phys_bytes(uint64_t paddr, size_t len, const uint8_t* src);
+    void handle_store_tlb_and_smc(uint64_t vaddr, uint64_t paddr, bool use_tlb);
 
-  AddressSpace& bus_;
-  SoftTlb& tlb_;
-  std::function<void(uint64_t paddr)> on_code_page_write_;
-  TlbContext cached_context_{};
+    AddressSpace& bus_;
+    SoftTlb& tlb_;
+    std::function<void(uint64_t paddr)> on_code_page_write_;
+    TlbContext cached_context_{};
 };
 
 }  // namespace prism
