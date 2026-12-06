@@ -1150,4 +1150,43 @@ TEST(TranslatorTbTest, LrScCasDetectsExternalMemoryModificationAndAmoUsesHostAto
   }
 }
 
+TEST(TranslatorTbTest, NonPageAlignedDramBoundaryFallbackForRvcAndRv32Fetch) {
+  // Synthetic 64-byte DRAM: offset `62` (`0x3E`) is non-straddling (`<= 0xFFC`),
+  // so `TranslateBlock` attempts a 4-byte `FetchNoTrap` first, fails past the
+  // end of DRAM, and falls back to 2-byte parcel fetch.
+  AddressSpace bus(kDramBase, 64U);
+  SoftTlb tlb;
+  Mmu mmu(bus, tlb, {});
+  CsrBank csrs(MakePhase1Isa());
+  CpuState cpu{};
+  cpu.priv = PrivMode::MACHINE;
+  Translator translator(MakePhase1Isa(), prism::MakeDefaultRuntimeHelpers(), /*max_tb_insns=*/8);
+
+  const uint64_t tail_pc = kDramBase + 62ULL;
+
+  // 1. Trailing 16-bit RVC instruction (`c.addi x10, 5` -> 0x0515) must translate
+  //    cleanly without mutating `cpu` or raising a spurious 4-byte access fault.
+  ASSERT_TRUE(bus.WritePhys(tail_pc, 2, 0x0515ULL));
+  const prism::IrBlock rvc_block = translator.TranslateBlock(cpu, csrs, mmu, tail_pc);
+  EXPECT_FALSE(cpu.trap_pending);
+  EXPECT_EQ(rvc_block.guest_insn_count, 1U);
+
+  prism::RunIrBlock(rvc_block, cpu, prism::IrRuntimeHooks{});
+  EXPECT_FALSE(cpu.trap_pending);
+  EXPECT_EQ(cpu.gpr[10], 5ULL);
+  EXPECT_EQ(cpu.pc, tail_pc + 2ULL);
+
+  // 2. Trailing 32-bit instruction prefix (`lo16` bits [1:0] == 0b11) at `tail_pc`
+  //    must fault on the upper parcel with exact `tval == tail_pc + 2`.
+  ASSERT_TRUE(bus.WritePhys(tail_pc, 2, 0x0013ULL));
+  const prism::IrBlock rv32_fault_block = translator.TranslateBlock(cpu, csrs, mmu, tail_pc);
+  EXPECT_FALSE(cpu.trap_pending);
+
+  cpu.pc = tail_pc;
+  prism::RunIrBlock(rv32_fault_block, cpu, prism::IrRuntimeHooks{});
+  ASSERT_TRUE(cpu.trap_pending);
+  EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::INSTRUCTION_ACCESS_FAULT));
+  EXPECT_EQ(cpu.pending_trap.tval, tail_pc + 2ULL);
+}
+
 }  // namespace

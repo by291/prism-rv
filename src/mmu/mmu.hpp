@@ -65,6 +65,13 @@ struct TranslateResult {
   TrapCause fault{};
 };
 
+// Output of a side-effect-free instruction fetch (`Mmu::FetchNoTrap`).
+struct FetchResult {
+  bool ok = false;
+  uint64_t value = 0;
+  TrapCause fault{};
+};
+
 // RISC-V Sv39 MMU coordinating `AddressSpace`, `SoftTlb`, and SMC callbacks.
 class Mmu {
  public:
@@ -84,6 +91,12 @@ class Mmu {
   bool Load(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size, uint64_t& out);
   bool Store(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size, uint64_t val);
   bool Fetch(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size, uint64_t& out);
+
+  // Side-effect-free instruction fetch for frontend translation.
+  // Returns `FetchResult{ok, value, fault}` without mutating `CpuState`
+  // (`cpu.trap_pending`, `cpu.pending_trap`, and `cpu.tlb_ptr` remain untouched),
+  // while still leveraging SoftTLB exec-tag acceleration and Sv39 A-bit updates.
+  FetchResult FetchNoTrap(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size);
 
   // Side-effect-free Sv39 debugger translation: bypasses `R/W/X/U/SUM/MXR`
   // permission traps, never mutates PTE `A`/`D` bits, never populates `SoftTlb`,
@@ -135,14 +148,26 @@ class Mmu {
                       AccessType type) const;
   bool CommitAdUpdate(const WalkResult& walk, bool& retry_walk);
 
+  // Selects the `TlbBank` matching `(cpu.priv, satp, mstatus.MPRV/MPP,
+  // sstatus.SUM/MXR)` and flushes that bank if its cached `(satp, MXR)` drifted.
+  TlbBank PrepareTlbBank(const CpuState& cpu, const CsrBank& csrs) noexcept;
+
+  // Returns `true` when `SoftTlb` applies to this access (false only when
+  // M-mode `MPRV == 1` with `MPP < M` and Sv39 enabled executes an instruction
+  // fetch, which remains Bare while `SoftTlb` holds `MPP`'s Sv39 data bank).
+  bool CanUseTlb(const CpuState& cpu, const CsrBank& csrs, AccessType type) const noexcept;
+
   // Returns `true` when `SoftTlb` applies to this access, selecting the active
   // bank and flushing only if its `(satp, MXR)` context changed.
   bool SyncTlbContext(CpuState& cpu, const CsrBank& csrs, AccessType type) noexcept;
 
   bool ReadMem(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size, AccessType type,
                uint64_t& out);
-  bool ReadSinglePageSlice(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, size_t len,
-                           AccessType type, uint8_t* dst);
+  bool ReadMemCore(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size,
+                   AccessType type, uint64_t& out, TrapCause& fault_out, CpuState* mutable_cpu);
+  bool ReadSinglePageSliceCore(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, size_t len,
+                               AccessType type, uint8_t* dst, TrapCause& fault_out,
+                               CpuState* mutable_cpu);
 
   bool ReadPhysBytes(uint64_t paddr, size_t len, uint8_t* dst);
   bool WritePhysBytes(uint64_t paddr, size_t len, const uint8_t* src);

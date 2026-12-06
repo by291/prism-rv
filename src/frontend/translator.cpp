@@ -21,14 +21,12 @@
 namespace prism {
 namespace {
 
-// Consumes a fetch trap recorded by `Mmu::fetch` so `translate_block` itself
-// never leaves `cpu.trap_pending == true`, and either emits a fault-raising TB
-// (when instruction #0 faulted) or ends the TB cleanly before the faulting PC.
-void HandleFetchFailure(CpuState& cpu, IrBuilder& builder, TransContext& ctx, uint16_t insns) {
-  const TrapCause fault = cpu.pending_trap;
-  cpu.trap_pending = false;
-  cpu.pending_trap = {};
-
+// Handles a synchronous instruction-fetch fault returned by `Mmu::FetchNoTrap`:
+// instruction #0 emits an `EXIT_TRAP` block raising the exact fault on guest
+// execution, whereas later instructions truncate the TB cleanly at `ctx.pc`
+// without speculative faulting.
+void EmitFetchFailure(const TrapCause& fault, IrBuilder& builder, TransContext& ctx,
+                      uint16_t insns) {
   if (insns == 0U) {
     (void)EmitTrapExit(ctx, fault.code, fault.tval, /*tval_is_pc=*/(fault.tval == ctx.pc));
   } else {
@@ -58,15 +56,15 @@ Translator::Translator(const IsaConfig& isa, const RuntimeHelperTable& helpers,
       helpers_(helpers),
       max_tb_insns_(std::clamp<uint32_t>(max_tb_insns, 1U, std::numeric_limits<uint16_t>::max())) {}
 
-IrBlock Translator::TranslateBlock(CpuState& cpu, const CsrBank& csrs, Mmu& mmu, Addr start_pc,
-                                   const std::unordered_set<Addr>* breakpoints,
+IrBlock Translator::TranslateBlock(const CpuState& cpu, const CsrBank& csrs, Mmu& mmu,
+                                   Addr start_pc, const std::unordered_set<Addr>* breakpoints,
                                    uint32_t max_insns_override, bool pcrel) {
   return TranslateBlock(cpu, csrs, mmu, start_pc, breakpoints, max_insns_override,
                         TbSpecFlags::Capture(csrs, cpu, start_pc, pcrel));
 }
 
-IrBlock Translator::TranslateBlock(CpuState& cpu, const CsrBank& csrs, Mmu& mmu, Addr start_pc,
-                                   const std::unordered_set<Addr>* breakpoints,
+IrBlock Translator::TranslateBlock(const CpuState& cpu, const CsrBank& csrs, Mmu& mmu,
+                                   Addr start_pc, const std::unordered_set<Addr>* breakpoints,
                                    uint32_t max_insns_override, TbSpecFlags spec) {
   // Never allow PC-relative compilation for `0x...FFE` page-straddling starts,
   // whose upper parcel and fetch faults depend on the adjacent virtual page.
@@ -105,19 +103,53 @@ IrBlock Translator::TranslateBlock(CpuState& cpu, const CsrBank& csrs, Mmu& mmu,
     ctx.insns_so_far = insns;
     builder.SetCurrentGuestPc(pc, insns);
 
-    // Fetch the initial 16-bit parcel to distinguish 16-bit RVC vs 32-bit RV32.
-    uint64_t lo_val = 0;
-    if (!mmu.Fetch(cpu, csrs, pc, 2, lo_val)) {
-      HandleFetchFailure(cpu, builder, ctx, insns);
-      break;
-    }
-
-    const uint16_t lo16 = static_cast<uint16_t>(lo_val);
-    uint32_t raw_bytes = lo16;
+    uint32_t raw_bytes = 0;
     bool straddled_page = false;
 
-    if ((lo16 & 0x3U) == 0x3U) {
-      if ((pc & kPageMask) == kStraddlePageOffset) {
+    if ((pc & kPageMask) <= (kPageSize - 4ULL)) {
+      // Non-straddling fast path: fetch all 4 bytes in a single MMU/SoftTLB
+      // lookup (halving fetch calls for 32-bit instructions). If a synthetic
+      // physical region ends at `pc + 2`, fall back to a 2-byte parcel fetch
+      // so a trailing 16-bit RVC instruction still translates cleanly and a
+      // 32-bit instruction reports exact `tval = pc + 2`.
+      const FetchResult res4 = mmu.FetchNoTrap(cpu, csrs, pc, 4);
+      if (res4.ok) {
+        const uint32_t word = static_cast<uint32_t>(res4.value);
+        raw_bytes = ((word & 0x3U) == 0x3U) ? word : (word & 0xFFFFU);
+      } else {
+        const FetchResult lo = mmu.FetchNoTrap(cpu, csrs, pc, 2);
+        if (!lo.ok) {
+          EmitFetchFailure(lo.fault, builder, ctx, insns);
+          break;
+        }
+
+        const uint16_t lo16 = static_cast<uint16_t>(lo.value);
+        if ((lo16 & 0x3U) == 0x3U) {
+          const FetchResult hi = mmu.FetchNoTrap(cpu, csrs, pc + 2ULL, 2);
+          if (!hi.ok) {
+            EmitFetchFailure(hi.fault, builder, ctx, insns);
+            break;
+          }
+          raw_bytes = static_cast<uint32_t>(lo16) |
+                      (static_cast<uint32_t>(static_cast<uint16_t>(hi.value)) << 16);
+        } else {
+          raw_bytes = lo16;
+        }
+      }
+    } else {
+      // Page-straddling offset (`pc & 0xFFF == 0xFFE`): fetch the lower 16-bit
+      // parcel first so 16-bit RVC instructions never touch the next page and
+      // 32-bit instructions report exact second-page `tval = pc + 2` on fault.
+      const FetchResult lo = mmu.FetchNoTrap(cpu, csrs, pc, 2);
+      if (!lo.ok) {
+        EmitFetchFailure(lo.fault, builder, ctx, insns);
+        break;
+      }
+
+      const uint16_t lo16 = static_cast<uint16_t>(lo.value);
+      raw_bytes = lo16;
+
+      if ((lo16 & 0x3U) == 0x3U) {
         if (insns > 0U) {
           // Stop multi-instruction TBs strictly before a 4 KiB page boundary so
           // a subsequent page fault never hides behind an earlier instruction.
@@ -125,15 +157,15 @@ IrBlock Translator::TranslateBlock(CpuState& cpu, const CsrBank& csrs, Mmu& mmu,
           break;
         }
         straddled_page = true;
-      }
 
-      uint64_t hi_val = 0;
-      if (!mmu.Fetch(cpu, csrs, pc + 2ULL, 2, hi_val)) {
-        HandleFetchFailure(cpu, builder, ctx, insns);
-        break;
-      }
+        const FetchResult hi = mmu.FetchNoTrap(cpu, csrs, pc + 2ULL, 2);
+        if (!hi.ok) {
+          EmitFetchFailure(hi.fault, builder, ctx, insns);
+          break;
+        }
 
-      raw_bytes |= (static_cast<uint32_t>(static_cast<uint16_t>(hi_val)) << 16);
+        raw_bytes |= (static_cast<uint32_t>(static_cast<uint16_t>(hi.value)) << 16);
+      }
     }
 
     const DecodedInst inst = DecodeInstruction(raw_bytes, isa_);

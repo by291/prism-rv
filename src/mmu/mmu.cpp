@@ -280,7 +280,7 @@ TranslateResult Mmu::Translate(const CpuState& cpu, const CsrBank& csrs, uint64_
   }
 }
 
-void Mmu::SyncActiveTlb(CpuState& cpu, const CsrBank& csrs) noexcept {
+TlbBank Mmu::PrepareTlbBank(const CpuState& cpu, const CsrBank& csrs) noexcept {
   const uint64_t satp = csrs.Satp();
   const uint64_t mode = satp >> csr::kSatpModeShift;
   const PrivMode data_priv = ResolveEffectivePriv(cpu, csrs, AccessType::LOAD);
@@ -295,8 +295,6 @@ void Mmu::SyncActiveTlb(CpuState& cpu, const CsrBank& csrs) noexcept {
     }
   }
 
-  tlb_.SetActiveBank(bank);
-
   if (bank != TlbBank::MACHINE) {
     const BankContext current{satp, (sstatus & csr::kSstatusMxr) != 0ULL, true};
     BankContext& cached = bank_ctx_[SoftTlb::BankIndex(bank)];
@@ -307,6 +305,13 @@ void Mmu::SyncActiveTlb(CpuState& cpu, const CsrBank& csrs) noexcept {
       cached = current;
     }
   }
+
+  return bank;
+}
+
+void Mmu::SyncActiveTlb(CpuState& cpu, const CsrBank& csrs) noexcept {
+  const TlbBank bank = PrepareTlbBank(cpu, csrs);
+  tlb_.SetActiveBank(bank);
 
   if (cpu.tlb_ptr != nullptr) {
     cpu.tlb_ptr = tlb_.Data();
@@ -320,7 +325,7 @@ void Mmu::FlushSv39Tlb() noexcept {
   }
 }
 
-bool Mmu::SyncTlbContext(CpuState& cpu, const CsrBank& csrs, AccessType type) noexcept {
+bool Mmu::CanUseTlb(const CpuState& cpu, const CsrBank& csrs, AccessType type) const noexcept {
   const uint64_t satp = csrs.Satp();
   const PrivMode data_priv = ResolveEffectivePriv(cpu, csrs, AccessType::LOAD);
 
@@ -329,6 +334,14 @@ bool Mmu::SyncTlbContext(CpuState& cpu, const CsrBank& csrs, AccessType type) no
   // mappings; bypass `SoftTlb` on fetch rather than colliding on `host_addend`.
   if (type == AccessType::FETCH && cpu.priv == PrivMode::MACHINE &&
       data_priv != PrivMode::MACHINE && (satp >> csr::kSatpModeShift) == csr::kSatpModeSv39) {
+    return false;
+  }
+
+  return true;
+}
+
+bool Mmu::SyncTlbContext(CpuState& cpu, const CsrBank& csrs, AccessType type) noexcept {
+  if (!CanUseTlb(cpu, csrs, type)) {
     return false;
   }
 
@@ -384,12 +397,34 @@ bool Mmu::WritePhysBytes(uint64_t paddr, size_t len, const uint8_t* src) {
   return true;
 }
 
-bool Mmu::ReadSinglePageSlice(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, size_t len,
-                              AccessType type, uint8_t* dst) {
-  const bool use_tlb = SyncTlbContext(cpu, csrs, type);
+bool Mmu::ReadSinglePageSliceCore(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr,
+                                  size_t len, AccessType type, uint8_t* dst, TrapCause& fault_out,
+                                  CpuState* mutable_cpu) {
+  const bool use_tlb = CanUseTlb(cpu, csrs, type);
+  const TlbBank prev_bank = tlb_.ActiveBank();
   const uint64_t page_vaddr = vaddr & ~kPageMask;
 
+  // When called via `FetchNoTrap` (`mutable_cpu == nullptr`), restore the prior
+  // active TLB bank on exit so `tlb_.ActiveBank()` never drifts out of sync
+  // with a caller's un-updated `cpu.tlb_ptr`.
+  struct BankRestoreGuard {
+    SoftTlb& tlb;
+    TlbBank prev;
+    bool active;
+    ~BankRestoreGuard() noexcept {
+      if (active) {
+        tlb.SetActiveBank(prev);
+      }
+    }
+  } bank_guard{tlb_, prev_bank, use_tlb && mutable_cpu == nullptr};
+
   if (use_tlb) {
+    if (mutable_cpu != nullptr) {
+      SyncActiveTlb(*mutable_cpu, csrs);
+    } else {
+      tlb_.SetActiveBank(PrepareTlbBank(cpu, csrs));
+    }
+
     const SoftTlbEntry& slot = tlb_.EntryFor(vaddr);
     const uint64_t tag = (type == AccessType::FETCH) ? slot.exec_tag : slot.read_tag;
     if (tag == page_vaddr) {
@@ -401,12 +436,12 @@ bool Mmu::ReadSinglePageSlice(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr
 
   const TranslateResult res = Translate(cpu, csrs, vaddr, type);
   if (!res.ok) {
-    SetTrap(cpu, res.fault);
+    fault_out = res.fault;
     return false;
   }
 
   if (!ReadPhysBytes(res.paddr, len, dst)) {
-    SetTrap(cpu, AccessFaultFor(type, vaddr));
+    fault_out = AccessFaultFor(type, vaddr);
     return false;
   }
 
@@ -423,17 +458,18 @@ bool Mmu::ReadSinglePageSlice(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr
   return true;
 }
 
-bool Mmu::ReadMem(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size, AccessType type,
-                  uint64_t& out) {
+bool Mmu::ReadMemCore(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size,
+                      AccessType type, uint64_t& out, TrapCause& fault_out, CpuState* mutable_cpu) {
   if (!IsValidAccessSize(size)) {
-    SetTrap(cpu, AccessFaultFor(type, vaddr));
+    fault_out = AccessFaultFor(type, vaddr);
     return false;
   }
 
   uint8_t buf[8] = {};
   const uint64_t page_offset = vaddr & kPageMask;
+
   if (page_offset + size <= kPageSize) {
-    if (!ReadSinglePageSlice(cpu, csrs, vaddr, size, type, buf)) {
+    if (!ReadSinglePageSliceCore(cpu, csrs, vaddr, size, type, buf, fault_out, mutable_cpu)) {
       return false;
     }
   } else {
@@ -441,10 +477,11 @@ bool Mmu::ReadMem(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t si
     const size_t second_len = size - first_len;
     const uint64_t vaddr2 = vaddr + first_len;
 
-    if (!ReadSinglePageSlice(cpu, csrs, vaddr, first_len, type, buf)) {
+    if (!ReadSinglePageSliceCore(cpu, csrs, vaddr, first_len, type, buf, fault_out, mutable_cpu)) {
       return false;
     }
-    if (!ReadSinglePageSlice(cpu, csrs, vaddr2, second_len, type, buf + first_len)) {
+    if (!ReadSinglePageSliceCore(cpu, csrs, vaddr2, second_len, type, buf + first_len, fault_out,
+                                 mutable_cpu)) {
       return false;
     }
   }
@@ -452,6 +489,16 @@ bool Mmu::ReadMem(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t si
   uint64_t value = 0;
   std::memcpy(&value, buf, size);
   out = value;
+  return true;
+}
+
+bool Mmu::ReadMem(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size, AccessType type,
+                  uint64_t& out) {
+  TrapCause fault{};
+  if (!ReadMemCore(cpu, csrs, vaddr, size, type, out, fault, &cpu)) {
+    SetTrap(cpu, fault);
+    return false;
+  }
   return true;
 }
 
@@ -495,6 +542,14 @@ bool Mmu::Load(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size,
 
 bool Mmu::Fetch(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size, uint64_t& out) {
   return ReadMem(cpu, csrs, vaddr, size, AccessType::FETCH, out);
+}
+
+FetchResult Mmu::FetchNoTrap(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr,
+                             uint8_t size) {
+  FetchResult res{};
+  res.ok = ReadMemCore(cpu, csrs, vaddr, size, AccessType::FETCH, res.value, res.fault,
+                       /*mutable_cpu=*/nullptr);
+  return res;
 }
 
 std::optional<uint64_t> Mmu::TranslateDebug(const CpuState& cpu, const CsrBank& csrs,

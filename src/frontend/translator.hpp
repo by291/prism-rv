@@ -5,8 +5,8 @@
 // =============================================================================
 //
 // Defines `Translator`, the frontend driver that fetches guest instructions via
-// `Mmu::fetch`, decodes RV64IMAC/Zicsr/Privileged parcels, lowers straight-line
-// sequences into a flat `IrBlock`, runs `optimize_ir` + `verify_ir`, and
+// `Mmu::FetchNoTrap`, decodes RV64IMAC/Zicsr/Privileged parcels, lowers
+// straight-line sequences into a flat `IrBlock`, runs `OptimizeIr` + `VerifyIr`,
 // enforces QEMU-exact Translation Block termination boundaries:
 //   - Any control-flow, trap, privilege-return, serializing, or CSR-write
 //     instruction returning `TransStatus::EndBlock`.
@@ -52,13 +52,13 @@ class Translator {
   // `cpu.pc_page_base` (`READ_PC_PAGE_BASE`) so the compiled block can be
   // reused across distinct ASLR virtual addresses backed by the same physical
   // 4 KiB page.
-  IrBlock TranslateBlock(CpuState& cpu, const CsrBank& csrs, Mmu& mmu, Addr start_pc,
+  IrBlock TranslateBlock(const CpuState& cpu, const CsrBank& csrs, Mmu& mmu, Addr start_pc,
                          const std::unordered_set<Addr>* breakpoints = nullptr,
                          uint32_t max_insns_override = 0, bool pcrel = false);
 
   // Overload taking pre-captured `TbSpecFlags` so `Machine` and `TbCache`
   // guarantee exact agreement between `TbKey::flags` and frontend specialization.
-  IrBlock TranslateBlock(CpuState& cpu, const CsrBank& csrs, Mmu& mmu, Addr start_pc,
+  IrBlock TranslateBlock(const CpuState& cpu, const CsrBank& csrs, Mmu& mmu, Addr start_pc,
                          const std::unordered_set<Addr>* breakpoints, uint32_t max_insns_override,
                          TbSpecFlags spec);
 

@@ -978,4 +978,57 @@ TEST(MmuTlbTest, DebugReadMmioUsesSideEffectFreePeek) {
   EXPECT_EQ(uart.Read(prism::Uart16550::kRegRbrThrDll, 1), static_cast<uint64_t>('Z'));
 }
 
+TEST(MmuTlbTest, FetchNoTrapReturnsFaultWithoutMutatingCpuState) {
+  AddressSpace bus(kDramBase, kDramSize);
+  SoftTlb tlb;
+  Mmu mmu(bus, tlb, {});
+  CsrBank csrs(MakePhase1Isa());
+  CpuState cpu{};
+  cpu.priv = PrivMode::MACHINE;
+
+  // Store a known 32-bit word in DRAM and verify 2-byte and 4-byte `FetchNoTrap`.
+  const uint64_t code_pa = kDramBase + 0x1000ULL;
+  ASSERT_TRUE(bus.WritePhys(code_pa, 4, 0x1234'5678ULL));
+
+  const prism::FetchResult ok2 = mmu.FetchNoTrap(cpu, csrs, code_pa, 2);
+  ASSERT_TRUE(ok2.ok);
+  EXPECT_EQ(ok2.value, 0x5678ULL);
+  EXPECT_FALSE(cpu.trap_pending);
+
+  const prism::FetchResult ok4 = mmu.FetchNoTrap(cpu, csrs, code_pa, 4);
+  ASSERT_TRUE(ok4.ok);
+  EXPECT_EQ(ok4.value, 0x1234'5678ULL);
+  EXPECT_FALSE(cpu.trap_pending);
+
+  // Unmapped physical address -> INSTRUCTION_ACCESS_FAULT without mutating `cpu`.
+  const uint64_t unmapped_pa = 0x9000'0000ULL;
+  const prism::FetchResult access_fail = mmu.FetchNoTrap(cpu, csrs, unmapped_pa, 4);
+  EXPECT_FALSE(access_fail.ok);
+  EXPECT_FALSE(access_fail.fault.is_interrupt);
+  EXPECT_EQ(access_fail.fault.code, static_cast<uint64_t>(ExceptionCode::INSTRUCTION_ACCESS_FAULT));
+  EXPECT_EQ(access_fail.fault.tval, unmapped_pa);
+  EXPECT_FALSE(cpu.trap_pending);
+  EXPECT_EQ(cpu.pending_trap.code, 0ULL);
+
+  // Sv39 non-executable (`X = 0`) page -> INSTRUCTION_PAGE_FAULT without mutating `cpu`.
+  const uint64_t l2_pt = kDramBase + 0x4000ULL;
+  const uint64_t l1_pt = kDramBase + 0x5000ULL;
+  const uint64_t l0_pt = kDramBase + 0x6000ULL;
+  const uint64_t data_pa = kDramBase + 0x7000ULL;
+  const uint64_t no_exec_va = 0x0000'0000'1000'2000ULL;
+  MapSv394k(bus, l2_pt, l1_pt, l0_pt, no_exec_va, data_pa, kPteV | kPteR | kPteW | kPteA | kPteD);
+
+  bool ctx_changed = false;
+  ASSERT_TRUE(csrs.Write(prism::csr::kSatp, cpu, MakeSv39Satp(l2_pt), ctx_changed));
+  cpu.priv = PrivMode::SUPERVISOR;
+
+  const prism::FetchResult page_fail = mmu.FetchNoTrap(cpu, csrs, no_exec_va, 4);
+  EXPECT_FALSE(page_fail.ok);
+  EXPECT_FALSE(page_fail.fault.is_interrupt);
+  EXPECT_EQ(page_fail.fault.code, static_cast<uint64_t>(ExceptionCode::INSTRUCTION_PAGE_FAULT));
+  EXPECT_EQ(page_fail.fault.tval, no_exec_va);
+  EXPECT_FALSE(cpu.trap_pending);
+  EXPECT_EQ(cpu.pending_trap.code, 0ULL);
+}
+
 }  // namespace
