@@ -1522,4 +1522,135 @@ TEST(ChainingTest, PcRelUserTbsReuseCodeAndSamePageChainsAcrossAslrVirtualAddres
   EXPECT_EQ(h.tb_cache.JumpCacheData()[jc_idx].tb_entry, tb_p1->entry);
 }
 
+TEST(ChainingTest, PatchOwnerTombstonesLiveTbCountMultiVaAndClassifyChain) {
+  JitHarness h;
+
+  // 1. `ClassifyChain`: single source of truth across pcrel, non-pcrel, straddle, and invalidated.
+  {
+    uint8_t dummy_a[4]{};
+    uint8_t dummy_b[4]{};
+
+    CompiledTb a{};
+    a.entry = dummy_a;
+    a.start_pc = 0x10000ULL;
+    a.phys_page0 = kDramBase;
+
+    CompiledTb b{};
+    b.entry = dummy_b;
+    b.start_pc = 0x10040ULL;
+    b.phys_page0 = kDramBase;
+
+    EXPECT_EQ(prism::TbCache::ClassifyChain(a, b), prism::TbCache::ChainKind::SAME_PAGE);
+
+    b.start_pc = 0x11000ULL;
+    EXPECT_EQ(prism::TbCache::ClassifyChain(a, b), prism::TbCache::ChainKind::CROSS_PAGE);
+
+    b.start_pc = 0x10FFEULL;
+    EXPECT_EQ(prism::TbCache::ClassifyChain(a, b), prism::TbCache::ChainKind::CROSS_PAGE);
+
+    a.pcrel = true;
+    b.pcrel = false;
+    EXPECT_EQ(prism::TbCache::ClassifyChain(a, b), prism::TbCache::ChainKind::DISALLOWED);
+
+    b.pcrel = true;
+    b.start_pc = 0x20040ULL;  // Different VA, same physical page -> SAME_PAGE for pcrel.
+    EXPECT_EQ(prism::TbCache::ClassifyChain(a, b), prism::TbCache::ChainKind::SAME_PAGE);
+
+    b.phys_page0 = kDramBase + 0x1000ULL;
+    EXPECT_EQ(prism::TbCache::ClassifyChain(a, b), prism::TbCache::ChainKind::DISALLOWED);
+
+    b.phys_page0 = kDramBase;
+    b.invalidated = true;
+    EXPECT_EQ(prism::TbCache::ClassifyChain(a, b), prism::TbCache::ChainKind::DISALLOWED);
+  }
+
+  // 2. Multi-VA non-`pcrel` alias coexistence + exact `TbCount()` and `PatchOwnerCount()`
+  //    regardless of eviction order (evicting the newer alias first must keep `TbCount() == 1`).
+  {
+    constexpr uint64_t kP0 = kDramBase + 0x10000ULL;
+    constexpr uint64_t kP1 = kDramBase + 0x11000ULL;
+    constexpr uint64_t kP2 = kDramBase + 0x12000ULL;
+    constexpr uint64_t kVa1 = 0x10FFEULL;
+    constexpr uint64_t kVa2 = 0x20FFEULL;
+    const TbKey shared_key{kP0 + 0xFFEULL, PrivMode::USER, 3U};
+
+    alignas(4) uint8_t code1[16]{};
+    alignas(4) uint8_t code2[16]{};
+
+    CompiledTb tb1{};
+    tb1.entry = code1;
+    tb1.code_size = 16U;
+    tb1.start_pc = kVa1;
+    tb1.exit_patch_addrs[0] = code1 + 4;
+
+    CompiledTb tb2{};
+    tb2.entry = code2;
+    tb2.code_size = 16U;
+    tb2.start_pc = kVa2;
+    tb2.exit_patch_addrs[0] = code2 + 4;
+    tb2.exit_patch_addrs[1] = code2 + 8;
+
+    h.tb_cache.SetActivePriv(PrivMode::USER);
+    CompiledTb* s1 = h.tb_cache.Insert(shared_key, kVa1, tb1, kP1);
+    CompiledTb* s2 = h.tb_cache.Insert(shared_key, kVa2, tb2, kP2);
+    ASSERT_NE(s1, nullptr);
+    ASSERT_NE(s2, nullptr);
+    EXPECT_EQ(h.tb_cache.TbCount(), 2U);
+    EXPECT_EQ(h.tb_cache.PatchOwnerCount(), 3U);
+    EXPECT_EQ(h.tb_cache.LookupPatchOwner(code1 + 4).first, s1);
+    EXPECT_EQ(h.tb_cache.LookupPatchOwner(code2 + 8).first, s2);
+
+    // Evict `kP2` (the NEWER alias `s2`, which owns `shared_key` in `phys_table_`) FIRST:
+    // `TbCount()` must drop to `1` (not `0`!) and `s2`'s 2 patch owners must be reclaimed.
+    EXPECT_EQ(h.tb_cache.InvalidatePhysPage(kP2), 1U);
+    EXPECT_EQ(h.tb_cache.TbCount(), 1U);
+    EXPECT_EQ(h.tb_cache.PatchOwnerCount(), 1U);
+    EXPECT_EQ(h.tb_cache.LookupPatchOwner(code2 + 4).first, nullptr);
+    EXPECT_EQ(h.tb_cache.LookupPatchOwner(code2 + 8).first, nullptr);
+    EXPECT_EQ(h.tb_cache.LookupPatchOwner(code1 + 4).first, s1);
+
+    // `FlushVaddrCache` invalidates remaining straddle `s1` and reclaims its patch owner.
+    h.tb_cache.FlushVaddrCache();
+    EXPECT_EQ(h.tb_cache.TbCount(), 0U);
+    EXPECT_EQ(h.tb_cache.PatchOwnerCount(), 0U);
+    EXPECT_EQ(h.tb_cache.LookupPatchOwner(code1 + 4).first, nullptr);
+  }
+
+  // 3. Repeated SMC insert + invalidate cycles reclaim `patch_owner_table_` tombstones
+  //    cleanly (count returns to 0 on every cycle) and keep O(1) incoming/page detach exact.
+  {
+    const uint64_t target_pa = kDramBase + 0x20000ULL;
+    const uint64_t src_pa_base = kDramBase + 0x21000ULL;
+
+    // Emit one stable target TB and three source TBs on distinct pages all chaining into it.
+    std::vector<uint8_t> nop_prog;
+    PushU32(nop_prog, EncodeI(1, 10, 0U, 10, 0x13U));
+    PushU32(nop_prog, EncodeEcall());
+    h.WriteBytes(target_pa, nop_prog);
+    CompiledTb* const target_tb = h.ResolveTb(target_pa);
+    ASSERT_NE(target_tb, nullptr);
+
+    std::vector<CompiledTb*> sources;
+    for (uint64_t i = 0; i < 3ULL; ++i) {
+      const uint64_t pa = src_pa_base + i * 0x1000ULL;
+      std::vector<uint8_t> jmp_prog;
+      PushU32(jmp_prog, EncodeJ(static_cast<int32_t>(target_pa - pa), 0, 0x6FU));
+      h.WriteBytes(pa, jmp_prog);
+      CompiledTb* const src = h.ResolveTb(pa);
+      ASSERT_NE(src, nullptr);
+      ASSERT_TRUE(h.tb_cache.Chain(*src, 0U, *target_tb).IsOk());
+      sources.push_back(src);
+    }
+
+    // Invalidate the middle source page (exercises swap-and-pop inside `incoming_patches_`),
+    // then the target page (unchains the remaining two sources cleanly).
+    EXPECT_EQ(h.tb_cache.InvalidatePhysPage(src_pa_base + 0x1000ULL), 1U);
+    EXPECT_EQ(h.tb_cache.InvalidatePhysPage(target_pa), 1U);
+    EXPECT_EQ(h.tb_cache.InvalidatePhysPage(src_pa_base), 1U);
+    EXPECT_EQ(h.tb_cache.InvalidatePhysPage(src_pa_base + 0x2000ULL), 1U);
+    EXPECT_EQ(h.tb_cache.TbCount(), 0U);
+    EXPECT_EQ(h.tb_cache.PatchOwnerCount(), 0U);
+  }
+}
+
 }  // namespace

@@ -15,8 +15,13 @@
 //     `mret`, or traps updates `SetActivePriv(priv)` + `cpu.jump_cache_ptr` in
 //     O(1) with ZERO vaddr/JumpCache flushes and ZERO cross-page unchaining.
 //   - Flat Open-Addressed `phys_table_` & `patch_owner_table_`:
-//     Eliminates per-TB `std::unordered_map` heap node allocations on the cold
-//     compilation path and embeds `TbKey` directly inside `CompiledTb`.
+//     Both tables use 3-state open addressing (empty/occupied/tombstone) so
+//     invalidated TBs reclaim their patch-owner slots cleanly under SMC-heavy
+//     workloads without monotonic table growth.
+//   - O(1) Metadata Detachment:
+//     Private `TbRecord` indices (`page0_idx`, `page1_idx`, `straddle_idx`)
+//     and `PatchedEdge::incoming_idx` keep `DetachTbFromPage`, `DetachStraddle`,
+//     and `DetachIncomingPatch` strictly O(1) swap-and-pop.
 //   - `JumpCacheEntry`: 16-byte, 16-byte-aligned `{vaddr, tb_entry}` slot
 //     probed directly in ARM64 assembly on `ExitIndirect` via `(vaddr >> 1) & 0x7FF`.
 // =============================================================================
@@ -92,10 +97,22 @@ class TbCache {
  public:
   static constexpr size_t kNumPrivBanks = 3;
 
+  // Classification of a direct-chaining edge between two `CompiledTb`s, shared
+  // between `TbCache::Chain` and `JitExecutionEngine`'s `edge_hot` heuristic.
+  enum class ChainKind : uint8_t {
+    DISALLOWED = 0,  // Cannot direct-chain (invalidated, pcrel mismatch, or cross-page pcrel).
+    SAME_PAGE = 1,   // Safe to preserve across `FlushVaddrCache()`.
+    CROSS_PAGE = 2,  // Must be unchained on `FlushVaddrCache()` (cross-page or `0xFFE` straddle).
+  };
+
   explicit TbCache(CodeCache& code_cache, JitBackend& backend, ExecStats* stats = nullptr);
 
   TbCache(const TbCache&) = delete;
   TbCache& operator=(const TbCache&) = delete;
+
+  // Single source of truth determining whether `from_tb -> to_tb` may be
+  // direct-chained and whether the patched edge requires unchaining on vaddr flush.
+  static ChainKind ClassifyChain(const CompiledTb& from_tb, const CompiledTb& to_tb) noexcept;
 
   // Selects the active privilege bank (`USER`, `SUPERVISOR`, `MACHINE`) used by
   // `LookupVaddr`, `BindVaddr`, and `JumpCacheData()` without flushing any bank.
@@ -157,7 +174,13 @@ class TbCache {
     return priv_banks_[PrivBankIndex(priv)].jump_cache.data();
   }
 
-  size_t TbCount() const noexcept { return phys_count_; }
+  // Exact count of live (non-invalidated) `CompiledTb` instances in the cache,
+  // including multiple non-`pcrel` VA aliases that share a `TbKey`.
+  size_t TbCount() const noexcept { return live_tb_count_; }
+
+  // Active number of live patch-owner slots tracked in `patch_owner_table_`.
+  size_t PatchOwnerCount() const noexcept { return patch_owner_count_; }
+
   uint64_t ChainCount() const noexcept { return chain_count_; }
   uint64_t FlushCount() const noexcept { return flush_count_; }
   uint64_t VaddrFlushCount() const noexcept { return vaddr_flush_count_; }
@@ -178,6 +201,17 @@ class TbCache {
   }
 
  private:
+  static constexpr uint32_t kInvalidListIdx = ~uint32_t{0};
+
+  // Internal wrapper storing `TbCache`-private list indices alongside each
+  // `CompiledTb` for O(1) swap-and-pop removal from `page_tbs_` and `straddle_tbs_`.
+  struct TbRecord {
+    CompiledTb tb{};
+    uint32_t page0_idx = kInvalidListIdx;
+    uint32_t page1_idx = kInvalidListIdx;
+    uint32_t straddle_idx = kInvalidListIdx;
+  };
+
   struct VaddrSlot {
     uint64_t vaddr = 0;
     uint64_t gen = 0;
@@ -202,11 +236,13 @@ class TbCache {
     void* patch_addr = nullptr;
     CompiledTb* tb = nullptr;
     uint8_t slot = 0;
+    uint8_t state = 0;  // `0 = empty`, `1 = occupied`, `2 = tombstone`
   };
 
   struct PatchedEdge {
     uint32_t orig_insn = 0;
     void* target_entry = nullptr;
+    size_t incoming_idx = 0;  // O(1) index inside `incoming_patches_[target_entry]`.
     bool cross_page = false;
   };
 
@@ -221,32 +257,37 @@ class TbCache {
   void RehashPhysTable(size_t new_capacity);
 
   void RegisterPatchOwner(void* patch_addr, CompiledTb* tb, uint8_t slot);
+  void ErasePatchOwner(void* patch_addr, const CompiledTb* expected_tb) noexcept;
+  void EraseTbPatchOwners(const CompiledTb& tb) noexcept;
   void RehashPatchOwners(size_t new_capacity);
 
-  void DetachIncomingPatch(void* target_entry, void* patch_addr);
-  void DetachTbFromPage(uint64_t page_base, const CompiledTb* tb);
+  void DetachIncomingPatch(void* target_entry, void* patch_addr, size_t incoming_idx);
+  void DetachTbFromPage(uint64_t page_base, TbRecord& rec);
+  void DetachStraddle(TbRecord& rec) noexcept;
 
   CodeCache& code_cache_;
   JitBackend& backend_;
   ExecStats* stats_ = nullptr;
 
-  // Arena owning `CompiledTb` descriptors so pointers remain stable across inserts.
-  std::deque<CompiledTb> tbs_;
+  // Arena owning `TbRecord` descriptors so `CompiledTb*` pointers stay stable across inserts.
+  std::deque<TbRecord> tbs_;
+  size_t live_tb_count_ = 0;
 
   // Flat open-addressed physical TB lookup table (`TbKey -> CompiledTb*`).
   std::vector<PhysSlot> phys_table_;
   size_t phys_count_ = 0;
   size_t phys_tombstones_ = 0;
 
-  // Flat open-addressed direct-exit patch slot owner table (`patch_addr -> {tb, slot}`).
+  // Flat 3-state open-addressed direct-exit patch slot owner table (`patch_addr -> {tb, slot}`).
   std::vector<PatchOwnerSlot> patch_owner_table_;
   size_t patch_owner_count_ = 0;
+  size_t patch_owner_tombstones_ = 0;
 
-  std::unordered_map<uint64_t, std::vector<CompiledTb*>> page_tbs_;
-  // Tracks individual `0x...FFE` straddling `CompiledTb*` instances rather than
+  std::unordered_map<uint64_t, std::vector<TbRecord*>> page_tbs_;
+  // Tracks individual `0x...FFE` straddling `TbRecord*` instances rather than
   // `TbKey`s so multi-VA aliases to the same physical `0x...FFE` page are each
   // invalidated independently without erasing a sibling alias.
-  std::vector<CompiledTb*> straddle_tbs_;
+  std::vector<TbRecord*> straddle_tbs_;
 
   // Per-privilege vaddr lookup tables and inline `JumpCache`s (`U`, `S`, `M`).
   std::array<PrivVaddrBank, kNumPrivBanks> priv_banks_{};

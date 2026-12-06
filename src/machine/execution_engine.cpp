@@ -247,22 +247,16 @@ class JitExecutionEngine final : public ExecutionEngine {
         }
 
         // Guard against stale `owner_tb` if `trampoline_.Enter` or `ResolveTb`
-        // triggered a `CodeCache` / `TbCache` flush or page invalidation.
-        // Never direct-chain between a PC-relative TB and a non-PC-relative TB
-        // (e.g., a `0x...FFE` straddle TB) or across distinct physical pages for
-        // PC-relative TBs so same-page chains stay valid across ASLR mappings.
-        if (owner_tb != nullptr && !owner_tb->invalidated && !target_tb->invalidated &&
-            owner_tb->pcrel == target_tb->pcrel &&
-            (!owner_tb->pcrel || owner_tb->phys_page0 == target_tb->phys_page0) &&
-            tb_cache_.FlushCount() == flush_gen && tb_cache_.VaddrFlushCount() == vflush_gen &&
-            tb_cache_.PageInvalidationCount() == page_inv_gen) {
-          // Since `owner_tb->pcrel` already implies `phys_page0 == target->phys_page0`,
-          // only non-`pcrel` edges can be cross-page or touch a `0xFFE` straddle TB.
-          const bool cross_page =
-              !owner_tb->pcrel &&
-              (((owner_tb->start_pc & ~kPageMask) != (target_tb->start_pc & ~kPageMask)) ||
-               ((owner_tb->start_pc & kPageMask) == kStraddlePageOffset) ||
-               ((target_tb->start_pc & kPageMask) == kStraddlePageOffset));
+        // triggered a `CodeCache` / `TbCache` flush or page invalidation, and
+        // delegate chaining eligibility & cross-page classification to `TbCache`.
+        const TbCache::ChainKind chain_kind =
+            (owner_tb != nullptr && tb_cache_.FlushCount() == flush_gen &&
+             tb_cache_.VaddrFlushCount() == vflush_gen &&
+             tb_cache_.PageInvalidationCount() == page_inv_gen)
+                ? TbCache::ClassifyChain(*owner_tb, *target_tb)
+                : TbCache::ChainKind::DISALLOWED;
+        if (chain_kind != TbCache::ChainKind::DISALLOWED) {
+          const bool cross_page = (chain_kind == TbCache::ChainKind::CROSS_PAGE);
 
           // Defer direct-branch patching so one-shot cold edges during Linux boot
           // never pay `MAP_JIT` W^X toggles, `sys_icache_invalidate`, and patch
