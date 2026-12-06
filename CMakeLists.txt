@@ -247,6 +247,7 @@ add_library(prism_machine STATIC
   src/machine/execution_engine.cpp
   src/machine/gdb_adapter.cpp
   src/machine/host_console.cpp
+  src/machine/io_event_loop.cpp
   src/machine/machine.cpp
   src/machine/smp_coordinator.cpp
   src/machine/virt_board.cpp

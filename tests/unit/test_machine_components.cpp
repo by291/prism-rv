@@ -26,6 +26,7 @@
 #include "machine/gdb_adapter.hpp"
 #include "machine/hart_context.hpp"
 #include "machine/host_console.hpp"
+#include "machine/io_event_loop.hpp"
 #include "machine/smp_coordinator.hpp"
 #include "machine/virt_board.hpp"
 #include "mmu/mmu.hpp"
@@ -393,6 +394,145 @@ TEST(MachineComponentsTest, VirtBoardMultiSlotVirtioRegistryAndResetDevices) {
   EXPECT_EQ(board.Uart().Read(prism::Uart16550::kRegScr, 1U), 0ULL);
   EXPECT_EQ(board.VirtioSlot(2U)->Read(prism::VirtioMmioDevice::kRegStatus, 4U), 0ULL);
   EXPECT_EQ(rng_ptr->reset_count, 1U);
+}
+
+TEST(MachineComponentsTest, IoEventLoopPollOnceOneshotAndTimers) {
+  auto loop_res = prism::IoEventLoop::Create();
+  ASSERT_TRUE(loop_res.IsOk()) << loop_res.GetStatus().Message();
+  prism::IoEventLoop& loop = *loop_res.Value();
+
+  int pipe_fds[2] = {-1, -1};
+  ASSERT_EQ(::pipe(pipe_fds), 0);
+  struct PipeGuard {
+    int fds[2];
+    ~PipeGuard() {
+      for (int fd : fds) {
+        if (fd >= 0) {
+          ::close(fd);
+        }
+      }
+    }
+  } guard{{pipe_fds[0], pipe_fds[1]}};
+
+  EXPECT_FALSE(loop.HasActiveFdWatches());
+
+  // 1. Oneshot watch auto-disarms after firing and can be re-armed via `UpdateFd`.
+  int oneshot_hits = 0;
+  const prism::WatchId wid = loop.AddFd(
+      pipe_fds[0], prism::PollEvents::kRead,
+      [&](int fd, prism::PollEvents revents) {
+        EXPECT_EQ(fd, pipe_fds[0]);
+        EXPECT_TRUE(prism::HasEvent(revents, prism::PollEvents::kRead));
+        ++oneshot_hits;
+      },
+      /*oneshot=*/true);
+  ASSERT_NE(wid, prism::kInvalidWatchId);
+  EXPECT_TRUE(loop.HasActiveFdWatches());
+
+  const char ch = 'A';
+  ASSERT_EQ(::write(pipe_fds[1], &ch, 1), 1);
+
+  EXPECT_EQ(loop.PollOnce(/*timeout_ms=*/50), 1U);
+  EXPECT_EQ(oneshot_hits, 1);
+  EXPECT_FALSE(loop.HasActiveFdWatches());  // Auto-disarmed.
+
+  // Data is still unread in pipe, so a second `PollOnce` must NOT fire while disarmed.
+  EXPECT_EQ(loop.PollOnce(/*timeout_ms=*/5), 0U);
+  EXPECT_EQ(oneshot_hits, 1);
+
+  // Re-arming via `UpdateFd` fires again cleanly.
+  EXPECT_TRUE(loop.UpdateFd(wid, prism::PollEvents::kRead));
+  EXPECT_TRUE(loop.HasActiveFdWatches());
+  EXPECT_EQ(loop.PollOnce(/*timeout_ms=*/50), 1U);
+  EXPECT_EQ(oneshot_hits, 2);
+
+  char drained = 0;
+  ASSERT_EQ(::read(pipe_fds[0], &drained, 1), 1);
+  EXPECT_EQ(drained, 'A');
+  loop.RemoveFd(wid);
+
+  // 2. One-shot and repeating timers fire deterministically under `PollOnce`.
+  int oneshot_timer_hits = 0;
+  int repeat_timer_hits = 0;
+  const prism::TimerId t1 = loop.AddTimer(std::chrono::milliseconds(5), /*repeating=*/false,
+                                          [&]() { ++oneshot_timer_hits; });
+  const prism::TimerId t2 = loop.AddTimer(std::chrono::milliseconds(5), /*repeating=*/true,
+                                          [&]() { ++repeat_timer_hits; });
+  ASSERT_NE(t1, prism::kInvalidTimerId);
+  ASSERT_NE(t2, prism::kInvalidTimerId);
+
+  for (int i = 0; i < 6 && repeat_timer_hits < 2; ++i) {
+    (void)loop.PollOnce(/*timeout_ms=*/30);
+  }
+  EXPECT_EQ(oneshot_timer_hits, 1);
+  EXPECT_GE(repeat_timer_hits, 2);
+  loop.RemoveTimer(t2);
+}
+
+TEST(MachineComponentsTest, IoEventLoopThreadSafeReentrantAndCrossThreadRemove) {
+  auto loop_res = prism::IoEventLoop::Create();
+  ASSERT_TRUE(loop_res.IsOk()) << loop_res.GetStatus().Message();
+  prism::IoEventLoop& loop = *loop_res.Value();
+
+  int p1[2] = {-1, -1};
+  int p2[2] = {-1, -1};
+  ASSERT_EQ(::pipe(p1), 0);
+  ASSERT_EQ(::pipe(p2), 0);
+
+  struct PipeGuard {
+    int fds[4];
+    ~PipeGuard() {
+      for (int fd : fds) {
+        if (fd >= 0) {
+          ::close(fd);
+        }
+      }
+    }
+  } guard{{p1[0], p1[1], p2[0], p2[1]}};
+
+  ASSERT_TRUE(loop.Start().IsOk());
+  EXPECT_TRUE(loop.IsRunning());
+
+  // 1. Re-entrant `RemoveFd` from inside its own callback must not deadlock.
+  std::atomic<bool> reentrant_done{false};
+  prism::WatchId self_wid = prism::kInvalidWatchId;
+  self_wid = loop.AddFd(p1[0], prism::PollEvents::kRead, [&](int fd, prism::PollEvents) {
+    char buf[8];
+    (void)::read(fd, buf, sizeof(buf));
+    loop.RemoveFd(self_wid);
+    reentrant_done.store(true, std::memory_order_release);
+  });
+
+  const char byte = 'X';
+  ASSERT_EQ(::write(p1[1], &byte, 1), 1);
+  for (int i = 0; i < 100 && !reentrant_done.load(std::memory_order_acquire); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  EXPECT_TRUE(reentrant_done.load(std::memory_order_acquire));
+
+  // 2. Cross-thread `RemoveFd` must block until an in-flight callback finishes.
+  std::atomic<bool> cb_entered{false};
+  std::atomic<bool> cb_finished{false};
+  const prism::WatchId barrier_wid =
+      loop.AddFd(p2[0], prism::PollEvents::kRead, [&](int fd, prism::PollEvents) {
+        char buf[8];
+        (void)::read(fd, buf, sizeof(buf));
+        cb_entered.store(true, std::memory_order_release);
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        cb_finished.store(true, std::memory_order_release);
+      });
+
+  ASSERT_EQ(::write(p2[1], &byte, 1), 1);
+  while (!cb_entered.load(std::memory_order_acquire)) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+
+  // `RemoveFd` returns strictly AFTER `cb_finished` becomes true.
+  loop.RemoveFd(barrier_wid);
+  EXPECT_TRUE(cb_finished.load(std::memory_order_acquire));
+
+  loop.Stop();
+  EXPECT_FALSE(loop.IsRunning());
 }
 
 }  // namespace
