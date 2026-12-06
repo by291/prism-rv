@@ -665,15 +665,24 @@ uint64_t HelperMret(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64
     return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::ILLEGAL_INSTRUCTION, raw), pc, insns);
   }
 
+  const PrivMode old_priv = cpu->priv;
   if (!ExecMret(*cpu, *env->csrs)) {
     return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::ILLEGAL_INSTRUCTION, raw), pc, insns);
   }
 
-  // Switch active `SoftTlb` bank without flushing cached Sv39/M-mode mappings.
+  // Switch active 4-bank `SoftTlb` and 3-bank `TbCache` privilege context in
+  // O(1) without flushing cached Sv39/M-mode mappings or JumpCaches.
   if (env->mmu != nullptr) {
     env->mmu->SyncActiveTlb(*cpu, *env->csrs);
   }
-  FlushTranslationAndExitSlice(cpu, env, /*flush_tlb=*/false);
+  if (cpu->priv != old_priv) {
+    if (env->on_priv_change) {
+      env->on_priv_change(cpu->priv);
+    } else if (env->on_flush_vaddr_cache) {
+      env->on_flush_vaddr_cache();
+    }
+  }
+  cpu->exec_budget = 0;
   return cpu->pc;
 }
 
@@ -699,8 +708,12 @@ uint64_t HelperSret(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64
     if (env->mmu != nullptr) {
       env->mmu->SyncActiveTlb(*cpu, *env->csrs);
     }
-    if (cpu->priv != old_priv && env->on_flush_vaddr_cache) {
-      env->on_flush_vaddr_cache();
+    if (cpu->priv != old_priv) {
+      if (env->on_priv_change) {
+        env->on_priv_change(cpu->priv);
+      } else if (env->on_flush_vaddr_cache) {
+        env->on_flush_vaddr_cache();
+      }
     }
     cpu->exec_budget = 0;
   } else {

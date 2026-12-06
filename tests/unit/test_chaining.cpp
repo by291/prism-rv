@@ -1197,4 +1197,78 @@ TEST(ChainingTest, SelfModifyingTbInvalidatesOnlyOwnPageReviewFocus1) {
   EXPECT_EQ(h.cpu.gpr[10], 88ULL);
 }
 
+TEST(ChainingTest, ThreeBankPrivVaddrJumpCacheIsolationAndPatchOwnerLookup) {
+  JitHarness h;
+
+  constexpr uint64_t kSharedVaddr = 0x10000ULL;
+  uint8_t dummy_u[16]{};
+  uint8_t dummy_s[16]{};
+  uint8_t dummy_m[16]{};
+  uint32_t patch_slot_u = 0U;
+  uint32_t patch_slot_s = 0U;
+
+  CompiledTb tb_u{};
+  tb_u.entry = dummy_u;
+  tb_u.code_size = 16U;
+  tb_u.start_pc = kSharedVaddr;
+  tb_u.exit_patch_addrs[0] = &patch_slot_u;
+
+  CompiledTb tb_s{};
+  tb_s.entry = dummy_s;
+  tb_s.code_size = 16U;
+  tb_s.start_pc = kSharedVaddr;
+  tb_s.exit_patch_addrs[1] = &patch_slot_s;
+
+  CompiledTb tb_m{};
+  tb_m.entry = dummy_m;
+  tb_m.code_size = 16U;
+  tb_m.start_pc = kSharedVaddr;
+
+  // Insert the exact same virtual PC into all 3 privilege banks (`U`, `S`, `M`).
+  h.tb_cache.SetActivePriv(PrivMode::USER);
+  CompiledTb* stored_u =
+      h.tb_cache.Insert(TbKey{kDramBase + 0x1000ULL, PrivMode::USER, 1U}, kSharedVaddr, tb_u);
+  ASSERT_NE(stored_u, nullptr);
+
+  h.tb_cache.SetActivePriv(PrivMode::SUPERVISOR);
+  CompiledTb* stored_s =
+      h.tb_cache.Insert(TbKey{kDramBase + 0x2000ULL, PrivMode::SUPERVISOR, 1U}, kSharedVaddr, tb_s);
+  ASSERT_NE(stored_s, nullptr);
+
+  h.tb_cache.SetActivePriv(PrivMode::MACHINE);
+  CompiledTb* stored_m =
+      h.tb_cache.Insert(TbKey{kDramBase + 0x3000ULL, PrivMode::MACHINE, 0U}, kSharedVaddr, tb_m);
+  ASSERT_NE(stored_m, nullptr);
+
+  // Switching privilege banks preserves all 3 vaddr + JumpCache banks with zero flushes.
+  EXPECT_EQ(h.tb_cache.VaddrFlushCount(), 0ULL);
+  const size_t jc_idx = prism::TbCache::JumpCacheIndex(kSharedVaddr);
+
+  h.tb_cache.SetActivePriv(PrivMode::USER);
+  EXPECT_EQ(h.tb_cache.LookupVaddr(kSharedVaddr), stored_u);
+  EXPECT_EQ(h.tb_cache.JumpCacheData()[jc_idx].tb_entry, dummy_u);
+
+  h.tb_cache.SetActivePriv(PrivMode::SUPERVISOR);
+  EXPECT_EQ(h.tb_cache.LookupVaddr(kSharedVaddr), stored_s);
+  EXPECT_EQ(h.tb_cache.JumpCacheData()[jc_idx].tb_entry, dummy_s);
+
+  h.tb_cache.SetActivePriv(PrivMode::MACHINE);
+  EXPECT_EQ(h.tb_cache.LookupVaddr(kSharedVaddr), stored_m);
+  EXPECT_EQ(h.tb_cache.JumpCacheData()[jc_idx].tb_entry, dummy_m);
+
+  // Flat patch owner lookup resolves both registered slots and returns null for unknown addresses.
+  EXPECT_EQ(h.tb_cache.LookupPatchOwner(&patch_slot_u), std::make_pair(stored_u, uint8_t{0}));
+  EXPECT_EQ(h.tb_cache.LookupPatchOwner(&patch_slot_s), std::make_pair(stored_s, uint8_t{1}));
+  EXPECT_EQ(h.tb_cache.LookupPatchOwner(dummy_m),
+            std::make_pair(static_cast<CompiledTb*>(nullptr), uint8_t{0}));
+
+  // `FlushVaddrCache` invalidates all 3 privilege banks cleanly.
+  h.tb_cache.FlushVaddrCache();
+  for (PrivMode mode : {PrivMode::USER, PrivMode::SUPERVISOR, PrivMode::MACHINE}) {
+    h.tb_cache.SetActivePriv(mode);
+    EXPECT_EQ(h.tb_cache.LookupVaddr(kSharedVaddr), nullptr);
+    EXPECT_EQ(h.tb_cache.JumpCacheData()[jc_idx].vaddr, prism::kInvalidJumpVaddr);
+  }
+}
+
 }  // namespace

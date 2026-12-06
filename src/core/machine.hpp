@@ -162,7 +162,6 @@ class Machine {
     CodeCache code_cache;
     Arm64Backend backend;
     TbCache tb_cache;
-    std::unordered_map<void*, std::pair<CompiledTb*, uint8_t>> patch_slot_owners;
     std::array<CrossPageHotEntry, kCrossPageHotSize> cross_page_hot{};
 
    private:
@@ -208,6 +207,7 @@ class Machine {
   void InvalidateHartCodePage(Hart& hart, uint64_t paddr);
   void FlushAllJit(Hart& hart);
   void FlushVaddrJit(Hart& hart);
+  void SyncPrivJit(Hart& hart, PrivMode priv);
 
   // Per-hart slice execution, timers, interrupts, and WFI coordination.
   void RequestStop(int exit_code);

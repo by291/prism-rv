@@ -50,6 +50,7 @@ struct RuntimeEnv {
   ExecStats* stats = nullptr;
   std::function<void()> on_flush_vaddr_cache;
   std::function<void()> on_flush_all_tbs;
+  std::function<void(PrivMode)> on_priv_change;
   std::function<void(uint64_t paddr)> on_code_page_write;
   std::function<void()> on_drain_smc;
   bool wfi_requested = false;

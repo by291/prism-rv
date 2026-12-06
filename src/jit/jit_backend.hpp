@@ -46,6 +46,9 @@ struct CompiledTb {
   Addr exit_targets[2] = {0, 0};                   // Corresponding guest target PCs (`0` if unused)
   uint64_t phys_page0 = kInvalidPhysPage;          // Primary 4 KiB physical page of this TB
   uint64_t phys_page1 = kInvalidPhysPage;          // Secondary page for `0x...FFE` straddling TBs
+  uint64_t key_phys_pc = 0;                        // Physical PC key embedded by `TbCache::Insert`
+  uint32_t key_flags = 0;                          // Specialization flags key (`TbKey::flags`)
+  PrivMode key_priv = PrivMode::MACHINE;           // Privilege mode key (`TbKey::priv`)
   bool invalidated = false;                        // True once evicted by `InvalidatePhysPage`
 };
 

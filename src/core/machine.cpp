@@ -335,7 +335,7 @@ class Machine::GdbAdapter final : public GdbTarget {
       }
       hart.cpu.priv = static_cast<PrivMode>(val);
       hart.mmu.SyncActiveTlb(hart.cpu, hart.csrs);
-      machine_.FlushVaddrJit(hart);
+      machine_.SyncPrivJit(hart, hart.cpu.priv);
       return true;
     }
 
@@ -617,6 +617,7 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
         return jit_res.GetStatus();
       }
       hart->jit = std::move(jit_res).Value();
+      hart->jit->tb_cache.SetActivePriv(PrivMode::MACHINE);
       hart->cpu.jump_cache_ptr = hart->jit->tb_cache.JumpCacheData();
     }
 
@@ -630,6 +631,9 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
     hart->env.stats = &hart->stats;
     hart->env.on_flush_vaddr_cache = [raw = machine.get(), h]() {
       raw->FlushVaddrJit(*raw->harts_[h]);
+    };
+    hart->env.on_priv_change = [raw = machine.get(), h](PrivMode priv) {
+      raw->SyncPrivJit(*raw->harts_[h], priv);
     };
     hart->env.on_code_page_write = code_page_cb;
     hart->env.on_drain_smc = [raw = machine.get(), h]() { raw->DrainPendingSmc(*raw->harts_[h]); };
@@ -861,7 +865,6 @@ void Machine::InvalidateHartCodePage(Hart& hart, uint64_t paddr) {
 void Machine::FlushAllJit(Hart& hart) {
   if (hart.jit) {
     hart.jit->tb_cache.FlushAll();
-    hart.jit->patch_slot_owners.clear();
   }
   bus_.ClearAllCodePages(hart.hart_id);
 }
@@ -869,6 +872,13 @@ void Machine::FlushAllJit(Hart& hart) {
 void Machine::FlushVaddrJit(Hart& hart) {
   if (hart.jit) {
     hart.jit->tb_cache.FlushVaddrCache();
+  }
+}
+
+void Machine::SyncPrivJit(Hart& hart, PrivMode priv) {
+  if (hart.jit) {
+    hart.jit->tb_cache.SetActivePriv(priv);
+    hart.cpu.jump_cache_ptr = hart.jit->tb_cache.JumpCacheData();
   }
 }
 
@@ -950,7 +960,7 @@ bool Machine::DeliverPendingIrq(Hart& hart) {
   if (hart.cpu.priv != old_priv || new_trans != old_trans) {
     hart.mmu.SyncActiveTlb(hart.cpu, hart.csrs);
     if (hart.cpu.priv != old_priv) {
-      FlushVaddrJit(hart);
+      SyncPrivJit(hart, hart.cpu.priv);
     }
   }
   return true;
@@ -1293,7 +1303,7 @@ void Machine::RaiseImmediateTrap(Hart& hart, const TrapCause& trap) {
   if (hart.cpu.priv != old_priv || new_trans != old_trans) {
     hart.mmu.SyncActiveTlb(hart.cpu, hart.csrs);
     if (hart.cpu.priv != old_priv) {
-      FlushVaddrJit(hart);
+      SyncPrivJit(hart, hart.cpu.priv);
     }
   }
 }
@@ -1458,16 +1468,7 @@ Result<CompiledTb*> Machine::ResolveTb(Hart& hart, Addr pc) {
     logger_->info("[asm] hart={} pc=0x{:x}\n{}", hart.hart_id, pc, asm_res.Value());
   }
 
-  CompiledTb* const stored =
-      hart.jit->tb_cache.Insert(key, pc, compiled, straddle_paddr2.value_or(kInvalidPhysPage));
-  if (stored != nullptr) {
-    for (uint8_t slot = 0; slot < 2U; ++slot) {
-      if (stored->exit_patch_addrs[slot] != nullptr) {
-        hart.jit->patch_slot_owners[stored->exit_patch_addrs[slot]] = {stored, slot};
-      }
-    }
-  }
-  return stored;
+  return hart.jit->tb_cache.Insert(key, pc, compiled, straddle_paddr2.value_or(kInvalidPhysPage));
 }
 
 Status Machine::RunJitSlice(Hart& hart, uint64_t slice_budget) {
@@ -1552,11 +1553,9 @@ Status Machine::RunJitSlice(Hart& hart, uint64_t slice_budget) {
       if (hart.jit->tb_cache.FlushCount() == flush_gen &&
           hart.jit->tb_cache.VaddrFlushCount() == vflush_gen &&
           hart.jit->tb_cache.PageInvalidationCount() == page_inv_gen) {
-        if (const auto it = hart.jit->patch_slot_owners.find(exit_slot);
-            it != hart.jit->patch_slot_owners.end()) {
-          owner_tb = it->second.first;
-          owner_slot = it->second.second;
-        }
+        const auto owner = hart.jit->tb_cache.LookupPatchOwner(exit_slot);
+        owner_tb = owner.first;
+        owner_slot = owner.second;
       }
 
       auto target_res = ResolveTb(hart, hart.cpu.next_pc);
