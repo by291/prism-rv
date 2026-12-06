@@ -556,6 +556,11 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
     entry_pc = boot_res.Value().entry_pc;
     dtb_addr = boot_res.Value().dtb_addr;
     fw_dynamic_info_addr = boot_res.Value().fw_dynamic_info_addr;
+
+    // Drive CLINT `mtime` from the real host monotonic clock at 10 MHz to match
+    // DTB `timebase-frequency`, preventing timer-interrupt storms and spurious
+    // RCU stalls in Linux under fast JIT execution.
+    machine->clint_.EnableWallClock(10'000'000ULL);
   }
 
   const bool smp_mode = (cfg.num_harts > 1U);
@@ -1063,8 +1068,25 @@ bool Machine::HandleWfiIdleSingleHart(Hart& hart, bool tty_active) {
   }
 
   if (next_timer != std::numeric_limits<uint64_t>::max()) {
-    clint_.AdvanceTo(next_timer);
-    hart.env.wfi_requested = false;
+    if (clint_.WallClockEnabled()) {
+      // Wait for real wall-clock deadline (in small slices so stdin/GDB remain responsive).
+      const uint64_t cur = clint_.Mtime();
+      if (next_timer > cur) {
+        const uint64_t ticks_left = next_timer - cur;
+        const uint64_t hz = std::max<uint64_t>(1ULL, clint_.WallClockHz());
+        const uint64_t us_left =
+            static_cast<uint64_t>((static_cast<unsigned __int128>(ticks_left) * 1'000'000ULL) / hz);
+        const uint64_t sleep_us = std::clamp<uint64_t>(us_left, 50ULL, 2000ULL);
+        std::this_thread::sleep_for(std::chrono::microseconds(sleep_us));
+      }
+      SyncIrqLines(hart);
+      if ((hart.csrs.EffectiveMip() & hart.csrs.Mie()) != 0ULL) {
+        hart.env.wfi_requested = false;
+      }
+    } else {
+      clint_.AdvanceTo(next_timer);
+      hart.env.wfi_requested = false;
+    }
   }
 
   return true;
@@ -1150,9 +1172,20 @@ bool Machine::HandleWfiIdleMultiHart(Hart& hart, bool tty_active) {
           // `mtime`, keeping interactive console latency crisp when all harts idle.
           poll_stdin_now = true;
           stdin_timeout_ms = (min_timer == std::numeric_limits<uint64_t>::max()) ? 10 : 2;
-        } else if (min_timer != std::numeric_limits<uint64_t>::max()) {
+        } else if (min_timer != std::numeric_limits<uint64_t>::max() &&
+                   !clint_.WallClockEnabled()) {
           clint_.AdvanceTo(min_timer);
           wake_cv_.notify_all();
+        } else if (min_timer != std::numeric_limits<uint64_t>::max()) {
+          // Wall-clock mode: wait precisely for the earliest timer deadline or
+          // an IPI/PLIC wakeup without warping `mtime` ahead.
+          const uint64_t cur = clint_.Mtime();
+          const uint64_t ticks_left = (min_timer > cur) ? (min_timer - cur) : 0ULL;
+          const uint64_t hz = std::max<uint64_t>(1ULL, clint_.WallClockHz());
+          const uint64_t us_left = static_cast<uint64_t>(
+              (static_cast<unsigned __int128>(ticks_left) * 1'000'000ULL) / hz);
+          const uint64_t wait_us = std::clamp<uint64_t>(us_left, 50ULL, 2000ULL);
+          wake_cv_.wait_for(lock, std::chrono::microseconds(wait_us), has_enabled_wake);
         } else if (!can_poll_stdin) {
           --sleeping_harts_;
           hart_next_timer_[hart.hart_id] = std::numeric_limits<uint64_t>::max();

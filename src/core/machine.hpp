@@ -115,7 +115,9 @@ struct MachineConfig {
 class Machine {
  public:
   static constexpr uint64_t kDramBase = 0x8000'0000ULL;
-  static constexpr size_t kSmpCodeCacheBytes = 16ULL * 1024ULL * 1024ULL;
+  // Per-hart JIT code cache in SMP mode (32 MiB accommodates a full Linux
+  // kernel + BusyBox working set per hart without code-cache thrashing).
+  static constexpr size_t kSmpCodeCacheBytes = 32ULL * 1024ULL * 1024ULL;
 
   static Result<std::unique_ptr<Machine>> Create(const MachineConfig& cfg);
   ~Machine();

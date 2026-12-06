@@ -64,14 +64,43 @@ void Clint::SetIpiWakeCallback(std::function<void(uint32_t hart_id)> cb) {
   on_ipi_wake_ = std::move(cb);
 }
 
+void Clint::EnableWallClock(uint64_t freq_hz) noexcept {
+  wall_clock_hz_ = (freq_hz > 0ULL) ? freq_hz : 10'000'000ULL;
+  wall_clock_epoch_ = std::chrono::steady_clock::now();
+  mtime_.store(0ULL, std::memory_order_release);
+  wall_clock_enabled_ = true;
+}
+
+uint64_t Clint::WallClockTicks() const noexcept {
+  const auto elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                              std::chrono::steady_clock::now() - wall_clock_epoch_)
+                              .count();
+  const uint64_t ns = (elapsed_ns > 0) ? static_cast<uint64_t>(elapsed_ns) : 0ULL;
+  // Scale nanoseconds to `wall_clock_hz_` without 64-bit overflow via 128-bit math.
+  return static_cast<uint64_t>((static_cast<unsigned __int128>(ns) * wall_clock_hz_) /
+                               1'000'000'000ULL);
+}
+
+uint64_t Clint::Mtime() const noexcept {
+  const uint64_t base = mtime_.load(std::memory_order_acquire);
+  if (!wall_clock_enabled_) {
+    return base;
+  }
+
+  return base + WallClockTicks();
+}
+
 void Clint::AdvanceTicks(uint64_t ticks) noexcept {
-  if (ticks == 0ULL) {
+  if (wall_clock_enabled_ || ticks == 0ULL) {
     return;
   }
   mtime_.fetch_add(ticks, std::memory_order_acq_rel);
 }
 
 void Clint::AdvanceTo(uint64_t target_mtime) noexcept {
+  if (wall_clock_enabled_) {
+    return;
+  }
   uint64_t cur = mtime_.load(std::memory_order_acquire);
   while (cur < target_mtime) {
     if (mtime_.compare_exchange_weak(cur, target_mtime, std::memory_order_acq_rel,
@@ -103,7 +132,7 @@ uint64_t Clint::Read(uint64_t offset, uint8_t size) {
   }
 
   if (offset >= kMtimeOffset && offset < kMtimeOffset + 8ULL) {
-    const uint64_t val = mtime_.load(std::memory_order_acquire);
+    const uint64_t val = Mtime();
     return ReadRegSlice(val, offset - kMtimeOffset, size, 8ULL);
   }
 
@@ -146,9 +175,18 @@ void Clint::Write(uint64_t offset, uint8_t size, uint64_t value) {
         WriteRegSlice(reg, rel % 8ULL, size, value, 8ULL);
         mtimecmp_[hart].store(reg, std::memory_order_release);
       } else if (offset >= kMtimeOffset && offset < kMtimeOffset + 8ULL) {
-        uint64_t reg = mtime_.load(std::memory_order_relaxed);
-        WriteRegSlice(reg, offset - kMtimeOffset, size, value, 8ULL);
-        mtime_.store(reg, std::memory_order_release);
+        if (wall_clock_enabled_) {
+          // Adjust the modular offset (`mtime_`) relative to the current wall
+          // ticks so subsequent `Mtime()` reads continue monotonically from `reg`.
+          const uint64_t wall_ticks = WallClockTicks();
+          uint64_t reg = mtime_.load(std::memory_order_acquire) + wall_ticks;
+          WriteRegSlice(reg, offset - kMtimeOffset, size, value, 8ULL);
+          mtime_.store(reg - wall_ticks, std::memory_order_release);
+        } else {
+          uint64_t reg = mtime_.load(std::memory_order_relaxed);
+          WriteRegSlice(reg, offset - kMtimeOffset, size, value, 8ULL);
+          mtime_.store(reg, std::memory_order_release);
+        }
       }
     }
   }

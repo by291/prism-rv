@@ -304,11 +304,17 @@ uint64_t HelperCsr(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
   const uint64_t old_mstatus = env->csrs->Mstatus();
   const bool old_frm_invalid = (((cpu->fcsr >> csr::kFrmShift) & csr::kFrmMask) >= 5ULL);
   if (should_write) {
+    // Per RISC-V Privileged Spec §3.1.9, `CSRRS`/`CSRRC` on `mip`/`sip` return
+    // the logical-OR of software and hardware lines in `rd`, but the RMW update
+    // modifies ONLY the software-writable latch (`SoftwareMip()`), never
+    // latching an asserted external PLIC `SEIP` line into software `mip`.
+    const uint64_t rmw_base =
+        (addr == csr::kMip || addr == csr::kSip) ? env->csrs->SoftwareMip() : old_val;
     uint64_t new_val = src_val;
     if (op == CsrOp::SET) {
-      new_val = old_val | src_val;
+      new_val = rmw_base | src_val;
     } else if (op == CsrOp::CLEAR) {
-      new_val = old_val & ~src_val;
+      new_val = rmw_base & ~src_val;
     }
 
     if (!env->csrs->Write(addr, *cpu, new_val, context_changed)) {

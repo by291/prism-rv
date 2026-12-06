@@ -26,6 +26,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -51,15 +52,23 @@ class Clint final : public Device {
   // Installs or replaces the callback invoked when `msip[h]` is asserted (`1`).
   void SetIpiWakeCallback(std::function<void(uint32_t hart_id)> cb);
 
-  // Atomically advances the shared `mtime` counter by `ticks`.
+  // Switches `mtime` from instruction-driven ticks to a host monotonic wall
+  // clock running at `freq_hz` (matching DTB `timebase-frequency = 10 MHz` so
+  // Linux `HZ`, `udelay`, and RCU grace periods see accurate wall time).
+  // Must be called during machine setup before worker threads start.
+  void EnableWallClock(uint64_t freq_hz = 10'000'000ULL) noexcept;
+  bool WallClockEnabled() const noexcept { return wall_clock_enabled_; }
+  uint64_t WallClockHz() const noexcept { return wall_clock_hz_; }
+
+  // Atomically advances the shared `mtime` counter by `ticks` (no-op in wall-clock mode).
   void AdvanceTicks(uint64_t ticks) noexcept;
 
-  // Atomically advances `mtime` to at least `target_mtime` (monotonic max).
+  // Atomically advances `mtime` to at least `target_mtime` (no-op in wall-clock mode).
   void AdvanceTo(uint64_t target_mtime) noexcept;
 
   uint32_t NumHarts() const noexcept { return num_harts_; }
 
-  uint64_t Mtime() const noexcept { return mtime_.load(std::memory_order_acquire); }
+  uint64_t Mtime() const noexcept;
 
   uint64_t Mtimecmp(uint32_t hart_id = 0U) const noexcept {
     if (hart_id >= num_harts_) {
@@ -87,6 +96,12 @@ class Clint final : public Device {
   std::array<std::atomic<uint32_t>, kMaxHarts> msip_{};
   std::array<std::atomic<uint64_t>, kMaxHarts> mtimecmp_{};
   std::atomic<uint64_t> mtime_{0ULL};
+
+  bool wall_clock_enabled_ = false;
+  uint64_t wall_clock_hz_ = 0ULL;
+  std::chrono::steady_clock::time_point wall_clock_epoch_{};
+
+  uint64_t WallClockTicks() const noexcept;
 };
 
 }  // namespace prism

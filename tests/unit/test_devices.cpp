@@ -5,11 +5,13 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "core/types.hpp"
@@ -828,6 +830,26 @@ TEST(DevicesTest, VirtioBlkUnattachedDeviceIdZeroAndFlushFeatureBit) {
   EXPECT_EQ(blk.Read(VirtioBlk::kRegDeviceFeatures, 4) & (1ULL << 9), 1ULL << 9);
   blk.Write(VirtioBlk::kRegDeviceFeaturesSel, 4, 1U);
   EXPECT_EQ(blk.Read(VirtioBlk::kRegDeviceFeatures, 4) & 1ULL, 1ULL);  // VIRTIO_F_VERSION_1
+}
+
+TEST(DevicesTest, ClintWallClockModeTracksMonotonicTimebaseAndIgnoresManualAdvance) {
+  Clint clint(/*num_harts=*/2U);
+  clint.EnableWallClock(10'000'000ULL);
+  EXPECT_TRUE(clint.WallClockEnabled());
+  EXPECT_EQ(clint.WallClockHz(), 10'000'000ULL);
+
+  const uint64_t t0 = clint.Mtime();
+  // Manual `AdvanceTicks` and `AdvanceTo` must be no-ops in wall-clock mode.
+  clint.AdvanceTicks(1'000'000'000ULL);
+  clint.AdvanceTo(t0 + 500'000'000ULL);
+  const uint64_t t1 = clint.Mtime();
+  EXPECT_LT(t1 - t0, 50'000'000ULL);
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  const uint64_t t2 = clint.Mtime();
+  EXPECT_GT(t2, t1);
+  // MMIO read of `mtime` (`+0xBFF8`) must match live wall-clock ticks.
+  EXPECT_GE(clint.Read(Clint::kMtimeOffset, 8), t2);
 }
 
 }  // namespace

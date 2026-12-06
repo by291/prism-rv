@@ -642,4 +642,57 @@ TEST(CsrTrapTest, DebugReadWriteBypassesPrivilegeAndFsGate) {
   EXPECT_FALSE(no_fp_csrs.DebugWrite(prism::csr::kFcsr, cpu, 0ULL, context_changed));
 }
 
+TEST(CsrTrapTest, MipCsrrsCsrrcDoesNotLatchExternalSeip) {
+  const IsaConfig isa = IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+  CsrBank csrs(isa);
+  CpuState cpu{};
+  cpu.priv = PrivMode::MACHINE;
+
+  prism::RuntimeEnv env{};
+  env.csrs = &csrs;
+  cpu.machine_ptr = &env;
+
+  // Assert the external PLIC `SEIP` line while software `mip_.SEIP` is 0.
+  csrs.SetIrqBits(prism::csr::kIrqSeip, true);
+  ASSERT_EQ(csrs.SoftwareMip(), 0ULL);
+  ASSERT_EQ(csrs.EffectiveMip(), prism::csr::kIrqSeip);
+
+  // `csrrs rd, mip, MIP_SSIP` (as executed by OpenSBI M-mode IPI delivery):
+  // `rd` must observe the external `SEIP` bit, while the software latch must
+  // record ONLY `SSIP` and MUST NOT latch `SEIP` (RISC-V Priv Spec §3.1.9).
+  const uint64_t read_on_set = prism::HelperCsr(
+      &cpu, prism::PackCsrArg(prism::CsrOp::SET, prism::csr::kMip, /*rd=*/1, /*rs1=*/2),
+      prism::csr::kIrqSsip, 0x8000'0000ULL, 0U);
+  EXPECT_EQ(read_on_set, prism::csr::kIrqSeip);
+  EXPECT_EQ(csrs.SoftwareMip(), prism::csr::kIrqSsip);
+  EXPECT_EQ(csrs.EffectiveMip(), prism::csr::kIrqSeip | prism::csr::kIrqSsip);
+
+  // `csrrc rd, mip, MIP_SSIP` while external `SEIP` is still asserted:
+  // `rd` observes `SEIP | SSIP`, software `SSIP` clears, and `SEIP` stays unlatched.
+  const uint64_t read_on_clear = prism::HelperCsr(
+      &cpu, prism::PackCsrArg(prism::CsrOp::CLEAR, prism::csr::kMip, /*rd=*/1, /*rs1=*/2),
+      prism::csr::kIrqSsip, 0x8000'0004ULL, 0U);
+  EXPECT_EQ(read_on_clear, prism::csr::kIrqSeip | prism::csr::kIrqSsip);
+  EXPECT_EQ(csrs.SoftwareMip(), 0ULL);
+  EXPECT_EQ(csrs.EffectiveMip(), prism::csr::kIrqSeip);
+
+  // Once PLIC deasserts external `SEIP`, `EffectiveMip()` must drop cleanly to 0.
+  csrs.SetIrqBits(prism::csr::kIrqSeip, false);
+  EXPECT_EQ(csrs.EffectiveMip(), 0ULL);
+
+  // Explicitly setting and clearing software `mip.SEIP` via `CSRRS`/`CSRRC`
+  // must still work normally.
+  (void)prism::HelperCsr(
+      &cpu, prism::PackCsrArg(prism::CsrOp::SET, prism::csr::kMip, /*rd=*/0, /*rs1=*/2),
+      prism::csr::kIrqSeip, 0x8000'0008ULL, 0U);
+  EXPECT_EQ(csrs.SoftwareMip(), prism::csr::kIrqSeip);
+  EXPECT_EQ(csrs.EffectiveMip(), prism::csr::kIrqSeip);
+
+  (void)prism::HelperCsr(
+      &cpu, prism::PackCsrArg(prism::CsrOp::CLEAR, prism::csr::kMip, /*rd=*/0, /*rs1=*/2),
+      prism::csr::kIrqSeip, 0x8000'000CULL, 0U);
+  EXPECT_EQ(csrs.SoftwareMip(), 0ULL);
+  EXPECT_EQ(csrs.EffectiveMip(), 0ULL);
+}
+
 }  // namespace

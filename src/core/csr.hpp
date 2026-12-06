@@ -224,6 +224,13 @@ class CsrBank {
   // `Sstc` is enabled, `menvcfg.STCE == 1`, and `mtime >= stimecmp`.
   uint64_t EffectiveMip() const;
 
+  // Returns ONLY the software-writable `mip` latch bits (excluding external
+  // hardware interrupt lines in `hw_irq_pending_` and `Sstc`-driven `STIP`).
+  // Per RISC-V Privileged Spec §3.1.9, `CSRRS`/`CSRRC` on `mip`/`sip` must
+  // compute their read-modify-write update against the software-writable bits
+  // so external PLIC `SEIP` is never inadvertently latched into `mip_`.
+  uint64_t SoftwareMip() const noexcept { return mip_; }
+
   // Direct fast getters for MMU, trap handling, and JIT control loops.
   uint64_t Satp() const noexcept { return satp_; }
   uint64_t Mstatus() const noexcept { return mstatus_; }
