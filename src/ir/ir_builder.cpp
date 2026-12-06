@@ -162,14 +162,17 @@ void IrBuilder::EmitExitIndirect(IrTemp next_pc_temp, uint16_t insns_executed) {
   block_.insts.push_back(inst);
 }
 
-IrTemp IrBuilder::EmitCallHelper(void* fn, std::initializer_list<IrTemp> args, bool has_ret) {
+IrTemp IrBuilder::EmitCallHelper(void* fn, std::initializer_list<IrTemp> args, bool has_ret,
+                                 CallHelperEffect effect) {
   const uint8_t argc = static_cast<uint8_t>(std::min<size_t>(args.size(), 255));
-  return EmitCallHelper(fn, args.begin(), argc, has_ret);
+  return EmitCallHelper(fn, args.begin(), argc, has_ret, effect);
 }
 
-IrTemp IrBuilder::EmitCallHelper(void* fn, const IrTemp* args, uint8_t argc, bool has_ret) {
+IrTemp IrBuilder::EmitCallHelper(void* fn, const IrTemp* args, uint8_t argc, bool has_ret,
+                                 CallHelperEffect effect) {
   IrInst inst = MakeBaseInst(IrOp::CALL_HELPER);
   inst.imm = reinterpret_cast<uint64_t>(fn);
+  inst.subop = static_cast<uint8_t>(effect);
   inst.helper_argc = argc;
 
   const uint8_t copy_count = std::min<uint8_t>(argc, 4);

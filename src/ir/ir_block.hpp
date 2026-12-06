@@ -13,6 +13,8 @@
 // - `Mov`:          `dst`, `src1`
 // - `ReadGpr`:      `dst`, `subop = RegIdx (0..31)`
 // - `WriteGpr`:     `src1 = value`, `subop = RegIdx (0..31)`
+// - `ReadFpr`:      `dst`, `subop = RegIdx (0..31)` (`f0` is normal R/W)
+// - `WriteFpr`:     `src1 = value`, `subop = RegIdx (0..31)`
 // - `ReadPcPageBase`: `dst` (loads `cpu.pc_page_base`, invariant within a TB)
 // - Binary ALU:     `dst`, `src1`, `src2`
 // - `Sext32`/`Zext32`: `dst`, `src1`
@@ -28,13 +30,15 @@
 //                   `insns_so_far = guest insns retired on this exit`
 // - `ExitIndirect`: `src1 = dynamic next_pc temp`,
 //                   `insns_so_far = guest insns retired on this exit`
-// - `CallHelper`:   `imm = uintptr_t(fn_ptr)`, `helper_argc = 0..4`,
-//                   `helper_args[0..helper_argc-1]`, optional `dst`
-//                   (`kInvalidTemp` if void/unused), `guest_pc`, `insns_so_far`.
+// - `CallHelper`:   `imm = uintptr_t(fn_ptr)`, `subop = uint8_t(CallHelperEffect)`,
+//                   `helper_argc = 0..4`, `helper_args[0..helper_argc-1]`, optional
+//                   `dst` (`kInvalidTemp` if void/unused), `guest_pc`, `insns_so_far`.
 //                   All C-ABI helpers follow:
 //                   `uint64_t fn(CpuState*, uint64_t a0, a1, a2, a3)`.
+// - `Fence`:        no temps; emits full inner-shareable memory barrier (`dmb ish`).
 // =============================================================================
 
+#include <algorithm>
 #include <cstdint>
 #include <vector>
 
@@ -67,5 +71,27 @@ struct IrBlock {
   bool pcrel = false;  // True when TB is VA-page-independent (anchored on `cpu.pc_page_base`).
   std::vector<IrInst> insts;  // Linear instruction stream ending in an `Exit*` op.
 };
+
+// Invokes `fn(IrTemp)` for every source temporary read by `inst`, driven by the
+// centralized `kIrOpTable` so verifier, optimizer, register allocator, and JIT
+// backends never maintain divergent per-opcode operand switches.
+template <typename Fn>
+inline void ForEachIrUse(const IrInst& inst, Fn&& fn) {
+  if (inst.op == IrOp::CALL_HELPER) {
+    const uint8_t argc = std::min<uint8_t>(inst.helper_argc, 4U);
+    for (uint8_t i = 0; i < argc; ++i) {
+      fn(inst.helper_args[i]);
+    }
+    return;
+  }
+
+  const uint8_t num_srcs = GetIrOpDesc(inst.op).num_srcs;
+  if (num_srcs >= 1U) {
+    fn(inst.src1);
+  }
+  if (num_srcs >= 2U) {
+    fn(inst.src2);
+  }
+}
 
 }  // namespace prism

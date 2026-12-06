@@ -204,6 +204,9 @@ bool VerifyIr(const IrBlock& block, std::string* err) {
           return Fail(err, fmt::format("inst[{}]: Fence must not specify src1/src2", i));
         }
         break;
+
+      case IrOp::COUNT:
+        break;
     }
 
     // Validate destination slot AFTER checking inputs so self-referential defs

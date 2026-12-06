@@ -196,45 +196,9 @@ void AnalyzeArm64Folding(const IrBlock& block, Arm64FoldingPlan& plan) {
       }
     }
 
-    switch (inst.op) {
-      case IrOp::CONST_I64:
-      case IrOp::READ_GPR:
-      case IrOp::READ_FPR:
-      case IrOp::READ_PC_PAGE_BASE:
-      case IrOp::EXIT_DIRECT:
-      case IrOp::FENCE:
-        break;
-
-      case IrOp::MOV:
-      case IrOp::SEXT32:
-      case IrOp::ZEXT32:
-      case IrOp::WRITE_GPR:
-      case IrOp::WRITE_FPR:
-      case IrOp::GUEST_LOAD:
-      case IrOp::EXIT_INDIRECT:
-        record_use(inst.src1);
-        break;
-
-      case IrOp::BRANCH_COND:
-        record_use(inst.src1);
-        record_use(inst.src2);
-        if (inst.imm < block.insts.size()) {
-          plan.is_branch_target[static_cast<size_t>(inst.imm)] = 1U;
-        }
-        break;
-
-      case IrOp::CALL_HELPER: {
-        const uint8_t argc = std::min<uint8_t>(inst.helper_argc, 4);
-        for (uint8_t i = 0; i < argc; ++i) {
-          record_use(inst.helper_args[i]);
-        }
-        break;
-      }
-
-      default:
-        record_use(inst.src1);
-        record_use(inst.src2);
-        break;
+    ForEachIrUse(inst, record_use);
+    if (inst.op == IrOp::BRANCH_COND && inst.imm < block.insts.size()) {
+      plan.is_branch_target[static_cast<size_t>(inst.imm)] = 1U;
     }
   }
 
@@ -1596,6 +1560,9 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
     case IrOp::FENCE:
       // Lower RISC-V `FENCE` directly to ARM64 full inner-shareable memory barrier.
       ctx.Check(a.dmb(asmjit::a64::Predicate::DB::kISH), "dmb ish");
+      return;
+
+    case IrOp::COUNT:
       return;
   }
 }

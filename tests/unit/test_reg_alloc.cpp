@@ -74,34 +74,8 @@ void VerifyAllocationInvariants(const prism::IrBlock& block, const prism::Target
       call_sites.push_back(i);
     }
 
-    // Record source uses per opcode.
-    switch (inst.op) {
-      case prism::IrOp::CONST_I64:
-      case prism::IrOp::READ_GPR:
-      case prism::IrOp::READ_FPR:
-      case prism::IrOp::EXIT_DIRECT:
-        break;
-      case prism::IrOp::MOV:
-      case prism::IrOp::SEXT32:
-      case prism::IrOp::ZEXT32:
-      case prism::IrOp::WRITE_GPR:
-      case prism::IrOp::WRITE_FPR:
-      case prism::IrOp::GUEST_LOAD:
-      case prism::IrOp::EXIT_INDIRECT:
-        touch(inst.src1, i);
-        break;
-      case prism::IrOp::CALL_HELPER: {
-        const uint8_t argc = std::min<uint8_t>(inst.helper_argc, 4);
-        for (uint8_t a = 0; a < argc; ++a) {
-          touch(inst.helper_args[a], i);
-        }
-        break;
-      }
-      default:
-        touch(inst.src1, i);
-        touch(inst.src2, i);
-        break;
-    }
+    // Record source uses per opcode via the centralized `ForEachIrUse` helper.
+    prism::ForEachIrUse(inst, [&](prism::IrTemp src) { touch(src, i); });
 
     // Record destination definition.
     if (inst.dst != prism::kInvalidTemp) {

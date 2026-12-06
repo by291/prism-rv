@@ -1091,4 +1091,58 @@ TEST(IrTest, RunIrBlockSkipsOverflowedBlockWithoutOutOfBoundsAccess) {
   EXPECT_EQ(cpu.instret, 0ULL);
 }
 
+TEST(IrTest, OpTableMetadataAndForEachIrUseCoverAllOpcodes) {
+  constexpr size_t kOpCount = static_cast<size_t>(prism::IrOp::COUNT);
+  EXPECT_GE(kOpCount, 43U);
+
+  for (size_t raw = 0; raw < kOpCount; ++raw) {
+    const auto op = static_cast<prism::IrOp>(raw);
+    EXPECT_TRUE(prism::IsValidIrOp(op));
+    const prism::IrOpDesc& desc = prism::GetIrOpDesc(op);
+    EXPECT_FALSE(desc.name.empty());
+    EXPECT_EQ(prism::IrOpName(op), desc.name);
+    EXPECT_LE(desc.num_srcs, 2U);
+  }
+
+  EXPECT_FALSE(prism::IsValidIrOp(prism::IrOp::COUNT));
+  EXPECT_TRUE(prism::IrOpIsSext32(prism::IrOp::ADD_W));
+  EXPECT_TRUE(prism::IrOpIsSext32(prism::IrOp::SHR_SW));
+  EXPECT_TRUE(prism::IrOpIsSext32(prism::IrOp::SEXT32));
+  EXPECT_FALSE(prism::IrOpIsSext32(prism::IrOp::ADD));
+
+  auto collect_uses = [](const prism::IrInst& inst) {
+    std::vector<prism::IrTemp> uses;
+    prism::ForEachIrUse(inst, [&](prism::IrTemp t) { uses.push_back(t); });
+    return uses;
+  };
+
+  // 0-src ops (`FENCE`, `CONST_I64`) visit no operands.
+  prism::IrInst fence{};
+  fence.op = prism::IrOp::FENCE;
+  EXPECT_TRUE(collect_uses(fence).empty());
+
+  // 1-src op (`GUEST_LOAD`) visits only `src1`.
+  prism::IrInst load{};
+  load.op = prism::IrOp::GUEST_LOAD;
+  load.src1 = 3;
+  load.src2 = 9;
+  EXPECT_EQ(collect_uses(load), (std::vector<prism::IrTemp>{3}));
+
+  // 2-src op (`BRANCH_COND`) visits `{src1, src2}`.
+  prism::IrInst br{};
+  br.op = prism::IrOp::BRANCH_COND;
+  br.src1 = 4;
+  br.src2 = 7;
+  EXPECT_EQ(collect_uses(br), (std::vector<prism::IrTemp>{4, 7}));
+
+  // `CALL_HELPER` visits `helper_args[0..min(argc, 4)-1]`.
+  prism::IrInst call{};
+  call.op = prism::IrOp::CALL_HELPER;
+  call.helper_argc = 3;
+  call.helper_args[0] = 1;
+  call.helper_args[1] = 2;
+  call.helper_args[2] = 5;
+  EXPECT_EQ(collect_uses(call), (std::vector<prism::IrTemp>{1, 2, 5}));
+}
+
 }  // namespace

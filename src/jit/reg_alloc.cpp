@@ -21,73 +21,6 @@ using LiveInterval = RegAllocScratch::LiveInterval;
 using ActiveEntry = RegAllocScratch::ActiveEntry;
 using IntervalAssignment = RegAllocScratch::IntervalAssignment;
 
-// Invokes `fn(temp)` for every source `IrTemp` operand read by `inst`.
-template <typename Fn>
-void ForEachUse(const IrInst& inst, Fn&& fn) {
-  switch (inst.op) {
-    case IrOp::CONST_I64:
-    case IrOp::READ_GPR:
-    case IrOp::READ_FPR:
-    case IrOp::READ_PC_PAGE_BASE:
-    case IrOp::EXIT_DIRECT:
-      return;
-
-    case IrOp::MOV:
-    case IrOp::SEXT32:
-    case IrOp::ZEXT32:
-    case IrOp::WRITE_GPR:
-    case IrOp::WRITE_FPR:
-    case IrOp::GUEST_LOAD:
-    case IrOp::EXIT_INDIRECT:
-      fn(inst.src1);
-      return;
-
-    case IrOp::ADD:
-    case IrOp::SUB:
-    case IrOp::MUL:
-    case IrOp::MUL_H:
-    case IrOp::MUL_HU:
-    case IrOp::MUL_HSU:
-    case IrOp::DIV:
-    case IrOp::DIV_U:
-    case IrOp::REM:
-    case IrOp::REM_U:
-    case IrOp::AND:
-    case IrOp::OR:
-    case IrOp::XOR:
-    case IrOp::SHL:
-    case IrOp::SHR_U:
-    case IrOp::SHR_S:
-    case IrOp::ADD_W:
-    case IrOp::SUB_W:
-    case IrOp::MUL_W:
-    case IrOp::DIV_W:
-    case IrOp::DIV_UW:
-    case IrOp::REM_W:
-    case IrOp::REM_UW:
-    case IrOp::SHL_W:
-    case IrOp::SHR_UW:
-    case IrOp::SHR_SW:
-    case IrOp::SET_COND:
-    case IrOp::GUEST_STORE:
-    case IrOp::BRANCH_COND:
-      fn(inst.src1);
-      fn(inst.src2);
-      return;
-
-    case IrOp::CALL_HELPER: {
-      const uint8_t argc = std::min<uint8_t>(inst.helper_argc, 4);
-      for (uint8_t i = 0; i < argc; ++i) {
-        fn(inst.helper_args[i]);
-      }
-      return;
-    }
-
-    case IrOp::FENCE:
-      return;
-  }
-}
-
 // Computes closed `[first_touch, last_touch]` intervals and `crosses_call`
 // flags for all referenced non-elided temporaries, sorted by `(start, end, temp)`.
 void BuildLiveIntervals(const IrBlock& block, const std::vector<uint8_t>* elided_temps,
@@ -131,7 +64,7 @@ void BuildLiveIntervals(const IrBlock& block, const std::vector<uint8_t>* elided
       s.call_sites.push_back(i);
     }
 
-    ForEachUse(inst, [&](IrTemp src) { touch(src, i); });
+    ForEachIrUse(inst, [&](IrTemp src) { touch(src, i); });
     touch(inst.dst, i);
   }
 

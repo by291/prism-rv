@@ -74,8 +74,10 @@ class IrBuilder {
 
   // C-ABI helper invocation (`uint64_t fn(CpuState*, a0, a1, a2, a3)`).
   // Allocates and returns a destination temp iff `has_ret == true`.
-  IrTemp EmitCallHelper(void* fn, std::initializer_list<IrTemp> args = {}, bool has_ret = true);
-  IrTemp EmitCallHelper(void* fn, const IrTemp* args, uint8_t argc, bool has_ret = true);
+  IrTemp EmitCallHelper(void* fn, std::initializer_list<IrTemp> args = {}, bool has_ret = true,
+                        CallHelperEffect effect = CallHelperEffect::CLOBBER_ALL);
+  IrTemp EmitCallHelper(void* fn, const IrTemp* args, uint8_t argc, bool has_ret = true,
+                        CallHelperEffect effect = CallHelperEffect::CLOBBER_ALL);
 
   // Full inner-shareable memory ordering barrier (`FENCE` -> ARM64 `dmb ish`).
   void EmitFence();

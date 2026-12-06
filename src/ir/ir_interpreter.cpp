@@ -212,6 +212,9 @@ void RunIrBlock(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hooks
       case IrOp::FENCE:
         std::atomic_thread_fence(std::memory_order_seq_cst);
         break;
+
+      case IrOp::COUNT:
+        break;
     }
 
     ++ip;
