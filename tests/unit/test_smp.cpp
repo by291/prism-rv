@@ -6,9 +6,11 @@
 
 #include <unistd.h>
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -19,7 +21,9 @@
 #include "core/status.hpp"
 #include "core/types.hpp"
 #include "devices/clint.hpp"
+#include "devices/plic.hpp"
 #include "devices/sifive_test.hpp"
+#include "devices/uart16550.hpp"
 
 namespace {
 
@@ -91,6 +95,12 @@ constexpr uint32_t EncodeAddi(int32_t imm12, RegIdx rs1, RegIdx rd) {
 }
 constexpr uint32_t EncodeSlli(uint32_t shamt, RegIdx rs1, RegIdx rd) {
   return EncodeI(static_cast<int32_t>(shamt & 0x3FU), rs1, 1U, rd, 0x13U);
+}
+constexpr uint32_t EncodeLbu(int32_t imm12, RegIdx rs1, RegIdx rd) {
+  return EncodeI(imm12, rs1, 4U, rd, 0x03U);
+}
+constexpr uint32_t EncodeSb(int32_t imm12, RegIdx rs2, RegIdx rs1) {
+  return EncodeS(imm12, rs2, rs1, 0U, 0x23U);
 }
 constexpr uint32_t EncodeLd(int32_t imm12, RegIdx rs1, RegIdx rd) {
   return EncodeI(imm12, rs1, 3U, rd, 0x03U);
@@ -550,6 +560,113 @@ TEST(SmpTest, CrossHartLiveSmcInvalidatesHotLoop) {
   uint64_t exited = 0;
   ASSERT_TRUE(machine->Bus().ReadPhys(kDataBase + 8ULL, 8, exited));
   EXPECT_EQ(exited, 1ULL);
+}
+
+TEST(SmpTest, Hart0WfiPollsStdinWhileSiblingHartRemainsActive) {
+  // Regression test for review Important #4: Hart 0 sleeps in `WFI` waiting for
+  // UART RX PLIC IRQ 10 while Hart 1 spins continuously (so `sleeping_harts_`
+  // never reaches `num_harts`). Hart 0 must still poll `STDIN_FILENO` and wake.
+  int pipe_fds[2] = {-1, -1};
+  ASSERT_EQ(::pipe(pipe_fds), 0);
+  const int saved_stdin = ::dup(STDIN_FILENO);
+  ASSERT_GE(saved_stdin, 0);
+  ASSERT_EQ(::dup2(pipe_fds[0], STDIN_FILENO), STDIN_FILENO);
+  ::close(pipe_fds[0]);
+
+  struct StdinRestoreGuard {
+    int saved_fd;
+    int write_fd;
+    ~StdinRestoreGuard() {
+      ::dup2(saved_fd, STDIN_FILENO);
+      ::close(saved_fd);
+      if (write_fd >= 0) {
+        ::close(write_fd);
+      }
+    }
+  } restore_guard{saved_stdin, pipe_fds[1]};
+
+  std::vector<uint32_t> code;
+  EmitLoadAddr32(code, 8, static_cast<uint32_t>(kDataBase));  // s0 = kDataBase
+  code.push_back(EncodeCsrrs(9, prism::csr::kMhartid, 0));    // s1 = mhartid
+  const size_t bne_hart1_idx = code.size();
+  code.push_back(0);  // Patched below: `bne s1, x0, hart1_spin`
+
+  // Hart 0: configure UART0 RX IRQ enable (`IER = 1`), PLIC priority/enable/threshold
+  // for Hart 0 M-mode context 0, install `mtvec`, enable `mie.MEIE` + `mstatus.MIE`,
+  // then park in `wfi`.
+  code.push_back(EncodeLui(static_cast<uint32_t>(prism::Uart16550::kBaseAddr >> 12), 5));  // t0
+  code.push_back(EncodeAddi(1, 0, 6));                                                     // t1 = 1
+  code.push_back(EncodeSb(1, 6, 5));  // UART IER = 0x01 (RX ready IRQ)
+
+  code.push_back(EncodeLui(static_cast<uint32_t>(prism::Plic::kBaseAddr >> 12), 7));  // t2 = PLIC
+  code.push_back(EncodeSw(40, 6, 7));          // PLIC priority[10] = 1
+  EmitLoadAddr32(code, 28, static_cast<uint32_t>(prism::Plic::kBaseAddr + 0x2000ULL));
+  code.push_back(EncodeAddi(1 << 10, 0, 29));  // bit 10 = UART IRQ 10
+  code.push_back(EncodeSw(0, 29, 28));         // PLIC enable[ctx 0] = (1 << 10)
+  EmitLoadAddr32(code, 28, static_cast<uint32_t>(prism::Plic::kBaseAddr + 0x200000ULL));
+  code.push_back(EncodeSw(0, 0, 28));          // PLIC threshold[ctx 0] = 0
+
+  const size_t patch_mtvec_idx = code.size();
+  code.resize(code.size() + 4U, EncodeNop());
+  code.push_back(EncodeCsrrw(0, prism::csr::kMtvec, 28));
+  code.push_back(EncodeSlli(11U, 6, 29));                // t4 = 1 << 11 (mie.MEIE)
+  code.push_back(EncodeCsrrs(0, prism::csr::kMie, 29));  // mie |= MEIE
+  code.push_back(EncodeAddi(8, 0, 29));                  // mstatus.MIE = bit 3
+  code.push_back(EncodeCsrrs(0, prism::csr::kMstatus, 29));
+
+  const size_t wfi_loop_idx = code.size();
+  code.push_back(EncodeWfi());
+  code.push_back(EncodeJal(static_cast<int32_t>((wfi_loop_idx - code.size()) * 4), 0));
+
+  // Trap handler: read received byte from UART RBR (`t0 + 0`), store to `kDataBase`,
+  // and trigger `SifiveTest` poweroff pass.
+  const size_t trap_idx = code.size();
+  const uint32_t trap_pc = static_cast<uint32_t>(kCodeBase + trap_idx * sizeof(uint32_t));
+  code.push_back(EncodeLbu(0, 5, 29));  // t4 = UART RBR
+  code.push_back(EncodeSd(0, 29, 8));   // *(uint64_t*)kDataBase = rx_byte
+  EmitSifivePoweroffPass(code, 30, 31);
+
+  // Hart 1: spin continuously so sibling hart stays active while Hart 0 sleeps.
+  const size_t hart1_spin_idx = code.size();
+  code.push_back(EncodeJal(0, 0));
+
+  code[bne_hart1_idx] = EncodeBne(static_cast<int32_t>((hart1_spin_idx - bne_hart1_idx) * 4), 0, 9);
+  std::vector<uint32_t> load_mtvec;
+  EmitLoadAddr32(load_mtvec, 28, trap_pc);
+  ASSERT_LE(load_mtvec.size(), 4U);
+  for (size_t i = 0; i < load_mtvec.size(); ++i) {
+    code[patch_mtvec_idx + i] = load_mtvec[i];
+  }
+
+  TempElfFile elf("wfi_stdin_smp", kCodeBase, {{kCodeBase, code}});
+
+  MachineConfig cfg{};
+  cfg.kernel_path = elf.Path();
+  cfg.ram_mb = 4;
+  cfg.num_harts = 2;
+  cfg.exec_mode = MachineConfig::ExecMode::JIT;
+  cfg.enable_stdin = true;
+
+  auto machine_res = Machine::Create(cfg);
+  ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
+  auto machine = std::move(machine_res).Value();
+
+  std::thread feeder([write_fd = pipe_fds[1]]() {
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    const uint8_t ch = 'Z';
+    const ssize_t written = ::write(write_fd, &ch, 1);
+    (void)written;
+  });
+
+  auto rc = machine->Run();
+  feeder.join();
+
+  ASSERT_TRUE(rc.IsOk()) << rc.GetStatus().Message();
+  EXPECT_EQ(rc.Value(), 0);
+
+  uint64_t received = 0;
+  ASSERT_TRUE(machine->Bus().ReadPhys(kDataBase, 8, received));
+  EXPECT_EQ(received, static_cast<uint64_t>('Z'));
 }
 
 }  // namespace

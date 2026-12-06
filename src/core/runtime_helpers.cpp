@@ -421,6 +421,9 @@ uint64_t HelperAmo(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
         }
 
         InvalidateReservationIfOverlapping(*cpu, tr.paddr, size);
+        // Full fence before checking `IsCodePage` matches `HandleStoreTlbAndSmc`
+        // under the C++20 memory model for Dekker SMP SMC coherence.
+        std::atomic_thread_fence(std::memory_order_seq_cst);
         if (env->bus->IsCodePage(tr.paddr) && env->on_code_page_write) {
           env->on_code_page_write(tr.paddr & ~kPageMask);
         }
@@ -597,6 +600,7 @@ uint64_t HelperSc(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t
           return 1ULL;
         }
 
+        std::atomic_thread_fence(std::memory_order_seq_cst);
         if (env->bus->IsCodePage(tr.paddr) && env->on_code_page_write) {
           env->on_code_page_write(tr.paddr & ~kPageMask);
         }

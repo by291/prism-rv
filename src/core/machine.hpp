@@ -272,7 +272,7 @@ class Machine {
   uint64_t insns_per_tick_ = 1;
   double wall_seconds_ = 0.0;
 
-  bool stdin_eof_ = false;
+  std::atomic<bool> stdin_eof_{false};
   bool ctrl_a_pending_ = false;
   bool trace_tb_ = false;
   bool trace_trap_ = false;

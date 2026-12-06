@@ -884,7 +884,7 @@ bool Machine::DeliverPendingIrq(Hart& hart) {
 }
 
 bool Machine::PollStdin(int timeout_ms, bool tty_active) {
-  if (!cfg_.enable_stdin || stdin_eof_) {
+  if (!cfg_.enable_stdin || stdin_eof_.load(std::memory_order_acquire)) {
     return false;
   }
 
@@ -898,7 +898,7 @@ bool Machine::PollStdin(int timeout_ms, bool tty_active) {
   }
 
   if ((pfd.revents & (POLLERR | POLLNVAL)) != 0 && (pfd.revents & POLLIN) == 0) {
-    stdin_eof_ = true;
+    stdin_eof_.store(true, std::memory_order_release);
     return false;
   }
 
@@ -909,14 +909,14 @@ bool Machine::PollStdin(int timeout_ms, bool tty_active) {
   uint8_t buf[64];
   const ssize_t n = ::read(STDIN_FILENO, buf, sizeof(buf));
   if (n == 0) {
-    stdin_eof_ = true;
+    stdin_eof_.store(true, std::memory_order_release);
     return false;
   }
   if (n < 0) {
     if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
       return false;
     }
-    stdin_eof_ = true;
+    stdin_eof_.store(true, std::memory_order_release);
     return false;
   }
 
@@ -972,7 +972,7 @@ bool Machine::HandleWfiIdleSingleHart(Hart& hart, bool tty_active) {
     return true;
   }
 
-  const bool can_poll_stdin = cfg_.enable_stdin && !stdin_eof_;
+  const bool can_poll_stdin = cfg_.enable_stdin && !stdin_eof_.load(std::memory_order_acquire);
   const int gdb_fd = gdb_stub_ ? gdb_stub_->PollFd() : -1;
   if (!can_poll_stdin && gdb_fd < 0 && next_timer == std::numeric_limits<uint64_t>::max()) {
     logger_->warn("WFI executed with no enabled timers or stdin source; halting");
@@ -1071,7 +1071,7 @@ bool Machine::HandleWfiIdleMultiHart(Hart& hart, bool tty_active) {
     next_timer = std::min(next_timer, cmp);
   }
 
-  const bool can_poll_stdin = cfg_.enable_stdin && !stdin_eof_;
+  const bool can_poll_stdin = cfg_.enable_stdin && !stdin_eof_.load(std::memory_order_acquire);
   auto has_enabled_wake = [&]() {
     if (stop_requested_.load(std::memory_order_acquire) || g_sigint_received != 0) {
       return true;
@@ -1250,30 +1250,48 @@ Result<CompiledTb*> Machine::ResolveTb(Hart& hart, Addr pc) {
     return static_cast<CompiledTb*>(nullptr);
   }
 
-  std::optional<Addr> straddle_paddr2;
-  if ((pc & kPageMask) == kStraddlePageOffset) {
-    uint64_t lo16 = 0;
-    if (!bus_.ReadPhys(tr.paddr, 2, lo16)) {
-      RaiseImmediateTrap(hart, TrapCause::Exception(ExceptionCode::INSTRUCTION_ACCESS_FAULT, pc));
-      return static_cast<CompiledTb*>(nullptr);
-    }
-    if ((lo16 & 0x3ULL) == 0x3ULL) {
-      const TranslateResult tr2 =
-          hart.mmu.Translate(hart.cpu, hart.csrs, pc + 2ULL, AccessType::FETCH);
-      if (!tr2.ok) {
-        RaiseImmediateTrap(hart, tr2.fault);
-        return static_cast<CompiledTb*>(nullptr);
-      }
-      if (!bus_.IsPhysMapped(tr2.paddr, 2)) {
-        RaiseImmediateTrap(
-            hart, TrapCause::Exception(ExceptionCode::INSTRUCTION_ACCESS_FAULT, pc + 2ULL));
-        return static_cast<CompiledTb*>(nullptr);
-      }
-      straddle_paddr2 = tr2.paddr;
-    }
-  } else if (!bus_.IsPhysMapped(tr.paddr, 2)) {
+  if (!bus_.IsPhysMapped(tr.paddr, 2)) {
     RaiseImmediateTrap(hart, TrapCause::Exception(ExceptionCode::INSTRUCTION_ACCESS_FAULT, pc));
     return static_cast<CompiledTb*>(nullptr);
+  }
+
+  // CRITICAL SMP ORDERING: mark `tr.paddr` (and shoot down remote `write_tag`s)
+  // BEFORE inspecting `lo16` at `0xFFE` or calling `TranslateBlock()`, so a
+  // remote hart cannot concurrently turn a 16-bit RVC at `0xFFE` into a 32-bit
+  // page-straddling instruction whose second page escapes SMC tracking.
+  std::optional<Addr> straddle_paddr2;
+  auto mark_and_check_straddle = [&]() -> bool {
+    straddle_paddr2.reset();
+    MarkHartCodePage(hart, tr.paddr);
+    if ((pc & kPageMask) == kStraddlePageOffset) {
+      uint64_t lo16 = 0;
+      if (!bus_.ReadPhys(tr.paddr, 2, lo16)) {
+        RaiseImmediateTrap(hart, TrapCause::Exception(ExceptionCode::INSTRUCTION_ACCESS_FAULT, pc));
+        return false;
+      }
+      if ((lo16 & 0x3ULL) == 0x3ULL) {
+        const TranslateResult tr2 =
+            hart.mmu.Translate(hart.cpu, hart.csrs, pc + 2ULL, AccessType::FETCH);
+        if (!tr2.ok) {
+          RaiseImmediateTrap(hart, tr2.fault);
+          return false;
+        }
+        if (!bus_.IsPhysMapped(tr2.paddr, 2)) {
+          RaiseImmediateTrap(
+              hart, TrapCause::Exception(ExceptionCode::INSTRUCTION_ACCESS_FAULT, pc + 2ULL));
+          return false;
+        }
+        straddle_paddr2 = tr2.paddr;
+        MarkHartCodePage(hart, *straddle_paddr2);
+      }
+    }
+    return true;
+  };
+
+  if ((pc & kPageMask) == kStraddlePageOffset) {
+    if (!mark_and_check_straddle()) {
+      return static_cast<CompiledTb*>(nullptr);
+    }
   }
 
   const TbKey key{tr.paddr, hart.cpu.priv, BuildTbFlags(hart.csrs, hart.cpu, pc)};
@@ -1284,16 +1302,12 @@ Result<CompiledTb*> Machine::ResolveTb(Hart& hart, Addr pc) {
     }
   }
 
-  // CRITICAL SMP ORDERING: mark the physical code page(s) and shoot down remote
-  // `SoftTlbEntry::write_tag` slots BEFORE `TranslateBlock()` fetches guest
-  // instruction bytes, ensuring no concurrent store can slip past SMC tracking.
-  MarkHartCodePage(hart, tr.paddr);
-  if (straddle_paddr2.has_value()) {
-    MarkHartCodePage(hart, *straddle_paddr2);
+  if ((pc & kPageMask) != kStraddlePageOffset) {
+    MarkHartCodePage(hart, tr.paddr);
   }
 
   const auto* bps = (hart.hart_id == 0U && !all_breakpoints_.empty()) ? &all_breakpoints_ : nullptr;
-  const IrBlock block = hart.translator.TranslateBlock(hart.cpu, hart.csrs, hart.mmu, pc, bps);
+  IrBlock block = hart.translator.TranslateBlock(hart.cpu, hart.csrs, hart.mmu, pc, bps);
   if (cfg_.dump_ir) {
     logger_->info("[ir] hart={} pc=0x{:x}\n{}", hart.hart_id, pc, PrintIr(block));
   }
@@ -1304,11 +1318,14 @@ Result<CompiledTb*> Machine::ResolveTb(Hart& hart, Addr pc) {
   }
   CompiledTb compiled = compiled_res.Value();
   if (compiled.entry == nullptr) {
+    // `CodeCache` is full: flushing clears this hart's code-page bits, so we
+    // MUST re-mark the page(s) and re-translate fresh IR after the flush rather
+    // than compiling stale pre-flush guest bytes.
     FlushAllJit(hart);
-    MarkHartCodePage(hart, tr.paddr);
-    if (straddle_paddr2.has_value()) {
-      MarkHartCodePage(hart, *straddle_paddr2);
+    if (!mark_and_check_straddle()) {
+      return static_cast<CompiledTb*>(nullptr);
     }
+    block = hart.translator.TranslateBlock(hart.cpu, hart.csrs, hart.mmu, pc, bps);
     compiled_res = hart.jit->backend.Compile(block, hart.jit->code_cache);
     if (!compiled_res.IsOk()) {
       return compiled_res.GetStatus();
@@ -1509,9 +1526,14 @@ bool Machine::SyncAfterSlice(Hart& hart, uint64_t max_expected_delta, int& exit_
   }
 
   if (cfg_.enable_htif && tohost_addr_.has_value()) {
-    if (const uint8_t* ptr = bus_.DramHostPtr(*tohost_addr_, sizeof(uint64_t))) {
+    if (uint8_t* ptr = bus_.DramHostPtr(*tohost_addr_, sizeof(uint64_t))) {
       uint64_t tohost = 0;
-      std::memcpy(&tohost, ptr, sizeof(tohost));
+      if ((reinterpret_cast<uintptr_t>(ptr) & 7ULL) == 0ULL) {
+        tohost = std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(ptr))
+                     .load(std::memory_order_acquire);
+      } else {
+        std::memcpy(&tohost, ptr, sizeof(tohost));
+      }
       if (tohost != 0ULL) {
         int code = 0;
         if (tohost != 1ULL) {
@@ -1637,9 +1659,13 @@ Status Machine::RunHartLoop(Hart& hart, bool is_primary, bool tty_active) {
       }
     }
 
-    if (is_primary && cfg_.enable_stdin && !stdin_eof_ &&
-        hart.stats.guest_insns >= next_stdin_poll_insns_) {
-      next_stdin_poll_insns_ = hart.stats.guest_insns + kStdinPollInsnInterval;
+    // Also poll stdin when Hart 0 wakes briefly from `WFI` while sibling harts
+    // remain active so UART RX input and `Ctrl-A x` are never starved.
+    if (is_primary && cfg_.enable_stdin && !stdin_eof_.load(std::memory_order_acquire) &&
+        (hart.env.wfi_requested || hart.stats.guest_insns >= next_stdin_poll_insns_)) {
+      if (hart.stats.guest_insns >= next_stdin_poll_insns_) {
+        next_stdin_poll_insns_ = hart.stats.guest_insns + kStdinPollInsnInterval;
+      }
       if (PollStdin(/*timeout_ms=*/0, tty_active)) {
         RequestStop(0);
         break;
@@ -1720,8 +1746,11 @@ Result<int> Machine::Run() {
   g_sigint_received = 0;
   stop_requested_.store(false, std::memory_order_release);
   final_exit_code_.store(0, std::memory_order_release);
+  total_guest_insns_.store(0, std::memory_order_relaxed);
   has_worker_error_.store(false, std::memory_order_release);
   worker_error_ = Status::Ok();
+  stdin_eof_.store(false, std::memory_order_release);
+  next_stdin_poll_insns_ = 0;
   sleeping_harts_ = 0;
   hart_next_timer_.fill(std::numeric_limits<uint64_t>::max());
 
