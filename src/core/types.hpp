@@ -42,7 +42,7 @@ enum class PrivMode : uint8_t {
 };
 
 // Human-readable label for trace logs and diagnostic dumps.
-constexpr std::string_view priv_mode_name(PrivMode mode) noexcept {
+constexpr std::string_view PrivModeName(PrivMode mode) noexcept {
     switch (mode) {
         case PrivMode::User:
             return "U";

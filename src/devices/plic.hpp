@@ -56,19 +56,19 @@ public:
     Plic() = default;
 
     // Updates the external level-triggered interrupt line for `irq` (`1..1023`).
-    void set_irq(uint32_t irq, bool level) noexcept;
+    void SetIrq(uint32_t irq, bool level) noexcept;
 
-    bool meip_pending() const noexcept { return context_pending_[kContextMMode]; }
-    bool seip_pending() const noexcept { return context_pending_[kContextSMode]; }
+    bool MeipPending() const noexcept { return context_pending_[kContextMMode]; }
+    bool SeipPending() const noexcept { return context_pending_[kContextSMode]; }
 
-    uint64_t read(uint64_t offset, uint8_t size) override;
-    void write(uint64_t offset, uint8_t size, uint64_t value) override;
+    uint64_t Read(uint64_t offset, uint8_t size) override;
+    void Write(uint64_t offset, uint8_t size, uint64_t value) override;
 
 private:
-    uint32_t highest_pending_irq(uint32_t ctx) const noexcept;
-    uint32_t claim_irq(uint32_t ctx) noexcept;
-    void complete_irq(uint32_t ctx, uint32_t irq) noexcept;
-    void update_context_outputs() noexcept;
+    uint32_t HighestPendingIrq(uint32_t ctx) const noexcept;
+    uint32_t ClaimIrq(uint32_t ctx) noexcept;
+    void CompleteIrq(uint32_t ctx, uint32_t irq) noexcept;
+    void UpdateContextOutputs() noexcept;
 
     std::array<uint32_t, kMaxIrqs> priorities_{};
     std::array<uint32_t, kNumWords> level_words_{};

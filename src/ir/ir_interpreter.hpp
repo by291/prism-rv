@@ -46,6 +46,6 @@ struct IrRuntimeHooks {
 // Executes `block` once against `cpu`, stopping cleanly on any synchronous trap
 // (`guest_load`/`guest_store` returning `false` or `cpu.trap_pending`) or upon
 // reaching `ExitDirect` / `ExitIndirect`.
-void run_ir_block(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hooks);
+void RunIrBlock(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hooks);
 
 }  // namespace prism

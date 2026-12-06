@@ -21,11 +21,11 @@
 
 namespace {
 
-extern "C" uint64_t dummy_helper(void*, uint64_t, uint64_t, uint64_t, uint64_t) {
+extern "C" uint64_t DummyHelper(void*, uint64_t, uint64_t, uint64_t, uint64_t) {
     return 0;
 }
 
-bool contains_reg(const std::vector<prism::PhysReg>& pool, prism::PhysReg reg) {
+bool ContainsReg(const std::vector<prism::PhysReg>& pool, prism::PhysReg reg) {
     return std::find(pool.begin(), pool.end(), reg) != pool.end();
 }
 
@@ -41,8 +41,8 @@ bool contains_reg(const std::vector<prism::PhysReg>& pool, prism::PhysReg reg) {
 //      spill offsets (if spilled).
 //   5. `used_callee_saved_mask` matches the exact set of assigned `callee_saved`
 //      registers (`< 32`).
-void verify_allocation_invariants(const prism::IrBlock& block, const prism::TargetRegInfo& target,
-                                  const prism::RegAllocResult& res) {
+void VerifyAllocationInvariants(const prism::IrBlock& block, const prism::TargetRegInfo& target,
+                                const prism::RegAllocResult& res) {
     ASSERT_EQ(res.locations.size(), block.temp_count);
     EXPECT_EQ(res.spill_bytes_needed % 16U, 0U);
 
@@ -70,7 +70,7 @@ void verify_allocation_invariants(const prism::IrBlock& block, const prism::Targ
 
     for (size_t i = 0; i < n; ++i) {
         const prism::IrInst& inst = block.insts[i];
-        if (prism::ir_op_can_trap(inst.op)) {
+        if (prism::IrOpCanTrap(inst.op)) {
             call_sites.push_back(i);
         }
 
@@ -131,8 +131,8 @@ void verify_allocation_invariants(const prism::IrBlock& block, const prism::Targ
             EXPECT_LE(static_cast<uint32_t>(loc.spill_offset) + slot_bytes, res.spill_bytes_needed)
                 << "temp t" << t;
         } else {
-            const bool in_caller = contains_reg(target.caller_saved, loc.reg);
-            const bool in_callee = contains_reg(target.callee_saved, loc.reg);
+            const bool in_caller = ContainsReg(target.caller_saved, loc.reg);
+            const bool in_callee = ContainsReg(target.callee_saved, loc.reg);
             EXPECT_TRUE(in_caller || in_callee)
                 << "temp t" << t << " assigned unknown PhysReg " << static_cast<int>(loc.reg);
             if (iv.crosses_call) {
@@ -182,7 +182,7 @@ TEST(RegAllocTest, EmptyBlockAndUnusedTemps) {
     // Completely empty block.
     {
         const prism::IrBlock empty{};
-        const prism::RegAllocResult res = prism::allocate_registers(empty, target);
+        const prism::RegAllocResult res = prism::AllocateRegisters(empty, target);
         EXPECT_TRUE(res.locations.empty());
         EXPECT_EQ(res.spill_bytes_needed, 0U);
         EXPECT_EQ(res.used_callee_saved_mask, 0U);
@@ -192,8 +192,8 @@ TEST(RegAllocTest, EmptyBlockAndUnusedTemps) {
     {
         prism::IrBlock unused{};
         unused.temp_count = 4;
-        const prism::RegAllocResult res = prism::allocate_registers(unused, target);
-        verify_allocation_invariants(unused, target, res);
+        const prism::RegAllocResult res = prism::AllocateRegisters(unused, target);
+        VerifyAllocationInvariants(unused, target, res);
         EXPECT_EQ(res.spill_bytes_needed, 0U);
         EXPECT_EQ(res.used_callee_saved_mask, 0U);
     }
@@ -202,19 +202,19 @@ TEST(RegAllocTest, EmptyBlockAndUnusedTemps) {
     // (ConstI64 and GuestLoad with unused dst).
     {
         prism::IrBuilder b(0x80000000ULL);
-        const prism::IrTemp t_dead_const = b.emit_const(42);
-        const prism::IrTemp t_unreferenced = b.alloc_temp();
+        const prism::IrTemp t_dead_const = b.EmitConst(42);
+        const prism::IrTemp t_unreferenced = b.AllocTemp();
         (void)t_dead_const;
         (void)t_unreferenced;
-        const prism::IrTemp t_addr = b.emit_const(0x1000);
-        const prism::IrTemp t_dead_load = b.emit_guest_load(prism::MemWidth::U64, t_addr);
+        const prism::IrTemp t_addr = b.EmitConst(0x1000);
+        const prism::IrTemp t_dead_load = b.EmitGuestLoad(prism::MemWidth::U64, t_addr);
         (void)t_dead_load;
-        b.emit_exit_direct(0, 0x80000004ULL, 1);
+        b.EmitExitDirect(0, 0x80000004ULL, 1);
 
         std::string err;
-        ASSERT_TRUE(prism::verify_ir(b.block(), &err)) << err;
-        const prism::RegAllocResult res = prism::allocate_registers(b.block(), target);
-        verify_allocation_invariants(b.block(), target, res);
+        ASSERT_TRUE(prism::VerifyIr(b.Block(), &err)) << err;
+        const prism::RegAllocResult res = prism::AllocateRegisters(b.Block(), target);
+        VerifyAllocationInvariants(b.Block(), target, res);
         EXPECT_EQ(res.spill_bytes_needed, 0U);
         EXPECT_NE(res.locations[t_dead_const].reg, prism::kNoPhysReg);
         EXPECT_NE(res.locations[t_dead_load].reg, prism::kNoPhysReg);
@@ -232,19 +232,19 @@ TEST(RegAllocTest, NonOverlappingIntervalsReusePhysicalRegister) {
     };
 
     prism::IrBuilder b(0x80000000ULL);
-    const prism::IrTemp t0 = b.emit_const(11);
-    b.emit_write_gpr(1, t0);
-    const prism::IrTemp t1 = b.emit_const(22);
-    b.emit_write_gpr(2, t1);
-    const prism::IrTemp t2 = b.emit_const(33);
-    b.emit_write_gpr(3, t2);
-    b.emit_exit_direct(0, 0x80000010ULL, 3);
+    const prism::IrTemp t0 = b.EmitConst(11);
+    b.EmitWriteGpr(1, t0);
+    const prism::IrTemp t1 = b.EmitConst(22);
+    b.EmitWriteGpr(2, t1);
+    const prism::IrTemp t2 = b.EmitConst(33);
+    b.EmitWriteGpr(3, t2);
+    b.EmitExitDirect(0, 0x80000010ULL, 3);
 
     std::string err;
-    ASSERT_TRUE(prism::verify_ir(b.block(), &err)) << err;
+    ASSERT_TRUE(prism::VerifyIr(b.Block(), &err)) << err;
 
-    const prism::RegAllocResult res = prism::allocate_registers(b.block(), single_reg_target);
-    verify_allocation_invariants(b.block(), single_reg_target, res);
+    const prism::RegAllocResult res = prism::AllocateRegisters(b.Block(), single_reg_target);
+    VerifyAllocationInvariants(b.Block(), single_reg_target, res);
 
     EXPECT_EQ(res.spill_bytes_needed, 0U);
     EXPECT_EQ(res.used_callee_saved_mask, 0U);
@@ -262,41 +262,41 @@ TEST(RegAllocTest, CallSpanningIntervalsRequireCalleeSavedAcrossAllCallSites) {
     };
 
     prism::IrBuilder b(0x80000000ULL);
-    const prism::IrTemp t_span_helper = b.emit_const(1);
-    const prism::IrTemp t_span_load = b.emit_const(2);
-    const prism::IrTemp t_span_store = b.emit_const(3);
-    const prism::IrTemp t_short = b.emit_const(4);
-    b.emit_write_gpr(5, t_short);  // Dies before any call site -> prefers caller-saved.
+    const prism::IrTemp t_span_helper = b.EmitConst(1);
+    const prism::IrTemp t_span_load = b.EmitConst(2);
+    const prism::IrTemp t_span_store = b.EmitConst(3);
+    const prism::IrTemp t_short = b.EmitConst(4);
+    b.EmitWriteGpr(5, t_short);  // Dies before any call site -> prefers caller-saved.
 
     // Call site #1: CallHelper.
-    const prism::IrTemp t_arg = b.emit_const(99);
-    (void)b.emit_call_helper(reinterpret_cast<void*>(&dummy_helper), {t_arg}, false);
-    b.emit_write_gpr(6, t_span_helper);  // Ends t_span_helper after CallHelper.
+    const prism::IrTemp t_arg = b.EmitConst(99);
+    (void)b.EmitCallHelper(reinterpret_cast<void*>(&DummyHelper), {t_arg}, false);
+    b.EmitWriteGpr(6, t_span_helper);  // Ends t_span_helper after CallHelper.
 
     // Call site #2: GuestLoad (SoftTLB slow path is a C++ call).
-    const prism::IrTemp t_vaddr = b.emit_const(0x2000);
-    const prism::IrTemp t_loaded = b.emit_guest_load(prism::MemWidth::U64, t_vaddr);
-    b.emit_write_gpr(7, t_loaded);
-    b.emit_write_gpr(8, t_span_load);  // Ends t_span_load after GuestLoad.
+    const prism::IrTemp t_vaddr = b.EmitConst(0x2000);
+    const prism::IrTemp t_loaded = b.EmitGuestLoad(prism::MemWidth::U64, t_vaddr);
+    b.EmitWriteGpr(7, t_loaded);
+    b.EmitWriteGpr(8, t_span_load);  // Ends t_span_load after GuestLoad.
 
     // Call site #3: GuestStore (SoftTLB slow path is a C++ call).
-    const prism::IrTemp t_st_addr = b.emit_const(0x3000);
-    const prism::IrTemp t_st_val = b.emit_const(0xDEAD);
-    b.emit_guest_store(prism::MemWidth::U64, t_st_addr, t_st_val);
-    b.emit_write_gpr(9, t_span_store);  // Ends t_span_store after GuestStore.
-    b.emit_exit_direct(0, 0x80000020ULL, 4);
+    const prism::IrTemp t_st_addr = b.EmitConst(0x3000);
+    const prism::IrTemp t_st_val = b.EmitConst(0xDEAD);
+    b.EmitGuestStore(prism::MemWidth::U64, t_st_addr, t_st_val);
+    b.EmitWriteGpr(9, t_span_store);  // Ends t_span_store after GuestStore.
+    b.EmitExitDirect(0, 0x80000020ULL, 4);
 
     std::string err;
-    ASSERT_TRUE(prism::verify_ir(b.block(), &err)) << err;
+    ASSERT_TRUE(prism::VerifyIr(b.Block(), &err)) << err;
 
-    const prism::RegAllocResult res = prism::allocate_registers(b.block(), target);
-    verify_allocation_invariants(b.block(), target, res);
+    const prism::RegAllocResult res = prism::AllocateRegisters(b.Block(), target);
+    VerifyAllocationInvariants(b.Block(), target, res);
 
     EXPECT_EQ(res.spill_bytes_needed, 0U);
-    EXPECT_TRUE(contains_reg(target.caller_saved, res.locations[t_short].reg));
+    EXPECT_TRUE(ContainsReg(target.caller_saved, res.locations[t_short].reg));
     for (prism::IrTemp t : {t_span_helper, t_span_load, t_span_store}) {
         EXPECT_FALSE(res.locations[t].is_spilled);
-        EXPECT_TRUE(contains_reg(target.callee_saved, res.locations[t].reg));
+        EXPECT_TRUE(ContainsReg(target.callee_saved, res.locations[t].reg));
     }
 }
 
@@ -312,22 +312,22 @@ TEST(RegAllocTest, TempsStartingOrEndingAtCallSiteCanUseCallerSaved) {
     {
         prism::IrBuilder b(0x80000000ULL);
         // `t_arg` dies AT CallHelper (`last_use == call_idx`).
-        const prism::IrTemp t_arg = b.emit_const(0x1111);
+        const prism::IrTemp t_arg = b.EmitConst(0x1111);
         // `t_ret` is produced AT CallHelper (`first_def == call_idx`).
         const prism::IrTemp t_ret =
-            b.emit_call_helper(reinterpret_cast<void*>(&dummy_helper), {t_arg}, true);
+            b.EmitCallHelper(reinterpret_cast<void*>(&DummyHelper), {t_arg}, true);
         // `t_ret` dies AT GuestLoad (`last_use == load_idx`), `t_loaded` starts AT GuestLoad.
-        const prism::IrTemp t_loaded = b.emit_guest_load(prism::MemWidth::U32, t_ret);
+        const prism::IrTemp t_loaded = b.EmitGuestLoad(prism::MemWidth::U32, t_ret);
         // `t_loaded` dies AT GuestStore (`last_use == store_idx`).
-        const prism::IrTemp t_st_addr = b.emit_const(0x2000);
-        b.emit_guest_store(prism::MemWidth::U32, t_st_addr, t_loaded);
-        b.emit_exit_direct(0, 0x80000008ULL, 2);
+        const prism::IrTemp t_st_addr = b.EmitConst(0x2000);
+        b.EmitGuestStore(prism::MemWidth::U32, t_st_addr, t_loaded);
+        b.EmitExitDirect(0, 0x80000008ULL, 2);
 
         std::string err;
-        ASSERT_TRUE(prism::verify_ir(b.block(), &err)) << err;
+        ASSERT_TRUE(prism::VerifyIr(b.Block(), &err)) << err;
 
-        const prism::RegAllocResult res = prism::allocate_registers(b.block(), caller_only_target);
-        verify_allocation_invariants(b.block(), caller_only_target, res);
+        const prism::RegAllocResult res = prism::AllocateRegisters(b.Block(), caller_only_target);
+        VerifyAllocationInvariants(b.Block(), caller_only_target, res);
         EXPECT_EQ(res.spill_bytes_needed, 0U);
         EXPECT_EQ(res.used_callee_saved_mask, 0U);
     }
@@ -336,13 +336,13 @@ TEST(RegAllocTest, TempsStartingOrEndingAtCallSiteCanUseCallerSaved) {
     // `CallHelper` and MUST spill when `callee_saved` is empty.
     {
         prism::IrBuilder b(0x80000000ULL);
-        const prism::IrTemp t_arg = b.emit_const(0x1111);
-        (void)b.emit_call_helper(reinterpret_cast<void*>(&dummy_helper), {t_arg}, false);
-        b.emit_write_gpr(10, t_arg);
-        b.emit_exit_direct(0, 0x80000008ULL, 1);
+        const prism::IrTemp t_arg = b.EmitConst(0x1111);
+        (void)b.EmitCallHelper(reinterpret_cast<void*>(&DummyHelper), {t_arg}, false);
+        b.EmitWriteGpr(10, t_arg);
+        b.EmitExitDirect(0, 0x80000008ULL, 1);
 
-        const prism::RegAllocResult res = prism::allocate_registers(b.block(), caller_only_target);
-        verify_allocation_invariants(b.block(), caller_only_target, res);
+        const prism::RegAllocResult res = prism::AllocateRegisters(b.Block(), caller_only_target);
+        VerifyAllocationInvariants(b.Block(), caller_only_target, res);
         EXPECT_TRUE(res.locations[t_arg].is_spilled);
         EXPECT_EQ(res.locations[t_arg].spill_offset, 0);
         EXPECT_EQ(res.spill_bytes_needed, 16U);
@@ -359,19 +359,19 @@ TEST(RegAllocTest, ExhaustedCalleeSavedPoolSpillsNeverAssignsCallerSaved) {
     prism::IrBuilder b(0x80000000ULL);
     std::vector<prism::IrTemp> live_across;
     for (int i = 0; i < 5; ++i) {
-        live_across.push_back(b.emit_const(static_cast<uint64_t>(i + 1)));
+        live_across.push_back(b.EmitConst(static_cast<uint64_t>(i + 1)));
     }
-    (void)b.emit_call_helper(reinterpret_cast<void*>(&dummy_helper), {}, false);
+    (void)b.EmitCallHelper(reinterpret_cast<void*>(&DummyHelper), {}, false);
     for (int i = 0; i < 5; ++i) {
-        b.emit_write_gpr(static_cast<prism::RegIdx>(i + 1), live_across[i]);
+        b.EmitWriteGpr(static_cast<prism::RegIdx>(i + 1), live_across[i]);
     }
-    b.emit_exit_direct(0, 0x80000010ULL, 2);
+    b.EmitExitDirect(0, 0x80000010ULL, 2);
 
     std::string err;
-    ASSERT_TRUE(prism::verify_ir(b.block(), &err)) << err;
+    ASSERT_TRUE(prism::VerifyIr(b.Block(), &err)) << err;
 
-    const prism::RegAllocResult res = prism::allocate_registers(b.block(), target);
-    verify_allocation_invariants(b.block(), target, res);
+    const prism::RegAllocResult res = prism::AllocateRegisters(b.Block(), target);
+    VerifyAllocationInvariants(b.Block(), target, res);
 
     int in_callee_saved = 0;
     int spilled = 0;
@@ -379,8 +379,8 @@ TEST(RegAllocTest, ExhaustedCalleeSavedPoolSpillsNeverAssignsCallerSaved) {
         if (res.locations[t].is_spilled) {
             ++spilled;
         } else {
-            EXPECT_TRUE(contains_reg(target.callee_saved, res.locations[t].reg));
-            EXPECT_FALSE(contains_reg(target.caller_saved, res.locations[t].reg));
+            EXPECT_TRUE(ContainsReg(target.callee_saved, res.locations[t].reg));
+            EXPECT_FALSE(ContainsReg(target.caller_saved, res.locations[t].reg));
             ++in_callee_saved;
         }
     }
@@ -401,20 +401,20 @@ TEST(RegAllocTest, HighRegisterPressureTwentyLiveTempsOnFourRegisters) {
     std::vector<prism::IrTemp> temps;
     temps.reserve(20);
     for (int i = 0; i < 20; ++i) {
-        temps.push_back(b.emit_const(static_cast<uint64_t>(100 + i)));
+        temps.push_back(b.EmitConst(static_cast<uint64_t>(100 + i)));
     }
     // Keep all 20 temps simultaneously live through index 19 by reading them
     // sequentially afterwards.
     for (int i = 0; i < 20; ++i) {
-        b.emit_write_gpr(static_cast<prism::RegIdx>(1 + (i % 30)), temps[i]);
+        b.EmitWriteGpr(static_cast<prism::RegIdx>(1 + (i % 30)), temps[i]);
     }
-    b.emit_exit_direct(0, 0x80000050ULL, 20);
+    b.EmitExitDirect(0, 0x80000050ULL, 20);
 
     std::string err;
-    ASSERT_TRUE(prism::verify_ir(b.block(), &err)) << err;
+    ASSERT_TRUE(prism::VerifyIr(b.Block(), &err)) << err;
 
-    const prism::RegAllocResult res = prism::allocate_registers(b.block(), four_reg_target);
-    verify_allocation_invariants(b.block(), four_reg_target, res);
+    const prism::RegAllocResult res = prism::AllocateRegisters(b.Block(), four_reg_target);
+    VerifyAllocationInvariants(b.Block(), four_reg_target, res);
 
     int unspilled_count = 0;
     std::set<int32_t> spill_offsets;
@@ -443,21 +443,21 @@ TEST(RegAllocTest, RetroactiveEvictionDoesNotCollideWithExpiredSpillSlot) {
     };
 
     prism::IrBuilder b(0x80000000ULL);
-    const prism::IrTemp t_a = b.emit_const(1);                                    // [0, 7]
-    const prism::IrTemp t_c = b.emit_const(2);                                    // [1, 3]
-    (void)b.emit_call_helper(reinterpret_cast<void*>(&dummy_helper), {}, false);  // call @ 2
-    b.emit_write_gpr(1, t_c);                                                     // t_c ends @ 3
-    const prism::IrTemp t_b = b.emit_const(3);                                    // [4, 5]
-    b.emit_write_gpr(2, t_b);                                                     // t_b ends @ 5
-    (void)b.emit_call_helper(reinterpret_cast<void*>(&dummy_helper), {}, false);  // call @ 6
-    b.emit_write_gpr(3, t_a);                                                     // t_a ends @ 7
-    b.emit_exit_direct(0, 0x80000010ULL, 2);
+    const prism::IrTemp t_a = b.EmitConst(1);                                  // [0, 7]
+    const prism::IrTemp t_c = b.EmitConst(2);                                  // [1, 3]
+    (void)b.EmitCallHelper(reinterpret_cast<void*>(&DummyHelper), {}, false);  // call @ 2
+    b.EmitWriteGpr(1, t_c);                                                    // t_c ends @ 3
+    const prism::IrTemp t_b = b.EmitConst(3);                                  // [4, 5]
+    b.EmitWriteGpr(2, t_b);                                                    // t_b ends @ 5
+    (void)b.EmitCallHelper(reinterpret_cast<void*>(&DummyHelper), {}, false);  // call @ 6
+    b.EmitWriteGpr(3, t_a);                                                    // t_a ends @ 7
+    b.EmitExitDirect(0, 0x80000010ULL, 2);
 
     std::string err;
-    ASSERT_TRUE(prism::verify_ir(b.block(), &err)) << err;
+    ASSERT_TRUE(prism::VerifyIr(b.Block(), &err)) << err;
 
-    const prism::RegAllocResult res = prism::allocate_registers(b.block(), target);
-    verify_allocation_invariants(b.block(), target, res);
+    const prism::RegAllocResult res = prism::AllocateRegisters(b.Block(), target);
+    VerifyAllocationInvariants(b.Block(), target, res);
     EXPECT_TRUE(res.locations[t_a].is_spilled);
     EXPECT_TRUE(res.locations[t_c].is_spilled);
     EXPECT_NE(res.locations[t_a].spill_offset, res.locations[t_c].spill_offset);
@@ -467,7 +467,7 @@ TEST(RegAllocTest, RetroactiveEvictionDoesNotCollideWithExpiredSpillSlot) {
 }
 
 TEST(RegAllocTest, Arm64TargetPoolExcludesReservedRegsAndHandlesRealisticBlock) {
-    const prism::TargetRegInfo arm64 = prism::make_arm64_target_reg_info();
+    const prism::TargetRegInfo arm64 = prism::MakeArm64TargetRegInfo();
     EXPECT_EQ(arm64.spill_slot_bytes, 8U);
     EXPECT_EQ(arm64.caller_saved.size(), 16U);  // x0..x15
     EXPECT_EQ(arm64.callee_saved.size(), 7U);   // x21..x27
@@ -476,30 +476,30 @@ TEST(RegAllocTest, Arm64TargetPoolExcludesReservedRegsAndHandlesRealisticBlock) 
     // x16/x17 (scratch), x18 (Darwin platform reserved), x19 (CpuState*),
     // x20 (exec_budget), x28, x29 (fp), x30 (lr), 31 (sp/xzr).
     for (prism::PhysReg reserved : {16, 17, 18, 19, 20, 28, 29, 30, 31}) {
-        EXPECT_FALSE(contains_reg(arm64.caller_saved, reserved)) << "reg " << int(reserved);
-        EXPECT_FALSE(contains_reg(arm64.callee_saved, reserved)) << "reg " << int(reserved);
+        EXPECT_FALSE(ContainsReg(arm64.caller_saved, reserved)) << "reg " << int(reserved);
+        EXPECT_FALSE(ContainsReg(arm64.callee_saved, reserved)) << "reg " << int(reserved);
     }
 
     prism::IrBuilder b(0x80000000ULL);
-    const prism::IrTemp t_rs1 = b.emit_read_gpr(10);
-    const prism::IrTemp t_rs2 = b.emit_read_gpr(11);
-    const prism::IrTemp t_sum = b.emit_alu(prism::IrOp::Add, t_rs1, t_rs2);
-    const prism::IrTemp t_loaded = b.emit_guest_load(prism::MemWidth::I32, t_sum);
-    const prism::IrTemp t_helper = b.emit_call_helper(reinterpret_cast<void*>(&dummy_helper),
-                                                      {t_rs1, t_rs2, t_sum, t_loaded}, true);
-    const size_t br = b.emit_branch_cond(prism::CondCode::Eq, t_helper, t_rs1, 0);
-    b.emit_write_gpr(12, t_helper);
-    b.emit_exit_direct(0, 0x80000004ULL, 1);
-    const size_t taken = b.next_inst_index();
-    b.emit_write_gpr(13, t_sum);
-    b.emit_exit_direct(1, 0x80000100ULL, 1);
-    b.patch_branch_target(br, taken);
+    const prism::IrTemp t_rs1 = b.EmitReadGpr(10);
+    const prism::IrTemp t_rs2 = b.EmitReadGpr(11);
+    const prism::IrTemp t_sum = b.EmitAlu(prism::IrOp::Add, t_rs1, t_rs2);
+    const prism::IrTemp t_loaded = b.EmitGuestLoad(prism::MemWidth::I32, t_sum);
+    const prism::IrTemp t_helper = b.EmitCallHelper(reinterpret_cast<void*>(&DummyHelper),
+                                                    {t_rs1, t_rs2, t_sum, t_loaded}, true);
+    const size_t br = b.EmitBranchCond(prism::CondCode::Eq, t_helper, t_rs1, 0);
+    b.EmitWriteGpr(12, t_helper);
+    b.EmitExitDirect(0, 0x80000004ULL, 1);
+    const size_t taken = b.NextInstIndex();
+    b.EmitWriteGpr(13, t_sum);
+    b.EmitExitDirect(1, 0x80000100ULL, 1);
+    b.PatchBranchTarget(br, taken);
 
     std::string err;
-    ASSERT_TRUE(prism::verify_ir(b.block(), &err)) << err;
+    ASSERT_TRUE(prism::VerifyIr(b.Block(), &err)) << err;
 
-    const prism::RegAllocResult res = prism::allocate_registers(b.block(), arm64);
-    verify_allocation_invariants(b.block(), arm64, res);
+    const prism::RegAllocResult res = prism::AllocateRegisters(b.Block(), arm64);
+    VerifyAllocationInvariants(b.Block(), arm64, res);
     EXPECT_EQ(res.spill_bytes_needed, 0U);
 }
 
@@ -549,15 +549,15 @@ TEST(RegAllocTest, NonSsaRedefinitionAndZeroPoolsAreSafe) {
 
     const prism::TargetRegInfo one_reg{
         .caller_saved = {7}, .callee_saved = {}, .spill_slot_bytes = 8};
-    const prism::RegAllocResult r1 = prism::allocate_registers(block, one_reg);
-    verify_allocation_invariants(block, one_reg, r1);
+    const prism::RegAllocResult r1 = prism::AllocateRegisters(block, one_reg);
+    VerifyAllocationInvariants(block, one_reg, r1);
     // At index 3, both `t0` (redefined) and `t1` (live across 3) must not conflict.
     EXPECT_NE(r1.locations[0].is_spilled, r1.locations[1].is_spilled);
 
     // Zero registers available: everything spills cleanly with 16-byte alignment.
     const prism::TargetRegInfo zero_regs{};
-    const prism::RegAllocResult r0 = prism::allocate_registers(block, zero_regs);
-    verify_allocation_invariants(block, zero_regs, r0);
+    const prism::RegAllocResult r0 = prism::AllocateRegisters(block, zero_regs);
+    VerifyAllocationInvariants(block, zero_regs, r0);
     EXPECT_TRUE(r0.locations[0].is_spilled);
     EXPECT_TRUE(r0.locations[1].is_spilled);
     EXPECT_TRUE(r0.locations[2].is_spilled);
@@ -577,25 +577,25 @@ TEST(RegAllocTest, OddSpillCountAlignsToSixteenAndSequentialSpillsReuseSlots) {
     prism::IrBuilder b(0x80000000ULL);
     std::vector<prism::IrTemp> wave1;
     for (int i = 0; i < 7; ++i) {
-        wave1.push_back(b.emit_const(static_cast<uint64_t>(i)));
+        wave1.push_back(b.EmitConst(static_cast<uint64_t>(i)));
     }
     for (int i = 0; i < 7; ++i) {
-        b.emit_write_gpr(static_cast<prism::RegIdx>(1 + i), wave1[i]);
+        b.EmitWriteGpr(static_cast<prism::RegIdx>(1 + i), wave1[i]);
     }
     std::vector<prism::IrTemp> wave2;
     for (int i = 0; i < 7; ++i) {
-        wave2.push_back(b.emit_const(static_cast<uint64_t>(100 + i)));
+        wave2.push_back(b.EmitConst(static_cast<uint64_t>(100 + i)));
     }
     for (int i = 0; i < 7; ++i) {
-        b.emit_write_gpr(static_cast<prism::RegIdx>(10 + i), wave2[i]);
+        b.EmitWriteGpr(static_cast<prism::RegIdx>(10 + i), wave2[i]);
     }
-    b.emit_exit_direct(0, 0x80000020ULL, 14);
+    b.EmitExitDirect(0, 0x80000020ULL, 14);
 
     std::string err;
-    ASSERT_TRUE(prism::verify_ir(b.block(), &err)) << err;
+    ASSERT_TRUE(prism::VerifyIr(b.Block(), &err)) << err;
 
-    const prism::RegAllocResult res = prism::allocate_registers(b.block(), four_reg_target);
-    verify_allocation_invariants(b.block(), four_reg_target, res);
+    const prism::RegAllocResult res = prism::AllocateRegisters(b.Block(), four_reg_target);
+    VerifyAllocationInvariants(b.Block(), four_reg_target, res);
     EXPECT_EQ(res.spill_bytes_needed, 32U);
 }
 

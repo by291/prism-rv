@@ -23,83 +23,83 @@ namespace prism {
 namespace {
 
 // Computes `gpr[rs1] + imm`, skipping the constant addition when `imm == 0`.
-IrTemp emit_effective_addr(TransContext& ctx, RegIdx rs1, int64_t imm) {
-    const IrTemp base = ctx.ir.emit_read_gpr(rs1);
+IrTemp EmitEffectiveAddr(TransContext& ctx, RegIdx rs1, int64_t imm) {
+    const IrTemp base = ctx.ir.EmitReadGpr(rs1);
     if (imm == 0) {
         return base;
     }
-    const IrTemp offset = ctx.ir.emit_const(static_cast<uint64_t>(imm));
-    return ctx.ir.emit_alu(IrOp::Add, base, offset);
+    const IrTemp offset = ctx.ir.EmitConst(static_cast<uint64_t>(imm));
+    return ctx.ir.EmitAlu(IrOp::Add, base, offset);
 }
 
-TransStatus emit_alu_imm(TransContext& ctx, const DecodedInst& inst, IrOp op) {
+TransStatus EmitAluImm(TransContext& ctx, const DecodedInst& inst, IrOp op) {
     if (inst.rd == 0) {
         return TransStatus::Continue;
     }
-    const IrTemp lhs = ctx.ir.emit_read_gpr(inst.rs1);
-    const IrTemp rhs = ctx.ir.emit_const(static_cast<uint64_t>(inst.imm));
-    const IrTemp res = ctx.ir.emit_alu(op, lhs, rhs);
-    ctx.ir.emit_write_gpr(inst.rd, res);
+    const IrTemp lhs = ctx.ir.EmitReadGpr(inst.rs1);
+    const IrTemp rhs = ctx.ir.EmitConst(static_cast<uint64_t>(inst.imm));
+    const IrTemp res = ctx.ir.EmitAlu(op, lhs, rhs);
+    ctx.ir.EmitWriteGpr(inst.rd, res);
     return TransStatus::Continue;
 }
 
-TransStatus emit_alu_reg(TransContext& ctx, const DecodedInst& inst, IrOp op) {
+TransStatus EmitAluReg(TransContext& ctx, const DecodedInst& inst, IrOp op) {
     if (inst.rd == 0) {
         return TransStatus::Continue;
     }
-    const IrTemp lhs = ctx.ir.emit_read_gpr(inst.rs1);
-    const IrTemp rhs = ctx.ir.emit_read_gpr(inst.rs2);
-    const IrTemp res = ctx.ir.emit_alu(op, lhs, rhs);
-    ctx.ir.emit_write_gpr(inst.rd, res);
+    const IrTemp lhs = ctx.ir.EmitReadGpr(inst.rs1);
+    const IrTemp rhs = ctx.ir.EmitReadGpr(inst.rs2);
+    const IrTemp res = ctx.ir.EmitAlu(op, lhs, rhs);
+    ctx.ir.EmitWriteGpr(inst.rd, res);
     return TransStatus::Continue;
 }
 
-TransStatus emit_set_cond(TransContext& ctx, const DecodedInst& inst, CondCode cc, bool is_imm) {
+TransStatus EmitSetCond(TransContext& ctx, const DecodedInst& inst, CondCode cc, bool is_imm) {
     if (inst.rd == 0) {
         return TransStatus::Continue;
     }
-    const IrTemp lhs = ctx.ir.emit_read_gpr(inst.rs1);
-    const IrTemp rhs = is_imm ? ctx.ir.emit_const(static_cast<uint64_t>(inst.imm))
-                              : ctx.ir.emit_read_gpr(inst.rs2);
-    const IrTemp res = ctx.ir.emit_set_cond(cc, lhs, rhs);
-    ctx.ir.emit_write_gpr(inst.rd, res);
+    const IrTemp lhs = ctx.ir.EmitReadGpr(inst.rs1);
+    const IrTemp rhs =
+        is_imm ? ctx.ir.EmitConst(static_cast<uint64_t>(inst.imm)) : ctx.ir.EmitReadGpr(inst.rs2);
+    const IrTemp res = ctx.ir.EmitSetCond(cc, lhs, rhs);
+    ctx.ir.EmitWriteGpr(inst.rd, res);
     return TransStatus::Continue;
 }
 
-TransStatus emit_load(TransContext& ctx, const DecodedInst& inst, MemWidth width) {
+TransStatus EmitLoad(TransContext& ctx, const DecodedInst& inst, MemWidth width) {
     // Always emit `GuestLoad` even when `rd == x0` because loads can fault or
     // trigger MMIO read side effects; only the destination writeback is dropped.
-    const IrTemp vaddr = emit_effective_addr(ctx, inst.rs1, inst.imm);
-    const IrTemp loaded = ctx.ir.emit_guest_load(width, vaddr);
+    const IrTemp vaddr = EmitEffectiveAddr(ctx, inst.rs1, inst.imm);
+    const IrTemp loaded = ctx.ir.EmitGuestLoad(width, vaddr);
     if (inst.rd != 0) {
-        ctx.ir.emit_write_gpr(inst.rd, loaded);
+        ctx.ir.EmitWriteGpr(inst.rd, loaded);
     }
     return TransStatus::Continue;
 }
 
-TransStatus emit_store(TransContext& ctx, const DecodedInst& inst, MemWidth width) {
-    const IrTemp vaddr = emit_effective_addr(ctx, inst.rs1, inst.imm);
-    const IrTemp val = ctx.ir.emit_read_gpr(inst.rs2);
-    ctx.ir.emit_guest_store(width, vaddr, val);
+TransStatus EmitStore(TransContext& ctx, const DecodedInst& inst, MemWidth width) {
+    const IrTemp vaddr = EmitEffectiveAddr(ctx, inst.rs1, inst.imm);
+    const IrTemp val = ctx.ir.EmitReadGpr(inst.rs2);
+    ctx.ir.EmitGuestStore(width, vaddr, val);
     return TransStatus::Continue;
 }
 
-TransStatus emit_branch(TransContext& ctx, const DecodedInst& inst, CondCode cc) {
-    const IrTemp lhs = ctx.ir.emit_read_gpr(inst.rs1);
-    const IrTemp rhs = ctx.ir.emit_read_gpr(inst.rs2);
+TransStatus EmitBranch(TransContext& ctx, const DecodedInst& inst, CondCode cc) {
+    const IrTemp lhs = ctx.ir.EmitReadGpr(inst.rs1);
+    const IrTemp rhs = ctx.ir.EmitReadGpr(inst.rs2);
     const uint16_t retired = static_cast<uint16_t>(ctx.insns_so_far + 1);
 
     // Slot 0 = fallthrough (`pc + len`), Slot 1 = taken branch (`pc + imm`),
     // allowing independent direct block chaining on both exit paths.
-    const size_t br_idx = ctx.ir.emit_branch_cond(cc, lhs, rhs, 0);
-    ctx.ir.emit_exit_direct(0, ctx.pc + inst.len, retired);
-    const size_t taken_idx = ctx.ir.next_inst_index();
-    ctx.ir.emit_exit_direct(1, ctx.pc + static_cast<uint64_t>(inst.imm), retired);
-    ctx.ir.patch_branch_target(br_idx, taken_idx);
+    const size_t br_idx = ctx.ir.EmitBranchCond(cc, lhs, rhs, 0);
+    ctx.ir.EmitExitDirect(0, ctx.pc + inst.len, retired);
+    const size_t taken_idx = ctx.ir.NextInstIndex();
+    ctx.ir.EmitExitDirect(1, ctx.pc + static_cast<uint64_t>(inst.imm), retired);
+    ctx.ir.PatchBranchTarget(br_idx, taken_idx);
     return TransStatus::EndBlock;
 }
 
-std::optional<IrOp> map_rvi_alu_imm_op(RvOpcode op) noexcept {
+std::optional<IrOp> MapRviAluImmOp(RvOpcode op) noexcept {
     switch (op) {
         case RvOpcode::Addi:
             return IrOp::Add;
@@ -128,7 +128,7 @@ std::optional<IrOp> map_rvi_alu_imm_op(RvOpcode op) noexcept {
     }
 }
 
-std::optional<IrOp> map_rvi_alu_reg_op(RvOpcode op) noexcept {
+std::optional<IrOp> MapRviAluRegOp(RvOpcode op) noexcept {
     switch (op) {
         case RvOpcode::Add:
             return IrOp::Add;
@@ -161,7 +161,7 @@ std::optional<IrOp> map_rvi_alu_reg_op(RvOpcode op) noexcept {
     }
 }
 
-std::optional<MemWidth> map_load_width(RvOpcode op) noexcept {
+std::optional<MemWidth> MapLoadWidth(RvOpcode op) noexcept {
     switch (op) {
         case RvOpcode::Lb:
             return MemWidth::I8;
@@ -182,7 +182,7 @@ std::optional<MemWidth> map_load_width(RvOpcode op) noexcept {
     }
 }
 
-std::optional<MemWidth> map_store_width(RvOpcode op) noexcept {
+std::optional<MemWidth> MapStoreWidth(RvOpcode op) noexcept {
     switch (op) {
         case RvOpcode::Sb:
             return MemWidth::U8;
@@ -197,7 +197,7 @@ std::optional<MemWidth> map_store_width(RvOpcode op) noexcept {
     }
 }
 
-std::optional<CondCode> map_branch_cond(RvOpcode op) noexcept {
+std::optional<CondCode> MapBranchCond(RvOpcode op) noexcept {
     switch (op) {
         case RvOpcode::Beq:
             return CondCode::Eq;
@@ -218,49 +218,49 @@ std::optional<CondCode> map_branch_cond(RvOpcode op) noexcept {
 
 }  // namespace
 
-TransStatus translate_rvi(TransContext& ctx, const DecodedInst& inst) {
+TransStatus TranslateRvi(TransContext& ctx, const DecodedInst& inst) {
     switch (inst.op) {
         case RvOpcode::Lui:
             if (inst.rd != 0) {
-                ctx.ir.emit_write_gpr(inst.rd, ctx.ir.emit_const(static_cast<uint64_t>(inst.imm)));
+                ctx.ir.EmitWriteGpr(inst.rd, ctx.ir.EmitConst(static_cast<uint64_t>(inst.imm)));
             }
             return TransStatus::Continue;
 
         case RvOpcode::Auipc:
             if (inst.rd != 0) {
                 const uint64_t val = ctx.pc + static_cast<uint64_t>(inst.imm);
-                ctx.ir.emit_write_gpr(inst.rd, ctx.ir.emit_const(val));
+                ctx.ir.EmitWriteGpr(inst.rd, ctx.ir.EmitConst(val));
             }
             return TransStatus::Continue;
 
         case RvOpcode::Jal:
             if (inst.rd != 0) {
-                ctx.ir.emit_write_gpr(inst.rd, ctx.ir.emit_const(ctx.pc + inst.len));
+                ctx.ir.EmitWriteGpr(inst.rd, ctx.ir.EmitConst(ctx.pc + inst.len));
             }
-            ctx.ir.emit_exit_direct(0, ctx.pc + static_cast<uint64_t>(inst.imm),
-                                    static_cast<uint16_t>(ctx.insns_so_far + 1));
+            ctx.ir.EmitExitDirect(0, ctx.pc + static_cast<uint64_t>(inst.imm),
+                                  static_cast<uint16_t>(ctx.insns_so_far + 1));
             return TransStatus::EndBlock;
 
         case RvOpcode::Jalr: {
             // Compute target `(gpr[rs1] + imm) & ~1ULL` BEFORE updating `rd` so
             // `jalr x1, x1, 0` jumps to the old `x1` rather than the link address.
-            const IrTemp sum = emit_effective_addr(ctx, inst.rs1, inst.imm);
-            const IrTemp target = ctx.ir.emit_alu(IrOp::And, sum, ctx.ir.emit_const(~uint64_t{1}));
+            const IrTemp sum = EmitEffectiveAddr(ctx, inst.rs1, inst.imm);
+            const IrTemp target = ctx.ir.EmitAlu(IrOp::And, sum, ctx.ir.EmitConst(~uint64_t{1}));
             if (inst.rd != 0) {
-                ctx.ir.emit_write_gpr(inst.rd, ctx.ir.emit_const(ctx.pc + inst.len));
+                ctx.ir.EmitWriteGpr(inst.rd, ctx.ir.EmitConst(ctx.pc + inst.len));
             }
-            ctx.ir.emit_exit_indirect(target, static_cast<uint16_t>(ctx.insns_so_far + 1));
+            ctx.ir.EmitExitIndirect(target, static_cast<uint16_t>(ctx.insns_so_far + 1));
             return TransStatus::EndBlock;
         }
 
         case RvOpcode::Slti:
-            return emit_set_cond(ctx, inst, CondCode::Lt, /*is_imm=*/true);
+            return EmitSetCond(ctx, inst, CondCode::Lt, /*is_imm=*/true);
         case RvOpcode::Sltiu:
-            return emit_set_cond(ctx, inst, CondCode::LtU, /*is_imm=*/true);
+            return EmitSetCond(ctx, inst, CondCode::LtU, /*is_imm=*/true);
         case RvOpcode::Slt:
-            return emit_set_cond(ctx, inst, CondCode::Lt, /*is_imm=*/false);
+            return EmitSetCond(ctx, inst, CondCode::Lt, /*is_imm=*/false);
         case RvOpcode::Sltu:
-            return emit_set_cond(ctx, inst, CondCode::LtU, /*is_imm=*/false);
+            return EmitSetCond(ctx, inst, CondCode::LtU, /*is_imm=*/false);
 
         case RvOpcode::Fence:
             // Single-hart Phase 1 executes sequentially on the host; `FENCE` is an
@@ -271,23 +271,23 @@ TransStatus translate_rvi(TransContext& ctx, const DecodedInst& inst) {
             break;
     }
 
-    if (const auto cc = map_branch_cond(inst.op)) {
-        return emit_branch(ctx, inst, *cc);
+    if (const auto cc = MapBranchCond(inst.op)) {
+        return EmitBranch(ctx, inst, *cc);
     }
-    if (const auto width = map_load_width(inst.op)) {
-        return emit_load(ctx, inst, *width);
+    if (const auto width = MapLoadWidth(inst.op)) {
+        return EmitLoad(ctx, inst, *width);
     }
-    if (const auto width = map_store_width(inst.op)) {
-        return emit_store(ctx, inst, *width);
+    if (const auto width = MapStoreWidth(inst.op)) {
+        return EmitStore(ctx, inst, *width);
     }
-    if (const auto ir_op = map_rvi_alu_imm_op(inst.op)) {
-        return emit_alu_imm(ctx, inst, *ir_op);
+    if (const auto ir_op = MapRviAluImmOp(inst.op)) {
+        return EmitAluImm(ctx, inst, *ir_op);
     }
-    if (const auto ir_op = map_rvi_alu_reg_op(inst.op)) {
-        return emit_alu_reg(ctx, inst, *ir_op);
+    if (const auto ir_op = MapRviAluRegOp(inst.op)) {
+        return EmitAluReg(ctx, inst, *ir_op);
     }
 
-    return emit_trap_exit(ctx, static_cast<uint64_t>(ExceptionCode::IllegalInstruction), inst.raw);
+    return EmitTrapExit(ctx, static_cast<uint64_t>(ExceptionCode::IllegalInstruction), inst.raw);
 }
 
 }  // namespace prism

@@ -10,7 +10,7 @@
 namespace prism {
 namespace {
 
-constexpr bool is_valid_access_size(uint8_t size) noexcept {
+constexpr bool IsValidAccessSize(uint8_t size) noexcept {
     return size == 1 || size == 2 || size == 4 || size == 8;
 }
 
@@ -18,27 +18,27 @@ constexpr bool is_valid_access_size(uint8_t size) noexcept {
 
 Uart16550::Uart16550(Plic& plic, uint32_t irq) : plic_(plic), irq_(irq) {}
 
-void Uart16550::set_tx_callback(std::function<void(uint8_t)> cb) {
+void Uart16550::SetTxCallback(std::function<void(uint8_t)> cb) {
     tx_callback_ = std::move(cb);
 }
 
-void Uart16550::push_rx_byte(uint8_t byte) {
+void Uart16550::PushRxByte(uint8_t byte) {
     rx_fifo_.push_back(byte);
-    update_irq();
+    UpdateIrq();
 }
 
-void Uart16550::update_irq() noexcept {
-    plic_.set_irq(irq_, rx_irq_pending() || tx_irq_pending());
+void Uart16550::UpdateIrq() noexcept {
+    plic_.SetIrq(irq_, RxIrqPending() || TxIrqPending());
 }
 
-uint64_t Uart16550::read(uint64_t offset, uint8_t size) {
-    if (!is_valid_access_size(size) || offset >= 8ULL) {
+uint64_t Uart16550::Read(uint64_t offset, uint8_t size) {
+    if (!IsValidAccessSize(size) || offset >= 8ULL) {
         return 0ULL;
     }
 
     switch (offset) {
         case kRegRbrThrDll: {
-            if (dlab_enabled()) {
+            if (DlabEnabled()) {
                 return static_cast<uint64_t>(dll_);
             }
             if (rx_fifo_.empty()) {
@@ -46,23 +46,23 @@ uint64_t Uart16550::read(uint64_t offset, uint8_t size) {
             }
             const uint8_t byte = rx_fifo_.front();
             rx_fifo_.pop_front();
-            update_irq();
+            UpdateIrq();
             return static_cast<uint64_t>(byte);
         }
 
         case kRegIerDlm:
-            return static_cast<uint64_t>(dlab_enabled() ? dlm_ : ier_);
+            return static_cast<uint64_t>(DlabEnabled() ? dlm_ : ier_);
 
         case kRegIirFcr: {
             const uint8_t fifo_bits = fifo_enabled_ ? 0xC0U : 0x00U;
             // NS16550A priority: RX Data Available (0x04) takes precedence over THRE (0x02).
-            if (rx_irq_pending()) {
+            if (RxIrqPending()) {
                 return static_cast<uint64_t>(fifo_bits | 0x04U);
             }
-            if (tx_irq_pending()) {
+            if (TxIrqPending()) {
                 // Reading `IIR` clears `thre_ip_` only when THRE is the reported interrupt.
                 thre_ip_ = false;
-                update_irq();
+                UpdateIrq();
                 return static_cast<uint64_t>(fifo_bits | 0x02U);
             }
             return static_cast<uint64_t>(fifo_bits | 0x01U);
@@ -90,8 +90,8 @@ uint64_t Uart16550::read(uint64_t offset, uint8_t size) {
     }
 }
 
-void Uart16550::write(uint64_t offset, uint8_t size, uint64_t value) {
-    if (!is_valid_access_size(size) || offset >= 8ULL) {
+void Uart16550::Write(uint64_t offset, uint8_t size, uint64_t value) {
+    if (!IsValidAccessSize(size) || offset >= 8ULL) {
         return;
     }
 
@@ -99,7 +99,7 @@ void Uart16550::write(uint64_t offset, uint8_t size, uint64_t value) {
 
     switch (offset) {
         case kRegRbrThrDll:
-            if (dlab_enabled()) {
+            if (DlabEnabled()) {
                 dll_ = val;
                 return;
             }
@@ -109,11 +109,11 @@ void Uart16550::write(uint64_t offset, uint8_t size, uint64_t value) {
             // Transmission completes synchronously, so `THR` immediately becomes empty
             // and latches a `THRE` edge for `IER.TX_ENABLE` consumers such as `xv6`.
             thre_ip_ = true;
-            update_irq();
+            UpdateIrq();
             return;
 
         case kRegIerDlm: {
-            if (dlab_enabled()) {
+            if (DlabEnabled()) {
                 dlm_ = val;
                 return;
             }
@@ -124,7 +124,7 @@ void Uart16550::write(uint64_t offset, uint8_t size, uint64_t value) {
             } else if ((old_ier & kIerTxEnable) == 0U) {
                 thre_ip_ = true;
             }
-            update_irq();
+            UpdateIrq();
             return;
         }
 
@@ -132,7 +132,7 @@ void Uart16550::write(uint64_t offset, uint8_t size, uint64_t value) {
             fifo_enabled_ = (val & kFcrFifoEnable) != 0U;
             if ((val & kFcrClearRx) != 0U) {
                 rx_fifo_.clear();
-                update_irq();
+                UpdateIrq();
             }
             return;
 

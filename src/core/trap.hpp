@@ -63,17 +63,17 @@ struct TrapCause {
     uint64_t code = 0;
     uint64_t tval = 0;
 
-    static constexpr TrapCause exception(ExceptionCode exc, uint64_t trap_val = 0) noexcept {
+    static constexpr TrapCause Exception(ExceptionCode exc, uint64_t trap_val = 0) noexcept {
         return TrapCause{false, static_cast<uint64_t>(exc), trap_val};
     }
 
-    static constexpr TrapCause interrupt(InterruptCode irq) noexcept {
+    static constexpr TrapCause Interrupt(InterruptCode irq) noexcept {
         return TrapCause{true, static_cast<uint64_t>(irq), 0};
     }
 
     // Encodes the RV64 `mcause` / `scause` register value: bit 63 indicates an
     // interrupt, and bits [62:0] carry the exception or interrupt code.
-    constexpr uint64_t encoded_cause() const noexcept {
+    constexpr uint64_t EncodedCause() const noexcept {
         return (is_interrupt ? (uint64_t{1} << 63) : 0ULL) | code;
     }
 };
@@ -85,23 +85,23 @@ static_assert(std::is_trivially_copyable_v<TrapCause>, "TrapCause must remain tr
 // Delivers a synchronous exception or asynchronous interrupt to M-mode or S-mode
 // (honoring `medeleg`/`mideleg`, updating `mepc`/`sepc`, `mcause`/`scause`,
 // `mtval`/`stval`, `mstatus`/`sstatus`, `pc`, `priv`, and clearing LR/SC).
-void take_trap(CpuState& cpu, CsrBank& csrs, const TrapCause& trap);
+void TakeTrap(CpuState& cpu, CsrBank& csrs, const TrapCause& trap);
 
 // Executes `MRET`: returns `false` if `cpu.priv != PrivMode::Machine`; otherwise
 // restores `pc = mepc`, `priv = MPP`, `MIE = MPIE`, sets `MPIE = 1`, resets
 // `MPP` to the lowest supported mode, clears `MPRV` when `next_priv != M`,
 // and invalidates any LR/SC reservation.
-bool exec_mret(CpuState& cpu, CsrBank& csrs);
+bool ExecMret(CpuState& cpu, CsrBank& csrs);
 
 // Executes `SRET`: returns `false` if `cpu.priv == PrivMode::User`, S-mode is
 // unsupported, or `cpu.priv == PrivMode::Supervisor && mstatus.TSR == 1`;
 // otherwise restores `pc = sepc`, `priv = SPP`, `SIE = SPIE`, sets `SPIE = 1`,
 // `SPP = 0`, clears `MPRV = 0`, and invalidates any LR/SC reservation.
-bool exec_sret(CpuState& cpu, CsrBank& csrs);
+bool ExecSret(CpuState& cpu, CsrBank& csrs);
 
 // Checks `effective_mip() & mie()` against `mideleg` and global `MIE`/`SIE`
 // enable rules for `cpu.priv`, returning the highest-priority deliverable
 // interrupt (`MEI > MSI > MTI > SEI > SSI > STI`) or `std::nullopt`.
-std::optional<TrapCause> check_pending_interrupt(const CpuState& cpu, const CsrBank& csrs);
+std::optional<TrapCause> CheckPendingInterrupt(const CpuState& cpu, const CsrBank& csrs);
 
 }  // namespace prism

@@ -90,15 +90,15 @@ enum class AmoOp : uint8_t {
 // `store_slow(cpu, a0 = vaddr, a1 = val, a2 = pack_mem_arg(width, insns), a3 = pc) -> 0`
 // -----------------------------------------------------------------------------
 
-constexpr uint64_t pack_mem_arg(MemWidth width, uint16_t insns_so_far = 0) noexcept {
+constexpr uint64_t PackMemArg(MemWidth width, uint16_t insns_so_far = 0) noexcept {
     return (static_cast<uint64_t>(width) & 0xFFULL) | (static_cast<uint64_t>(insns_so_far) << 8);
 }
 
-constexpr MemWidth unpack_mem_width(uint64_t packed) noexcept {
+constexpr MemWidth UnpackMemWidth(uint64_t packed) noexcept {
     return static_cast<MemWidth>(packed & 0xFFULL);
 }
 
-constexpr uint16_t unpack_mem_insns(uint64_t packed) noexcept {
+constexpr uint16_t UnpackMemInsns(uint64_t packed) noexcept {
     return static_cast<uint16_t>((packed >> 8) & 0xFFFFULL);
 }
 
@@ -115,31 +115,31 @@ constexpr uint16_t unpack_mem_insns(uint64_t packed) noexcept {
 // `csr(cpu, a0 = pack_csr_arg(...), a1 = rs1_val_or_zimm, a2 = pc, a3 = raw) -> old_csr_val`
 // -----------------------------------------------------------------------------
 
-constexpr uint64_t pack_csr_arg(CsrOp op, uint16_t addr, RegIdx rd, RegIdx rs1,
-                                uint16_t insns_so_far = 0) noexcept {
+constexpr uint64_t PackCsrArg(CsrOp op, uint16_t addr, RegIdx rd, RegIdx rs1,
+                              uint16_t insns_so_far = 0) noexcept {
     return (static_cast<uint64_t>(op) & 0x3ULL) | ((static_cast<uint64_t>(addr) & 0xFFFULL) << 8) |
            ((static_cast<uint64_t>(rd) & 0x1FULL) << 20) |
            ((static_cast<uint64_t>(rs1) & 0x1FULL) << 25) |
            (static_cast<uint64_t>(insns_so_far) << 32);
 }
 
-constexpr CsrOp unpack_csr_op(uint64_t packed) noexcept {
+constexpr CsrOp UnpackCsrOp(uint64_t packed) noexcept {
     return static_cast<CsrOp>(packed & 0x3ULL);
 }
 
-constexpr uint16_t unpack_csr_addr(uint64_t packed) noexcept {
+constexpr uint16_t UnpackCsrAddr(uint64_t packed) noexcept {
     return static_cast<uint16_t>((packed >> 8) & 0xFFFULL);
 }
 
-constexpr RegIdx unpack_csr_rd(uint64_t packed) noexcept {
+constexpr RegIdx UnpackCsrRd(uint64_t packed) noexcept {
     return static_cast<RegIdx>((packed >> 20) & 0x1FULL);
 }
 
-constexpr RegIdx unpack_csr_rs1(uint64_t packed) noexcept {
+constexpr RegIdx UnpackCsrRs1(uint64_t packed) noexcept {
     return static_cast<RegIdx>((packed >> 25) & 0x1FULL);
 }
 
-constexpr uint16_t unpack_csr_insns(uint64_t packed) noexcept {
+constexpr uint16_t UnpackCsrInsns(uint64_t packed) noexcept {
     return static_cast<uint16_t>((packed >> 32) & 0xFFFFULL);
 }
 
@@ -158,30 +158,30 @@ constexpr uint16_t unpack_csr_insns(uint64_t packed) noexcept {
 // `amo(cpu, a0 = pack_amo_arg(...), a1 = vaddr, a2 = src_val, a3 = pc) -> old_val`
 // -----------------------------------------------------------------------------
 
-constexpr uint64_t pack_amo_arg(AmoOp op, MemWidth width, bool aq, bool rl,
-                                uint16_t insns_so_far = 0) noexcept {
+constexpr uint64_t PackAmoArg(AmoOp op, MemWidth width, bool aq, bool rl,
+                              uint16_t insns_so_far = 0) noexcept {
     return (static_cast<uint64_t>(op) & 0xFFULL) | ((static_cast<uint64_t>(width) & 0xFFULL) << 8) |
            (aq ? (uint64_t{1} << 16) : 0ULL) | (rl ? (uint64_t{1} << 17) : 0ULL) |
            (static_cast<uint64_t>(insns_so_far) << 32);
 }
 
-constexpr AmoOp unpack_amo_op(uint64_t packed) noexcept {
+constexpr AmoOp UnpackAmoOp(uint64_t packed) noexcept {
     return static_cast<AmoOp>(packed & 0xFFULL);
 }
 
-constexpr MemWidth unpack_amo_width(uint64_t packed) noexcept {
+constexpr MemWidth UnpackAmoWidth(uint64_t packed) noexcept {
     return static_cast<MemWidth>((packed >> 8) & 0xFFULL);
 }
 
-constexpr bool unpack_amo_aq(uint64_t packed) noexcept {
+constexpr bool UnpackAmoAq(uint64_t packed) noexcept {
     return ((packed >> 16) & 0x1ULL) != 0ULL;
 }
 
-constexpr bool unpack_amo_rl(uint64_t packed) noexcept {
+constexpr bool UnpackAmoRl(uint64_t packed) noexcept {
     return ((packed >> 17) & 0x1ULL) != 0ULL;
 }
 
-constexpr uint16_t unpack_amo_insns(uint64_t packed) noexcept {
+constexpr uint16_t UnpackAmoInsns(uint64_t packed) noexcept {
     return static_cast<uint16_t>((packed >> 32) & 0xFFFFULL);
 }
 
@@ -199,25 +199,25 @@ constexpr uint16_t unpack_amo_insns(uint64_t packed) noexcept {
 // `sfence_vma(cpu, a0 = vaddr, a1 = pack_sfence_arg(...), a2 = asid, a3 = pc) -> 0`
 // -----------------------------------------------------------------------------
 
-constexpr uint64_t pack_sfence_arg(RegIdx rs1, RegIdx rs2, uint16_t insns_so_far,
-                                   uint32_t raw) noexcept {
+constexpr uint64_t PackSfenceArg(RegIdx rs1, RegIdx rs2, uint16_t insns_so_far,
+                                 uint32_t raw) noexcept {
     return (static_cast<uint64_t>(rs1) & 0x1FULL) | ((static_cast<uint64_t>(rs2) & 0x1FULL) << 5) |
            (static_cast<uint64_t>(insns_so_far) << 10) | (static_cast<uint64_t>(raw) << 32);
 }
 
-constexpr RegIdx unpack_sfence_rs1(uint64_t packed) noexcept {
+constexpr RegIdx UnpackSfenceRs1(uint64_t packed) noexcept {
     return static_cast<RegIdx>(packed & 0x1FULL);
 }
 
-constexpr RegIdx unpack_sfence_rs2(uint64_t packed) noexcept {
+constexpr RegIdx UnpackSfenceRs2(uint64_t packed) noexcept {
     return static_cast<RegIdx>((packed >> 5) & 0x1FULL);
 }
 
-constexpr uint16_t unpack_sfence_insns(uint64_t packed) noexcept {
+constexpr uint16_t UnpackSfenceInsns(uint64_t packed) noexcept {
     return static_cast<uint16_t>((packed >> 10) & 0xFFFFULL);
 }
 
-constexpr uint32_t unpack_sfence_raw(uint64_t packed) noexcept {
+constexpr uint32_t UnpackSfenceRaw(uint64_t packed) noexcept {
     return static_cast<uint32_t>(packed >> 32);
 }
 
@@ -248,21 +248,21 @@ struct RuntimeHelperTable {
 
 // Default C-ABI runtime helper functions (implemented in `runtime_helpers.cpp`).
 extern "C" {
-uint64_t helper_load_slow(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
-uint64_t helper_store_slow(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
-uint64_t helper_csr(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
-uint64_t helper_amo(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
-uint64_t helper_lr(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
-uint64_t helper_sc(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
-uint64_t helper_trap(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
-uint64_t helper_mret(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
-uint64_t helper_sret(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
-uint64_t helper_sfence_vma(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
-uint64_t helper_fence_i(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
-uint64_t helper_wfi(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
+uint64_t HelperLoadSlow(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
+uint64_t HelperStoreSlow(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
+uint64_t HelperCsr(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
+uint64_t HelperAmo(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
+uint64_t HelperLr(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
+uint64_t HelperSc(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
+uint64_t HelperTrap(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
+uint64_t HelperMret(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
+uint64_t HelperSret(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
+uint64_t HelperSfenceVma(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
+uint64_t HelperFenceI(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
+uint64_t HelperWfi(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
 }
 
 // Returns the default production `RuntimeHelperTable` wired to `Machine`.
-RuntimeHelperTable make_default_runtime_helpers();
+RuntimeHelperTable MakeDefaultRuntimeHelpers();
 
 }  // namespace prism

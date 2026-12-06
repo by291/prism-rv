@@ -33,11 +33,11 @@ public:
 
     // Compiles `block` into executable ARM64 machine code inside `cache`.
     // Returns `CompiledTb{}` with `entry == nullptr` if `cache` lacks capacity.
-    CompiledTb compile(const IrBlock& block, CodeCache& cache) override;
+    CompiledTb Compile(const IrBlock& block, CodeCache& cache) override;
 
     // Overwrites the 32-bit `B` instruction at `patch_addr` inside `cache` with
     // an unconditional direct branch to `target_entry` (validating +-128 MiB).
-    void patch_direct_jump(CodeCache& cache, void* patch_addr, void* target_entry) override;
+    void PatchDirectJump(CodeCache& cache, void* patch_addr, void* target_entry) override;
 
 private:
     const Arm64Trampoline& trampoline_;

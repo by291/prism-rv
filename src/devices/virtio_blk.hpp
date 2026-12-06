@@ -100,15 +100,15 @@ public:
               std::function<void(uint64_t paddr)> on_code_page_write = {});
 
     // Attaches a raw disk image file in read/write mode (`fs.img`).
-    bool attach_image(const std::string& path);
+    bool AttachImage(const std::string& path);
 
     // Attaches an in-memory raw disk image buffer (used primarily by unit tests).
-    void attach_memory_image(std::vector<uint8_t> data);
+    void AttachMemoryImage(std::vector<uint8_t> data);
 
-    uint64_t capacity_sectors() const noexcept { return disk_size_bytes_ / kSectorSize; }
+    uint64_t CapacitySectors() const noexcept { return disk_size_bytes_ / kSectorSize; }
 
-    uint64_t read(uint64_t offset, uint8_t size) override;
-    void write(uint64_t offset, uint8_t size, uint64_t value) override;
+    uint64_t Read(uint64_t offset, uint8_t size) override;
+    void Write(uint64_t offset, uint8_t size, uint64_t value) override;
 
 private:
     // Split virtqueue descriptor entry (16 bytes, VirtIO 1.2 §2.7.5).
@@ -126,21 +126,21 @@ private:
         uint64_t sector = 0;
     };
 
-    void reset_device() noexcept;
-    void process_queue();
-    bool collect_chain(uint16_t head_idx, std::vector<VirtqDesc>& chain) const;
-    uint8_t execute_blk_io(const BlkReqHeader& req, const std::vector<VirtqDesc>& chain,
-                           uint32_t& bytes_written);
-    uint32_t process_chain(uint16_t head_idx);
+    void ResetDevice() noexcept;
+    void ProcessQueue();
+    bool CollectChain(uint16_t head_idx, std::vector<VirtqDesc>& chain) const;
+    uint8_t ExecuteBlkIo(const BlkReqHeader& req, const std::vector<VirtqDesc>& chain,
+                         uint32_t& bytes_written);
+    uint32_t ProcessChain(uint16_t head_idx);
 
-    bool read_desc(uint16_t idx, VirtqDesc& out) const;
-    bool dma_read(uint64_t paddr, void* dst, size_t len) const;
-    bool dma_write(uint64_t paddr, const void* src, size_t len);
-    void notify_code_pages(uint64_t paddr, size_t len) const;
+    bool ReadDesc(uint16_t idx, VirtqDesc& out) const;
+    bool DmaRead(uint64_t paddr, void* dst, size_t len) const;
+    bool DmaWrite(uint64_t paddr, const void* src, size_t len);
+    void NotifyCodePages(uint64_t paddr, size_t len) const;
 
-    bool read_disk(uint64_t offset, uint8_t* dst, size_t len);
-    bool write_disk(uint64_t offset, const uint8_t* src, size_t len);
-    void flush_disk();
+    bool ReadDisk(uint64_t offset, uint8_t* dst, size_t len);
+    bool WriteDisk(uint64_t offset, const uint8_t* src, size_t len);
+    void FlushDisk();
 
     AddressSpace& bus_;
     Plic& plic_;

@@ -23,6 +23,6 @@ namespace prism {
 // or non-compressed 32-bit parcels (`(halfword & 0x3) == 0x3`).
 // Legal RVC HINT encodings expand cleanly to canonical `x0`-targeted or
 // zero-immediate operations per RISC-V Unprivileged Spec Table 16.6.
-std::optional<DecodedInst> decode_rvc(uint16_t halfword) noexcept;
+std::optional<DecodedInst> DecodeRvc(uint16_t halfword) noexcept;
 
 }  // namespace prism

@@ -15,7 +15,7 @@
 
 namespace prism {
 
-LoadedElf load_elf64(const std::string& path, AddressSpace& bus) {
+LoadedElf LoadElf64(const std::string& path, AddressSpace& bus) {
     ELFIO::elfio reader;
     if (!reader.load(path)) {
         throw std::runtime_error(fmt::format("load_elf64: failed to load ELF file '{}'", path));
@@ -60,12 +60,12 @@ LoadedElf load_elf64(const std::string& path, AddressSpace& bus) {
             paddr = seg->get_virtual_address();
         }
 
-        uint8_t* const dst = bus.dram_host_ptr(paddr, static_cast<size_t>(memsz));
+        uint8_t* const dst = bus.DramHostPtr(paddr, static_cast<size_t>(memsz));
         if (dst == nullptr) {
             throw std::runtime_error(fmt::format(
                 "load_elf64: PT_LOAD segment [0x{:x}, +0x{:x}) in '{}' falls outside guest DRAM "
                 "[0x{:x}, +0x{:x})",
-                paddr, memsz, path, bus.dram_base(), bus.dram_size()));
+                paddr, memsz, path, bus.DramBase(), bus.DramSize()));
         }
 
         if (filesz > 0ULL) {

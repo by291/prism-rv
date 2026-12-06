@@ -24,7 +24,7 @@ struct ExecStats {
     uint64_t indirect_cache_hits = 0;
     uint64_t code_cache_flushes = 0;
 
-    double tlb_hit_rate() const noexcept {
+    double TlbHitRate() const noexcept {
         const uint64_t total = tlb_hits + tlb_misses;
         if (total == 0) {
             return 0.0;
@@ -33,7 +33,7 @@ struct ExecStats {
         return static_cast<double>(tlb_hits) / static_cast<double>(total);
     }
 
-    void reset() noexcept { *this = ExecStats{}; }
+    void Reset() noexcept { *this = ExecStats{}; }
 };
 
 }  // namespace prism

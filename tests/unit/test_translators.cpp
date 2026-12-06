@@ -51,47 +51,46 @@ using prism::TransStatus;
 // Compact RISC-V Instruction Encoders for End-to-End Decode -> Translate Tests
 // -----------------------------------------------------------------------------
 
-constexpr uint32_t encode_r(uint32_t funct7, RegIdx rs2, RegIdx rs1, uint32_t funct3, RegIdx rd,
-                            uint32_t opcode) {
+constexpr uint32_t EncodeR(uint32_t funct7, RegIdx rs2, RegIdx rs1, uint32_t funct3, RegIdx rd,
+                           uint32_t opcode) {
     return ((funct7 & 0x7FU) << 25) | (uint32_t{rs2 & 0x1FU} << 20) |
            (uint32_t{rs1 & 0x1FU} << 15) | ((funct3 & 0x7U) << 12) | (uint32_t{rd & 0x1FU} << 7) |
            (opcode & 0x7FU);
 }
 
-constexpr uint32_t encode_i(int32_t imm12, RegIdx rs1, uint32_t funct3, RegIdx rd,
-                            uint32_t opcode) {
+constexpr uint32_t EncodeI(int32_t imm12, RegIdx rs1, uint32_t funct3, RegIdx rd, uint32_t opcode) {
     return ((static_cast<uint32_t>(imm12) & 0xFFFU) << 20) | (uint32_t{rs1 & 0x1FU} << 15) |
            ((funct3 & 0x7U) << 12) | (uint32_t{rd & 0x1FU} << 7) | (opcode & 0x7FU);
 }
 
-constexpr uint32_t encode_s(int32_t imm12, RegIdx rs2, RegIdx rs1, uint32_t funct3,
-                            uint32_t opcode) {
+constexpr uint32_t EncodeS(int32_t imm12, RegIdx rs2, RegIdx rs1, uint32_t funct3,
+                           uint32_t opcode) {
     const uint32_t u = static_cast<uint32_t>(imm12);
     return (((u >> 5) & 0x7FU) << 25) | (uint32_t{rs2 & 0x1FU} << 20) |
            (uint32_t{rs1 & 0x1FU} << 15) | ((funct3 & 0x7U) << 12) | ((u & 0x1FU) << 7) |
            (opcode & 0x7FU);
 }
 
-constexpr uint32_t encode_b(int32_t imm13, RegIdx rs2, RegIdx rs1, uint32_t funct3,
-                            uint32_t opcode) {
+constexpr uint32_t EncodeB(int32_t imm13, RegIdx rs2, RegIdx rs1, uint32_t funct3,
+                           uint32_t opcode) {
     const uint32_t u = static_cast<uint32_t>(imm13);
     return (((u >> 12) & 1U) << 31) | (((u >> 5) & 0x3FU) << 25) | (uint32_t{rs2 & 0x1FU} << 20) |
            (uint32_t{rs1 & 0x1FU} << 15) | ((funct3 & 0x7U) << 12) | (((u >> 1) & 0xFU) << 8) |
            (((u >> 11) & 1U) << 7) | (opcode & 0x7FU);
 }
 
-constexpr uint32_t encode_u(uint32_t imm20, RegIdx rd, uint32_t opcode) {
+constexpr uint32_t EncodeU(uint32_t imm20, RegIdx rd, uint32_t opcode) {
     return ((imm20 & 0xFFFFFU) << 12) | (uint32_t{rd & 0x1FU} << 7) | (opcode & 0x7FU);
 }
 
-constexpr uint32_t encode_j(int32_t imm21, RegIdx rd, uint32_t opcode) {
+constexpr uint32_t EncodeJ(int32_t imm21, RegIdx rd, uint32_t opcode) {
     const uint32_t u = static_cast<uint32_t>(imm21);
     return (((u >> 20) & 1U) << 31) | (((u >> 1) & 0x3FFU) << 21) | (((u >> 11) & 1U) << 20) |
            (((u >> 12) & 0xFFU) << 12) | (uint32_t{rd & 0x1FU} << 7) | (opcode & 0x7FU);
 }
 
-constexpr uint32_t encode_amo(uint32_t funct5, bool aq, bool rl, RegIdx rs2, RegIdx rs1,
-                              uint32_t funct3, RegIdx rd) {
+constexpr uint32_t EncodeAmo(uint32_t funct5, bool aq, bool rl, RegIdx rs2, RegIdx rs1,
+                             uint32_t funct3, RegIdx rd) {
     return ((funct5 & 0x1FU) << 27) | (uint32_t{aq ? 1U : 0U} << 26) |
            (uint32_t{rl ? 1U : 0U} << 25) | (uint32_t{rs2 & 0x1FU} << 20) |
            (uint32_t{rs1 & 0x1FU} << 15) | ((funct3 & 0x7U) << 12) | (uint32_t{rd & 0x1FU} << 7) |
@@ -129,7 +128,7 @@ struct HelperCallLog {
 
 HelperCallLog* g_helper_log = nullptr;
 
-extern "C" uint64_t stub_load_slow(CpuState*, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
+extern "C" uint64_t StubLoadSlow(CpuState*, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
     if (g_helper_log != nullptr) {
         ++g_helper_log->load_slow_calls;
         g_helper_log->last_a0 = a0;
@@ -141,7 +140,7 @@ extern "C" uint64_t stub_load_slow(CpuState*, uint64_t a0, uint64_t a1, uint64_t
     return 0;
 }
 
-extern "C" uint64_t stub_store_slow(CpuState*, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
+extern "C" uint64_t StubStoreSlow(CpuState*, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
     if (g_helper_log != nullptr) {
         ++g_helper_log->store_slow_calls;
         g_helper_log->last_a0 = a0;
@@ -152,7 +151,7 @@ extern "C" uint64_t stub_store_slow(CpuState*, uint64_t a0, uint64_t a1, uint64_
     return 0;
 }
 
-extern "C" uint64_t stub_csr(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
+extern "C" uint64_t StubCsr(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
     if (g_helper_log != nullptr) {
         ++g_helper_log->csr_calls;
         g_helper_log->last_a0 = a0;
@@ -161,9 +160,9 @@ extern "C" uint64_t stub_csr(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a
         g_helper_log->last_a3 = a3;
         if (g_helper_log->force_trap && cpu != nullptr) {
             cpu->trap_pending = true;
-            cpu->pending_trap = prism::TrapCause::exception(ExceptionCode::IllegalInstruction, a3);
+            cpu->pending_trap = prism::TrapCause::Exception(ExceptionCode::IllegalInstruction, a3);
             cpu->pc = a2;
-            cpu->instret += prism::unpack_csr_insns(a0);
+            cpu->instret += prism::UnpackCsrInsns(a0);
             return 0;
         }
         return g_helper_log->return_val;
@@ -171,7 +170,7 @@ extern "C" uint64_t stub_csr(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a
     return 0;
 }
 
-extern "C" uint64_t stub_amo(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
+extern "C" uint64_t StubAmo(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
     if (g_helper_log != nullptr) {
         ++g_helper_log->amo_calls;
         g_helper_log->last_a0 = a0;
@@ -180,9 +179,9 @@ extern "C" uint64_t stub_amo(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a
         g_helper_log->last_a3 = a3;
         if (g_helper_log->force_trap && cpu != nullptr) {
             cpu->trap_pending = true;
-            cpu->pending_trap = prism::TrapCause::exception(ExceptionCode::StoreAmoPageFault, a1);
+            cpu->pending_trap = prism::TrapCause::Exception(ExceptionCode::StoreAmoPageFault, a1);
             cpu->pc = a3;
-            cpu->instret += prism::unpack_amo_insns(a0);
+            cpu->instret += prism::UnpackAmoInsns(a0);
             return 0;
         }
         return g_helper_log->return_val;
@@ -190,7 +189,7 @@ extern "C" uint64_t stub_amo(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a
     return 0;
 }
 
-extern "C" uint64_t stub_lr(CpuState*, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
+extern "C" uint64_t StubLr(CpuState*, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
     if (g_helper_log != nullptr) {
         ++g_helper_log->lr_calls;
         g_helper_log->last_a0 = a0;
@@ -202,7 +201,7 @@ extern "C" uint64_t stub_lr(CpuState*, uint64_t a0, uint64_t a1, uint64_t a2, ui
     return 0;
 }
 
-extern "C" uint64_t stub_sc(CpuState*, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
+extern "C" uint64_t StubSc(CpuState*, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
     if (g_helper_log != nullptr) {
         ++g_helper_log->sc_calls;
         g_helper_log->last_a0 = a0;
@@ -214,7 +213,7 @@ extern "C" uint64_t stub_sc(CpuState*, uint64_t a0, uint64_t a1, uint64_t a2, ui
     return 0;
 }
 
-extern "C" uint64_t stub_trap(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
+extern "C" uint64_t StubTrap(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
     if (g_helper_log != nullptr) {
         ++g_helper_log->trap_calls;
         g_helper_log->last_a0 = a0;
@@ -233,7 +232,7 @@ extern "C" uint64_t stub_trap(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t 
     return 0;
 }
 
-extern "C" uint64_t stub_mret(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
+extern "C" uint64_t StubMret(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
     if (g_helper_log != nullptr) {
         ++g_helper_log->mret_calls;
         g_helper_log->last_a0 = a0;
@@ -242,7 +241,7 @@ extern "C" uint64_t stub_mret(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t 
         g_helper_log->last_a3 = a3;
         if (g_helper_log->force_trap && cpu != nullptr) {
             cpu->trap_pending = true;
-            cpu->pending_trap = prism::TrapCause::exception(ExceptionCode::IllegalInstruction, a2);
+            cpu->pending_trap = prism::TrapCause::Exception(ExceptionCode::IllegalInstruction, a2);
             cpu->pc = a0;
             cpu->instret += a1;
             return 0;
@@ -252,7 +251,7 @@ extern "C" uint64_t stub_mret(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t 
     return 0;
 }
 
-extern "C" uint64_t stub_sret(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
+extern "C" uint64_t StubSret(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
     if (g_helper_log != nullptr) {
         ++g_helper_log->sret_calls;
         g_helper_log->last_a0 = a0;
@@ -261,7 +260,7 @@ extern "C" uint64_t stub_sret(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t 
         g_helper_log->last_a3 = a3;
         if (g_helper_log->force_trap && cpu != nullptr) {
             cpu->trap_pending = true;
-            cpu->pending_trap = prism::TrapCause::exception(ExceptionCode::IllegalInstruction, a2);
+            cpu->pending_trap = prism::TrapCause::Exception(ExceptionCode::IllegalInstruction, a2);
             cpu->pc = a0;
             cpu->instret += a1;
             return 0;
@@ -271,7 +270,7 @@ extern "C" uint64_t stub_sret(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t 
     return 0;
 }
 
-extern "C" uint64_t stub_sfence_vma(CpuState*, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
+extern "C" uint64_t StubSfenceVma(CpuState*, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
     if (g_helper_log != nullptr) {
         ++g_helper_log->sfence_calls;
         g_helper_log->last_a0 = a0;
@@ -282,7 +281,7 @@ extern "C" uint64_t stub_sfence_vma(CpuState*, uint64_t a0, uint64_t a1, uint64_
     return 0;
 }
 
-extern "C" uint64_t stub_fence_i(CpuState*, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
+extern "C" uint64_t StubFenceI(CpuState*, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
     if (g_helper_log != nullptr) {
         ++g_helper_log->fence_i_calls;
         g_helper_log->last_a0 = a0;
@@ -293,7 +292,7 @@ extern "C" uint64_t stub_fence_i(CpuState*, uint64_t a0, uint64_t a1, uint64_t a
     return 0;
 }
 
-extern "C" uint64_t stub_wfi(CpuState*, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
+extern "C" uint64_t StubWfi(CpuState*, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
     if (g_helper_log != nullptr) {
         ++g_helper_log->wfi_calls;
         g_helper_log->last_a0 = a0;
@@ -304,108 +303,107 @@ extern "C" uint64_t stub_wfi(CpuState*, uint64_t a0, uint64_t a1, uint64_t a2, u
     return 0;
 }
 
-RuntimeHelperTable make_test_helpers() {
+RuntimeHelperTable MakeTestHelpers() {
     RuntimeHelperTable table{};
-    table.load_slow = &stub_load_slow;
-    table.store_slow = &stub_store_slow;
-    table.csr = &stub_csr;
-    table.amo = &stub_amo;
-    table.lr = &stub_lr;
-    table.sc = &stub_sc;
-    table.trap = &stub_trap;
-    table.mret = &stub_mret;
-    table.sret = &stub_sret;
-    table.sfence_vma = &stub_sfence_vma;
-    table.fence_i = &stub_fence_i;
-    table.wfi = &stub_wfi;
+    table.load_slow = &StubLoadSlow;
+    table.store_slow = &StubStoreSlow;
+    table.csr = &StubCsr;
+    table.amo = &StubAmo;
+    table.lr = &StubLr;
+    table.sc = &StubSc;
+    table.trap = &StubTrap;
+    table.mret = &StubMret;
+    table.sret = &StubSret;
+    table.sfence_vma = &StubSfenceVma;
+    table.fence_i = &StubFenceI;
+    table.wfi = &StubWfi;
     return table;
 }
 
-IsaConfig default_isa() {
-    return IsaConfig::parse("rv64imac_zicsr_zifencei_zicntr_sstc");
+IsaConfig DefaultIsa() {
+    return IsaConfig::Parse("rv64imac_zicsr_zifencei_zicntr_sstc");
 }
 
 // Translates a single instruction into a verified `IrBlock` (appending a
 // direct exit if the translator returned `TransStatus::Continue`), optionally
 // runs `optimize_ir`, and executes it in `IrInterpreter`.
-TransStatus translate_and_run_single(uint32_t raw_bytes, Addr pc, uint16_t insns_so_far,
-                                     CpuState& cpu, const RuntimeHelperTable& helpers,
-                                     const IrRuntimeHooks& hooks, IrBlock* out_block = nullptr,
-                                     const IsaConfig& isa = default_isa(),
-                                     bool run_optimizer = true) {
-    const DecodedInst inst = prism::decode_instruction(raw_bytes, isa);
+TransStatus TranslateAndRunSingle(uint32_t raw_bytes, Addr pc, uint16_t insns_so_far, CpuState& cpu,
+                                  const RuntimeHelperTable& helpers, const IrRuntimeHooks& hooks,
+                                  IrBlock* out_block = nullptr, const IsaConfig& isa = DefaultIsa(),
+                                  bool run_optimizer = true) {
+    const DecodedInst inst = prism::DecodeInstruction(raw_bytes, isa);
     IrBuilder builder(pc);
-    builder.set_current_guest_pc(pc, insns_so_far);
+    builder.SetCurrentGuestPc(pc, insns_so_far);
     TransContext ctx{builder, helpers, pc, insns_so_far};
 
-    const TransStatus status = prism::translate_instruction(ctx, inst);
+    const TransStatus status = prism::TranslateInstruction(ctx, inst);
     if (status == TransStatus::Continue) {
-        builder.emit_exit_direct(0, pc + inst.len, static_cast<uint16_t>(insns_so_far + 1));
+        builder.EmitExitDirect(0, pc + inst.len, static_cast<uint16_t>(insns_so_far + 1));
     }
 
-    IrBlock block = builder.take_block();
+    IrBlock block = builder.TakeBlock();
     std::string err;
-    EXPECT_TRUE(prism::verify_ir(block, &err)) << err;
+    EXPECT_TRUE(prism::VerifyIr(block, &err)) << err;
     if (run_optimizer) {
-        prism::optimize_ir(block);
-        EXPECT_TRUE(prism::verify_ir(block, &err)) << err;
+        prism::OptimizeIr(block);
+        EXPECT_TRUE(prism::VerifyIr(block, &err)) << err;
     }
     if (out_block != nullptr) {
         *out_block = block;
     }
 
-    prism::run_ir_block(block, cpu, hooks);
+    prism::RunIrBlock(block, cpu, hooks);
     return status;
 }
 
 TEST(TranslatorExtTest, RuntimeHelperPackingRoundTrips) {
     // Mem arg packing (`width`, `insns_so_far`).
     {
-        const uint64_t packed = prism::pack_mem_arg(MemWidth::I32, 42);
-        EXPECT_EQ(prism::unpack_mem_width(packed), MemWidth::I32);
-        EXPECT_EQ(prism::unpack_mem_insns(packed), 42U);
+        const uint64_t packed = prism::PackMemArg(MemWidth::I32, 42);
+        EXPECT_EQ(prism::UnpackMemWidth(packed), MemWidth::I32);
+        EXPECT_EQ(prism::UnpackMemInsns(packed), 42U);
     }
 
     // CSR arg packing (`op`, `addr`, `rd`, `rs1`, `insns_so_far`).
     {
-        const uint64_t packed = prism::pack_csr_arg(CsrOp::Clear, 0xC02U, 31, 17, 63);
-        EXPECT_EQ(prism::unpack_csr_op(packed), CsrOp::Clear);
-        EXPECT_EQ(prism::unpack_csr_addr(packed), 0xC02U);
-        EXPECT_EQ(prism::unpack_csr_rd(packed), 31U);
-        EXPECT_EQ(prism::unpack_csr_rs1(packed), 17U);
-        EXPECT_EQ(prism::unpack_csr_insns(packed), 63U);
+        const uint64_t packed = prism::PackCsrArg(CsrOp::Clear, 0xC02U, 31, 17, 63);
+        EXPECT_EQ(prism::UnpackCsrOp(packed), CsrOp::Clear);
+        EXPECT_EQ(prism::UnpackCsrAddr(packed), 0xC02U);
+        EXPECT_EQ(prism::UnpackCsrRd(packed), 31U);
+        EXPECT_EQ(prism::UnpackCsrRs1(packed), 17U);
+        EXPECT_EQ(prism::UnpackCsrInsns(packed), 63U);
     }
 
     // AMO arg packing (`op`, `width`, `aq`, `rl`, `insns_so_far`).
     {
-        const uint64_t packed = prism::pack_amo_arg(AmoOp::MaxU, MemWidth::U64, true, false, 19);
-        EXPECT_EQ(prism::unpack_amo_op(packed), AmoOp::MaxU);
-        EXPECT_EQ(prism::unpack_amo_width(packed), MemWidth::U64);
-        EXPECT_TRUE(prism::unpack_amo_aq(packed));
-        EXPECT_FALSE(prism::unpack_amo_rl(packed));
-        EXPECT_EQ(prism::unpack_amo_insns(packed), 19U);
+        const uint64_t packed = prism::PackAmoArg(AmoOp::MaxU, MemWidth::U64, true, false, 19);
+        EXPECT_EQ(prism::UnpackAmoOp(packed), AmoOp::MaxU);
+        EXPECT_EQ(prism::UnpackAmoWidth(packed), MemWidth::U64);
+        EXPECT_TRUE(prism::UnpackAmoAq(packed));
+        EXPECT_FALSE(prism::UnpackAmoRl(packed));
+        EXPECT_EQ(prism::UnpackAmoInsns(packed), 19U);
     }
 
     // SFENCE.VMA arg packing (`rs1`, `rs2`, `insns_so_far`, `raw`).
     {
         const uint32_t raw = 0x12B50073U;
-        const uint64_t packed = prism::pack_sfence_arg(10, 11, 5, raw);
-        EXPECT_EQ(prism::unpack_sfence_rs1(packed), 10U);
-        EXPECT_EQ(prism::unpack_sfence_rs2(packed), 11U);
-        EXPECT_EQ(prism::unpack_sfence_insns(packed), 5U);
-        EXPECT_EQ(prism::unpack_sfence_raw(packed), raw);
+        const uint64_t packed = prism::PackSfenceArg(10, 11, 5, raw);
+        EXPECT_EQ(prism::UnpackSfenceRs1(packed), 10U);
+        EXPECT_EQ(prism::UnpackSfenceRs2(packed), 11U);
+        EXPECT_EQ(prism::UnpackSfenceInsns(packed), 5U);
+        EXPECT_EQ(prism::UnpackSfenceRaw(packed), raw);
     }
 }
 
 TEST(TranslatorExtTest, Rv64iUpperJumpsAndBranches) {
-    const RuntimeHelperTable helpers = make_test_helpers();
+    const RuntimeHelperTable helpers = MakeTestHelpers();
     const IrRuntimeHooks hooks{};
 
     // LUI x5, 0x80000 -> sign-extended 64-bit value.
     {
         CpuState cpu{};
-        const TransStatus status = translate_and_run_single(encode_u(0x80000U, 5, 0x37U),
-                                                            0x80000000ULL, 0, cpu, helpers, hooks);
+        const TransStatus status = TranslateAndRunSingle(EncodeU(0x80000U, 5, 0x37U), 0x80000000ULL,
+                                                         0, cpu, helpers, hooks);
         EXPECT_EQ(status, TransStatus::Continue);
         EXPECT_EQ(cpu.gpr[5], 0xFFFFFFFF80000000ULL);
         EXPECT_EQ(cpu.pc, 0x80000004ULL);
@@ -415,14 +413,14 @@ TEST(TranslatorExtTest, Rv64iUpperJumpsAndBranches) {
     // AUIPC x6, 0x12345 at pc=0x80000100 and negative-imm wrap at kernel virtual PC.
     {
         CpuState cpu{};
-        const TransStatus status = translate_and_run_single(encode_u(0x12345U, 6, 0x17U),
-                                                            0x80000100ULL, 0, cpu, helpers, hooks);
+        const TransStatus status = TranslateAndRunSingle(EncodeU(0x12345U, 6, 0x17U), 0x80000100ULL,
+                                                         0, cpu, helpers, hooks);
         EXPECT_EQ(status, TransStatus::Continue);
         EXPECT_EQ(cpu.gpr[6], 0x80000100ULL + 0x12345000ULL);
 
         CpuState hi_cpu{};
-        translate_and_run_single(encode_u(0xFFFFFU, 6, 0x17U), 0xFFFFFFFF80000000ULL, 0, hi_cpu,
-                                 helpers, hooks);
+        TranslateAndRunSingle(EncodeU(0xFFFFFU, 6, 0x17U), 0xFFFFFFFF80000000ULL, 0, hi_cpu,
+                              helpers, hooks);
         EXPECT_EQ(hi_cpu.gpr[6], 0xFFFFFFFF7FFFF000ULL);
     }
 
@@ -430,8 +428,7 @@ TEST(TranslatorExtTest, Rv64iUpperJumpsAndBranches) {
     {
         CpuState cpu{};
         cpu.gpr[0] = 0x9999ULL;
-        translate_and_run_single(encode_u(0x12345U, 0, 0x37U), 0x80000000ULL, 0, cpu, helpers,
-                                 hooks);
+        TranslateAndRunSingle(EncodeU(0x12345U, 0, 0x37U), 0x80000000ULL, 0, cpu, helpers, hooks);
         EXPECT_EQ(cpu.gpr[0], 0x9999ULL);
     }
 
@@ -439,8 +436,8 @@ TEST(TranslatorExtTest, Rv64iUpperJumpsAndBranches) {
     {
         CpuState cpu{};
         IrBlock block{};
-        const TransStatus status = translate_and_run_single(
-            encode_j(0x200, 1, 0x6FU), 0x80001000ULL, 2, cpu, helpers, hooks, &block);
+        const TransStatus status = TranslateAndRunSingle(EncodeJ(0x200, 1, 0x6FU), 0x80001000ULL, 2,
+                                                         cpu, helpers, hooks, &block);
         EXPECT_EQ(status, TransStatus::EndBlock);
         EXPECT_EQ(cpu.gpr[1], 0x80001004ULL);
         EXPECT_EQ(cpu.pc, 0x80001200ULL);
@@ -454,7 +451,7 @@ TEST(TranslatorExtTest, Rv64iUpperJumpsAndBranches) {
     {
         CpuState cpu{};
         const TransStatus status =
-            translate_and_run_single(0xBFFDU, 0x80001008ULL, 0, cpu, helpers, hooks);
+            TranslateAndRunSingle(0xBFFDU, 0x80001008ULL, 0, cpu, helpers, hooks);
         EXPECT_EQ(status, TransStatus::EndBlock);
         EXPECT_EQ(cpu.pc, 0x80001006ULL);
         EXPECT_EQ(cpu.instret, 1ULL);
@@ -464,8 +461,8 @@ TEST(TranslatorExtTest, Rv64iUpperJumpsAndBranches) {
     {
         CpuState cpu{};
         cpu.gpr[1] = 0x80002000ULL;
-        const TransStatus status = translate_and_run_single(encode_i(5, 1, 0U, 1, 0x67U),
-                                                            0x80001010ULL, 0, cpu, helpers, hooks);
+        const TransStatus status = TranslateAndRunSingle(EncodeI(5, 1, 0U, 1, 0x67U), 0x80001010ULL,
+                                                         0, cpu, helpers, hooks);
         EXPECT_EQ(status, TransStatus::EndBlock);
         // Target = (0x80002000 + 5) & ~1 = 0x80002004; link = 0x80001014.
         EXPECT_EQ(cpu.pc, 0x80002004ULL);
@@ -479,7 +476,7 @@ TEST(TranslatorExtTest, Rv64iUpperJumpsAndBranches) {
         CpuState cpu{};
         cpu.gpr[5] = 0x80003003ULL;
         const TransStatus status =
-            translate_and_run_single(0x9282U, 0x80001020ULL, 1, cpu, helpers, hooks);
+            TranslateAndRunSingle(0x9282U, 0x80001020ULL, 1, cpu, helpers, hooks);
         EXPECT_EQ(status, TransStatus::EndBlock);
         EXPECT_EQ(cpu.pc, 0x80003002ULL);
         EXPECT_EQ(cpu.gpr[1], 0x80001022ULL);
@@ -511,10 +508,10 @@ TEST(TranslatorExtTest, Rv64iUpperJumpsAndBranches) {
         cpu.gpr[10] = bc.lhs;
         cpu.gpr[11] = bc.rhs;
         IrBlock block{};
-        const uint32_t word = encode_b(0x40, 11, 10, bc.funct3, 0x63U);
-        const TransStatus status = translate_and_run_single(word, 0x80004000ULL, 0, cpu, helpers,
-                                                            hooks, &block, default_isa(),
-                                                            /*run_optimizer=*/false);
+        const uint32_t word = EncodeB(0x40, 11, 10, bc.funct3, 0x63U);
+        const TransStatus status =
+            TranslateAndRunSingle(word, 0x80004000ULL, 0, cpu, helpers, hooks, &block, DefaultIsa(),
+                                  /*run_optimizer=*/false);
         EXPECT_EQ(status, TransStatus::EndBlock);
 
         bool has_branch = false;
@@ -541,15 +538,15 @@ TEST(TranslatorExtTest, Rv64iUpperJumpsAndBranches) {
         CpuState opt_cpu{};
         opt_cpu.gpr[10] = bc.lhs;
         opt_cpu.gpr[11] = bc.rhs;
-        translate_and_run_single(word, 0x80004000ULL, 0, opt_cpu, helpers, hooks, nullptr,
-                                 default_isa(), /*run_optimizer=*/true);
+        TranslateAndRunSingle(word, 0x80004000ULL, 0, opt_cpu, helpers, hooks, nullptr,
+                              DefaultIsa(), /*run_optimizer=*/true);
         EXPECT_EQ(opt_cpu.pc, bc.expect_taken ? 0x80004040ULL : 0x80004004ULL);
         EXPECT_EQ(opt_cpu.instret, 1ULL);
     }
 }
 
 TEST(TranslatorExtTest, Rv64iLoadsStoresAluWOpsAndFence) {
-    const RuntimeHelperTable helpers = make_test_helpers();
+    const RuntimeHelperTable helpers = MakeTestHelpers();
     uint64_t mem_slot = 0;
     Addr last_load_addr = 0;
     Addr last_store_addr = 0;
@@ -587,8 +584,8 @@ TEST(TranslatorExtTest, Rv64iLoadsStoresAluWOpsAndFence) {
             CpuState cpu{};
             cpu.gpr[10] = 0x80010008ULL;
             cpu.gpr[11] = 0x8123456789ABCDEFULL;
-            translate_and_run_single(encode_s(-8, 11, 10, sc.funct3, 0x23U), 0x80000000ULL, 0, cpu,
-                                     helpers, hooks);
+            TranslateAndRunSingle(EncodeS(-8, 11, 10, sc.funct3, 0x23U), 0x80000000ULL, 0, cpu,
+                                  helpers, hooks);
             EXPECT_EQ(last_store_addr, 0x80010000ULL);
             EXPECT_EQ(last_store_width, sc.expected_width);
             EXPECT_EQ(mem_slot, 0x8123456789ABCDEFULL);
@@ -610,8 +607,8 @@ TEST(TranslatorExtTest, Rv64iLoadsStoresAluWOpsAndFence) {
         for (const auto& lc : load_cases) {
             CpuState load_cpu{};
             load_cpu.gpr[10] = 0x80010008ULL;
-            translate_and_run_single(encode_i(-8, 10, lc.funct3, 12, 0x03U), 0x80000004ULL, 0,
-                                     load_cpu, helpers, hooks);
+            TranslateAndRunSingle(EncodeI(-8, 10, lc.funct3, 12, 0x03U), 0x80000004ULL, 0, load_cpu,
+                                  helpers, hooks);
             EXPECT_EQ(last_load_addr, 0x80010000ULL);
             EXPECT_EQ(load_cpu.gpr[12], lc.expected);
         }
@@ -620,8 +617,8 @@ TEST(TranslatorExtTest, Rv64iLoadsStoresAluWOpsAndFence) {
         const int before = load_count;
         CpuState x0_cpu{};
         x0_cpu.gpr[10] = 0x80010000ULL;
-        translate_and_run_single(encode_i(0, 10, 3U, 0, 0x03U), 0x80000008ULL, 0, x0_cpu, helpers,
-                                 hooks);
+        TranslateAndRunSingle(EncodeI(0, 10, 3U, 0, 0x03U), 0x80000008ULL, 0, x0_cpu, helpers,
+                              hooks);
         EXPECT_EQ(load_count, before + 1);
         EXPECT_EQ(x0_cpu.gpr[0], 0ULL);
     }
@@ -631,26 +628,23 @@ TEST(TranslatorExtTest, Rv64iLoadsStoresAluWOpsAndFence) {
         CpuState cpu{};
         cpu.gpr[5] = 0xDEADBEEF80000002ULL;
         cpu.gpr[6] = 33ULL;  // Masked to 1!
-        translate_and_run_single(encode_r(0x00U, 6, 5, 1U, 7, 0x3BU), 0x80000000ULL, 0, cpu,
-                                 helpers,
-                                 hooks);  // sllw x7, x5, x6
+        TranslateAndRunSingle(EncodeR(0x00U, 6, 5, 1U, 7, 0x3BU), 0x80000000ULL, 0, cpu, helpers,
+                              hooks);  // sllw x7, x5, x6
         EXPECT_EQ(cpu.gpr[7], 0x0000000000000004ULL);
 
         cpu.gpr[5] = 0xFFFFFFFF80000002ULL;
         cpu.gpr[6] = 33ULL;  // Masked to 1!
-        translate_and_run_single(encode_r(0x00U, 6, 5, 5U, 7, 0x3BU), 0x80000000ULL, 0, cpu,
-                                 helpers,
-                                 hooks);  // srlw x7, x5, x6
+        TranslateAndRunSingle(EncodeR(0x00U, 6, 5, 5U, 7, 0x3BU), 0x80000000ULL, 0, cpu, helpers,
+                              hooks);  // srlw x7, x5, x6
         EXPECT_EQ(cpu.gpr[7], 0x0000000040000001ULL);
 
-        translate_and_run_single(encode_r(0x20U, 6, 5, 5U, 7, 0x3BU), 0x80000000ULL, 0, cpu,
-                                 helpers,
-                                 hooks);  // sraw x7, x5, x6
+        TranslateAndRunSingle(EncodeR(0x20U, 6, 5, 5U, 7, 0x3BU), 0x80000000ULL, 0, cpu, helpers,
+                              hooks);  // sraw x7, x5, x6
         EXPECT_EQ(cpu.gpr[7], 0xFFFFFFFFC0000001ULL);
 
         cpu.gpr[5] = 0x000000007FFFFFFFULL;
-        translate_and_run_single(encode_i(1, 5, 0U, 7, 0x1BU), 0x80000000ULL, 0, cpu, helpers,
-                                 hooks);  // addiw x7, x5, 1
+        TranslateAndRunSingle(EncodeI(1, 5, 0U, 7, 0x1BU), 0x80000000ULL, 0, cpu, helpers,
+                              hooks);  // addiw x7, x5, 1
         EXPECT_EQ(cpu.gpr[7], 0xFFFFFFFF80000000ULL);
     }
 
@@ -658,115 +652,109 @@ TEST(TranslatorExtTest, Rv64iLoadsStoresAluWOpsAndFence) {
     {
         CpuState cpu{};
         cpu.gpr[5] = 5ULL;
-        translate_and_run_single(encode_i(-1, 5, 3U, 7, 0x13U), 0x80000000ULL, 0, cpu, helpers,
-                                 hooks);  // sltiu x7, x5, -1 (5 < 0xFFF...F => 1)
+        TranslateAndRunSingle(EncodeI(-1, 5, 3U, 7, 0x13U), 0x80000000ULL, 0, cpu, helpers,
+                              hooks);  // sltiu x7, x5, -1 (5 < 0xFFF...F => 1)
         EXPECT_EQ(cpu.gpr[7], 1ULL);
 
         cpu.gpr[5] = static_cast<uint64_t>(-5);
-        translate_and_run_single(encode_i(-1, 5, 2U, 7, 0x13U), 0x80000000ULL, 0, cpu, helpers,
-                                 hooks);  // slti x7, x5, -1 (-5 < -1 => 1)
+        TranslateAndRunSingle(EncodeI(-1, 5, 2U, 7, 0x13U), 0x80000000ULL, 0, cpu, helpers,
+                              hooks);  // slti x7, x5, -1 (-5 < -1 => 1)
         EXPECT_EQ(cpu.gpr[7], 1ULL);
 
         cpu.gpr[5] = 0xFF00ULL;
-        translate_and_run_single(encode_i(0x0FF, 5, 4U, 7, 0x13U), 0x80000000ULL, 0, cpu, helpers,
-                                 hooks);  // xori
+        TranslateAndRunSingle(EncodeI(0x0FF, 5, 4U, 7, 0x13U), 0x80000000ULL, 0, cpu, helpers,
+                              hooks);  // xori
         EXPECT_EQ(cpu.gpr[7], 0xFFFFULL);
-        translate_and_run_single(encode_i(0x00F, 7, 6U, 8, 0x13U), 0x80000000ULL, 0, cpu, helpers,
-                                 hooks);  // ori
+        TranslateAndRunSingle(EncodeI(0x00F, 7, 6U, 8, 0x13U), 0x80000000ULL, 0, cpu, helpers,
+                              hooks);  // ori
         EXPECT_EQ(cpu.gpr[8], 0xFFFFULL);
-        translate_and_run_single(encode_i(0x0F0, 8, 7U, 9, 0x13U), 0x80000000ULL, 0, cpu, helpers,
-                                 hooks);  // andi
+        TranslateAndRunSingle(EncodeI(0x0F0, 8, 7U, 9, 0x13U), 0x80000000ULL, 0, cpu, helpers,
+                              hooks);  // andi
         EXPECT_EQ(cpu.gpr[9], 0x00F0ULL);
 
         // 64-bit shifts (SLLI/SRLI/SRAI) and W immediate shifts (SLLIW/SRLIW/SRAIW).
         cpu.gpr[5] = 1ULL;
-        translate_and_run_single(encode_i(63, 5, 1U, 7, 0x13U), 0x80000000ULL, 0, cpu, helpers,
-                                 hooks);  // slli x7, x5, 63
+        TranslateAndRunSingle(EncodeI(63, 5, 1U, 7, 0x13U), 0x80000000ULL, 0, cpu, helpers,
+                              hooks);  // slli x7, x5, 63
         EXPECT_EQ(cpu.gpr[7], 0x8000000000000000ULL);
-        translate_and_run_single(encode_i(static_cast<int32_t>(0x400U | 60U), 7, 5U, 8, 0x13U),
-                                 0x80000000ULL, 0, cpu, helpers, hooks);  // srai x8, x7, 60
+        TranslateAndRunSingle(EncodeI(static_cast<int32_t>(0x400U | 60U), 7, 5U, 8, 0x13U),
+                              0x80000000ULL, 0, cpu, helpers, hooks);  // srai x8, x7, 60
         EXPECT_EQ(cpu.gpr[8], 0xFFFFFFFFFFFFFFF8ULL);
-        translate_and_run_single(encode_i(60, 7, 5U, 9, 0x13U), 0x80000000ULL, 0, cpu, helpers,
-                                 hooks);  // srli x9, x7, 60
+        TranslateAndRunSingle(EncodeI(60, 7, 5U, 9, 0x13U), 0x80000000ULL, 0, cpu, helpers,
+                              hooks);  // srli x9, x7, 60
         EXPECT_EQ(cpu.gpr[9], 8ULL);
 
         cpu.gpr[5] = 0x0000000040000000ULL;
-        translate_and_run_single(encode_i(1, 5, 1U, 7, 0x1BU), 0x80000000ULL, 0, cpu, helpers,
-                                 hooks);  // slliw
+        TranslateAndRunSingle(EncodeI(1, 5, 1U, 7, 0x1BU), 0x80000000ULL, 0, cpu, helpers,
+                              hooks);  // slliw
         EXPECT_EQ(cpu.gpr[7], 0xFFFFFFFF80000000ULL);
-        translate_and_run_single(encode_i(static_cast<int32_t>(0x400U | 1U), 7, 5U, 8, 0x1BU),
-                                 0x80000000ULL, 0, cpu, helpers, hooks);  // sraiw
+        TranslateAndRunSingle(EncodeI(static_cast<int32_t>(0x400U | 1U), 7, 5U, 8, 0x1BU),
+                              0x80000000ULL, 0, cpu, helpers, hooks);  // sraiw
         EXPECT_EQ(cpu.gpr[8], 0xFFFFFFFFC0000000ULL);
-        translate_and_run_single(encode_i(1, 7, 5U, 9, 0x1BU), 0x80000000ULL, 0, cpu, helpers,
-                                 hooks);  // srliw
+        TranslateAndRunSingle(EncodeI(1, 7, 5U, 9, 0x1BU), 0x80000000ULL, 0, cpu, helpers,
+                              hooks);  // srliw
         EXPECT_EQ(cpu.gpr[9], 0x0000000040000000ULL);
 
         // 64-bit register ALU (ADD, SUB, SLL, SLT, SLTU, XOR, SRL, SRA, OR, AND) + ADDW/SUBW.
         cpu.gpr[5] = 10ULL;
         cpu.gpr[6] = 20ULL;
-        translate_and_run_single(encode_r(0x00U, 6, 5, 0U, 7, 0x33U), 0x80000000ULL, 0, cpu,
-                                 helpers,
-                                 hooks);  // add
+        TranslateAndRunSingle(EncodeR(0x00U, 6, 5, 0U, 7, 0x33U), 0x80000000ULL, 0, cpu, helpers,
+                              hooks);  // add
         EXPECT_EQ(cpu.gpr[7], 30ULL);
-        translate_and_run_single(encode_r(0x20U, 6, 5, 0U, 7, 0x33U), 0x80000000ULL, 0, cpu,
-                                 helpers,
-                                 hooks);  // sub (10 - 20 = -10)
+        TranslateAndRunSingle(EncodeR(0x20U, 6, 5, 0U, 7, 0x33U), 0x80000000ULL, 0, cpu, helpers,
+                              hooks);  // sub (10 - 20 = -10)
         EXPECT_EQ(cpu.gpr[7], static_cast<uint64_t>(-10));
-        translate_and_run_single(encode_r(0x00U, 6, 7, 2U, 8, 0x33U), 0x80000000ULL, 0, cpu,
-                                 helpers,
-                                 hooks);  // slt (-10 < 20)
+        TranslateAndRunSingle(EncodeR(0x00U, 6, 7, 2U, 8, 0x33U), 0x80000000ULL, 0, cpu, helpers,
+                              hooks);  // slt (-10 < 20)
         EXPECT_EQ(cpu.gpr[8], 1ULL);
-        translate_and_run_single(encode_r(0x00U, 6, 7, 3U, 9, 0x33U), 0x80000000ULL, 0, cpu,
-                                 helpers,
-                                 hooks);  // sltu (-10 < 20 == false)
+        TranslateAndRunSingle(EncodeR(0x00U, 6, 7, 3U, 9, 0x33U), 0x80000000ULL, 0, cpu, helpers,
+                              hooks);  // sltu (-10 < 20 == false)
         EXPECT_EQ(cpu.gpr[9], 0ULL);
 
         cpu.gpr[5] = 0x000000007FFFFFFFULL;
         cpu.gpr[6] = 1ULL;
-        translate_and_run_single(encode_r(0x00U, 6, 5, 0U, 7, 0x3BU), 0x80000000ULL, 0, cpu,
-                                 helpers,
-                                 hooks);  // addw
+        TranslateAndRunSingle(EncodeR(0x00U, 6, 5, 0U, 7, 0x3BU), 0x80000000ULL, 0, cpu, helpers,
+                              hooks);  // addw
         EXPECT_EQ(cpu.gpr[7], 0xFFFFFFFF80000000ULL);
-        translate_and_run_single(encode_r(0x20U, 6, 7, 0U, 8, 0x3BU), 0x80000000ULL, 0, cpu,
-                                 helpers,
-                                 hooks);  // subw
+        TranslateAndRunSingle(EncodeR(0x20U, 6, 7, 0U, 8, 0x3BU), 0x80000000ULL, 0, cpu, helpers,
+                              hooks);  // subw
         EXPECT_EQ(cpu.gpr[8], 0x000000007FFFFFFFULL);
 
         const TransStatus fence_status =
-            translate_and_run_single(0x0FF0000FU, 0x80000004ULL, 0, cpu, helpers, hooks);
+            TranslateAndRunSingle(0x0FF0000FU, 0x80000004ULL, 0, cpu, helpers, hooks);
         EXPECT_EQ(fence_status, TransStatus::Continue);
         EXPECT_EQ(cpu.pc, 0x80000008ULL);
     }
 
     // Multi-instruction sequential TB combining compressed RVC + RV64I + branch.
     {
-        const IsaConfig isa = default_isa();
+        const IsaConfig isa = DefaultIsa();
         IrBuilder tb(0x80000000ULL);
         TransContext ctx{tb, helpers, 0x80000000ULL, 0};
         // 0x80000000 (len=2): c.li x10, 15 (0x453D: rd=10, imm=15)
-        EXPECT_EQ(prism::translate_instruction(ctx, prism::decode_instruction(0x453DU, isa)),
+        EXPECT_EQ(prism::TranslateInstruction(ctx, prism::DecodeInstruction(0x453DU, isa)),
                   TransStatus::Continue);
         ctx.pc += 2;
         ctx.insns_so_far += 1;
         // 0x80000002 (len=4): addiw x11, x10, -5
-        EXPECT_EQ(prism::translate_instruction(
-                      ctx, prism::decode_instruction(encode_i(-5, 10, 0U, 11, 0x1BU), isa)),
+        EXPECT_EQ(prism::TranslateInstruction(
+                      ctx, prism::DecodeInstruction(EncodeI(-5, 10, 0U, 11, 0x1BU), isa)),
                   TransStatus::Continue);
         ctx.pc += 4;
         ctx.insns_so_far += 1;
         // 0x80000006 (len=4): beq x11, x10, +16 (not taken since 10 != 15)
-        EXPECT_EQ(prism::translate_instruction(
-                      ctx, prism::decode_instruction(encode_b(16, 10, 11, 0U, 0x63U), isa)),
+        EXPECT_EQ(prism::TranslateInstruction(
+                      ctx, prism::DecodeInstruction(EncodeB(16, 10, 11, 0U, 0x63U), isa)),
                   TransStatus::EndBlock);
 
-        IrBlock block = tb.take_block();
+        IrBlock block = tb.TakeBlock();
         std::string err;
-        ASSERT_TRUE(prism::verify_ir(block, &err)) << err;
-        prism::optimize_ir(block);
-        ASSERT_TRUE(prism::verify_ir(block, &err)) << err;
+        ASSERT_TRUE(prism::VerifyIr(block, &err)) << err;
+        prism::OptimizeIr(block);
+        ASSERT_TRUE(prism::VerifyIr(block, &err)) << err;
 
         CpuState cpu{};
-        prism::run_ir_block(block, cpu, hooks);
+        prism::RunIrBlock(block, cpu, hooks);
         EXPECT_EQ(cpu.gpr[10], 15ULL);
         EXPECT_EQ(cpu.gpr[11], 10ULL);
         EXPECT_EQ(cpu.pc, 0x8000000AULL);
@@ -775,16 +763,16 @@ TEST(TranslatorExtTest, Rv64iLoadsStoresAluWOpsAndFence) {
 }
 
 TEST(TranslatorExtTest, Rv64mEdgeCasesReviewFocus4) {
-    const RuntimeHelperTable helpers = make_test_helpers();
+    const RuntimeHelperTable helpers = MakeTestHelpers();
     const IrRuntimeHooks hooks{};
 
     auto run_m = [&](uint32_t funct3, uint32_t opcode, uint64_t rs1_val, uint64_t rs2_val) {
         CpuState cpu{};
         cpu.gpr[10] = rs1_val;
         cpu.gpr[11] = rs2_val;
-        const uint32_t word = encode_r(0x01U, 11, 10, funct3, 12, opcode);
+        const uint32_t word = EncodeR(0x01U, 11, 10, funct3, 12, opcode);
         const TransStatus status =
-            translate_and_run_single(word, 0x80000000ULL, 0, cpu, helpers, hooks);
+            TranslateAndRunSingle(word, 0x80000000ULL, 0, cpu, helpers, hooks);
         EXPECT_EQ(status, TransStatus::Continue);
         return cpu.gpr[12];
     };
@@ -824,7 +812,7 @@ TEST(TranslatorExtTest, Rv64mEdgeCasesReviewFocus4) {
 TEST(TranslatorExtTest, Rv64aAtomicsEmitHelpersAndPreserveAqRl) {
     HelperCallLog log{};
     g_helper_log = &log;
-    const RuntimeHelperTable helpers = make_test_helpers();
+    const RuntimeHelperTable helpers = MakeTestHelpers();
     const IrRuntimeHooks hooks{};
 
     // LR.D.aq x10, (x11)
@@ -833,15 +821,15 @@ TEST(TranslatorExtTest, Rv64aAtomicsEmitHelpersAndPreserveAqRl) {
         log.return_val = 0x1122334455667788ULL;
         CpuState cpu{};
         cpu.gpr[11] = 0x80005000ULL;
-        const TransStatus status = translate_and_run_single(
-            encode_amo(0x02U, true, false, 0, 11, 3U, 10), 0x80000100ULL, 3, cpu, helpers, hooks);
+        const TransStatus status = TranslateAndRunSingle(
+            EncodeAmo(0x02U, true, false, 0, 11, 3U, 10), 0x80000100ULL, 3, cpu, helpers, hooks);
         EXPECT_EQ(status, TransStatus::Continue);
         EXPECT_EQ(log.lr_calls, 1);
-        EXPECT_EQ(prism::unpack_amo_op(log.last_a0), AmoOp::Lr);
-        EXPECT_EQ(prism::unpack_amo_width(log.last_a0), MemWidth::U64);
-        EXPECT_TRUE(prism::unpack_amo_aq(log.last_a0));
-        EXPECT_FALSE(prism::unpack_amo_rl(log.last_a0));
-        EXPECT_EQ(prism::unpack_amo_insns(log.last_a0), 3U);
+        EXPECT_EQ(prism::UnpackAmoOp(log.last_a0), AmoOp::Lr);
+        EXPECT_EQ(prism::UnpackAmoWidth(log.last_a0), MemWidth::U64);
+        EXPECT_TRUE(prism::UnpackAmoAq(log.last_a0));
+        EXPECT_FALSE(prism::UnpackAmoRl(log.last_a0));
+        EXPECT_EQ(prism::UnpackAmoInsns(log.last_a0), 3U);
         EXPECT_EQ(log.last_a1, 0x80005000ULL);
         EXPECT_EQ(log.last_a2, 0x80000100ULL);
         EXPECT_EQ(cpu.gpr[10], 0x1122334455667788ULL);
@@ -855,12 +843,12 @@ TEST(TranslatorExtTest, Rv64aAtomicsEmitHelpersAndPreserveAqRl) {
         cpu.gpr[11] = 0x80005000ULL;
         cpu.gpr[12] = 0xAABBCCDDEEFF0011ULL;
         cpu.gpr[10] = 99ULL;
-        const TransStatus status = translate_and_run_single(
-            encode_amo(0x03U, false, false, 12, 11, 3U, 10), 0x80000104ULL, 4, cpu, helpers, hooks);
+        const TransStatus status = TranslateAndRunSingle(
+            EncodeAmo(0x03U, false, false, 12, 11, 3U, 10), 0x80000104ULL, 4, cpu, helpers, hooks);
         EXPECT_EQ(status, TransStatus::Continue);
         EXPECT_EQ(log.sc_calls, 1);
-        EXPECT_EQ(prism::unpack_amo_op(log.last_a0), AmoOp::Sc);
-        EXPECT_EQ(prism::unpack_amo_width(log.last_a0), MemWidth::U64);
+        EXPECT_EQ(prism::UnpackAmoOp(log.last_a0), AmoOp::Sc);
+        EXPECT_EQ(prism::UnpackAmoWidth(log.last_a0), MemWidth::U64);
         EXPECT_EQ(log.last_a1, 0x80005000ULL);
         EXPECT_EQ(log.last_a2, 0xAABBCCDDEEFF0011ULL);
         EXPECT_EQ(log.last_a3, 0x80000104ULL);
@@ -874,15 +862,15 @@ TEST(TranslatorExtTest, Rv64aAtomicsEmitHelpersAndPreserveAqRl) {
         CpuState cpu{};
         cpu.gpr[11] = 0x80005004ULL;
         cpu.gpr[12] = 0x5555ULL;
-        const TransStatus status = translate_and_run_single(
-            encode_amo(0x01U, false, true, 12, 11, 2U, 10), 0x80000108ULL, 2, cpu, helpers, hooks);
+        const TransStatus status = TranslateAndRunSingle(
+            EncodeAmo(0x01U, false, true, 12, 11, 2U, 10), 0x80000108ULL, 2, cpu, helpers, hooks);
         EXPECT_EQ(status, TransStatus::Continue);
         EXPECT_EQ(log.amo_calls, 1);
-        EXPECT_EQ(prism::unpack_amo_op(log.last_a0), AmoOp::Swap);
-        EXPECT_EQ(prism::unpack_amo_width(log.last_a0), MemWidth::I32);
-        EXPECT_FALSE(prism::unpack_amo_aq(log.last_a0));
-        EXPECT_TRUE(prism::unpack_amo_rl(log.last_a0));
-        EXPECT_EQ(prism::unpack_amo_insns(log.last_a0), 2U);
+        EXPECT_EQ(prism::UnpackAmoOp(log.last_a0), AmoOp::Swap);
+        EXPECT_EQ(prism::UnpackAmoWidth(log.last_a0), MemWidth::I32);
+        EXPECT_FALSE(prism::UnpackAmoAq(log.last_a0));
+        EXPECT_TRUE(prism::UnpackAmoRl(log.last_a0));
+        EXPECT_EQ(prism::UnpackAmoInsns(log.last_a0), 2U);
         EXPECT_EQ(log.last_a1, 0x80005004ULL);
         EXPECT_EQ(log.last_a2, 0x5555ULL);
         EXPECT_EQ(log.last_a3, 0x80000108ULL);
@@ -930,13 +918,13 @@ TEST(TranslatorExtTest, Rv64aAtomicsEmitHelpersAndPreserveAqRl) {
             cpu.gpr[12] = 0x33ULL;
             // Use rd == x0 on half of them to verify CallHelper still executes when rd == 0.
             const RegIdx rd = (ac.funct3 == 2U) ? 0 : 10;
-            const uint32_t word = encode_amo(ac.funct5, true, true, ac.rs2, 11, ac.funct3, rd);
-            EXPECT_EQ(translate_and_run_single(word, 0x80000100ULL, 1, cpu, helpers, hooks),
+            const uint32_t word = EncodeAmo(ac.funct5, true, true, ac.rs2, 11, ac.funct3, rd);
+            EXPECT_EQ(TranslateAndRunSingle(word, 0x80000100ULL, 1, cpu, helpers, hooks),
                       TransStatus::Continue);
-            EXPECT_EQ(prism::unpack_amo_op(log.last_a0), ac.op);
-            EXPECT_EQ(prism::unpack_amo_width(log.last_a0), ac.width);
-            EXPECT_TRUE(prism::unpack_amo_aq(log.last_a0));
-            EXPECT_TRUE(prism::unpack_amo_rl(log.last_a0));
+            EXPECT_EQ(prism::UnpackAmoOp(log.last_a0), ac.op);
+            EXPECT_EQ(prism::UnpackAmoWidth(log.last_a0), ac.width);
+            EXPECT_TRUE(prism::UnpackAmoAq(log.last_a0));
+            EXPECT_TRUE(prism::UnpackAmoRl(log.last_a0));
             EXPECT_EQ(cpu.gpr[rd], (rd == 0) ? 0ULL : 0x77ULL);
         }
     }
@@ -949,8 +937,8 @@ TEST(TranslatorExtTest, Rv64aAtomicsEmitHelpersAndPreserveAqRl) {
         cpu.gpr[10] = 0x1234ULL;
         cpu.gpr[11] = 0xBAD00000ULL;
         cpu.gpr[12] = 7ULL;
-        translate_and_run_single(encode_amo(0x00U, false, false, 12, 11, 3U, 10), 0x80000200ULL, 5,
-                                 cpu, helpers, hooks);
+        TranslateAndRunSingle(EncodeAmo(0x00U, false, false, 12, 11, 3U, 10), 0x80000200ULL, 5, cpu,
+                              helpers, hooks);
         EXPECT_TRUE(cpu.trap_pending);
         EXPECT_EQ(cpu.gpr[10], 0x1234ULL);
         EXPECT_EQ(cpu.pc, 0x80000200ULL);
@@ -963,7 +951,7 @@ TEST(TranslatorExtTest, Rv64aAtomicsEmitHelpersAndPreserveAqRl) {
 TEST(TranslatorExtTest, ZicsrInstructionsAndSideEffectPacking) {
     HelperCallLog log{};
     g_helper_log = &log;
-    const RuntimeHelperTable helpers = make_test_helpers();
+    const RuntimeHelperTable helpers = MakeTestHelpers();
     const IrRuntimeHooks hooks{};
 
     // CSRRW x0, mscratch (0x340), x5 -> rd == 0 packed for read-suppression, ends TB via
@@ -974,18 +962,18 @@ TEST(TranslatorExtTest, ZicsrInstructionsAndSideEffectPacking) {
         CpuState cpu{};
         cpu.gpr[5] = 0x4242ULL;
         IrBlock block{};
-        const uint32_t word = encode_i(0x340, 5, 1U, 0, 0x73U);
+        const uint32_t word = EncodeI(0x340, 5, 1U, 0, 0x73U);
         const TransStatus status =
-            translate_and_run_single(word, 0x80000000ULL, 1, cpu, helpers, hooks, &block);
+            TranslateAndRunSingle(word, 0x80000000ULL, 1, cpu, helpers, hooks, &block);
         EXPECT_EQ(status, TransStatus::EndBlock);
         ASSERT_FALSE(block.insts.empty());
         EXPECT_EQ(block.insts.back().op, IrOp::ExitIndirect);
         EXPECT_EQ(log.csr_calls, 1);
-        EXPECT_EQ(prism::unpack_csr_op(log.last_a0), CsrOp::Write);
-        EXPECT_EQ(prism::unpack_csr_addr(log.last_a0), 0x340U);
-        EXPECT_EQ(prism::unpack_csr_rd(log.last_a0), 0U);
-        EXPECT_EQ(prism::unpack_csr_rs1(log.last_a0), 5U);
-        EXPECT_EQ(prism::unpack_csr_insns(log.last_a0), 1U);
+        EXPECT_EQ(prism::UnpackCsrOp(log.last_a0), CsrOp::Write);
+        EXPECT_EQ(prism::UnpackCsrAddr(log.last_a0), 0x340U);
+        EXPECT_EQ(prism::UnpackCsrRd(log.last_a0), 0U);
+        EXPECT_EQ(prism::UnpackCsrRs1(log.last_a0), 5U);
+        EXPECT_EQ(prism::UnpackCsrInsns(log.last_a0), 1U);
         EXPECT_EQ(log.last_a1, 0x4242ULL);
         EXPECT_EQ(log.last_a2, 0x80000000ULL);
         EXPECT_EQ(log.last_a3, word);
@@ -1000,15 +988,15 @@ TEST(TranslatorExtTest, ZicsrInstructionsAndSideEffectPacking) {
         log = HelperCallLog{};
         log.return_val = 0x123456ULL;
         CpuState cpu{};
-        const uint32_t word = encode_i(0xC00, 0, 2U, 10, 0x73U);
+        const uint32_t word = EncodeI(0xC00, 0, 2U, 10, 0x73U);
         const TransStatus status =
-            translate_and_run_single(word, 0x80000010ULL, 0, cpu, helpers, hooks);
+            TranslateAndRunSingle(word, 0x80000010ULL, 0, cpu, helpers, hooks);
         EXPECT_EQ(status, TransStatus::Continue);
         EXPECT_EQ(log.csr_calls, 1);
-        EXPECT_EQ(prism::unpack_csr_op(log.last_a0), CsrOp::Set);
-        EXPECT_EQ(prism::unpack_csr_addr(log.last_a0), 0xC00U);
-        EXPECT_EQ(prism::unpack_csr_rd(log.last_a0), 10U);
-        EXPECT_EQ(prism::unpack_csr_rs1(log.last_a0), 0U);
+        EXPECT_EQ(prism::UnpackCsrOp(log.last_a0), CsrOp::Set);
+        EXPECT_EQ(prism::UnpackCsrAddr(log.last_a0), 0xC00U);
+        EXPECT_EQ(prism::UnpackCsrRd(log.last_a0), 10U);
+        EXPECT_EQ(prism::UnpackCsrRs1(log.last_a0), 0U);
         EXPECT_EQ(log.last_a1, 0ULL);
         EXPECT_EQ(cpu.gpr[10], 0x123456ULL);
     }
@@ -1021,14 +1009,14 @@ TEST(TranslatorExtTest, ZicsrInstructionsAndSideEffectPacking) {
         CpuState cpu{};
         cpu.gpr[17] = 0x999999ULL;
         IrBlock block{};
-        const uint32_t word = encode_i(0x300, 17, 6U, 10, 0x73U);
+        const uint32_t word = EncodeI(0x300, 17, 6U, 10, 0x73U);
         const TransStatus status =
-            translate_and_run_single(word, 0x80000020ULL, 0, cpu, helpers, hooks, &block);
+            TranslateAndRunSingle(word, 0x80000020ULL, 0, cpu, helpers, hooks, &block);
         EXPECT_EQ(status, TransStatus::EndBlock);
         ASSERT_FALSE(block.insts.empty());
         EXPECT_EQ(block.insts.back().op, IrOp::ExitIndirect);
-        EXPECT_EQ(prism::unpack_csr_op(log.last_a0), CsrOp::Set);
-        EXPECT_EQ(prism::unpack_csr_rs1(log.last_a0), 17U);
+        EXPECT_EQ(prism::UnpackCsrOp(log.last_a0), CsrOp::Set);
+        EXPECT_EQ(prism::UnpackCsrRs1(log.last_a0), 17U);
         EXPECT_EQ(log.last_a1, 17ULL);
         EXPECT_EQ(cpu.gpr[10], 0xAAULL);
         EXPECT_EQ(cpu.pc, 0x80000024ULL);
@@ -1039,12 +1027,12 @@ TEST(TranslatorExtTest, ZicsrInstructionsAndSideEffectPacking) {
         log = HelperCallLog{};
         log.return_val = 0xBBULL;
         CpuState cpu{};
-        const uint32_t word = encode_i(0x300, 0, 7U, 10, 0x73U);
+        const uint32_t word = EncodeI(0x300, 0, 7U, 10, 0x73U);
         const TransStatus status =
-            translate_and_run_single(word, 0x80000030ULL, 0, cpu, helpers, hooks);
+            TranslateAndRunSingle(word, 0x80000030ULL, 0, cpu, helpers, hooks);
         EXPECT_EQ(status, TransStatus::Continue);
-        EXPECT_EQ(prism::unpack_csr_op(log.last_a0), CsrOp::Clear);
-        EXPECT_EQ(prism::unpack_csr_rs1(log.last_a0), 0U);
+        EXPECT_EQ(prism::UnpackCsrOp(log.last_a0), CsrOp::Clear);
+        EXPECT_EQ(prism::UnpackCsrRs1(log.last_a0), 0U);
         EXPECT_EQ(log.last_a1, 0ULL);
         EXPECT_EQ(cpu.gpr[10], 0xBBULL);
     }
@@ -1056,14 +1044,14 @@ TEST(TranslatorExtTest, ZicsrInstructionsAndSideEffectPacking) {
         log.return_val = 0xCCULL;
         CpuState cpu{};
         IrBlock block{};
-        const uint32_t word = encode_i(0x340, 0, 5U, 5, 0x73U);
+        const uint32_t word = EncodeI(0x340, 0, 5U, 5, 0x73U);
         const TransStatus status =
-            translate_and_run_single(word, 0x80000040ULL, 0, cpu, helpers, hooks, &block);
+            TranslateAndRunSingle(word, 0x80000040ULL, 0, cpu, helpers, hooks, &block);
         EXPECT_EQ(status, TransStatus::EndBlock);
         ASSERT_FALSE(block.insts.empty());
         EXPECT_EQ(block.insts.back().op, IrOp::ExitIndirect);
-        EXPECT_EQ(prism::unpack_csr_op(log.last_a0), CsrOp::Write);
-        EXPECT_EQ(prism::unpack_csr_rs1(log.last_a0), 0U);
+        EXPECT_EQ(prism::UnpackCsrOp(log.last_a0), CsrOp::Write);
+        EXPECT_EQ(prism::UnpackCsrRs1(log.last_a0), 0U);
         EXPECT_EQ(log.last_a1, 0ULL);
         EXPECT_EQ(cpu.gpr[5], 0xCCULL);
         EXPECT_EQ(cpu.pc, 0x80000044ULL);
@@ -1075,7 +1063,7 @@ TEST(TranslatorExtTest, ZicsrInstructionsAndSideEffectPacking) {
 TEST(TranslatorExtTest, PrivilegedAndIllegalInstructions) {
     HelperCallLog log{};
     g_helper_log = &log;
-    const RuntimeHelperTable helpers = make_test_helpers();
+    const RuntimeHelperTable helpers = MakeTestHelpers();
     const IrRuntimeHooks hooks{};
 
     // ECALL passes kTrapCauseEcall sentinel and tval=0, ends TB cleanly.
@@ -1084,7 +1072,7 @@ TEST(TranslatorExtTest, PrivilegedAndIllegalInstructions) {
         CpuState cpu{};
         cpu.priv = prism::PrivMode::Supervisor;
         const TransStatus status =
-            translate_and_run_single(0x00000073U, 0x80001000ULL, 2, cpu, helpers, hooks);
+            TranslateAndRunSingle(0x00000073U, 0x80001000ULL, 2, cpu, helpers, hooks);
         EXPECT_EQ(status, TransStatus::EndBlock);
         EXPECT_EQ(log.trap_calls, 1);
         EXPECT_EQ(log.last_a0, prism::kTrapCauseEcall);
@@ -1102,7 +1090,7 @@ TEST(TranslatorExtTest, PrivilegedAndIllegalInstructions) {
         log = HelperCallLog{};
         CpuState cpu{};
         const TransStatus status =
-            translate_and_run_single(0x9002U, 0x80001010ULL, 1, cpu, helpers, hooks);
+            TranslateAndRunSingle(0x9002U, 0x80001010ULL, 1, cpu, helpers, hooks);
         EXPECT_EQ(status, TransStatus::EndBlock);
         EXPECT_EQ(log.trap_calls, 1);
         EXPECT_EQ(log.last_a0, static_cast<uint64_t>(ExceptionCode::Breakpoint));
@@ -1117,7 +1105,7 @@ TEST(TranslatorExtTest, PrivilegedAndIllegalInstructions) {
         log.return_val = 0x80002000ULL;
         CpuState cpu{};
         const TransStatus mret_status =
-            translate_and_run_single(0x30200073U, 0x80001020ULL, 3, cpu, helpers, hooks);
+            TranslateAndRunSingle(0x30200073U, 0x80001020ULL, 3, cpu, helpers, hooks);
         EXPECT_EQ(mret_status, TransStatus::EndBlock);
         EXPECT_EQ(log.mret_calls, 1);
         EXPECT_EQ(cpu.pc, 0x80002000ULL);
@@ -1128,7 +1116,7 @@ TEST(TranslatorExtTest, PrivilegedAndIllegalInstructions) {
         log.return_val = 0x80003000ULL;
         CpuState cpu2{};
         const TransStatus sret_status =
-            translate_and_run_single(0x10200073U, 0x80001024ULL, 1, cpu2, helpers, hooks);
+            TranslateAndRunSingle(0x10200073U, 0x80001024ULL, 1, cpu2, helpers, hooks);
         EXPECT_EQ(sret_status, TransStatus::EndBlock);
         EXPECT_EQ(log.sret_calls, 1);
         EXPECT_EQ(cpu2.pc, 0x80003000ULL);
@@ -1140,7 +1128,7 @@ TEST(TranslatorExtTest, PrivilegedAndIllegalInstructions) {
         log.return_val = 0xBAD00000ULL;
         CpuState cpu_trap{};
         cpu_trap.pc = 0x1111ULL;
-        translate_and_run_single(0x30200073U, 0x80001028ULL, 4, cpu_trap, helpers, hooks);
+        TranslateAndRunSingle(0x30200073U, 0x80001028ULL, 4, cpu_trap, helpers, hooks);
         EXPECT_TRUE(cpu_trap.trap_pending);
         EXPECT_EQ(cpu_trap.pc, 0x80001028ULL);
         EXPECT_EQ(cpu_trap.instret, 4ULL);
@@ -1154,17 +1142,17 @@ TEST(TranslatorExtTest, PrivilegedAndIllegalInstructions) {
         cpu.gpr[10] = 0x123000ULL;
         cpu.gpr[11] = 7ULL;
         IrBlock sfence_block{};
-        const uint32_t sfence_word = encode_r(0x09U, 11, 10, 0U, 0, 0x73U);
-        EXPECT_EQ(translate_and_run_single(sfence_word, 0x80001030ULL, 0, cpu, helpers, hooks,
-                                           &sfence_block),
+        const uint32_t sfence_word = EncodeR(0x09U, 11, 10, 0U, 0, 0x73U);
+        EXPECT_EQ(TranslateAndRunSingle(sfence_word, 0x80001030ULL, 0, cpu, helpers, hooks,
+                                        &sfence_block),
                   TransStatus::EndBlock);
         ASSERT_FALSE(sfence_block.insts.empty());
         EXPECT_EQ(sfence_block.insts.back().op, IrOp::ExitIndirect);
         EXPECT_EQ(log.sfence_calls, 1);
         EXPECT_EQ(log.last_a0, 0x123000ULL);
-        EXPECT_EQ(prism::unpack_sfence_rs1(log.last_a1), 10U);
-        EXPECT_EQ(prism::unpack_sfence_rs2(log.last_a1), 11U);
-        EXPECT_EQ(prism::unpack_sfence_raw(log.last_a1), sfence_word);
+        EXPECT_EQ(prism::UnpackSfenceRs1(log.last_a1), 10U);
+        EXPECT_EQ(prism::UnpackSfenceRs2(log.last_a1), 11U);
+        EXPECT_EQ(prism::UnpackSfenceRaw(log.last_a1), sfence_word);
         EXPECT_EQ(log.last_a2, 7ULL);
         EXPECT_EQ(log.last_a3, 0x80001030ULL);
         EXPECT_EQ(cpu.pc, 0x80001034ULL);
@@ -1174,9 +1162,9 @@ TEST(TranslatorExtTest, PrivilegedAndIllegalInstructions) {
         log = HelperCallLog{};
         CpuState cpu_fi{};
         IrBlock fi_block{};
-        EXPECT_EQ(translate_and_run_single(0x0000100FU, 0x80001040ULL, 2, cpu_fi, helpers, hooks,
-                                           &fi_block),
-                  TransStatus::EndBlock);
+        EXPECT_EQ(
+            TranslateAndRunSingle(0x0000100FU, 0x80001040ULL, 2, cpu_fi, helpers, hooks, &fi_block),
+            TransStatus::EndBlock);
         ASSERT_FALSE(fi_block.insts.empty());
         EXPECT_EQ(fi_block.insts.back().op, IrOp::ExitIndirect);
         EXPECT_EQ(log.fence_i_calls, 1);
@@ -1187,8 +1175,8 @@ TEST(TranslatorExtTest, PrivilegedAndIllegalInstructions) {
         log = HelperCallLog{};
         CpuState cpu_wfi{};
         IrBlock wfi_block{};
-        EXPECT_EQ(translate_and_run_single(0x10500073U, 0x80001050ULL, 1, cpu_wfi, helpers, hooks,
-                                           &wfi_block),
+        EXPECT_EQ(TranslateAndRunSingle(0x10500073U, 0x80001050ULL, 1, cpu_wfi, helpers, hooks,
+                                        &wfi_block),
                   TransStatus::EndBlock);
         ASSERT_FALSE(wfi_block.insts.empty());
         EXPECT_EQ(wfi_block.insts.back().op, IrOp::ExitIndirect);
@@ -1203,10 +1191,10 @@ TEST(TranslatorExtTest, PrivilegedAndIllegalInstructions) {
     {
         log = HelperCallLog{};
         CpuState cpu{};
-        IsaConfig only_i = IsaConfig::parse("rv64i");
-        const uint32_t mul_word = encode_r(0x01U, 11, 10, 0U, 12, 0x33U);
-        const TransStatus status = translate_and_run_single(mul_word, 0x80001060ULL, 4, cpu,
-                                                            helpers, hooks, nullptr, only_i);
+        IsaConfig only_i = IsaConfig::Parse("rv64i");
+        const uint32_t mul_word = EncodeR(0x01U, 11, 10, 0U, 12, 0x33U);
+        const TransStatus status =
+            TranslateAndRunSingle(mul_word, 0x80001060ULL, 4, cpu, helpers, hooks, nullptr, only_i);
         EXPECT_EQ(status, TransStatus::EndBlock);
         EXPECT_EQ(log.trap_calls, 1);
         EXPECT_EQ(log.last_a0, static_cast<uint64_t>(ExceptionCode::IllegalInstruction));
@@ -1220,7 +1208,7 @@ TEST(TranslatorExtTest, PrivilegedAndIllegalInstructions) {
         // 16-bit illegal instruction preserves exact 16-bit raw encoding in tval.
         log = HelperCallLog{};
         CpuState cpu16{};
-        translate_and_run_single(0xCAFE0000U, 0x80001064ULL, 1, cpu16, helpers, hooks);
+        TranslateAndRunSingle(0xCAFE0000U, 0x80001064ULL, 1, cpu16, helpers, hooks);
         EXPECT_TRUE(cpu16.trap_pending);
         EXPECT_EQ(cpu16.pending_trap.tval, 0x0000U);
         EXPECT_EQ(cpu16.instret, 1ULL);

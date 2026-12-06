@@ -7,10 +7,10 @@
 namespace prism {
 
 SoftTlb::SoftTlb() noexcept {
-    flush_all();
+    FlushAll();
 }
 
-void SoftTlb::flush_all() noexcept {
+void SoftTlb::FlushAll() noexcept {
     if (!dirty_) {
         return;
     }
@@ -23,9 +23,9 @@ void SoftTlb::flush_all() noexcept {
     dirty_ = false;
 }
 
-void SoftTlb::flush_vaddr(uint64_t vaddr) noexcept {
+void SoftTlb::FlushVaddr(uint64_t vaddr) noexcept {
     const uint64_t page_vaddr = vaddr & ~kPageMask;
-    SoftTlbEntry& entry = entries_[index_for(vaddr)];
+    SoftTlbEntry& entry = entries_[IndexFor(vaddr)];
     if (entry.read_tag == page_vaddr || entry.write_tag == page_vaddr ||
         entry.exec_tag == page_vaddr) {
         entry.read_tag = kInvalidTlbTag;
@@ -35,34 +35,34 @@ void SoftTlb::flush_vaddr(uint64_t vaddr) noexcept {
     }
 }
 
-void SoftTlb::invalidate_write_tag(uint64_t vaddr) noexcept {
+void SoftTlb::InvalidateWriteTag(uint64_t vaddr) noexcept {
     const uint64_t page_vaddr = vaddr & ~kPageMask;
-    SoftTlbEntry& entry = entries_[index_for(vaddr)];
+    SoftTlbEntry& entry = entries_[IndexFor(vaddr)];
     if (entry.write_tag == page_vaddr) {
         entry.write_tag = kInvalidTlbTag;
     }
 }
 
-void SoftTlb::invalidate_all_write_tags() noexcept {
+void SoftTlb::InvalidateAllWriteTags() noexcept {
     for (SoftTlbEntry& entry : entries_) {
         entry.write_tag = kInvalidTlbTag;
     }
 }
 
-void SoftTlb::install_read(uint64_t vaddr, uint8_t* page_host_ptr) noexcept {
-    install_tag(vaddr, page_host_ptr, &SoftTlbEntry::read_tag);
+void SoftTlb::InstallRead(uint64_t vaddr, uint8_t* page_host_ptr) noexcept {
+    InstallTag(vaddr, page_host_ptr, &SoftTlbEntry::read_tag);
 }
 
-void SoftTlb::install_write(uint64_t vaddr, uint8_t* page_host_ptr) noexcept {
-    install_tag(vaddr, page_host_ptr, &SoftTlbEntry::write_tag);
+void SoftTlb::InstallWrite(uint64_t vaddr, uint8_t* page_host_ptr) noexcept {
+    InstallTag(vaddr, page_host_ptr, &SoftTlbEntry::write_tag);
 }
 
-void SoftTlb::install_exec(uint64_t vaddr, uint8_t* page_host_ptr) noexcept {
-    install_tag(vaddr, page_host_ptr, &SoftTlbEntry::exec_tag);
+void SoftTlb::InstallExec(uint64_t vaddr, uint8_t* page_host_ptr) noexcept {
+    InstallTag(vaddr, page_host_ptr, &SoftTlbEntry::exec_tag);
 }
 
-void SoftTlb::install_tag(uint64_t vaddr, uint8_t* page_host_ptr,
-                          uint64_t SoftTlbEntry::* tag_field) noexcept {
+void SoftTlb::InstallTag(uint64_t vaddr, uint8_t* page_host_ptr,
+                         uint64_t SoftTlbEntry::* tag_field) noexcept {
     if (page_host_ptr == nullptr) {
         return;
     }
@@ -73,7 +73,7 @@ void SoftTlb::install_tag(uint64_t vaddr, uint8_t* page_host_ptr,
     const uintptr_t addend =
         reinterpret_cast<uintptr_t>(page_host_ptr) - static_cast<uintptr_t>(page_vaddr);
 
-    SoftTlbEntry& entry = entries_[index_for(vaddr)];
+    SoftTlbEntry& entry = entries_[IndexFor(vaddr)];
     const bool same_mapping = (entry.host_addend == addend) &&
                               (entry.read_tag == page_vaddr || entry.write_tag == page_vaddr ||
                                entry.exec_tag == page_vaddr);

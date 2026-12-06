@@ -16,6 +16,6 @@
 namespace prism {
 
 // Returns a deterministic textual dump of `block` and all contained ops.
-std::string print_ir(const IrBlock& block);
+std::string PrintIr(const IrBlock& block);
 
 }  // namespace prism

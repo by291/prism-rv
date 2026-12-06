@@ -28,54 +28,54 @@ public:
 
     // Updates the guest PC and completed instruction count stamped onto all
     // subsequently emitted IR ops.
-    void set_current_guest_pc(Addr pc, uint16_t insns_so_far);
-    void set_guest_insn_count(uint32_t count) noexcept;
+    void SetCurrentGuestPc(Addr pc, uint16_t insns_so_far);
+    void SetGuestInsnCount(uint32_t count) noexcept;
 
-    Addr current_guest_pc() const noexcept { return current_pc_; }
-    uint16_t current_insns_so_far() const noexcept { return current_insns_so_far_; }
+    Addr CurrentGuestPc() const noexcept { return current_pc_; }
+    uint16_t CurrentInsnsSoFar() const noexcept { return current_insns_so_far_; }
 
     // Allocates a fresh virtual temporary ID (`0..temp_count-1`).
-    IrTemp alloc_temp();
+    IrTemp AllocTemp();
 
     // Constants, moves, and guest GPR transfers.
-    IrTemp emit_const(uint64_t value);
-    IrTemp emit_mov(IrTemp src);
-    IrTemp emit_read_gpr(RegIdx reg);
-    void emit_write_gpr(RegIdx reg, IrTemp val);
+    IrTemp EmitConst(uint64_t value);
+    IrTemp EmitMov(IrTemp src);
+    IrTemp EmitReadGpr(RegIdx reg);
+    void EmitWriteGpr(RegIdx reg, IrTemp val);
 
     // Integer ALU and 32-bit extension ops (`src2` ignored for unary ops).
-    IrTemp emit_alu(IrOp op, IrTemp src1, IrTemp src2 = kInvalidTemp);
+    IrTemp EmitAlu(IrOp op, IrTemp src1, IrTemp src2 = kInvalidTemp);
 
     // Comparison producing `0` or `1` in a fresh temporary.
-    IrTemp emit_set_cond(CondCode cc, IrTemp src1, IrTemp src2);
+    IrTemp EmitSetCond(CondCode cc, IrTemp src1, IrTemp src2);
 
     // SoftTLB-backed guest memory accesses.
-    IrTemp emit_guest_load(MemWidth width, IrTemp vaddr);
-    void emit_guest_store(MemWidth width, IrTemp vaddr, IrTemp val);
+    IrTemp EmitGuestLoad(MemWidth width, IrTemp vaddr);
+    void EmitGuestStore(MemWidth width, IrTemp vaddr, IrTemp val);
 
     // Intra-block forward conditional branch. Returns the instruction index of
     // the emitted `BranchCond` so callers can later call `patch_branch_target`.
-    size_t emit_branch_cond(CondCode cc, IrTemp src1, IrTemp src2, uint64_t target_inst_idx = 0);
-    void patch_branch_target(size_t branch_inst_idx, uint64_t target_inst_idx);
+    size_t EmitBranchCond(CondCode cc, IrTemp src1, IrTemp src2, uint64_t target_inst_idx = 0);
+    void PatchBranchTarget(size_t branch_inst_idx, uint64_t target_inst_idx);
 
     // Index that the next emitted instruction will occupy (for forward targets).
-    size_t next_inst_index() const noexcept { return block_.insts.size(); }
+    size_t NextInstIndex() const noexcept { return block_.insts.size(); }
 
     // Translation Block exit terminators.
-    void emit_exit_direct(uint8_t exit_slot, Addr next_pc, uint16_t insns_executed);
-    void emit_exit_indirect(IrTemp next_pc_temp, uint16_t insns_executed);
+    void EmitExitDirect(uint8_t exit_slot, Addr next_pc, uint16_t insns_executed);
+    void EmitExitIndirect(IrTemp next_pc_temp, uint16_t insns_executed);
 
     // C-ABI helper invocation (`uint64_t fn(CpuState*, a0, a1, a2, a3)`).
     // Allocates and returns a destination temp iff `has_ret == true`.
-    IrTemp emit_call_helper(void* fn, std::initializer_list<IrTemp> args = {}, bool has_ret = true);
-    IrTemp emit_call_helper(void* fn, const IrTemp* args, uint8_t argc, bool has_ret = true);
+    IrTemp EmitCallHelper(void* fn, std::initializer_list<IrTemp> args = {}, bool has_ret = true);
+    IrTemp EmitCallHelper(void* fn, const IrTemp* args, uint8_t argc, bool has_ret = true);
 
-    const IrBlock& block() const noexcept { return block_; }
-    IrBlock& mutable_block() noexcept { return block_; }
-    IrBlock take_block() noexcept;
+    const IrBlock& Block() const noexcept { return block_; }
+    IrBlock& MutableBlock() noexcept { return block_; }
+    IrBlock TakeBlock() noexcept;
 
 private:
-    IrInst make_base_inst(IrOp op) const noexcept;
+    IrInst MakeBaseInst(IrOp op) const noexcept;
 
     IrBlock block_{};
     Addr current_pc_ = 0;

@@ -26,6 +26,6 @@ struct LoadedElf {
 
 // Validates and loads an RV64 little-endian ELF64 file at `path` into `bus`,
 // throwing `std::runtime_error` on I/O, format, architecture, or bounds errors.
-LoadedElf load_elf64(const std::string& path, AddressSpace& bus);
+LoadedElf LoadElf64(const std::string& path, AddressSpace& bus);
 
 }  // namespace prism

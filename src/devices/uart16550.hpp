@@ -65,21 +65,19 @@ public:
     explicit Uart16550(Plic& plic, uint32_t irq = kDefaultIrq);
 
     // Registers the host output callback invoked synchronously on every `THR` write.
-    void set_tx_callback(std::function<void(uint8_t)> cb);
+    void SetTxCallback(std::function<void(uint8_t)> cb);
 
     // Enqueues an incoming host/keyboard byte and raises the PLIC IRQ if RX is enabled.
-    void push_rx_byte(uint8_t byte);
+    void PushRxByte(uint8_t byte);
 
-    uint64_t read(uint64_t offset, uint8_t size) override;
-    void write(uint64_t offset, uint8_t size, uint64_t value) override;
+    uint64_t Read(uint64_t offset, uint8_t size) override;
+    void Write(uint64_t offset, uint8_t size, uint64_t value) override;
 
 private:
-    bool dlab_enabled() const noexcept { return (lcr_ & kLcrDlab) != 0U; }
-    bool rx_irq_pending() const noexcept {
-        return (ier_ & kIerRxEnable) != 0U && !rx_fifo_.empty();
-    }
-    bool tx_irq_pending() const noexcept { return (ier_ & kIerTxEnable) != 0U && thre_ip_; }
-    void update_irq() noexcept;
+    bool DlabEnabled() const noexcept { return (lcr_ & kLcrDlab) != 0U; }
+    bool RxIrqPending() const noexcept { return (ier_ & kIerRxEnable) != 0U && !rx_fifo_.empty(); }
+    bool TxIrqPending() const noexcept { return (ier_ & kIerTxEnable) != 0U && thre_ip_; }
+    void UpdateIrq() noexcept;
 
     Plic& plic_;
     uint32_t irq_ = kDefaultIrq;

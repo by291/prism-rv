@@ -44,7 +44,7 @@ struct TargetRegInfo {
 };
 
 // Returns the Phase 1 Apple Silicon (Darwin ARM64) register pool per Spec §5.4.
-inline TargetRegInfo make_arm64_target_reg_info() {
+inline TargetRegInfo MakeArm64TargetRegInfo() {
     return TargetRegInfo{
         // `x0`–`x15`: AAPCS64 caller-saved / temporary GPRs.
         .caller_saved = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},

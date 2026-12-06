@@ -72,16 +72,16 @@ public:
     // Translates `vaddr` under current architectural state (`cpu.priv`, `satp`,
     // `mstatus.MPRV`/`MPP`, `sstatus.SUM`/`MXR`), performing hardware `A`/`D`
     // PTE updates when required. Does not populate `SoftTlb` or set `cpu.trap_pending`.
-    TranslateResult translate(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr,
+    TranslateResult Translate(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr,
                               AccessType type);
 
     // Performs a `size`-byte (`1`, `2`, `4`, or `8`) guest load, store, or
     // instruction fetch, splitting across 4 KiB page boundaries when unaligned.
     // On failure, sets `cpu.trap_pending = true` and `cpu.pending_trap` and
     // returns `false`.
-    bool load(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size, uint64_t& out);
-    bool store(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size, uint64_t val);
-    bool fetch(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size, uint64_t& out);
+    bool Load(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size, uint64_t& out);
+    bool Store(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size, uint64_t val);
+    bool Fetch(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size, uint64_t& out);
 
 private:
     struct TlbContext {
@@ -101,22 +101,22 @@ private:
         bool needs_ad_write = false;
     };
 
-    WalkResult walk_sv39(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr,
-                         AccessType type) const;
-    bool commit_ad_update(const WalkResult& walk);
+    WalkResult WalkSv39(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr,
+                        AccessType type) const;
+    bool CommitAdUpdate(const WalkResult& walk);
 
     // Returns `true` when `SoftTlb` applies to this access, flushing `tlb_` if
     // `(satp, effective_data_priv, SUM, MXR)` changed since the prior access.
-    bool sync_tlb_context(const CpuState& cpu, const CsrBank& csrs, AccessType type) noexcept;
+    bool SyncTlbContext(const CpuState& cpu, const CsrBank& csrs, AccessType type) noexcept;
 
-    bool read_mem(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size, AccessType type,
-                  uint64_t& out);
-    bool read_single_page_slice(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, size_t len,
-                                AccessType type, uint8_t* dst);
+    bool ReadMem(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size, AccessType type,
+                 uint64_t& out);
+    bool ReadSinglePageSlice(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, size_t len,
+                             AccessType type, uint8_t* dst);
 
-    bool read_phys_bytes(uint64_t paddr, size_t len, uint8_t* dst);
-    bool write_phys_bytes(uint64_t paddr, size_t len, const uint8_t* src);
-    void handle_store_tlb_and_smc(uint64_t vaddr, uint64_t paddr, bool use_tlb);
+    bool ReadPhysBytes(uint64_t paddr, size_t len, uint8_t* dst);
+    bool WritePhysBytes(uint64_t paddr, size_t len, const uint8_t* src);
+    void HandleStoreTlbAndSmc(uint64_t vaddr, uint64_t paddr, bool use_tlb);
 
     AddressSpace& bus_;
     SoftTlb& tlb_;

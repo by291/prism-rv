@@ -43,7 +43,7 @@ struct IntervalAssignment {
 
 // Invokes `fn(temp)` for every source `IrTemp` operand read by `inst`.
 template <typename Fn>
-void for_each_use(const IrInst& inst, Fn&& fn) {
+void ForEachUse(const IrInst& inst, Fn&& fn) {
     switch (inst.op) {
         case IrOp::ConstI64:
         case IrOp::ReadGpr:
@@ -104,7 +104,7 @@ void for_each_use(const IrInst& inst, Fn&& fn) {
 
 // Computes closed `[first_touch, last_touch]` intervals and `crosses_call`
 // flags for all referenced temporaries, sorted by `(start, end, temp)`.
-std::vector<LiveInterval> build_live_intervals(const IrBlock& block) {
+std::vector<LiveInterval> BuildLiveIntervals(const IrBlock& block) {
     if (block.temp_count == 0 || block.insts.empty()) {
         return {};
     }
@@ -131,11 +131,11 @@ std::vector<LiveInterval> build_live_intervals(const IrBlock& block) {
         // `CallHelper`, `GuestLoad`, and `GuestStore` can invoke C++ helpers
         // (SoftTLB misses call `helper_load_slow`/`helper_store_slow`), clobbering
         // all caller-saved host registers.
-        if (ir_op_can_trap(inst.op)) {
+        if (IrOpCanTrap(inst.op)) {
             call_sites.push_back(i);
         }
 
-        for_each_use(inst, [&](IrTemp src) { touch(src, i); });
+        ForEachUse(inst, [&](IrTemp src) { touch(src, i); });
         touch(inst.dst, i);
     }
 
@@ -177,12 +177,12 @@ public:
           caller_in_use_(target.caller_saved.size(), false),
           callee_in_use_(target.callee_saved.size(), false) {}
 
-    void expire_old_intervals(size_t current_start) {
+    void ExpireOldIntervals(size_t current_start) {
         // Intervals are closed `[start, end]`, so an active interval expires only
         // when `entry.end < current_start`.
         size_t keep_from = 0;
         while (keep_from < active_.size() && active_[keep_from].end < current_start) {
-            release_slot(active_[keep_from]);
+            ReleaseSlot(active_[keep_from]);
             ++keep_from;
         }
         if (keep_from > 0) {
@@ -191,23 +191,23 @@ public:
         }
     }
 
-    bool try_allocate_free(bool crosses_call, size_t interval_idx, size_t end,
-                           IntervalAssignment& out) {
+    bool TryAllocateFree(bool crosses_call, size_t interval_idx, size_t end,
+                         IntervalAssignment& out) {
         // Call-crossing temporaries MUST NOT use `caller_saved` registers.
         if (crosses_call) {
-            return try_take_from_pool(/*use_callee=*/true, interval_idx, end, out);
+            return TryTakeFromPool(/*use_callee=*/true, interval_idx, end, out);
         }
         // Short-lived temporaries prefer `caller_saved` first to preserve scarce
         // `callee_saved` registers for call-crossing temporaries.
-        if (try_take_from_pool(/*use_callee=*/false, interval_idx, end, out)) {
+        if (TryTakeFromPool(/*use_callee=*/false, interval_idx, end, out)) {
             return true;
         }
-        return try_take_from_pool(/*use_callee=*/true, interval_idx, end, out);
+        return TryTakeFromPool(/*use_callee=*/true, interval_idx, end, out);
     }
 
-    void spill_or_evict(const LiveInterval& current, size_t current_idx,
-                        std::vector<IntervalAssignment>& assignments) {
-        const auto victim_it = find_eviction_victim(current.crosses_call);
+    void SpillOrEvict(const LiveInterval& current, size_t current_idx,
+                      std::vector<IntervalAssignment>& assignments) {
+        const auto victim_it = FindEvictionVictim(current.crosses_call);
         if (victim_it == active_.end() || victim_it->end <= current.end) {
             assignments[current_idx] = IntervalAssignment{.is_spilled = true};
             return;
@@ -224,7 +224,7 @@ public:
             .reg = evicted.reg,
             .is_callee_pool = evicted.is_callee_pool,
         };
-        insert_active(ActiveEntry{
+        InsertActive(ActiveEntry{
             .interval_idx = current_idx,
             .reg = evicted.reg,
             .is_callee_pool = evicted.is_callee_pool,
@@ -234,8 +234,8 @@ public:
     }
 
 private:
-    bool try_take_from_pool(bool use_callee, size_t interval_idx, size_t end,
-                            IntervalAssignment& out) {
+    bool TryTakeFromPool(bool use_callee, size_t interval_idx, size_t end,
+                         IntervalAssignment& out) {
         const std::vector<PhysReg>& pool = use_callee ? target_.callee_saved : target_.caller_saved;
         std::vector<bool>& in_use = use_callee ? callee_in_use_ : caller_in_use_;
         for (size_t slot = 0; slot < pool.size(); ++slot) {
@@ -248,7 +248,7 @@ private:
                     .reg = reg,
                     .is_callee_pool = use_callee,
                 };
-                insert_active(ActiveEntry{
+                InsertActive(ActiveEntry{
                     .interval_idx = interval_idx,
                     .reg = reg,
                     .is_callee_pool = use_callee,
@@ -261,7 +261,7 @@ private:
         return false;
     }
 
-    void release_slot(const ActiveEntry& entry) {
+    void ReleaseSlot(const ActiveEntry& entry) {
         std::vector<bool>& in_use = entry.is_callee_pool ? callee_in_use_ : caller_in_use_;
         if (entry.pool_slot < in_use.size()) {
             in_use[entry.pool_slot] = false;
@@ -271,7 +271,7 @@ private:
         }
     }
 
-    void insert_active(const ActiveEntry& entry) {
+    void InsertActive(const ActiveEntry& entry) {
         const auto pos = std::lower_bound(active_.begin(), active_.end(), entry,
                                           [](const ActiveEntry& a, const ActiveEntry& b) {
                                               if (a.end != b.end) {
@@ -288,7 +288,7 @@ private:
         active_.insert(pos, entry);
     }
 
-    std::vector<ActiveEntry>::iterator find_eviction_victim(bool require_callee_pool) {
+    std::vector<ActiveEntry>::iterator FindEvictionVictim(bool require_callee_pool) {
         if (active_.empty()) {
             return active_.end();
         }
@@ -314,9 +314,9 @@ private:
 // Colors all spilled intervals (already sorted by `start` ascending) with stack
 // slots so non-overlapping spilled intervals safely share stack memory while
 // overlapping ones (including retroactively evicted temps) never collide.
-uint32_t assign_spill_slots(const std::vector<LiveInterval>& intervals,
-                            const std::vector<IntervalAssignment>& assignments, uint32_t slot_bytes,
-                            std::vector<TempLocation>& locations) {
+uint32_t AssignSpillSlots(const std::vector<LiveInterval>& intervals,
+                          const std::vector<IntervalAssignment>& assignments, uint32_t slot_bytes,
+                          std::vector<TempLocation>& locations) {
     std::vector<size_t> slot_ends;
     for (size_t i = 0; i < intervals.size(); ++i) {
         if (!assignments[i].is_spilled) {
@@ -353,11 +353,11 @@ uint32_t assign_spill_slots(const std::vector<LiveInterval>& intervals,
 
 }  // namespace
 
-RegAllocResult allocate_registers(const IrBlock& block, const TargetRegInfo& target) {
+RegAllocResult AllocateRegisters(const IrBlock& block, const TargetRegInfo& target) {
     RegAllocResult result{};
     result.locations.assign(block.temp_count, TempLocation{});
 
-    const std::vector<LiveInterval> intervals = build_live_intervals(block);
+    const std::vector<LiveInterval> intervals = BuildLiveIntervals(block);
     if (intervals.empty()) {
         return result;
     }
@@ -367,9 +367,9 @@ RegAllocResult allocate_registers(const IrBlock& block, const TargetRegInfo& tar
 
     for (size_t i = 0; i < intervals.size(); ++i) {
         const LiveInterval& iv = intervals[i];
-        state.expire_old_intervals(iv.start);
-        if (!state.try_allocate_free(iv.crosses_call, i, iv.end, assignments[i])) {
-            state.spill_or_evict(iv, i, assignments);
+        state.ExpireOldIntervals(iv.start);
+        if (!state.TryAllocateFree(iv.crosses_call, i, iv.end, assignments[i])) {
+            state.SpillOrEvict(iv, i, assignments);
         }
     }
 
@@ -391,7 +391,7 @@ RegAllocResult allocate_registers(const IrBlock& block, const TargetRegInfo& tar
 
     const uint32_t slot_bytes = target.spill_slot_bytes == 0 ? 8U : target.spill_slot_bytes;
     result.spill_bytes_needed =
-        assign_spill_slots(intervals, assignments, slot_bytes, result.locations);
+        AssignSpillSlots(intervals, assignments, slot_bytes, result.locations);
     return result;
 }
 

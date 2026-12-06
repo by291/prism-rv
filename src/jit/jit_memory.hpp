@@ -46,11 +46,11 @@ public:
     JitMemory(JitMemory&& other) noexcept;
     JitMemory& operator=(JitMemory&& other) noexcept;
 
-    uint8_t* base() const noexcept { return base_; }
-    size_t size() const noexcept { return size_; }
+    uint8_t* Base() const noexcept { return base_; }
+    size_t Size() const noexcept { return size_; }
 
     // Synchronizes D-cache and invalidates I-cache over `[ptr, ptr + len)`.
-    static void invalidate_icache(void* ptr, size_t len) noexcept;
+    static void InvalidateIcache(void* ptr, size_t len) noexcept;
 
 private:
     uint8_t* base_ = nullptr;  // Base virtual address of the `MAP_JIT` mapping.

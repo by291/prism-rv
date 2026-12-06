@@ -40,14 +40,14 @@ public:
 
     // Enters compiled JIT machine code at `tb_entry` with `x19 = &cpu` and
     // `x20 = cpu.exec_budget`, returning when the TB jumps to `exit_epilogue_addr()`.
-    void enter(CpuState& cpu, void* tb_entry) const;
+    void Enter(CpuState& cpu, void* tb_entry) const;
 
     // Host address of the shared `exit_jit` epilogue branched to by exiting TBs.
-    void* exit_epilogue_addr() const noexcept { return exit_addr_; }
+    void* ExitEpilogueAddr() const noexcept { return exit_addr_; }
 
     // Host address of the `enter_jit` stub and its total emitted byte size.
-    void* enter_entry_addr() const noexcept { return enter_addr_; }
-    size_t code_size() const noexcept { return code_size_; }
+    void* EnterEntryAddr() const noexcept { return enter_addr_; }
+    size_t CodeSize() const noexcept { return code_size_; }
 
 private:
     JitMemory memory_;            // Dedicated 1-page `MAP_JIT` buffer (isolated from `CodeCache`).

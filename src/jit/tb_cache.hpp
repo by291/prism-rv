@@ -100,39 +100,39 @@ public:
     TbCache& operator=(const TbCache&) = delete;
 
     // Fast virtual-address lookup cleared on `flush_vaddr_cache()` / `flush_all()`.
-    CompiledTb* lookup_vaddr(uint64_t vaddr) const;
+    CompiledTb* LookupVaddr(uint64_t vaddr) const;
 
     // Physical-address lookup preserved across `satp` switches / `sfence.vma`.
-    CompiledTb* lookup_phys(const TbKey& key) const;
+    CompiledTb* LookupPhys(const TbKey& key) const;
 
     // Stores `tb` under `key` and binds `vaddr` in both `vaddr_slots_` and `jump_cache_`.
     // Returns `nullptr` if `tb.entry == nullptr`.
-    CompiledTb* insert(const TbKey& key, uint64_t vaddr, const CompiledTb& tb);
+    CompiledTb* Insert(const TbKey& key, uint64_t vaddr, const CompiledTb& tb);
 
     // Binds `vaddr` -> `tb` in `vaddr_slots_` and `jump_cache_` (e.g., after a `lookup_phys` hit).
-    void bind_vaddr(uint64_t vaddr, CompiledTb& tb);
+    void BindVaddr(uint64_t vaddr, CompiledTb& tb);
 
     // Patches `from_tb.exit_patch_addrs[slot]` to jump directly to `to_tb.entry`.
     // Records cross-page patches so `flush_vaddr_cache()` can unchain them safely.
-    void chain(CompiledTb& from_tb, uint8_t slot, const CompiledTb& to_tb);
+    void Chain(CompiledTb& from_tb, uint8_t slot, const CompiledTb& to_tb);
 
     // Clears virtual-address mappings, invalidates `jump_cache_`, and unchains any
     // cross-4 KiB-page direct jumps (called on `satp` write or `sfence.vma`).
-    void flush_vaddr_cache();
+    void FlushVaddrCache();
 
     // Resets `CodeCache` and clears all TB maps, patch records, and `jump_cache_`
     // (called on `fence.i`, self-modifying code writes, or cache exhaustion).
-    void flush_all();
+    void FlushAll();
 
-    JumpCacheEntry* jump_cache_data() noexcept { return jump_cache_.data(); }
-    const JumpCacheEntry* jump_cache_data() const noexcept { return jump_cache_.data(); }
+    JumpCacheEntry* JumpCacheData() noexcept { return jump_cache_.data(); }
+    const JumpCacheEntry* JumpCacheData() const noexcept { return jump_cache_.data(); }
 
-    size_t tb_count() const noexcept { return tbs_.size(); }
-    uint64_t chain_count() const noexcept { return chain_count_; }
-    uint64_t flush_count() const noexcept { return flush_count_; }
-    uint64_t vaddr_flush_count() const noexcept { return vaddr_flush_count_; }
+    size_t TbCount() const noexcept { return tbs_.size(); }
+    uint64_t ChainCount() const noexcept { return chain_count_; }
+    uint64_t FlushCount() const noexcept { return flush_count_; }
+    uint64_t VaddrFlushCount() const noexcept { return vaddr_flush_count_; }
 
-    static constexpr size_t jump_cache_index(uint64_t vaddr) noexcept {
+    static constexpr size_t JumpCacheIndex(uint64_t vaddr) noexcept {
         return static_cast<size_t>((vaddr >> 1) & kJumpCacheIndexMask);
     }
 
@@ -149,9 +149,9 @@ private:
         bool cross_page = false;
     };
 
-    void clear_jump_cache() noexcept;
-    void invalidate_vaddr_slots() noexcept;
-    void rehash_vaddr_slots(size_t new_capacity);
+    void ClearJumpCache() noexcept;
+    void InvalidateVaddrSlots() noexcept;
+    void RehashVaddrSlots(size_t new_capacity);
 
     CodeCache& code_cache_;
     JitBackend& backend_;

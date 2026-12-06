@@ -22,6 +22,6 @@
 namespace prism {
 
 // Optimizes `block` in place while preserving exact mid-TB trap semantics.
-void optimize_ir(IrBlock& block);
+void OptimizeIr(IrBlock& block);
 
 }  // namespace prism

@@ -45,59 +45,59 @@ struct TransContext {
 };
 
 // Per-extension translator entry points partitioned by `DecodedInst::group`.
-TransStatus translate_rvi(TransContext& ctx, const DecodedInst& inst);
-TransStatus translate_rvm(TransContext& ctx, const DecodedInst& inst);
-TransStatus translate_rva(TransContext& ctx, const DecodedInst& inst);
-TransStatus translate_zicsr(TransContext& ctx, const DecodedInst& inst);
-TransStatus translate_priv(TransContext& ctx, const DecodedInst& inst);
+TransStatus TranslateRvi(TransContext& ctx, const DecodedInst& inst);
+TransStatus TranslateRvm(TransContext& ctx, const DecodedInst& inst);
+TransStatus TranslateRva(TransContext& ctx, const DecodedInst& inst);
+TransStatus TranslateZicsr(TransContext& ctx, const DecodedInst& inst);
+TransStatus TranslatePriv(TransContext& ctx, const DecodedInst& inst);
 
 // Emits a synchronous trap call (`helpers.trap(cause, tval, pc, insns_so_far)`)
 // followed by a structural `ExitDirect` terminator so `verify_ir` always passes
 // even if a synthetic test stub leaves `cpu.trap_pending == false`.
-inline TransStatus emit_trap_exit(TransContext& ctx, uint64_t cause, uint64_t tval) {
-    const IrTemp t_cause = ctx.ir.emit_const(cause);
-    const IrTemp t_tval = ctx.ir.emit_const(tval);
-    const IrTemp t_pc = ctx.ir.emit_const(ctx.pc);
-    const IrTemp t_insns = ctx.ir.emit_const(ctx.insns_so_far);
-    ctx.ir.emit_call_helper(reinterpret_cast<void*>(ctx.helpers.trap),
-                            {t_cause, t_tval, t_pc, t_insns}, false);
-    ctx.ir.emit_exit_direct(0, ctx.pc, ctx.insns_so_far);
+inline TransStatus EmitTrapExit(TransContext& ctx, uint64_t cause, uint64_t tval) {
+    const IrTemp t_cause = ctx.ir.EmitConst(cause);
+    const IrTemp t_tval = ctx.ir.EmitConst(tval);
+    const IrTemp t_pc = ctx.ir.EmitConst(ctx.pc);
+    const IrTemp t_insns = ctx.ir.EmitConst(ctx.insns_so_far);
+    ctx.ir.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.trap),
+                          {t_cause, t_tval, t_pc, t_insns}, false);
+    ctx.ir.EmitExitDirect(0, ctx.pc, ctx.insns_so_far);
     return TransStatus::EndBlock;
 }
 
 // Emits an unchainable `ExitIndirect` to `ctx.pc + inst_len` so direct block
 // chaining (`TbCache::chain`) cannot patch a direct branch past serializing or
 // context-changing instructions (`SFENCE.VMA`, `FENCE.I`, `WFI`, CSR writes).
-inline TransStatus emit_serialized_exit(TransContext& ctx, uint8_t inst_len) {
-    const IrTemp t_next = ctx.ir.emit_const(ctx.pc + inst_len);
-    ctx.ir.emit_exit_indirect(t_next, static_cast<uint16_t>(ctx.insns_so_far + 1));
+inline TransStatus EmitSerializedExit(TransContext& ctx, uint8_t inst_len) {
+    const IrTemp t_next = ctx.ir.EmitConst(ctx.pc + inst_len);
+    ctx.ir.EmitExitIndirect(t_next, static_cast<uint16_t>(ctx.insns_so_far + 1));
     return TransStatus::EndBlock;
 }
 
 // Stamps the instruction's PC and prior retired count onto `ctx.ir` and
 // dispatches `inst` to the matching extension translator (or `Illegal` trap).
-inline TransStatus translate_instruction(TransContext& ctx, const DecodedInst& inst) {
-    ctx.ir.set_current_guest_pc(ctx.pc, ctx.insns_so_far);
+inline TransStatus TranslateInstruction(TransContext& ctx, const DecodedInst& inst) {
+    ctx.ir.SetCurrentGuestPc(ctx.pc, ctx.insns_so_far);
 
     if (inst.op == RvOpcode::Illegal) {
-        return emit_trap_exit(ctx, static_cast<uint64_t>(ExceptionCode::IllegalInstruction),
-                              inst.raw);
+        return EmitTrapExit(ctx, static_cast<uint64_t>(ExceptionCode::IllegalInstruction),
+                            inst.raw);
     }
 
     switch (inst.group) {
         case InstGroup::Rvi:
-            return translate_rvi(ctx, inst);
+            return TranslateRvi(ctx, inst);
         case InstGroup::Rvm:
-            return translate_rvm(ctx, inst);
+            return TranslateRvm(ctx, inst);
         case InstGroup::Rva:
-            return translate_rva(ctx, inst);
+            return TranslateRva(ctx, inst);
         case InstGroup::Zicsr:
-            return translate_zicsr(ctx, inst);
+            return TranslateZicsr(ctx, inst);
         case InstGroup::Priv:
-            return translate_priv(ctx, inst);
+            return TranslatePriv(ctx, inst);
     }
 
-    return emit_trap_exit(ctx, static_cast<uint64_t>(ExceptionCode::IllegalInstruction), inst.raw);
+    return EmitTrapExit(ctx, static_cast<uint64_t>(ExceptionCode::IllegalInstruction), inst.raw);
 }
 
 }  // namespace prism

@@ -14,11 +14,11 @@
 namespace prism {
 namespace {
 
-constexpr bool is_valid_bus_width(uint8_t size) noexcept {
+constexpr bool IsValidBusWidth(uint8_t size) noexcept {
     return size == 1 || size == 2 || size == 4 || size == 8;
 }
 
-constexpr uint64_t width_mask(uint8_t size) noexcept {
+constexpr uint64_t WidthMask(uint8_t size) noexcept {
     return (size == 8) ? ~uint64_t{0}
                        : ((uint64_t{1} << (static_cast<uint64_t>(size) * 8ULL)) - 1ULL);
 }
@@ -40,7 +40,7 @@ AddressSpace::AddressSpace(uint64_t dram_base, size_t dram_size)
     }
 }
 
-void AddressSpace::register_mmio(uint64_t base, uint64_t size, Device* dev) {
+void AddressSpace::RegisterMmio(uint64_t base, uint64_t size, Device* dev) {
     if (dev == nullptr || size == 0) {
         throw std::invalid_argument("MMIO device must be non-null with non-zero size");
     }
@@ -51,7 +51,7 @@ void AddressSpace::register_mmio(uint64_t base, uint64_t size, Device* dev) {
     mmio_regions_.push_back(MmioRegion{base, size, dev});
 }
 
-uint8_t* AddressSpace::dram_host_ptr(uint64_t paddr, size_t len) const {
+uint8_t* AddressSpace::DramHostPtr(uint64_t paddr, size_t len) const {
     if (dram_.empty() || paddr < dram_base_) {
         return nullptr;
     }
@@ -68,7 +68,7 @@ uint8_t* AddressSpace::dram_host_ptr(uint64_t paddr, size_t len) const {
     return dram_.data() + offset;
 }
 
-const MmioRegion* AddressSpace::find_mmio_region(uint64_t paddr, size_t len) const noexcept {
+const MmioRegion* AddressSpace::FindMmioRegion(uint64_t paddr, size_t len) const noexcept {
     if (len == 0) {
         return nullptr;
     }
@@ -85,20 +85,20 @@ const MmioRegion* AddressSpace::find_mmio_region(uint64_t paddr, size_t len) con
     return nullptr;
 }
 
-bool AddressSpace::is_phys_mapped(uint64_t paddr, size_t len) const {
+bool AddressSpace::IsPhysMapped(uint64_t paddr, size_t len) const {
     if (len == 0) {
         return false;
     }
 
-    return dram_host_ptr(paddr, len) != nullptr || find_mmio_region(paddr, len) != nullptr;
+    return DramHostPtr(paddr, len) != nullptr || FindMmioRegion(paddr, len) != nullptr;
 }
 
-bool AddressSpace::read_phys(uint64_t paddr, uint8_t size, uint64_t& out) {
-    if (!is_valid_bus_width(size)) {
+bool AddressSpace::ReadPhys(uint64_t paddr, uint8_t size, uint64_t& out) {
+    if (!IsValidBusWidth(size)) {
         return false;
     }
 
-    if (const uint8_t* dram_ptr = dram_host_ptr(paddr, size)) {
+    if (const uint8_t* dram_ptr = DramHostPtr(paddr, size)) {
         uint64_t value = 0;
         // Little-endian host (ARM64) matches RISC-V little-endian memory layout;
         // `std::memcpy` handles unaligned physical reads without UB.
@@ -107,36 +107,36 @@ bool AddressSpace::read_phys(uint64_t paddr, uint8_t size, uint64_t& out) {
         return true;
     }
 
-    if (const MmioRegion* region = find_mmio_region(paddr, size)) {
+    if (const MmioRegion* region = FindMmioRegion(paddr, size)) {
         const uint64_t offset = paddr - region->base;
-        out = region->dev->read(offset, size) & width_mask(size);
+        out = region->dev->Read(offset, size) & WidthMask(size);
         return true;
     }
 
     return false;
 }
 
-bool AddressSpace::write_phys(uint64_t paddr, uint8_t size, uint64_t val) {
-    if (!is_valid_bus_width(size)) {
+bool AddressSpace::WritePhys(uint64_t paddr, uint8_t size, uint64_t val) {
+    if (!IsValidBusWidth(size)) {
         return false;
     }
 
-    if (uint8_t* dram_ptr = dram_host_ptr(paddr, size)) {
+    if (uint8_t* dram_ptr = DramHostPtr(paddr, size)) {
         std::memcpy(dram_ptr, &val, size);
         return true;
     }
 
-    if (const MmioRegion* region = find_mmio_region(paddr, size)) {
+    if (const MmioRegion* region = FindMmioRegion(paddr, size)) {
         const uint64_t offset = paddr - region->base;
-        region->dev->write(offset, size, val & width_mask(size));
+        region->dev->Write(offset, size, val & WidthMask(size));
         return true;
     }
 
     return false;
 }
 
-bool AddressSpace::code_page_slot(uint64_t paddr, size_t& word_idx,
-                                  uint64_t& bit_mask) const noexcept {
+bool AddressSpace::CodePageSlot(uint64_t paddr, size_t& word_idx,
+                                uint64_t& bit_mask) const noexcept {
     if (num_pages_ == 0) {
         return false;
     }
@@ -157,25 +157,25 @@ bool AddressSpace::code_page_slot(uint64_t paddr, size_t& word_idx,
     return true;
 }
 
-void AddressSpace::mark_code_page(uint64_t paddr) {
+void AddressSpace::MarkCodePage(uint64_t paddr) {
     size_t word_idx = 0;
     uint64_t bit_mask = 0;
-    if (code_page_slot(paddr, word_idx, bit_mask)) {
+    if (CodePageSlot(paddr, word_idx, bit_mask)) {
         code_page_words_[word_idx] |= bit_mask;
     }
 }
 
-bool AddressSpace::is_code_page(uint64_t paddr) const {
+bool AddressSpace::IsCodePage(uint64_t paddr) const {
     size_t word_idx = 0;
     uint64_t bit_mask = 0;
-    if (!code_page_slot(paddr, word_idx, bit_mask)) {
+    if (!CodePageSlot(paddr, word_idx, bit_mask)) {
         return false;
     }
 
     return (code_page_words_[word_idx] & bit_mask) != 0ULL;
 }
 
-void AddressSpace::clear_all_code_pages() {
+void AddressSpace::ClearAllCodePages() {
     std::fill(code_page_words_.begin(), code_page_words_.end(), 0ULL);
 }
 

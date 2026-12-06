@@ -18,20 +18,20 @@ namespace {
 
 constexpr uint32_t kVirtioFeatureVersion1LoWord1 = 1U << 0;  // `VIRTIO_F_VERSION_1` (bit 32).
 
-constexpr bool is_valid_access_size(uint8_t size) noexcept {
+constexpr bool IsValidAccessSize(uint8_t size) noexcept {
     return size == 1 || size == 2 || size == 4 || size == 8;
 }
 
-constexpr uint64_t width_mask(uint8_t bytes) noexcept {
+constexpr uint64_t WidthMask(uint8_t bytes) noexcept {
     return (bytes >= 8) ? ~uint64_t{0}
                         : ((uint64_t{1} << (static_cast<uint64_t>(bytes) * 8ULL)) - 1ULL);
 }
 
-void set_low_u32(uint64_t& reg, uint32_t lo) noexcept {
+void SetLowU32(uint64_t& reg, uint32_t lo) noexcept {
     reg = (reg & 0xFFFF'FFFF'0000'0000ULL) | static_cast<uint64_t>(lo);
 }
 
-void set_high_u32(uint64_t& reg, uint32_t hi) noexcept {
+void SetHighU32(uint64_t& reg, uint32_t hi) noexcept {
     reg = (reg & 0x0000'0000'FFFF'FFFFULL) | (static_cast<uint64_t>(hi) << 32);
 }
 
@@ -41,7 +41,7 @@ VirtioBlk::VirtioBlk(AddressSpace& bus, Plic& plic, uint32_t irq,
                      std::function<void(uint64_t paddr)> on_code_page_write)
     : bus_(bus), plic_(plic), irq_(irq), on_code_page_write_(std::move(on_code_page_write)) {}
 
-bool VirtioBlk::attach_image(const std::string& path) {
+bool VirtioBlk::AttachImage(const std::string& path) {
     std::fstream stream(path, std::ios::in | std::ios::out | std::ios::binary);
     if (!stream.is_open()) {
         return false;
@@ -59,7 +59,7 @@ bool VirtioBlk::attach_image(const std::string& path) {
     return true;
 }
 
-void VirtioBlk::attach_memory_image(std::vector<uint8_t> data) {
+void VirtioBlk::AttachMemoryImage(std::vector<uint8_t> data) {
     if (file_stream_.is_open()) {
         file_stream_.close();
     }
@@ -67,7 +67,7 @@ void VirtioBlk::attach_memory_image(std::vector<uint8_t> data) {
     mem_image_ = std::move(data);
 }
 
-void VirtioBlk::reset_device() noexcept {
+void VirtioBlk::ResetDevice() noexcept {
     status_ = 0U;
     device_features_sel_ = 0U;
     driver_features_sel_ = 0U;
@@ -80,10 +80,10 @@ void VirtioBlk::reset_device() noexcept {
     queue_device_ = 0ULL;
     last_avail_idx_ = 0U;
     interrupt_status_ = 0U;
-    plic_.set_irq(irq_, false);
+    plic_.SetIrq(irq_, false);
 }
 
-void VirtioBlk::notify_code_pages(uint64_t paddr, size_t len) const {
+void VirtioBlk::NotifyCodePages(uint64_t paddr, size_t len) const {
     if (len == 0U || !on_code_page_write_) {
         return;
     }
@@ -91,7 +91,7 @@ void VirtioBlk::notify_code_pages(uint64_t paddr, size_t len) const {
     uint64_t page = paddr & ~kPageMask;
     const uint64_t last_page = (paddr + static_cast<uint64_t>(len) - 1ULL) & ~kPageMask;
     while (true) {
-        if (bus_.is_code_page(page)) {
+        if (bus_.IsCodePage(page)) {
             on_code_page_write_(page);
         }
         if (page == last_page) {
@@ -101,12 +101,12 @@ void VirtioBlk::notify_code_pages(uint64_t paddr, size_t len) const {
     }
 }
 
-bool VirtioBlk::dma_read(uint64_t paddr, void* dst, size_t len) const {
+bool VirtioBlk::DmaRead(uint64_t paddr, void* dst, size_t len) const {
     if (len == 0U) {
         return true;
     }
 
-    const uint8_t* src = bus_.dram_host_ptr(paddr, len);
+    const uint8_t* src = bus_.DramHostPtr(paddr, len);
     if (src == nullptr) {
         return false;
     }
@@ -115,22 +115,22 @@ bool VirtioBlk::dma_read(uint64_t paddr, void* dst, size_t len) const {
     return true;
 }
 
-bool VirtioBlk::dma_write(uint64_t paddr, const void* src, size_t len) {
+bool VirtioBlk::DmaWrite(uint64_t paddr, const void* src, size_t len) {
     if (len == 0U) {
         return true;
     }
 
-    uint8_t* dst = bus_.dram_host_ptr(paddr, len);
+    uint8_t* dst = bus_.DramHostPtr(paddr, len);
     if (dst == nullptr) {
         return false;
     }
 
     std::memcpy(dst, src, len);
-    notify_code_pages(paddr, len);
+    NotifyCodePages(paddr, len);
     return true;
 }
 
-bool VirtioBlk::read_disk(uint64_t offset, uint8_t* dst, size_t len) {
+bool VirtioBlk::ReadDisk(uint64_t offset, uint8_t* dst, size_t len) {
     if (offset > disk_size_bytes_ || len > disk_size_bytes_ - offset) {
         return false;
     }
@@ -153,7 +153,7 @@ bool VirtioBlk::read_disk(uint64_t offset, uint8_t* dst, size_t len) {
     return false;
 }
 
-bool VirtioBlk::write_disk(uint64_t offset, const uint8_t* src, size_t len) {
+bool VirtioBlk::WriteDisk(uint64_t offset, const uint8_t* src, size_t len) {
     if (offset > disk_size_bytes_ || len > disk_size_bytes_ - offset) {
         return false;
     }
@@ -176,19 +176,19 @@ bool VirtioBlk::write_disk(uint64_t offset, const uint8_t* src, size_t len) {
     return false;
 }
 
-void VirtioBlk::flush_disk() {
+void VirtioBlk::FlushDisk() {
     if (file_stream_.is_open()) {
         file_stream_.flush();
     }
 }
 
-bool VirtioBlk::read_desc(uint16_t idx, VirtqDesc& out) const {
+bool VirtioBlk::ReadDesc(uint16_t idx, VirtqDesc& out) const {
     if (idx >= queue_num_) {
         return false;
     }
     // Each `virtq_desc` is 16 bytes packed in guest little-endian DRAM.
     std::array<uint8_t, 16> raw{};
-    if (!dma_read(queue_desc_ + static_cast<uint64_t>(idx) * 16ULL, raw.data(), raw.size())) {
+    if (!DmaRead(queue_desc_ + static_cast<uint64_t>(idx) * 16ULL, raw.data(), raw.size())) {
         return false;
     }
     std::memcpy(&out.addr, raw.data() + 0U, sizeof(out.addr));
@@ -198,12 +198,12 @@ bool VirtioBlk::read_desc(uint16_t idx, VirtqDesc& out) const {
     return true;
 }
 
-bool VirtioBlk::collect_chain(uint16_t head_idx, std::vector<VirtqDesc>& chain) const {
+bool VirtioBlk::CollectChain(uint16_t head_idx, std::vector<VirtqDesc>& chain) const {
     chain.clear();
     uint16_t cur = head_idx;
     for (uint32_t step = 0U; step < queue_num_; ++step) {
         VirtqDesc desc{};
-        if (!read_desc(cur, desc)) {
+        if (!ReadDesc(cur, desc)) {
             return false;
         }
         chain.push_back(desc);
@@ -220,10 +220,10 @@ bool VirtioBlk::collect_chain(uint16_t head_idx, std::vector<VirtqDesc>& chain) 
     return false;
 }
 
-uint8_t VirtioBlk::execute_blk_io(const BlkReqHeader& req, const std::vector<VirtqDesc>& chain,
-                                  uint32_t& bytes_written) {
+uint8_t VirtioBlk::ExecuteBlkIo(const BlkReqHeader& req, const std::vector<VirtqDesc>& chain,
+                                uint32_t& bytes_written) {
     if (req.type == kReqFlush) {
-        flush_disk();
+        FlushDisk();
         return kStatusOk;
     }
 
@@ -248,19 +248,19 @@ uint8_t VirtioBlk::execute_blk_io(const BlkReqHeader& req, const std::vector<Vir
             return kStatusIoErr;
         }
 
-        uint8_t* dram_ptr = bus_.dram_host_ptr(data_desc.addr, data_desc.len);
+        uint8_t* dram_ptr = bus_.DramHostPtr(data_desc.addr, data_desc.len);
         if (dram_ptr == nullptr) {
             return kStatusIoErr;
         }
 
         if (is_read) {
-            if (!read_disk(disk_offset, dram_ptr, data_desc.len)) {
+            if (!ReadDisk(disk_offset, dram_ptr, data_desc.len)) {
                 return kStatusIoErr;
             }
-            notify_code_pages(data_desc.addr, data_desc.len);
+            NotifyCodePages(data_desc.addr, data_desc.len);
             bytes_written += data_desc.len;
         } else {
-            if (!write_disk(disk_offset, dram_ptr, data_desc.len)) {
+            if (!WriteDisk(disk_offset, dram_ptr, data_desc.len)) {
                 return kStatusIoErr;
             }
         }
@@ -269,15 +269,15 @@ uint8_t VirtioBlk::execute_blk_io(const BlkReqHeader& req, const std::vector<Vir
     }
 
     if (!is_read) {
-        flush_disk();
+        FlushDisk();
     }
     return kStatusOk;
 }
 
-uint32_t VirtioBlk::process_chain(uint16_t head_idx) {
+uint32_t VirtioBlk::ProcessChain(uint16_t head_idx) {
     std::vector<VirtqDesc> chain;
     chain.reserve(4U);
-    if (!collect_chain(head_idx, chain)) {
+    if (!CollectChain(head_idx, chain)) {
         return 0U;
     }
 
@@ -293,24 +293,24 @@ uint32_t VirtioBlk::process_chain(uint16_t head_idx) {
     const VirtqDesc& hdr_desc = chain.front();
     BlkReqHeader req{};
     if ((hdr_desc.flags & kDescFlagWrite) == 0U && hdr_desc.len >= 16U &&
-        dma_read(hdr_desc.addr, &req, sizeof(req))) {
-        req_status = execute_blk_io(req, chain, bytes_written);
+        DmaRead(hdr_desc.addr, &req, sizeof(req))) {
+        req_status = ExecuteBlkIo(req, chain, bytes_written);
     }
 
-    if (dma_write(status_desc.addr, &req_status, 1U)) {
+    if (DmaWrite(status_desc.addr, &req_status, 1U)) {
         bytes_written += 1U;
     }
     return bytes_written;
 }
 
-void VirtioBlk::process_queue() {
+void VirtioBlk::ProcessQueue() {
     if (!queue_ready_ || queue_num_ == 0U) {
         return;
     }
 
     // `avail->idx` lives at offset +2 in the Driver Area (`QueueDriver`).
     uint16_t avail_idx = 0U;
-    if (!dma_read(queue_driver_ + 2ULL, &avail_idx, sizeof(avail_idx))) {
+    if (!DmaRead(queue_driver_ + 2ULL, &avail_idx, sizeof(avail_idx))) {
         return;
     }
 
@@ -319,16 +319,16 @@ void VirtioBlk::process_queue() {
         const uint16_t avail_slot =
             static_cast<uint16_t>(last_avail_idx_ % static_cast<uint16_t>(queue_num_));
         uint16_t head_idx = 0U;
-        if (!dma_read(queue_driver_ + 4ULL + static_cast<uint64_t>(avail_slot) * 2ULL, &head_idx,
-                      sizeof(head_idx))) {
+        if (!DmaRead(queue_driver_ + 4ULL + static_cast<uint64_t>(avail_slot) * 2ULL, &head_idx,
+                     sizeof(head_idx))) {
             break;
         }
         ++last_avail_idx_;
 
-        const uint32_t bytes_written = process_chain(head_idx);
+        const uint32_t bytes_written = ProcessChain(head_idx);
 
         uint16_t used_idx = 0U;
-        if (!dma_read(queue_device_ + 2ULL, &used_idx, sizeof(used_idx))) {
+        if (!DmaRead(queue_device_ + 2ULL, &used_idx, sizeof(used_idx))) {
             break;
         }
 
@@ -336,13 +336,13 @@ void VirtioBlk::process_queue() {
             static_cast<uint16_t>(used_idx % static_cast<uint16_t>(queue_num_));
         const uint64_t elem_paddr = queue_device_ + 4ULL + static_cast<uint64_t>(used_slot) * 8ULL;
         const uint32_t elem_id = static_cast<uint32_t>(head_idx);
-        if (!dma_write(elem_paddr + 0ULL, &elem_id, sizeof(elem_id)) ||
-            !dma_write(elem_paddr + 4ULL, &bytes_written, sizeof(bytes_written))) {
+        if (!DmaWrite(elem_paddr + 0ULL, &elem_id, sizeof(elem_id)) ||
+            !DmaWrite(elem_paddr + 4ULL, &bytes_written, sizeof(bytes_written))) {
             break;
         }
 
         const uint16_t next_used_idx = static_cast<uint16_t>(used_idx + 1U);
-        if (!dma_write(queue_device_ + 2ULL, &next_used_idx, sizeof(next_used_idx))) {
+        if (!DmaWrite(queue_device_ + 2ULL, &next_used_idx, sizeof(next_used_idx))) {
             break;
         }
         processed_any = true;
@@ -350,12 +350,12 @@ void VirtioBlk::process_queue() {
 
     if (processed_any) {
         interrupt_status_ |= kIrqUsedRing;
-        plic_.set_irq(irq_, true);
+        plic_.SetIrq(irq_, true);
     }
 }
 
-uint64_t VirtioBlk::read(uint64_t offset, uint8_t size) {
-    if (!is_valid_access_size(size) || offset >= kSize) {
+uint64_t VirtioBlk::Read(uint64_t offset, uint8_t size) {
+    if (!IsValidAccessSize(size) || offset >= kSize) {
         return 0ULL;
     }
 
@@ -366,8 +366,8 @@ uint64_t VirtioBlk::read(uint64_t offset, uint8_t size) {
             return 0ULL;
         }
         const uint8_t avail = static_cast<uint8_t>(std::min<uint64_t>(size, 8ULL - cfg_off));
-        const uint64_t cap = capacity_sectors();
-        return (cap >> (cfg_off * 8ULL)) & width_mask(avail);
+        const uint64_t cap = CapacitySectors();
+        return (cap >> (cfg_off * 8ULL)) & WidthMask(avail);
     }
 
     if (size != 4U || (offset & 3ULL) != 0ULL) {
@@ -403,7 +403,7 @@ uint64_t VirtioBlk::read(uint64_t offset, uint8_t size) {
     }
 }
 
-void VirtioBlk::write(uint64_t offset, uint8_t size, uint64_t value) {
+void VirtioBlk::Write(uint64_t offset, uint8_t size, uint64_t value) {
     if (size != 4U || (offset & 3ULL) != 0ULL || offset >= kRegConfigBase) {
         return;
     }
@@ -443,18 +443,18 @@ void VirtioBlk::write(uint64_t offset, uint8_t size, uint64_t value) {
 
         case kRegQueueNotify:
             if (val32 == 0U) {
-                process_queue();
+                ProcessQueue();
             }
             return;
 
         case kRegInterruptAck:
             interrupt_status_ &= ~val32;
-            plic_.set_irq(irq_, interrupt_status_ != 0U);
+            plic_.SetIrq(irq_, interrupt_status_ != 0U);
             return;
 
         case kRegStatus:
             if (val32 == 0U) {
-                reset_device();
+                ResetDevice();
                 return;
             }
             status_ = val32 & 0xFFU;
@@ -462,37 +462,37 @@ void VirtioBlk::write(uint64_t offset, uint8_t size, uint64_t value) {
 
         case kRegQueueDescLow:
             if (queue_sel_ == 0U) {
-                set_low_u32(queue_desc_, val32);
+                SetLowU32(queue_desc_, val32);
             }
             return;
 
         case kRegQueueDescHigh:
             if (queue_sel_ == 0U) {
-                set_high_u32(queue_desc_, val32);
+                SetHighU32(queue_desc_, val32);
             }
             return;
 
         case kRegQueueDriverLow:
             if (queue_sel_ == 0U) {
-                set_low_u32(queue_driver_, val32);
+                SetLowU32(queue_driver_, val32);
             }
             return;
 
         case kRegQueueDriverHigh:
             if (queue_sel_ == 0U) {
-                set_high_u32(queue_driver_, val32);
+                SetHighU32(queue_driver_, val32);
             }
             return;
 
         case kRegQueueDeviceLow:
             if (queue_sel_ == 0U) {
-                set_low_u32(queue_device_, val32);
+                SetLowU32(queue_device_, val32);
             }
             return;
 
         case kRegQueueDeviceHigh:
             if (queue_sel_ == 0U) {
-                set_high_u32(queue_device_, val32);
+                SetHighU32(queue_device_, val32);
             }
             return;
 

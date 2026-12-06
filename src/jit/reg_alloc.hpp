@@ -54,6 +54,6 @@ struct RegAllocResult {
 };
 
 // Performs intra-TB linear-scan register allocation over `block` for `target`.
-RegAllocResult allocate_registers(const IrBlock& block, const TargetRegInfo& target);
+RegAllocResult AllocateRegisters(const IrBlock& block, const TargetRegInfo& target);
 
 }  // namespace prism

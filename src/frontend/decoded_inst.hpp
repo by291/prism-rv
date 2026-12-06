@@ -192,13 +192,13 @@ struct DecodedInst {
 };
 
 // Extracts `width` (`1..63`) unsigned bits starting at bit index `lsb`.
-constexpr uint64_t bit_slice(uint64_t value, unsigned lsb, unsigned width) noexcept {
+constexpr uint64_t BitSlice(uint64_t value, unsigned lsb, unsigned width) noexcept {
     return (value >> lsb) & ((uint64_t{1} << width) - 1ULL);
 }
 
 // Sign-extends the low `width_bits` (`1..64`) of `value` to `int64_t` using
 // portable unsigned two's-complement arithmetic without signed-shift UB.
-constexpr int64_t sign_extend(uint64_t value, unsigned width_bits) noexcept {
+constexpr int64_t SignExtend(uint64_t value, unsigned width_bits) noexcept {
     const uint64_t mask = (width_bits >= 64U) ? ~uint64_t{0} : ((uint64_t{1} << width_bits) - 1ULL);
     const uint64_t masked = value & mask;
     const uint64_t sign_bit = uint64_t{1} << (width_bits - 1U);
@@ -206,7 +206,7 @@ constexpr int64_t sign_extend(uint64_t value, unsigned width_bits) noexcept {
 }
 
 // Returns the lowercase mnemonic for `group`.
-constexpr std::string_view inst_group_name(InstGroup group) noexcept {
+constexpr std::string_view InstGroupName(InstGroup group) noexcept {
     switch (group) {
         case InstGroup::Rvi:
             return "rvi";
@@ -224,7 +224,7 @@ constexpr std::string_view inst_group_name(InstGroup group) noexcept {
 }
 
 // Returns the lowercase RISC-V mnemonic for `op`.
-constexpr std::string_view rv_opcode_name(RvOpcode op) noexcept {
+constexpr std::string_view RvOpcodeName(RvOpcode op) noexcept {
     switch (op) {
         case RvOpcode::Illegal:
             return "illegal";

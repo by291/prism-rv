@@ -205,7 +205,7 @@ inline constexpr std::array<DecodeEntry, 7> kPrivTable = {{
 // Decodes a 32-bit uncompressed RISC-V instruction (`(word & 0x3) == 0x3`)
 // without applying `IsaConfig` extension gating. Unrecognized words return
 // `RvOpcode::Illegal` with `len = 4` and `raw = word`.
-DecodedInst decode_rv32(uint32_t word) noexcept;
+DecodedInst DecodeRv32(uint32_t word) noexcept;
 
 // Top-level RISC-V instruction decoder:
 //   - If `(raw_bytes & 0x3) != 0x3`: checks `isa.has(IsaExt::C)` and invokes
@@ -213,6 +213,6 @@ DecodedInst decode_rv32(uint32_t word) noexcept;
 //   - Otherwise invokes `decode_rv32(raw_bytes)` with `len = 4`.
 //   - Enforces `isa.has(inst.ext)`, returning `RvOpcode::Illegal` with `len` and
 //     `raw` preserved if the required extension is disabled.
-DecodedInst decode_instruction(uint32_t raw_bytes, const IsaConfig& isa) noexcept;
+DecodedInst DecodeInstruction(uint32_t raw_bytes, const IsaConfig& isa) noexcept;
 
 }  // namespace prism

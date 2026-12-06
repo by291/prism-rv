@@ -40,9 +40,9 @@ public:
     // synchronous fault when executed (`cpu.trap_pending` is NOT left set by
     // `translate_block` itself); fetch failures on later instructions cleanly
     // terminate the TB at `pc` without speculative faulting.
-    IrBlock translate_block(CpuState& cpu, const CsrBank& csrs, Mmu& mmu, Addr start_pc);
+    IrBlock TranslateBlock(CpuState& cpu, const CsrBank& csrs, Mmu& mmu, Addr start_pc);
 
-    uint32_t max_tb_insns() const noexcept { return max_tb_insns_; }
+    uint32_t MaxTbInsns() const noexcept { return max_tb_insns_; }
 
 private:
     IsaConfig isa_;

@@ -13,8 +13,8 @@ namespace prism {
 
 namespace {
 
-uint64_t invoke_helper_default(void* fn, CpuState& cpu, const uint64_t args[4],
-                               const IrRuntimeHooks& hooks) {
+uint64_t InvokeHelperDefault(void* fn, CpuState& cpu, const uint64_t args[4],
+                             const IrRuntimeHooks& hooks) {
     if (hooks.invoke_helper) {
         return hooks.invoke_helper(fn, cpu, args);
     }
@@ -26,7 +26,7 @@ uint64_t invoke_helper_default(void* fn, CpuState& cpu, const uint64_t args[4],
 
 }  // namespace
 
-void run_ir_block(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hooks) {
+void RunIrBlock(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hooks) {
     if (block.insts.empty()) {
         return;
     }
@@ -63,7 +63,7 @@ void run_ir_block(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hoo
             case IrOp::Mov:
             case IrOp::Sext32:
             case IrOp::Zext32:
-                temps[inst.dst] = eval_ir_alu(inst.op, temps[inst.src1], 0ULL);
+                temps[inst.dst] = EvalIrAlu(inst.op, temps[inst.src1], 0ULL);
                 break;
 
             case IrOp::Add:
@@ -92,12 +92,12 @@ void run_ir_block(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hoo
             case IrOp::ShlW:
             case IrOp::ShrUW:
             case IrOp::ShrSW:
-                temps[inst.dst] = eval_ir_alu(inst.op, temps[inst.src1], temps[inst.src2]);
+                temps[inst.dst] = EvalIrAlu(inst.op, temps[inst.src1], temps[inst.src2]);
                 break;
 
             case IrOp::SetCond:
-                temps[inst.dst] = eval_ir_cond(static_cast<CondCode>(inst.subop), temps[inst.src1],
-                                               temps[inst.src2])
+                temps[inst.dst] = EvalIrCond(static_cast<CondCode>(inst.subop), temps[inst.src1],
+                                             temps[inst.src2])
                                       ? 1ULL
                                       : 0ULL;
                 break;
@@ -107,7 +107,7 @@ void run_ir_block(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hoo
                 const MemWidth width = static_cast<MemWidth>(inst.subop);
                 if (!hooks.guest_load) {
                     cpu.trap_pending = true;
-                    cpu.pending_trap = TrapCause::exception(ExceptionCode::LoadAccessFault, vaddr);
+                    cpu.pending_trap = TrapCause::Exception(ExceptionCode::LoadAccessFault, vaddr);
                     cpu.pc = inst.guest_pc;
                     cpu.instret += inst.insns_so_far;
                     return;
@@ -122,7 +122,7 @@ void run_ir_block(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hoo
                     }
                     return;
                 }
-                temps[inst.dst] = normalize_load_value(width, loaded);
+                temps[inst.dst] = NormalizeLoadValue(width, loaded);
                 break;
             }
 
@@ -133,7 +133,7 @@ void run_ir_block(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hoo
                 if (!hooks.guest_store) {
                     cpu.trap_pending = true;
                     cpu.pending_trap =
-                        TrapCause::exception(ExceptionCode::StoreAmoAccessFault, vaddr);
+                        TrapCause::Exception(ExceptionCode::StoreAmoAccessFault, vaddr);
                     cpu.pc = inst.guest_pc;
                     cpu.instret += inst.insns_so_far;
                     return;
@@ -151,8 +151,8 @@ void run_ir_block(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hoo
             }
 
             case IrOp::BranchCond:
-                if (eval_ir_cond(static_cast<CondCode>(inst.subop), temps[inst.src1],
-                                 temps[inst.src2])) {
+                if (EvalIrCond(static_cast<CondCode>(inst.subop), temps[inst.src1],
+                               temps[inst.src2])) {
                     ip = static_cast<size_t>(inst.imm);
                     continue;
                 }
@@ -179,7 +179,7 @@ void run_ir_block(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hoo
                 }
 
                 void* fn = reinterpret_cast<void*>(inst.imm);
-                const uint64_t ret = invoke_helper_default(fn, cpu, args, hooks);
+                const uint64_t ret = InvokeHelperDefault(fn, cpu, args, hooks);
                 if (cpu.trap_pending) {
                     return;
                 }

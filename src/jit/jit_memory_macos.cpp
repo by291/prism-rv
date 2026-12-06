@@ -24,12 +24,12 @@ namespace {
 // never prematurely re-enable write protection before an outer write finishes.
 thread_local int g_write_scope_depth = 0;
 
-bool jit_write_protect_supported() noexcept {
+bool JitWriteProtectSupported() noexcept {
     static const bool supported = (::pthread_jit_write_protect_supported_np() != 0);
     return supported;
 }
 
-size_t host_page_size() noexcept {
+size_t HostPageSize() noexcept {
     const long raw_page = ::sysconf(_SC_PAGESIZE);
     return raw_page > 0 ? static_cast<size_t>(raw_page) : size_t{16384};
 }
@@ -37,7 +37,7 @@ size_t host_page_size() noexcept {
 }  // namespace
 
 JitMemory::WriteScope::WriteScope() noexcept {
-    if (g_write_scope_depth == 0 && jit_write_protect_supported()) {
+    if (g_write_scope_depth == 0 && JitWriteProtectSupported()) {
         // Pass `false` (`0`) to make `MAP_JIT` pages writable on this thread.
         ::pthread_jit_write_protect_np(0);
     }
@@ -48,7 +48,7 @@ JitMemory::WriteScope::~WriteScope() noexcept {
     assert(g_write_scope_depth > 0);
     if (g_write_scope_depth > 0) {
         --g_write_scope_depth;
-        if (g_write_scope_depth == 0 && jit_write_protect_supported()) {
+        if (g_write_scope_depth == 0 && JitWriteProtectSupported()) {
             // Pass `true` (`1`) to restore execute-only protection on this thread.
             ::pthread_jit_write_protect_np(1);
         }
@@ -60,7 +60,7 @@ JitMemory::JitMemory(size_t size_bytes) {
         return;
     }
 
-    const size_t page_size = host_page_size();
+    const size_t page_size = HostPageSize();
     if (size_bytes > std::numeric_limits<size_t>::max() - (page_size - 1)) {
         throw std::runtime_error("JitMemory: requested allocation size overflows page alignment");
     }
@@ -102,7 +102,7 @@ JitMemory& JitMemory::operator=(JitMemory&& other) noexcept {
     return *this;
 }
 
-void JitMemory::invalidate_icache(void* ptr, size_t len) noexcept {
+void JitMemory::InvalidateIcache(void* ptr, size_t len) noexcept {
     if (ptr != nullptr && len > 0) {
         ::sys_icache_invalidate(ptr, len);
     }

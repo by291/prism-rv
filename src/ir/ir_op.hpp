@@ -115,7 +115,7 @@ enum class IrOp : uint8_t {
 };
 
 // Returns the canonical lowercase mnemonic for `op`.
-constexpr std::string_view ir_op_name(IrOp op) noexcept {
+constexpr std::string_view IrOpName(IrOp op) noexcept {
     switch (op) {
         case IrOp::ConstI64:
             return "const.i64";
@@ -201,7 +201,7 @@ constexpr std::string_view ir_op_name(IrOp op) noexcept {
 }
 
 // Returns the lowercase mnemonic for `cc`.
-constexpr std::string_view cond_code_name(CondCode cc) noexcept {
+constexpr std::string_view CondCodeName(CondCode cc) noexcept {
     switch (cc) {
         case CondCode::Eq:
             return "eq";
@@ -221,7 +221,7 @@ constexpr std::string_view cond_code_name(CondCode cc) noexcept {
 }
 
 // Returns the lowercase width suffix for `width`.
-constexpr std::string_view mem_width_name(MemWidth width) noexcept {
+constexpr std::string_view MemWidthName(MemWidth width) noexcept {
     switch (width) {
         case MemWidth::I8:
             return "i8";
@@ -243,7 +243,7 @@ constexpr std::string_view mem_width_name(MemWidth width) noexcept {
 }
 
 // Byte width (`1`, `2`, `4`, or `8`) corresponding to `width`.
-constexpr uint8_t mem_width_bytes(MemWidth width) noexcept {
+constexpr uint8_t MemWidthBytes(MemWidth width) noexcept {
     switch (width) {
         case MemWidth::I8:
         case MemWidth::U8:
@@ -262,57 +262,56 @@ constexpr uint8_t mem_width_bytes(MemWidth width) noexcept {
 }
 
 // True for valid `IrOp` enumerators.
-constexpr bool is_valid_ir_op(IrOp op) noexcept {
+constexpr bool IsValidIrOp(IrOp op) noexcept {
     return static_cast<uint8_t>(op) <= static_cast<uint8_t>(IrOp::CallHelper);
 }
 
 // True for 2-operand pure integer ALU ops (`Add`..`ShrSW`).
-constexpr bool ir_op_is_binary_alu(IrOp op) noexcept {
+constexpr bool IrOpIsBinaryAlu(IrOp op) noexcept {
     return op >= IrOp::Add && op <= IrOp::ShrSW;
 }
 
 // True for 1-operand pure value ops (`Mov`, `Sext32`, `Zext32`).
-constexpr bool ir_op_is_unary_alu(IrOp op) noexcept {
+constexpr bool IrOpIsUnaryAlu(IrOp op) noexcept {
     return op == IrOp::Mov || op == IrOp::Sext32 || op == IrOp::Zext32;
 }
 
 // True for ops that MUST define a non-`kInvalidTemp` destination temporary.
 // (`CallHelper` optionally defines `dst` when `dst != kInvalidTemp`.)
-constexpr bool ir_op_requires_dst(IrOp op) noexcept {
-    return op == IrOp::ConstI64 || op == IrOp::Mov || op == IrOp::ReadGpr ||
-           ir_op_is_binary_alu(op) || op == IrOp::Sext32 || op == IrOp::Zext32 ||
-           op == IrOp::SetCond || op == IrOp::GuestLoad;
+constexpr bool IrOpRequiresDst(IrOp op) noexcept {
+    return op == IrOp::ConstI64 || op == IrOp::Mov || op == IrOp::ReadGpr || IrOpIsBinaryAlu(op) ||
+           op == IrOp::Sext32 || op == IrOp::Zext32 || op == IrOp::SetCond || op == IrOp::GuestLoad;
 }
 
 // True for ops that can raise a synchronous trap or invoke C++ runtime code.
-constexpr bool ir_op_can_trap(IrOp op) noexcept {
+constexpr bool IrOpCanTrap(IrOp op) noexcept {
     return op == IrOp::GuestLoad || op == IrOp::GuestStore || op == IrOp::CallHelper;
 }
 
 // True for ops that terminate a path out of the Translation Block.
-constexpr bool ir_op_is_terminator(IrOp op) noexcept {
+constexpr bool IrOpIsTerminator(IrOp op) noexcept {
     return op == IrOp::ExitDirect || op == IrOp::ExitIndirect;
 }
 
 // True for ops that require dirty cached guest GPRs to be flushed beforehand.
-constexpr bool ir_op_is_gpr_barrier(IrOp op) noexcept {
-    return ir_op_can_trap(op) || op == IrOp::BranchCond || ir_op_is_terminator(op);
+constexpr bool IrOpIsGprBarrier(IrOp op) noexcept {
+    return IrOpCanTrap(op) || op == IrOp::BranchCond || IrOpIsTerminator(op);
 }
 
 // True for ops that have observable side effects and must survive DCE even if
 // their `dst` is unused (`GuestLoad` can fault or trigger MMIO read effects).
-constexpr bool ir_op_has_side_effects(IrOp op) noexcept {
-    return op == IrOp::WriteGpr || ir_op_is_gpr_barrier(op);
+constexpr bool IrOpHasSideEffects(IrOp op) noexcept {
+    return op == IrOp::WriteGpr || IrOpIsGprBarrier(op);
 }
 
 // Sign-extends the low 32 bits of `v` into a 64-bit unsigned representation.
-constexpr uint64_t sext32(uint32_t v) noexcept {
+constexpr uint64_t Sext32(uint32_t v) noexcept {
     return static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(v)));
 }
 
 // Exact unsigned 64x64 -> high 64-bit product in standard C++20 without
 // non-standard `__int128` extensions (clean under `-Wpedantic`).
-constexpr uint64_t mulhu64(uint64_t a, uint64_t b) noexcept {
+constexpr uint64_t Mulhu64(uint64_t a, uint64_t b) noexcept {
     const uint64_t a_lo = static_cast<uint32_t>(a);
     const uint64_t a_hi = a >> 32;
     const uint64_t b_lo = static_cast<uint32_t>(b);
@@ -328,7 +327,7 @@ constexpr uint64_t mulhu64(uint64_t a, uint64_t b) noexcept {
 }
 
 // Normalizes a raw guest memory load value according to `width`.
-constexpr uint64_t normalize_load_value(MemWidth width, uint64_t raw) noexcept {
+constexpr uint64_t NormalizeLoadValue(MemWidth width, uint64_t raw) noexcept {
     switch (width) {
         case MemWidth::I8:
             return static_cast<uint64_t>(static_cast<int64_t>(static_cast<int8_t>(raw)));
@@ -339,7 +338,7 @@ constexpr uint64_t normalize_load_value(MemWidth width, uint64_t raw) noexcept {
         case MemWidth::U16:
             return static_cast<uint16_t>(raw);
         case MemWidth::I32:
-            return sext32(static_cast<uint32_t>(raw));
+            return Sext32(static_cast<uint32_t>(raw));
         case MemWidth::U32:
             return static_cast<uint32_t>(raw);
         case MemWidth::U64:
@@ -350,7 +349,7 @@ constexpr uint64_t normalize_load_value(MemWidth width, uint64_t raw) noexcept {
 }
 
 // Evaluates a `CondCode` predicate over two 64-bit operands.
-constexpr bool eval_ir_cond(CondCode cc, uint64_t lhs, uint64_t rhs) noexcept {
+constexpr bool EvalIrCond(CondCode cc, uint64_t lhs, uint64_t rhs) noexcept {
     switch (cc) {
         case CondCode::Eq:
             return lhs == rhs;
@@ -371,7 +370,7 @@ constexpr bool eval_ir_cond(CondCode cc, uint64_t lhs, uint64_t rhs) noexcept {
 
 // Evaluates any pure integer ALU / extension op (`Mov`, `Add`..`ShrSW`,
 // `Sext32`, `Zext32`) using exact RISC-V RV64I/M semantics.
-constexpr uint64_t eval_ir_alu(IrOp op, uint64_t lhs, uint64_t rhs) noexcept {
+constexpr uint64_t EvalIrAlu(IrOp op, uint64_t lhs, uint64_t rhs) noexcept {
     switch (op) {
         case IrOp::Mov:
             return lhs;
@@ -384,7 +383,7 @@ constexpr uint64_t eval_ir_alu(IrOp op, uint64_t lhs, uint64_t rhs) noexcept {
         case IrOp::MulH: {
             // Signed correction over `mulhu64`: subtract `b` if `a < 0` and `a` if
             // `b < 0` because `u_a * u_b` adds `2^64 * ([a<0]*u_b + [b<0]*u_a)`.
-            uint64_t hi = mulhu64(lhs, rhs);
+            uint64_t hi = Mulhu64(lhs, rhs);
             if (static_cast<int64_t>(lhs) < 0) {
                 hi -= rhs;
             }
@@ -394,9 +393,9 @@ constexpr uint64_t eval_ir_alu(IrOp op, uint64_t lhs, uint64_t rhs) noexcept {
             return hi;
         }
         case IrOp::MulHU:
-            return mulhu64(lhs, rhs);
+            return Mulhu64(lhs, rhs);
         case IrOp::MulHSU: {
-            uint64_t hi = mulhu64(lhs, rhs);
+            uint64_t hi = Mulhu64(lhs, rhs);
             if (static_cast<int64_t>(lhs) < 0) {
                 hi -= rhs;
             }
@@ -441,11 +440,11 @@ constexpr uint64_t eval_ir_alu(IrOp op, uint64_t lhs, uint64_t rhs) noexcept {
         case IrOp::ShrS:
             return static_cast<uint64_t>(static_cast<int64_t>(lhs) >> (rhs & 63ULL));
         case IrOp::AddW:
-            return sext32(static_cast<uint32_t>(lhs) + static_cast<uint32_t>(rhs));
+            return Sext32(static_cast<uint32_t>(lhs) + static_cast<uint32_t>(rhs));
         case IrOp::SubW:
-            return sext32(static_cast<uint32_t>(lhs) - static_cast<uint32_t>(rhs));
+            return Sext32(static_cast<uint32_t>(lhs) - static_cast<uint32_t>(rhs));
         case IrOp::MulW:
-            return sext32(static_cast<uint32_t>(lhs) * static_cast<uint32_t>(rhs));
+            return Sext32(static_cast<uint32_t>(lhs) * static_cast<uint32_t>(rhs));
         case IrOp::DivW: {
             const int32_t a = static_cast<int32_t>(static_cast<uint32_t>(lhs));
             const int32_t b = static_cast<int32_t>(static_cast<uint32_t>(rhs));
@@ -453,14 +452,14 @@ constexpr uint64_t eval_ir_alu(IrOp op, uint64_t lhs, uint64_t rhs) noexcept {
                 return ~uint64_t{0};
             }
             if (a == std::numeric_limits<int32_t>::min() && b == -1) {
-                return sext32(static_cast<uint32_t>(a));
+                return Sext32(static_cast<uint32_t>(a));
             }
             return static_cast<uint64_t>(static_cast<int64_t>(a / b));
         }
         case IrOp::DivUW: {
             const uint32_t a = static_cast<uint32_t>(lhs);
             const uint32_t b = static_cast<uint32_t>(rhs);
-            return b == 0 ? ~uint64_t{0} : sext32(a / b);
+            return b == 0 ? ~uint64_t{0} : Sext32(a / b);
         }
         case IrOp::RemW: {
             const int32_t a = static_cast<int32_t>(static_cast<uint32_t>(lhs));
@@ -476,18 +475,18 @@ constexpr uint64_t eval_ir_alu(IrOp op, uint64_t lhs, uint64_t rhs) noexcept {
         case IrOp::RemUW: {
             const uint32_t a = static_cast<uint32_t>(lhs);
             const uint32_t b = static_cast<uint32_t>(rhs);
-            return b == 0 ? sext32(a) : sext32(a % b);
+            return b == 0 ? Sext32(a) : Sext32(a % b);
         }
         case IrOp::ShlW:
-            return sext32(static_cast<uint32_t>(lhs) << (rhs & 31ULL));
+            return Sext32(static_cast<uint32_t>(lhs) << (rhs & 31ULL));
         case IrOp::ShrUW:
-            return sext32(static_cast<uint32_t>(lhs) >> (rhs & 31ULL));
+            return Sext32(static_cast<uint32_t>(lhs) >> (rhs & 31ULL));
         case IrOp::ShrSW: {
             const int32_t a = static_cast<int32_t>(static_cast<uint32_t>(lhs));
             return static_cast<uint64_t>(static_cast<int64_t>(a >> (rhs & 31ULL)));
         }
         case IrOp::Sext32:
-            return sext32(static_cast<uint32_t>(lhs));
+            return Sext32(static_cast<uint32_t>(lhs));
         case IrOp::Zext32:
             return static_cast<uint64_t>(static_cast<uint32_t>(lhs));
         default:

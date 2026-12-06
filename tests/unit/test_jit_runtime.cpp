@@ -24,7 +24,7 @@ namespace {
 
 // Helper to emit a full 64-bit constant into `rd` via `movz`/`movk` using
 // `asmjit::a64::Assembler` (never `Compiler`).
-void emit_mov_u64(asmjit::a64::Assembler& a, const asmjit::a64::GpX& rd, uint64_t val) {
+void EmitMovU64(asmjit::a64::Assembler& a, const asmjit::a64::GpX& rd, uint64_t val) {
     a.movz(rd, static_cast<uint32_t>(val & 0xFFFFULL), 0);
     if ((val >> 16) != 0) {
         a.movk(rd, static_cast<uint32_t>((val >> 16) & 0xFFFFULL), 16);
@@ -38,14 +38,14 @@ void emit_mov_u64(asmjit::a64::Assembler& a, const asmjit::a64::GpX& rd, uint64_
 }
 
 // Emits an `extern` sequence that jumps to `trampoline.exit_epilogue_addr()` via `x16`.
-void emit_jump_to_exit(asmjit::a64::Assembler& a, const prism::Arm64Trampoline& trampoline) {
-    const uint64_t exit_addr = reinterpret_cast<uint64_t>(trampoline.exit_epilogue_addr());
-    emit_mov_u64(a, asmjit::a64::x16, exit_addr);
+void EmitJumpToExit(asmjit::a64::Assembler& a, const prism::Arm64Trampoline& trampoline) {
+    const uint64_t exit_addr = reinterpret_cast<uint64_t>(trampoline.ExitEpilogueAddr());
+    EmitMovU64(a, asmjit::a64::x16, exit_addr);
     a.br(asmjit::a64::x16);
 }
 
 // Assembles `a` cleanly into a contiguous byte vector ready for `CodeCache::emit`.
-std::vector<uint8_t> finalize_bytes(asmjit::CodeHolder& code) {
+std::vector<uint8_t> FinalizeBytes(asmjit::CodeHolder& code) {
     EXPECT_EQ(code.flatten(), asmjit::kErrorOk);
     EXPECT_EQ(code.resolveUnresolvedLinks(), asmjit::kErrorOk);
     const size_t size = code.codeSize();
@@ -67,7 +67,7 @@ struct AbiCallbackLog {
 
 AbiCallbackLog g_abi_log{};
 
-extern "C" uint64_t verify_abi_and_alignment_cb(prism::CpuState* cpu, uint64_t arg1) {
+extern "C" uint64_t VerifyAbiAndAlignmentCb(prism::CpuState* cpu, uint64_t arg1) {
     uintptr_t frame_addr = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
     uintptr_t sp_val = 0;
     asm volatile("mov %0, sp" : "=r"(sp_val));
@@ -94,20 +94,20 @@ extern "C" uint64_t verify_abi_and_alignment_cb(prism::CpuState* cpu, uint64_t a
 
 class MockJitBackend final : public prism::JitBackend {
 public:
-    prism::CompiledTb compile(const prism::IrBlock& block, prism::CodeCache& cache) override {
+    prism::CompiledTb Compile(const prism::IrBlock& block, prism::CodeCache& cache) override {
         prism::CompiledTb tb{};
         const uint32_t nop_insn = 0xD503201FU;
-        tb.entry = cache.emit(reinterpret_cast<const uint8_t*>(&nop_insn), sizeof(nop_insn), 16);
+        tb.entry = cache.Emit(reinterpret_cast<const uint8_t*>(&nop_insn), sizeof(nop_insn), 16);
         tb.code_size = sizeof(nop_insn);
         tb.start_pc = block.start_pc;
         tb.guest_insns = block.guest_insn_count;
         return tb;
     }
 
-    void patch_direct_jump(prism::CodeCache& cache, void* patch_addr, void* target_entry) override {
+    void PatchDirectJump(prism::CodeCache& cache, void* patch_addr, void* target_entry) override {
         (void)target_entry;
         const uint32_t nop_insn = 0xD503201FU;
-        cache.patch_u32(patch_addr, nop_insn);
+        cache.PatchU32(patch_addr, nop_insn);
     }
 };
 
@@ -115,8 +115,8 @@ TEST(JitRuntimeTest, JitMemoryAllocationNestedWriteScopeAndMoveSemantics) {
     // Zero-byte allocation produces an empty region cleanly.
     {
         prism::JitMemory empty(0);
-        EXPECT_EQ(empty.base(), nullptr);
-        EXPECT_EQ(empty.size(), 0U);
+        EXPECT_EQ(empty.Base(), nullptr);
+        EXPECT_EQ(empty.Size(), 0U);
     }
 
     const long raw_page = ::sysconf(_SC_PAGESIZE);
@@ -125,9 +125,9 @@ TEST(JitRuntimeTest, JitMemoryAllocationNestedWriteScopeAndMoveSemantics) {
 
     // Small allocation rounds up to host OS page size (16 KiB on Apple Silicon).
     prism::JitMemory mem(64);
-    ASSERT_NE(mem.base(), nullptr);
-    EXPECT_GE(mem.size(), 64U);
-    EXPECT_EQ(mem.size() % page_size, 0U);
+    ASSERT_NE(mem.Base(), nullptr);
+    EXPECT_GE(mem.Size(), 64U);
+    EXPECT_EQ(mem.Size() % page_size, 0U);
 
     // Nested `WriteScope`: exiting inner scope must NOT re-enable write-protect
     // while outer scope is still active.
@@ -136,73 +136,73 @@ TEST(JitRuntimeTest, JitMemoryAllocationNestedWriteScopeAndMoveSemantics) {
     asmjit::a64::Assembler a(&code);
     a.movz(asmjit::a64::x0, 42);
     a.ret(asmjit::a64::x30);
-    const std::vector<uint8_t> fn_bytes = finalize_bytes(code);
+    const std::vector<uint8_t> fn_bytes = FinalizeBytes(code);
     ASSERT_EQ(fn_bytes.size(), 8U);
 
     {
         prism::JitMemory::WriteScope outer;
         {
             prism::JitMemory::WriteScope inner;
-            std::memcpy(mem.base(), fn_bytes.data(), 4);
+            std::memcpy(mem.Base(), fn_bytes.data(), 4);
         }
         // Outer scope is STILL open: writing the second instruction must succeed.
-        std::memcpy(mem.base() + 4, fn_bytes.data() + 4, 4);
+        std::memcpy(mem.Base() + 4, fn_bytes.data() + 4, 4);
     }
-    prism::JitMemory::invalidate_icache(mem.base(), fn_bytes.size());
+    prism::JitMemory::InvalidateIcache(mem.Base(), fn_bytes.size());
 
     using Fn = uint64_t (*)();
-    Fn fn = reinterpret_cast<Fn>(mem.base());
+    Fn fn = reinterpret_cast<Fn>(mem.Base());
     EXPECT_EQ(fn(), 42ULL);
 
     // Move constructor and move assignment transfer ownership cleanly.
-    uint8_t* const expected_base = mem.base();
-    const size_t expected_size = mem.size();
+    uint8_t* const expected_base = mem.Base();
+    const size_t expected_size = mem.Size();
     prism::JitMemory moved(std::move(mem));
-    EXPECT_EQ(mem.base(), nullptr);
-    EXPECT_EQ(mem.size(), 0U);
-    EXPECT_EQ(moved.base(), expected_base);
-    EXPECT_EQ(moved.size(), expected_size);
+    EXPECT_EQ(mem.Base(), nullptr);
+    EXPECT_EQ(mem.Size(), 0U);
+    EXPECT_EQ(moved.Base(), expected_base);
+    EXPECT_EQ(moved.Size(), expected_size);
 
     prism::JitMemory moved_into(1);
     moved_into = std::move(moved);
-    EXPECT_EQ(moved.base(), nullptr);
-    EXPECT_EQ(moved.size(), 0U);
-    EXPECT_EQ(moved_into.base(), expected_base);
-    EXPECT_EQ(moved_into.size(), expected_size);
+    EXPECT_EQ(moved.Base(), nullptr);
+    EXPECT_EQ(moved.Size(), 0U);
+    EXPECT_EQ(moved_into.Base(), expected_base);
+    EXPECT_EQ(moved_into.Size(), expected_size);
 }
 
 TEST(JitRuntimeTest, CodeCacheEmitAlignmentCapacityAndPatchGuards) {
     prism::CodeCache cache(64);
-    EXPECT_EQ(cache.capacity_bytes(), 64U);
-    EXPECT_EQ(cache.used_bytes(), 0U);
-    EXPECT_EQ(cache.remaining_bytes(), 64U);
+    EXPECT_EQ(cache.CapacityBytes(), 64U);
+    EXPECT_EQ(cache.UsedBytes(), 0U);
+    EXPECT_EQ(cache.RemainingBytes(), 64U);
 
     const std::array<uint8_t, 4> insn_a{0x1F, 0x20, 0x03, 0xD5};  // NOP
-    uint8_t* p0 = cache.emit(insn_a.data(), insn_a.size(), 16);
+    uint8_t* p0 = cache.Emit(insn_a.data(), insn_a.size(), 16);
     ASSERT_NE(p0, nullptr);
     EXPECT_EQ(reinterpret_cast<uintptr_t>(p0) % 16U, 0U);
-    EXPECT_EQ(cache.used_bytes(), 4U);
-    EXPECT_TRUE(cache.contains(p0));
+    EXPECT_EQ(cache.UsedBytes(), 4U);
+    EXPECT_TRUE(cache.Contains(p0));
 
     // Emitting with `align = 32` pads `used_` from 4 to 32, then appends 4 -> 36.
-    uint8_t* p1 = cache.emit(insn_a.data(), insn_a.size(), 32);
+    uint8_t* p1 = cache.Emit(insn_a.data(), insn_a.size(), 32);
     ASSERT_NE(p1, nullptr);
     EXPECT_EQ(reinterpret_cast<uintptr_t>(p1) % 32U, 0U);
     EXPECT_EQ(p1 - p0, 32);
-    EXPECT_EQ(cache.used_bytes(), 36U);
+    EXPECT_EQ(cache.UsedBytes(), 36U);
 
     // Exceeding remaining capacity (`28` bytes) returns `nullptr` without mutation.
     const std::vector<uint8_t> too_big(32, 0x00);
-    EXPECT_EQ(cache.emit(too_big.data(), too_big.size(), 16), nullptr);
-    EXPECT_EQ(cache.used_bytes(), 36U);
+    EXPECT_EQ(cache.Emit(too_big.data(), too_big.size(), 16), nullptr);
+    EXPECT_EQ(cache.UsedBytes(), 36U);
 
     // `patch_u32` rejects null, misaligned, and out-of-range addresses.
-    EXPECT_THROW(cache.patch_u32(nullptr, 0xD503201FU), std::invalid_argument);
-    EXPECT_THROW(cache.patch_u32(p0 + 1, 0xD503201FU), std::invalid_argument);
-    EXPECT_THROW(cache.patch_u32(p1 + 4, 0xD503201FU), std::out_of_range);
+    EXPECT_THROW(cache.PatchU32(nullptr, 0xD503201FU), std::invalid_argument);
+    EXPECT_THROW(cache.PatchU32(p0 + 1, 0xD503201FU), std::invalid_argument);
+    EXPECT_THROW(cache.PatchU32(p1 + 4, 0xD503201FU), std::out_of_range);
 
     uint8_t outside_buf[8]{};
-    EXPECT_THROW(cache.patch_u32(outside_buf, 0xD503201FU), std::out_of_range);
+    EXPECT_THROW(cache.PatchU32(outside_buf, 0xD503201FU), std::out_of_range);
 }
 
 TEST(JitRuntimeTest, TrampolineAbiAlignmentSpillSlotsAndCallback) {
@@ -234,7 +234,7 @@ TEST(JitRuntimeTest, TrampolineAbiAlignmentSpillSlotsAndCallback) {
         asmjit::a64::x25, asmjit::a64::x26, asmjit::a64::x27,
     };
     for (size_t i = 0; i < 7; ++i) {
-        emit_mov_u64(a, callee_regs[i], 0xAA00000000000010ULL + i);
+        EmitMovU64(a, callee_regs[i], 0xAA00000000000010ULL + i);
     }
 
     constexpr uint64_t kSpillLowMagic = 0x1122334455667788ULL;
@@ -243,9 +243,9 @@ TEST(JitRuntimeTest, TrampolineAbiAlignmentSpillSlotsAndCallback) {
         static_cast<int32_t>(prism::Arm64Trampoline::kSpillFrameBytes) - 8;
     static_assert(kMaxSpillOffset == 504, "Expected 512-byte spill frame top slot at #504");
 
-    emit_mov_u64(a, asmjit::a64::x9, kSpillLowMagic);
+    EmitMovU64(a, asmjit::a64::x9, kSpillLowMagic);
     a.str(asmjit::a64::x9, asmjit::a64::ptr(asmjit::a64::sp, 0));
-    emit_mov_u64(a, asmjit::a64::x10, kSpillHighMagic);
+    EmitMovU64(a, asmjit::a64::x10, kSpillHighMagic);
     a.str(asmjit::a64::x10, asmjit::a64::ptr(asmjit::a64::sp, kMaxSpillOffset));
 
     // Read `cpu.gpr[1]` via `x19` (`[x19, #8]`), prepare C-ABI args `(x0 = x19, x1 = gpr[1] +
@@ -253,7 +253,7 @@ TEST(JitRuntimeTest, TrampolineAbiAlignmentSpillSlotsAndCallback) {
     a.ldr(asmjit::a64::x1, asmjit::a64::ptr(asmjit::a64::x19, 8));
     a.add(asmjit::a64::x1, asmjit::a64::x1, 0x23);
     a.mov(asmjit::a64::x0, asmjit::a64::x19);
-    emit_mov_u64(a, asmjit::a64::x16, reinterpret_cast<uint64_t>(&verify_abi_and_alignment_cb));
+    EmitMovU64(a, asmjit::a64::x16, reinterpret_cast<uint64_t>(&VerifyAbiAndAlignmentCb));
     a.blr(asmjit::a64::x16);
 
     // Persist callback return value (`x0`) into `cpu.gpr[1]` (`[x19, #8]`).
@@ -278,13 +278,13 @@ TEST(JitRuntimeTest, TrampolineAbiAlignmentSpillSlotsAndCallback) {
 
     // Decrement `x20` (`exec_budget`) by 7 and jump to shared `exit_epilogue`.
     a.sub(asmjit::a64::x20, asmjit::a64::x20, 7);
-    emit_jump_to_exit(a, trampoline);
+    EmitJumpToExit(a, trampoline);
 
-    const std::vector<uint8_t> bytes = finalize_bytes(code);
-    uint8_t* entry = cache.emit(bytes.data(), bytes.size(), 16);
+    const std::vector<uint8_t> bytes = FinalizeBytes(code);
+    uint8_t* entry = cache.Emit(bytes.data(), bytes.size(), 16);
     ASSERT_NE(entry, nullptr);
 
-    trampoline.enter(cpu, entry);
+    trampoline.Enter(cpu, entry);
 
     EXPECT_EQ(g_abi_log.call_count, 1U);
     EXPECT_EQ(g_abi_log.seen_cpu, &cpu);
@@ -317,11 +317,11 @@ TEST(JitRuntimeTest, PatchU32UpdatesExecutedCodeWithICacheInvalidation) {
     a.movz(asmjit::a64::x0, 1);  // Encodes as `0xD2800020`
     a.str(asmjit::a64::x0, asmjit::a64::ptr(asmjit::a64::x19, 8));
     a.sub(asmjit::a64::x20, asmjit::a64::x20, 1);
-    emit_jump_to_exit(a, trampoline);
+    EmitJumpToExit(a, trampoline);
 
-    const std::vector<uint8_t> bytes = finalize_bytes(code);
+    const std::vector<uint8_t> bytes = FinalizeBytes(code);
     const size_t patch_offset = static_cast<size_t>(code.labelOffsetFromBase(patch_label));
-    uint8_t* entry = cache.emit(bytes.data(), bytes.size(), 16);
+    uint8_t* entry = cache.Emit(bytes.data(), bytes.size(), 16);
     ASSERT_NE(entry, nullptr);
 
     uint32_t original_insn = 0;
@@ -330,15 +330,15 @@ TEST(JitRuntimeTest, PatchU32UpdatesExecutedCodeWithICacheInvalidation) {
 
     prism::CpuState cpu{};
     cpu.exec_budget = 100ULL;
-    trampoline.enter(cpu, entry);
+    trampoline.Enter(cpu, entry);
     EXPECT_EQ(cpu.gpr[1], 1ULL);
     EXPECT_EQ(cpu.exec_budget, 99ULL);
 
     // Patch `MOVZ x0, #1` -> `MOVZ x0, #2` (`0xD2800040`) in place under W^X + icache flush.
     constexpr uint32_t kMovzX0Imm2 = 0xD2800040U;
-    cache.patch_u32(entry + patch_offset, kMovzX0Imm2);
+    cache.PatchU32(entry + patch_offset, kMovzX0Imm2);
 
-    trampoline.enter(cpu, entry);
+    trampoline.Enter(cpu, entry);
     EXPECT_EQ(cpu.gpr[1], 2ULL);
     EXPECT_EQ(cpu.exec_budget, 98ULL);
 }
@@ -347,7 +347,7 @@ TEST(JitRuntimeTest, CodeCacheResetPreservesDedicatedTrampolineMemory) {
     prism::Arm64Trampoline trampoline;
     prism::CodeCache cache(1024 * 1024);
 
-    EXPECT_FALSE(cache.contains(trampoline.exit_epilogue_addr()));
+    EXPECT_FALSE(cache.Contains(trampoline.ExitEpilogueAddr()));
 
     auto emit_set_x1_and_exit = [&](uint16_t val, uint16_t budget_cost) -> uint8_t* {
         asmjit::CodeHolder code;
@@ -356,9 +356,9 @@ TEST(JitRuntimeTest, CodeCacheResetPreservesDedicatedTrampolineMemory) {
         a.movz(asmjit::a64::x0, val);
         a.str(asmjit::a64::x0, asmjit::a64::ptr(asmjit::a64::x19, 8));
         a.sub(asmjit::a64::x20, asmjit::a64::x20, budget_cost);
-        emit_jump_to_exit(a, trampoline);
-        const std::vector<uint8_t> bytes = finalize_bytes(code);
-        return cache.emit(bytes.data(), bytes.size(), 16);
+        EmitJumpToExit(a, trampoline);
+        const std::vector<uint8_t> bytes = FinalizeBytes(code);
+        return cache.Emit(bytes.data(), bytes.size(), 16);
     };
 
     prism::CpuState cpu{};
@@ -366,19 +366,19 @@ TEST(JitRuntimeTest, CodeCacheResetPreservesDedicatedTrampolineMemory) {
 
     uint8_t* tb_a = emit_set_x1_and_exit(111, 3);
     ASSERT_NE(tb_a, nullptr);
-    EXPECT_GT(cache.used_bytes(), 0U);
-    trampoline.enter(cpu, tb_a);
+    EXPECT_GT(cache.UsedBytes(), 0U);
+    trampoline.Enter(cpu, tb_a);
     EXPECT_EQ(cpu.gpr[1], 111ULL);
     EXPECT_EQ(cpu.exec_budget, 27ULL);
 
     // Reset `CodeCache` (simulating `fence.i` / SMC flush). Trampoline remains valid!
-    cache.reset();
-    EXPECT_EQ(cache.used_bytes(), 0U);
+    cache.Reset();
+    EXPECT_EQ(cache.UsedBytes(), 0U);
 
     uint8_t* tb_b = emit_set_x1_and_exit(222, 5);
     ASSERT_NE(tb_b, nullptr);
     EXPECT_EQ(tb_b, tb_a);  // Cache bumped back to base offset 0.
-    trampoline.enter(cpu, tb_b);
+    trampoline.Enter(cpu, tb_b);
     EXPECT_EQ(cpu.gpr[1], 222ULL);
     EXPECT_EQ(cpu.exec_budget, 22ULL);
 }
@@ -391,7 +391,7 @@ TEST(JitRuntimeTest, CompiledTbAndJitBackendInterface) {
     block.start_pc = 0x80000000ULL;
     block.guest_insn_count = 4;
 
-    const prism::CompiledTb tb = backend.compile(block, cache);
+    const prism::CompiledTb tb = backend.Compile(block, cache);
     EXPECT_NE(tb.entry, nullptr);
     EXPECT_EQ(tb.code_size, 4U);
     EXPECT_EQ(tb.start_pc, 0x80000000ULL);
@@ -399,7 +399,7 @@ TEST(JitRuntimeTest, CompiledTbAndJitBackendInterface) {
     EXPECT_EQ(tb.exit_patch_addrs[0], nullptr);
     EXPECT_EQ(tb.exit_patch_addrs[1], nullptr);
 
-    backend.patch_direct_jump(cache, tb.entry, tb.entry);
+    backend.PatchDirectJump(cache, tb.entry, tb.entry);
 }
 
 TEST(JitRuntimeTest, TrampolinePreservesAllCallerCalleeSavedRegisters) {
@@ -416,12 +416,12 @@ TEST(JitRuntimeTest, TrampolinePreservesAllCallerCalleeSavedRegisters) {
         tb_a.movz(asmjit::a64::x(r), static_cast<uint32_t>(0xBEEF + r));
     }
     for (uint32_t r = 21; r <= 28; ++r) {
-        emit_mov_u64(tb_a, asmjit::a64::x(r), 0xDEAD000000000000ULL + r);
+        EmitMovU64(tb_a, asmjit::a64::x(r), 0xDEAD000000000000ULL + r);
     }
     tb_a.sub(asmjit::a64::x20, asmjit::a64::x20, 1);
-    emit_jump_to_exit(tb_a, trampoline);
-    const std::vector<uint8_t> tb_bytes = finalize_bytes(tb_code);
-    uint8_t* const tb_entry = cache.emit(tb_bytes.data(), tb_bytes.size(), 16);
+    EmitJumpToExit(tb_a, trampoline);
+    const std::vector<uint8_t> tb_bytes = FinalizeBytes(tb_code);
+    uint8_t* const tb_entry = cache.Emit(tb_bytes.data(), tb_bytes.size(), 16);
     ASSERT_NE(tb_entry, nullptr);
 
     // AsmJit caller harness that preloads `x19`–`x28` with deterministic sentinel
@@ -441,17 +441,17 @@ TEST(JitRuntimeTest, TrampolinePreservesAllCallerCalleeSavedRegisters) {
     a.stp(asmjit::a64::x27, asmjit::a64::x28, asmjit::a64::ptr(asmjit::a64::sp, 80));
 
     for (uint32_t r = 19; r <= 28; ++r) {
-        emit_mov_u64(a, asmjit::a64::x(r), 0xCA11EE0000000000ULL + r);
+        EmitMovU64(a, asmjit::a64::x(r), 0xCA11EE0000000000ULL + r);
     }
     // `x0 = &cpu`, `x1 = tb_entry` stay untouched across our loads above.
-    emit_mov_u64(a, asmjit::a64::x16, reinterpret_cast<uint64_t>(trampoline.enter_entry_addr()));
+    EmitMovU64(a, asmjit::a64::x16, reinterpret_cast<uint64_t>(trampoline.EnterEntryAddr()));
     a.blr(asmjit::a64::x16);
 
     // Accumulate mismatch bitmask into `x0`.
     a.movz(asmjit::a64::x0, 0);
     for (uint32_t r = 19; r <= 28; ++r) {
         const asmjit::Label ok_label = a.newLabel();
-        emit_mov_u64(a, asmjit::a64::x9, 0xCA11EE0000000000ULL + r);
+        EmitMovU64(a, asmjit::a64::x9, 0xCA11EE0000000000ULL + r);
         a.cmp(asmjit::a64::x(r), asmjit::a64::x9);
         a.b_eq(ok_label);
         a.orr(asmjit::a64::x0, asmjit::a64::x0, uint64_t{1} << r);
@@ -466,8 +466,8 @@ TEST(JitRuntimeTest, TrampolinePreservesAllCallerCalleeSavedRegisters) {
     a.ldp(asmjit::a64::x29, asmjit::a64::x30, asmjit::a64::ptr_post(asmjit::a64::sp, 96));
     a.ret(asmjit::a64::x30);
 
-    const std::vector<uint8_t> caller_bytes = finalize_bytes(caller_code);
-    uint8_t* const caller_fn_addr = cache.emit(caller_bytes.data(), caller_bytes.size(), 16);
+    const std::vector<uint8_t> caller_bytes = FinalizeBytes(caller_code);
+    uint8_t* const caller_fn_addr = cache.Emit(caller_bytes.data(), caller_bytes.size(), 16);
     ASSERT_NE(caller_fn_addr, nullptr);
 
     prism::CpuState cpu{};

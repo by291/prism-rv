@@ -14,69 +14,69 @@
 namespace {
 
 TEST(IsaConfigTest, DefaultPhase1StringAndMisa) {
-    auto cfg = prism::IsaConfig::parse("rv64imac_zicsr_zifencei_zicntr_sstc");
-    EXPECT_TRUE(cfg.has(prism::IsaExt::I));
-    EXPECT_TRUE(cfg.has(prism::IsaExt::M));
-    EXPECT_TRUE(cfg.has(prism::IsaExt::A));
-    EXPECT_TRUE(cfg.has(prism::IsaExt::C));
-    EXPECT_TRUE(cfg.has(prism::IsaExt::Zicsr));
-    EXPECT_TRUE(cfg.has(prism::IsaExt::Zifencei));
-    EXPECT_TRUE(cfg.has(prism::IsaExt::Zicntr));
-    EXPECT_TRUE(cfg.has(prism::IsaExt::Sstc));
-    EXPECT_FALSE(cfg.has(prism::IsaExt::F));
-    EXPECT_FALSE(cfg.has(prism::IsaExt::D));
-    EXPECT_FALSE(cfg.has(prism::IsaExt::Zbb));
-    EXPECT_FALSE(cfg.has(prism::IsaExt::V));
+    auto cfg = prism::IsaConfig::Parse("rv64imac_zicsr_zifencei_zicntr_sstc");
+    EXPECT_TRUE(cfg.Has(prism::IsaExt::I));
+    EXPECT_TRUE(cfg.Has(prism::IsaExt::M));
+    EXPECT_TRUE(cfg.Has(prism::IsaExt::A));
+    EXPECT_TRUE(cfg.Has(prism::IsaExt::C));
+    EXPECT_TRUE(cfg.Has(prism::IsaExt::Zicsr));
+    EXPECT_TRUE(cfg.Has(prism::IsaExt::Zifencei));
+    EXPECT_TRUE(cfg.Has(prism::IsaExt::Zicntr));
+    EXPECT_TRUE(cfg.Has(prism::IsaExt::Sstc));
+    EXPECT_FALSE(cfg.Has(prism::IsaExt::F));
+    EXPECT_FALSE(cfg.Has(prism::IsaExt::D));
+    EXPECT_FALSE(cfg.Has(prism::IsaExt::Zbb));
+    EXPECT_FALSE(cfg.Has(prism::IsaExt::V));
 
-    EXPECT_EQ(cfg.misa_value() >> 62, 2ULL);  // MXL = 2 (RV64)
-    EXPECT_NE(cfg.misa_value() & (1ULL << ('I' - 'A')), 0ULL);
-    EXPECT_NE(cfg.misa_value() & (1ULL << ('M' - 'A')), 0ULL);
-    EXPECT_NE(cfg.misa_value() & (1ULL << ('A' - 'A')), 0ULL);
-    EXPECT_NE(cfg.misa_value() & (1ULL << ('C' - 'A')), 0ULL);
-    EXPECT_NE(cfg.misa_value() & (1ULL << ('S' - 'A')), 0ULL);
-    EXPECT_NE(cfg.misa_value() & (1ULL << ('U' - 'A')), 0ULL);
-    EXPECT_EQ(cfg.misa_value() & (1ULL << ('F' - 'A')), 0ULL);
+    EXPECT_EQ(cfg.MisaValue() >> 62, 2ULL);  // MXL = 2 (RV64)
+    EXPECT_NE(cfg.MisaValue() & (1ULL << ('I' - 'A')), 0ULL);
+    EXPECT_NE(cfg.MisaValue() & (1ULL << ('M' - 'A')), 0ULL);
+    EXPECT_NE(cfg.MisaValue() & (1ULL << ('A' - 'A')), 0ULL);
+    EXPECT_NE(cfg.MisaValue() & (1ULL << ('C' - 'A')), 0ULL);
+    EXPECT_NE(cfg.MisaValue() & (1ULL << ('S' - 'A')), 0ULL);
+    EXPECT_NE(cfg.MisaValue() & (1ULL << ('U' - 'A')), 0ULL);
+    EXPECT_EQ(cfg.MisaValue() & (1ULL << ('F' - 'A')), 0ULL);
 }
 
 TEST(IsaConfigTest, MinimalBaseGExtensionAndToggling) {
-    auto base = prism::IsaConfig::parse("rv64i");
-    EXPECT_TRUE(base.has(prism::IsaExt::I));
-    EXPECT_FALSE(base.has(prism::IsaExt::M));
-    EXPECT_FALSE(base.has(prism::IsaExt::C));
-    EXPECT_FALSE(base.has(prism::IsaExt::Zicsr));
-    EXPECT_EQ(base.misa_value() >> 62, 2ULL);
+    auto base = prism::IsaConfig::Parse("rv64i");
+    EXPECT_TRUE(base.Has(prism::IsaExt::I));
+    EXPECT_FALSE(base.Has(prism::IsaExt::M));
+    EXPECT_FALSE(base.Has(prism::IsaExt::C));
+    EXPECT_FALSE(base.Has(prism::IsaExt::Zicsr));
+    EXPECT_EQ(base.MisaValue() >> 62, 2ULL);
 
-    auto g_cfg = prism::IsaConfig::parse("RV64GC_Zbb_V");
-    EXPECT_TRUE(g_cfg.has(prism::IsaExt::I));
-    EXPECT_TRUE(g_cfg.has(prism::IsaExt::M));
-    EXPECT_TRUE(g_cfg.has(prism::IsaExt::A));
-    EXPECT_TRUE(g_cfg.has(prism::IsaExt::F));
-    EXPECT_TRUE(g_cfg.has(prism::IsaExt::D));
-    EXPECT_TRUE(g_cfg.has(prism::IsaExt::Zicsr));
-    EXPECT_TRUE(g_cfg.has(prism::IsaExt::Zifencei));
-    EXPECT_TRUE(g_cfg.has(prism::IsaExt::C));
-    EXPECT_TRUE(g_cfg.has(prism::IsaExt::Zbb));
-    EXPECT_TRUE(g_cfg.has(prism::IsaExt::V));
-    EXPECT_NE(g_cfg.misa_value() & (1ULL << ('F' - 'A')), 0ULL);
-    EXPECT_NE(g_cfg.misa_value() & (1ULL << ('D' - 'A')), 0ULL);
-    EXPECT_NE(g_cfg.misa_value() & (1ULL << ('V' - 'A')), 0ULL);
+    auto g_cfg = prism::IsaConfig::Parse("RV64GC_Zbb_V");
+    EXPECT_TRUE(g_cfg.Has(prism::IsaExt::I));
+    EXPECT_TRUE(g_cfg.Has(prism::IsaExt::M));
+    EXPECT_TRUE(g_cfg.Has(prism::IsaExt::A));
+    EXPECT_TRUE(g_cfg.Has(prism::IsaExt::F));
+    EXPECT_TRUE(g_cfg.Has(prism::IsaExt::D));
+    EXPECT_TRUE(g_cfg.Has(prism::IsaExt::Zicsr));
+    EXPECT_TRUE(g_cfg.Has(prism::IsaExt::Zifencei));
+    EXPECT_TRUE(g_cfg.Has(prism::IsaExt::C));
+    EXPECT_TRUE(g_cfg.Has(prism::IsaExt::Zbb));
+    EXPECT_TRUE(g_cfg.Has(prism::IsaExt::V));
+    EXPECT_NE(g_cfg.MisaValue() & (1ULL << ('F' - 'A')), 0ULL);
+    EXPECT_NE(g_cfg.MisaValue() & (1ULL << ('D' - 'A')), 0ULL);
+    EXPECT_NE(g_cfg.MisaValue() & (1ULL << ('V' - 'A')), 0ULL);
 
-    g_cfg.set(prism::IsaExt::M, false);
-    EXPECT_FALSE(g_cfg.has(prism::IsaExt::M));
-    EXPECT_EQ(g_cfg.misa_value() & (1ULL << ('M' - 'A')), 0ULL);
+    g_cfg.Set(prism::IsaExt::M, false);
+    EXPECT_FALSE(g_cfg.Has(prism::IsaExt::M));
+    EXPECT_EQ(g_cfg.MisaValue() & (1ULL << ('M' - 'A')), 0ULL);
 
-    auto canonical_v = prism::IsaConfig::parse("rv64gcv_zbb");
-    EXPECT_TRUE(canonical_v.has(prism::IsaExt::V));
-    EXPECT_TRUE(canonical_v.has(prism::IsaExt::Zbb));
+    auto canonical_v = prism::IsaConfig::Parse("rv64gcv_zbb");
+    EXPECT_TRUE(canonical_v.Has(prism::IsaExt::V));
+    EXPECT_TRUE(canonical_v.Has(prism::IsaExt::Zbb));
 }
 
 TEST(IsaConfigTest, RejectsInvalidIsaStrings) {
-    EXPECT_THROW(prism::IsaConfig::parse(""), std::invalid_argument);
-    EXPECT_THROW(prism::IsaConfig::parse("rv32imac"), std::invalid_argument);
-    EXPECT_THROW(prism::IsaConfig::parse("rv64"), std::invalid_argument);
-    EXPECT_THROW(prism::IsaConfig::parse("rv64m"), std::invalid_argument);
-    EXPECT_THROW(prism::IsaConfig::parse("rv64imac_"), std::invalid_argument);
-    EXPECT_THROW(prism::IsaConfig::parse("rv64imac_zunknown"), std::invalid_argument);
+    EXPECT_THROW(prism::IsaConfig::Parse(""), std::invalid_argument);
+    EXPECT_THROW(prism::IsaConfig::Parse("rv32imac"), std::invalid_argument);
+    EXPECT_THROW(prism::IsaConfig::Parse("rv64"), std::invalid_argument);
+    EXPECT_THROW(prism::IsaConfig::Parse("rv64m"), std::invalid_argument);
+    EXPECT_THROW(prism::IsaConfig::Parse("rv64imac_"), std::invalid_argument);
+    EXPECT_THROW(prism::IsaConfig::Parse("rv64imac_zunknown"), std::invalid_argument);
 }
 
 TEST(CpuStateTest, StandardLayoutForJitOffsets) {
@@ -134,30 +134,30 @@ TEST(TrapCauseTest, RiscvSpecCodesAndEncoding) {
     EXPECT_EQ(static_cast<uint64_t>(prism::InterruptCode::MachineExternal), 11U);
 
     const auto exc =
-        prism::TrapCause::exception(prism::ExceptionCode::LoadPageFault, 0xdeadbeefULL);
+        prism::TrapCause::Exception(prism::ExceptionCode::LoadPageFault, 0xdeadbeefULL);
     EXPECT_FALSE(exc.is_interrupt);
     EXPECT_EQ(exc.code, 13ULL);
     EXPECT_EQ(exc.tval, 0xdeadbeefULL);
-    EXPECT_EQ(exc.encoded_cause(), 13ULL);
+    EXPECT_EQ(exc.EncodedCause(), 13ULL);
 
-    const auto irq = prism::TrapCause::interrupt(prism::InterruptCode::SupervisorTimer);
+    const auto irq = prism::TrapCause::Interrupt(prism::InterruptCode::SupervisorTimer);
     EXPECT_TRUE(irq.is_interrupt);
     EXPECT_EQ(irq.code, 5ULL);
     EXPECT_EQ(irq.tval, 0ULL);
-    EXPECT_EQ(irq.encoded_cause(), (1ULL << 63) | 5ULL);
+    EXPECT_EQ(irq.EncodedCause(), (1ULL << 63) | 5ULL);
 }
 
 TEST(ExecStatsTest, DefaultZeroedAndHitRate) {
     prism::ExecStats stats{};
     EXPECT_EQ(stats.guest_insns, 0ULL);
     EXPECT_EQ(stats.tbs_compiled, 0ULL);
-    EXPECT_DOUBLE_EQ(stats.tlb_hit_rate(), 0.0);
+    EXPECT_DOUBLE_EQ(stats.TlbHitRate(), 0.0);
 
     stats.tlb_hits = 95;
     stats.tlb_misses = 5;
-    EXPECT_DOUBLE_EQ(stats.tlb_hit_rate(), 0.95);
+    EXPECT_DOUBLE_EQ(stats.TlbHitRate(), 0.95);
 
-    stats.reset();
+    stats.Reset();
     EXPECT_EQ(stats.tlb_hits, 0ULL);
     EXPECT_EQ(stats.tlb_misses, 0ULL);
 }

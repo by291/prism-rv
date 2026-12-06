@@ -23,8 +23,8 @@ struct CapstoneHandleGuard {
     }
 };
 
-std::string disassemble_buffer(cs_arch arch, cs_mode mode, const uint8_t* code, size_t size,
-                               uint64_t start_addr) {
+std::string DisassembleBuffer(cs_arch arch, cs_mode mode, const uint8_t* code, size_t size,
+                              uint64_t start_addr) {
     if (code == nullptr || size == 0) {
         return {};
     }
@@ -67,13 +67,13 @@ std::string disassemble_buffer(cs_arch arch, cs_mode mode, const uint8_t* code, 
 
 }  // namespace
 
-std::string Disassembler::disassemble_rv64(const uint8_t* code, size_t size, Addr start_pc) {
+std::string Disassembler::DisassembleRv64(const uint8_t* code, size_t size, Addr start_pc) {
     const cs_mode mode = static_cast<cs_mode>(CS_MODE_RISCV64 | CS_MODE_RISCVC);
-    return disassemble_buffer(CS_ARCH_RISCV, mode, code, size, start_pc);
+    return DisassembleBuffer(CS_ARCH_RISCV, mode, code, size, start_pc);
 }
 
-std::string Disassembler::disassemble_arm64(const uint8_t* code, size_t size, uint64_t start_addr) {
-    return disassemble_buffer(CS_ARCH_ARM64, CS_MODE_ARM, code, size, start_addr);
+std::string Disassembler::DisassembleArm64(const uint8_t* code, size_t size, uint64_t start_addr) {
+    return DisassembleBuffer(CS_ARCH_ARM64, CS_MODE_ARM, code, size, start_addr);
 }
 
 }  // namespace prism

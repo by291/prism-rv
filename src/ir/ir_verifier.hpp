@@ -23,6 +23,6 @@ namespace prism {
 
 // Verifies all structural, operand, branch-target, and def-before-use rules on
 // `block`. Writes a human-readable diagnostic into `*err` when returning false.
-bool verify_ir(const IrBlock& block, std::string* err = nullptr);
+bool VerifyIr(const IrBlock& block, std::string* err = nullptr);
 
 }  // namespace prism

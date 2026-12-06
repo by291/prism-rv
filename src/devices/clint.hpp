@@ -41,15 +41,15 @@ public:
     Clint() = default;
 
     // Advances the shared `mtime` counter by `ticks` cycles.
-    void advance_ticks(uint64_t ticks) noexcept;
+    void AdvanceTicks(uint64_t ticks) noexcept;
 
-    uint64_t mtime() const noexcept { return mtime_; }
-    uint64_t mtimecmp() const noexcept { return mtimecmp_; }
-    bool mtip_pending() const noexcept { return mtime_ >= mtimecmp_; }
-    bool msip_pending() const noexcept { return (msip_ & 1U) != 0U; }
+    uint64_t Mtime() const noexcept { return mtime_; }
+    uint64_t Mtimecmp() const noexcept { return mtimecmp_; }
+    bool MtipPending() const noexcept { return mtime_ >= mtimecmp_; }
+    bool MsipPending() const noexcept { return (msip_ & 1U) != 0U; }
 
-    uint64_t read(uint64_t offset, uint8_t size) override;
-    void write(uint64_t offset, uint8_t size, uint64_t value) override;
+    uint64_t Read(uint64_t offset, uint8_t size) override;
+    void Write(uint64_t offset, uint8_t size, uint64_t value) override;
 
 private:
     uint32_t msip_ = 0U;

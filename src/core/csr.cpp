@@ -33,7 +33,7 @@ constexpr uint64_t kPmpcfgWritableMask = 0x9F9F9F9F9F9F9F9FULL;
 // RV64 `pmpaddr*` stores 54 address bits `[55:2]` (bits `[63:54]` are WPRI 0).
 constexpr uint64_t kPmpaddrMask = (uint64_t{1} << 54) - 1ULL;
 
-bool is_context_changing_csr(uint16_t addr) noexcept {
+bool IsContextChangingCsr(uint16_t addr) noexcept {
     switch (addr) {
         case csr::kSatp:
         case csr::kMstatus:
@@ -46,11 +46,11 @@ bool is_context_changing_csr(uint16_t addr) noexcept {
     }
 }
 
-uint64_t ialign_mask(const IsaConfig& isa) noexcept {
-    return isa.has(IsaExt::C) ? ~uint64_t{1} : ~uint64_t{3};
+uint64_t IalignMask(const IsaConfig& isa) noexcept {
+    return isa.Has(IsaExt::C) ? ~uint64_t{1} : ~uint64_t{3};
 }
 
-uint64_t legalize_tvec(uint64_t val) noexcept {
+uint64_t LegalizeTvec(uint64_t val) noexcept {
     // RISC-V Spec §3.1.7: `BASE` is 4-byte aligned; `MODE` supports Direct (0)
     // and Vectored (1). Reserved modes >= 2 are clamped to Direct (0).
     const uint64_t mode = val & uint64_t{3};
@@ -61,9 +61,9 @@ uint64_t legalize_tvec(uint64_t val) noexcept {
     return val;
 }
 
-uint64_t write_mstatus_value(uint64_t current, uint64_t written, const IsaConfig& isa) noexcept {
+uint64_t WriteMstatusValue(uint64_t current, uint64_t written, const IsaConfig& isa) noexcept {
     uint64_t writable_mask = csr::kMstatusMie | csr::kMstatusMpie | csr::kMstatusMprv;
-    if (isa.has_supervisor()) {
+    if (isa.HasSupervisor()) {
         writable_mask |= csr::kMstatusSie | csr::kMstatusSpie | csr::kMstatusSpp |
                          csr::kMstatusSum | csr::kMstatusMxr | csr::kMstatusTvm | csr::kMstatusTw |
                          csr::kMstatusTsr;
@@ -74,17 +74,17 @@ uint64_t write_mstatus_value(uint64_t current, uint64_t written, const IsaConfig
     const uint64_t req_mpp = (written & csr::kMstatusMppMask) >> csr::kMstatusMppShift;
     uint64_t new_mpp = old_mpp;
     if (req_mpp == static_cast<uint64_t>(PrivMode::Machine) ||
-        (req_mpp == static_cast<uint64_t>(PrivMode::Supervisor) && isa.has_supervisor()) ||
-        (req_mpp == static_cast<uint64_t>(PrivMode::User) && isa.has_user())) {
+        (req_mpp == static_cast<uint64_t>(PrivMode::Supervisor) && isa.HasSupervisor()) ||
+        (req_mpp == static_cast<uint64_t>(PrivMode::User) && isa.HasUser())) {
         new_mpp = req_mpp;
     }
 
     // `UXL` and `SXL` are fixed to `2` (RV64) for implemented privilege modes.
     uint64_t fixed_xlen = 0;
-    if (isa.has_user()) {
+    if (isa.HasUser()) {
         fixed_xlen |= uint64_t{2} << csr::kMstatusUxlShift;
     }
-    if (isa.has_supervisor()) {
+    if (isa.HasSupervisor()) {
         fixed_xlen |= uint64_t{2} << csr::kMstatusSxlShift;
     }
 
@@ -93,25 +93,25 @@ uint64_t write_mstatus_value(uint64_t current, uint64_t written, const IsaConfig
 
 }  // namespace
 
-CsrBank::CsrBank(const IsaConfig& isa) : isa_(isa), misa_(isa.misa_value()) {
+CsrBank::CsrBank(const IsaConfig& isa) : isa_(isa), misa_(isa.MisaValue()) {
     index_by_addr_.fill(-1);
 
     // Initialize RV64 `UXL = 2` and `SXL = 2` in `mstatus` for supported modes.
-    if (isa_.has_user()) {
+    if (isa_.HasUser()) {
         mstatus_ |= uint64_t{2} << csr::kMstatusUxlShift;
     }
-    if (isa_.has_supervisor()) {
+    if (isa_.HasSupervisor()) {
         mstatus_ |= uint64_t{2} << csr::kMstatusSxlShift;
     }
 
-    register_unprivileged_csrs();
-    if (isa_.has_supervisor()) {
-        register_supervisor_csrs();
+    RegisterUnprivilegedCsrs();
+    if (isa_.HasSupervisor()) {
+        RegisterSupervisorCsrs();
     }
-    register_machine_csrs();
+    RegisterMachineCsrs();
 }
 
-void CsrBank::register_csr(CsrDescriptor desc) {
+void CsrBank::RegisterCsr(CsrDescriptor desc) {
     if (desc.addr >= kCsrSpaceSize) {
         throw std::invalid_argument("CSR address must be a 12-bit value (< 4096)");
     }
@@ -127,7 +127,7 @@ void CsrBank::register_csr(CsrDescriptor desc) {
     descriptors_.push_back(std::move(desc));
 }
 
-const CsrDescriptor* CsrBank::find_descriptor(uint16_t addr) const noexcept {
+const CsrDescriptor* CsrBank::FindDescriptor(uint16_t addr) const noexcept {
     if (addr >= kCsrSpaceSize) {
         return nullptr;
     }
@@ -140,7 +140,7 @@ const CsrDescriptor* CsrBank::find_descriptor(uint16_t addr) const noexcept {
     return &descriptors_[static_cast<std::size_t>(idx)];
 }
 
-bool CsrBank::is_dynamic_access_allowed(uint16_t addr, const CpuState& cpu) const noexcept {
+bool CsrBank::IsDynamicAccessAllowed(uint16_t addr, const CpuState& cpu) const noexcept {
     // `satp` access in S-mode traps with illegal instruction when `mstatus.TVM == 1`.
     if (addr == csr::kSatp) {
         if (cpu.priv == PrivMode::Supervisor && (mstatus_ & csr::kMstatusTvm) != 0) {
@@ -177,45 +177,45 @@ bool CsrBank::is_dynamic_access_allowed(uint16_t addr, const CpuState& cpu) cons
     return true;
 }
 
-bool CsrBank::can_access(const CsrDescriptor& desc, const CpuState& cpu) const noexcept {
+bool CsrBank::CanAccess(const CsrDescriptor& desc, const CpuState& cpu) const noexcept {
     if (static_cast<uint8_t>(cpu.priv) < static_cast<uint8_t>(desc.min_priv)) {
         return false;
     }
 
-    if (desc.required_ext.has_value() && !isa_.has(*desc.required_ext)) {
+    if (desc.required_ext.has_value() && !isa_.Has(*desc.required_ext)) {
         return false;
     }
 
-    return is_dynamic_access_allowed(desc.addr, cpu);
+    return IsDynamicAccessAllowed(desc.addr, cpu);
 }
 
-CsrResult CsrBank::read(uint16_t addr, const CpuState& cpu) const {
-    const CsrDescriptor* desc = find_descriptor(addr);
-    if (desc == nullptr || !desc->read || !can_access(*desc, cpu)) {
+CsrResult CsrBank::Read(uint16_t addr, const CpuState& cpu) const {
+    const CsrDescriptor* desc = FindDescriptor(addr);
+    if (desc == nullptr || !desc->read || !CanAccess(*desc, cpu)) {
         return CsrResult{false, 0};
     }
 
     return CsrResult{true, desc->read(*this, cpu)};
 }
 
-bool CsrBank::write(uint16_t addr, CpuState& cpu, uint64_t val, bool& context_changed) {
+bool CsrBank::Write(uint16_t addr, CpuState& cpu, uint64_t val, bool& context_changed) {
     context_changed = false;
 
-    const CsrDescriptor* desc = find_descriptor(addr);
-    if (desc == nullptr || desc->read_only || !desc->write || !can_access(*desc, cpu)) {
+    const CsrDescriptor* desc = FindDescriptor(addr);
+    if (desc == nullptr || desc->read_only || !desc->write || !CanAccess(*desc, cpu)) {
         return false;
     }
 
     desc->write(*this, cpu, val);
-    context_changed = is_context_changing_csr(addr);
+    context_changed = IsContextChangingCsr(addr);
     return true;
 }
 
-void CsrBank::set_mtime_source(std::function<uint64_t()> fn) {
+void CsrBank::SetMtimeSource(std::function<uint64_t()> fn) {
     mtime_source_ = std::move(fn);
 }
 
-void CsrBank::set_irq_bits(uint64_t mask, bool asserted) {
+void CsrBank::SetIrqBits(uint64_t mask, bool asserted) {
     if (asserted) {
         hw_irq_pending_ |= mask;
     } else {
@@ -223,35 +223,35 @@ void CsrBank::set_irq_bits(uint64_t mask, bool asserted) {
     }
 }
 
-uint64_t CsrBank::read_mtime() const {
+uint64_t CsrBank::ReadMtime() const {
     return mtime_source_ ? mtime_source_() : 0ULL;
 }
 
-bool CsrBank::sstc_timer_active() const noexcept {
-    return isa_.has(IsaExt::Sstc) && (menvcfg_ & csr::kMenvcfgStce) != 0;
+bool CsrBank::SstcTimerActive() const noexcept {
+    return isa_.Has(IsaExt::Sstc) && (menvcfg_ & csr::kMenvcfgStce) != 0;
 }
 
-uint64_t CsrBank::effective_mip() const {
-    const bool sstc_active = sstc_timer_active();
+uint64_t CsrBank::EffectiveMip() const {
+    const bool sstc_active = SstcTimerActive();
 
     // When `Sstc` is active (`menvcfg.STCE == 1`), `STIP` (bit 5) is driven
     // purely by `mtime >= stimecmp` rather than software `mip.STIP`.
     const uint64_t sw_mip = sstc_active ? (mip_ & ~csr::kIrqStip) : mip_;
     uint64_t mip = sw_mip | hw_irq_pending_;
 
-    if (sstc_active && read_mtime() >= stimecmp_) {
+    if (sstc_active && ReadMtime() >= stimecmp_) {
         mip |= csr::kIrqStip;
     }
 
     return mip;
 }
 
-uint64_t CsrBank::sstatus() const noexcept {
+uint64_t CsrBank::Sstatus() const noexcept {
     return mstatus_ & kSstatusReadMask;
 }
 
-void CsrBank::register_unprivileged_csrs() {
-    register_csr(CsrDescriptor{
+void CsrBank::RegisterUnprivilegedCsrs() {
+    RegisterCsr(CsrDescriptor{
         csr::kCycle,
         PrivMode::User,
         true,
@@ -260,16 +260,16 @@ void CsrBank::register_unprivileged_csrs() {
         {},
     });
 
-    register_csr(CsrDescriptor{
+    RegisterCsr(CsrDescriptor{
         csr::kTime,
         PrivMode::User,
         true,
         IsaExt::Zicntr,
-        [](const CsrBank& bank, const CpuState&) { return bank.read_mtime(); },
+        [](const CsrBank& bank, const CpuState&) { return bank.ReadMtime(); },
         {},
     });
 
-    register_csr(CsrDescriptor{
+    RegisterCsr(CsrDescriptor{
         csr::kInstret,
         PrivMode::User,
         true,
@@ -279,20 +279,20 @@ void CsrBank::register_unprivileged_csrs() {
     });
 }
 
-void CsrBank::register_supervisor_csrs() {
+void CsrBank::RegisterSupervisorCsrs() {
     // Supervisor Trap Setup.
-    register_csr(CsrDescriptor{
+    RegisterCsr(CsrDescriptor{
         csr::kSstatus,
         PrivMode::Supervisor,
         false,
         std::nullopt,
-        [](const CsrBank& bank, const CpuState&) { return bank.sstatus(); },
+        [](const CsrBank& bank, const CpuState&) { return bank.Sstatus(); },
         [](CsrBank& bank, CpuState&, uint64_t val) {
             bank.mstatus_ = (bank.mstatus_ & ~kSstatusWriteMask) | (val & kSstatusWriteMask);
         },
     });
 
-    register_csr(CsrDescriptor{
+    RegisterCsr(CsrDescriptor{
         csr::kSie,
         PrivMode::Supervisor,
         false,
@@ -306,29 +306,29 @@ void CsrBank::register_supervisor_csrs() {
         },
     });
 
-    register_csr(CsrDescriptor{
+    RegisterCsr(CsrDescriptor{
         csr::kStvec,
         PrivMode::Supervisor,
         false,
         std::nullopt,
         [](const CsrBank& bank, const CpuState&) { return bank.stvec_; },
-        [](CsrBank& bank, CpuState&, uint64_t val) { bank.stvec_ = legalize_tvec(val); },
+        [](CsrBank& bank, CpuState&, uint64_t val) { bank.stvec_ = LegalizeTvec(val); },
     });
 
-    register_csr(CsrDescriptor{
+    RegisterCsr(CsrDescriptor{
         csr::kScounteren,
         PrivMode::Supervisor,
         false,
         std::nullopt,
         [](const CsrBank& bank, const CpuState&) { return bank.scounteren_; },
         [](CsrBank& bank, CpuState&, uint64_t val) {
-            const uint64_t mask = bank.isa_.has(IsaExt::Zicntr) ? 0x7ULL : 0ULL;
+            const uint64_t mask = bank.isa_.Has(IsaExt::Zicntr) ? 0x7ULL : 0ULL;
             bank.scounteren_ = val & mask;
         },
     });
 
     // Supervisor Configuration (`senvcfg`, WARL 0 in Phase 1).
-    register_csr(CsrDescriptor{
+    RegisterCsr(CsrDescriptor{
         csr::kSenvcfg,
         PrivMode::Supervisor,
         false,
@@ -338,7 +338,7 @@ void CsrBank::register_supervisor_csrs() {
     });
 
     // Supervisor Trap Handling.
-    register_csr(CsrDescriptor{
+    RegisterCsr(CsrDescriptor{
         csr::kSscratch,
         PrivMode::Supervisor,
         false,
@@ -347,16 +347,16 @@ void CsrBank::register_supervisor_csrs() {
         [](CsrBank& bank, CpuState&, uint64_t val) { bank.sscratch_ = val; },
     });
 
-    register_csr(CsrDescriptor{
+    RegisterCsr(CsrDescriptor{
         csr::kSepc,
         PrivMode::Supervisor,
         false,
         std::nullopt,
         [](const CsrBank& bank, const CpuState&) { return bank.sepc_; },
-        [](CsrBank& bank, CpuState&, uint64_t val) { bank.sepc_ = val & ialign_mask(bank.isa_); },
+        [](CsrBank& bank, CpuState&, uint64_t val) { bank.sepc_ = val & IalignMask(bank.isa_); },
     });
 
-    register_csr(CsrDescriptor{
+    RegisterCsr(CsrDescriptor{
         csr::kScause,
         PrivMode::Supervisor,
         false,
@@ -365,7 +365,7 @@ void CsrBank::register_supervisor_csrs() {
         [](CsrBank& bank, CpuState&, uint64_t val) { bank.scause_ = val; },
     });
 
-    register_csr(CsrDescriptor{
+    RegisterCsr(CsrDescriptor{
         csr::kStval,
         PrivMode::Supervisor,
         false,
@@ -374,13 +374,13 @@ void CsrBank::register_supervisor_csrs() {
         [](CsrBank& bank, CpuState&, uint64_t val) { bank.stval_ = val; },
     });
 
-    register_csr(CsrDescriptor{
+    RegisterCsr(CsrDescriptor{
         csr::kSip,
         PrivMode::Supervisor,
         false,
         std::nullopt,
         [](const CsrBank& bank, const CpuState&) {
-            return bank.effective_mip() & bank.mideleg_ & kSupervisorIrqMask;
+            return bank.EffectiveMip() & bank.mideleg_ & kSupervisorIrqMask;
         },
         [](CsrBank& bank, CpuState&, uint64_t val) {
             // Per RISC-V Privileged Spec §4.1.4, only `SSIP` is writable via `sip`.
@@ -390,7 +390,7 @@ void CsrBank::register_supervisor_csrs() {
     });
 
     // Supervisor Timer Compare (`Sstc` extension).
-    register_csr(CsrDescriptor{
+    RegisterCsr(CsrDescriptor{
         csr::kStimecmp,
         PrivMode::Supervisor,
         false,
@@ -400,7 +400,7 @@ void CsrBank::register_supervisor_csrs() {
     });
 
     // Supervisor Address Translation and Protection (`Sv39` / `Bare` WARL).
-    register_csr(CsrDescriptor{
+    RegisterCsr(CsrDescriptor{
         csr::kSatp,
         PrivMode::Supervisor,
         false,
@@ -416,9 +416,9 @@ void CsrBank::register_supervisor_csrs() {
     });
 }
 
-void CsrBank::register_machine_csrs() {
+void CsrBank::RegisterMachineCsrs() {
     // Machine Information Registers (architecturally read-only).
-    register_csr(CsrDescriptor{
+    RegisterCsr(CsrDescriptor{
         csr::kMvendorid,
         PrivMode::Machine,
         true,
@@ -427,7 +427,7 @@ void CsrBank::register_machine_csrs() {
         {},
     });
 
-    register_csr(CsrDescriptor{
+    RegisterCsr(CsrDescriptor{
         csr::kMarchid,
         PrivMode::Machine,
         true,
@@ -436,7 +436,7 @@ void CsrBank::register_machine_csrs() {
         {},
     });
 
-    register_csr(CsrDescriptor{
+    RegisterCsr(CsrDescriptor{
         csr::kMimpid,
         PrivMode::Machine,
         true,
@@ -445,7 +445,7 @@ void CsrBank::register_machine_csrs() {
         {},
     });
 
-    register_csr(CsrDescriptor{
+    RegisterCsr(CsrDescriptor{
         csr::kMhartid,
         PrivMode::Machine,
         true,
@@ -454,7 +454,7 @@ void CsrBank::register_machine_csrs() {
         {},
     });
 
-    register_csr(CsrDescriptor{
+    RegisterCsr(CsrDescriptor{
         csr::kMconfigptr,
         PrivMode::Machine,
         true,
@@ -464,20 +464,20 @@ void CsrBank::register_machine_csrs() {
     });
 
     // Machine Trap Setup.
-    register_csr(CsrDescriptor{
+    RegisterCsr(CsrDescriptor{
         csr::kMstatus,
         PrivMode::Machine,
         false,
         std::nullopt,
         [](const CsrBank& bank, const CpuState&) { return bank.mstatus_; },
         [](CsrBank& bank, CpuState&, uint64_t val) {
-            bank.mstatus_ = write_mstatus_value(bank.mstatus_, val, bank.isa_);
+            bank.mstatus_ = WriteMstatusValue(bank.mstatus_, val, bank.isa_);
         },
     });
 
     // `misa` sits in the RW address space (`0x301`); per WARL spec, fixed
     // implementations silently ignore writes without raising an exception.
-    register_csr(CsrDescriptor{
+    RegisterCsr(CsrDescriptor{
         csr::kMisa,
         PrivMode::Machine,
         false,
@@ -486,71 +486,71 @@ void CsrBank::register_machine_csrs() {
         [](CsrBank&, CpuState&, uint64_t) {},
     });
 
-    register_csr(CsrDescriptor{
+    RegisterCsr(CsrDescriptor{
         csr::kMedeleg,
         PrivMode::Machine,
         false,
         std::nullopt,
         [](const CsrBank& bank, const CpuState&) { return bank.medeleg_; },
         [](CsrBank& bank, CpuState&, uint64_t val) {
-            bank.medeleg_ = bank.isa_.has_supervisor() ? (val & kMedelegWritableMask) : 0ULL;
+            bank.medeleg_ = bank.isa_.HasSupervisor() ? (val & kMedelegWritableMask) : 0ULL;
         },
     });
 
-    register_csr(CsrDescriptor{
+    RegisterCsr(CsrDescriptor{
         csr::kMideleg,
         PrivMode::Machine,
         false,
         std::nullopt,
         [](const CsrBank& bank, const CpuState&) { return bank.mideleg_; },
         [](CsrBank& bank, CpuState&, uint64_t val) {
-            bank.mideleg_ = bank.isa_.has_supervisor() ? (val & kSupervisorIrqMask) : 0ULL;
+            bank.mideleg_ = bank.isa_.HasSupervisor() ? (val & kSupervisorIrqMask) : 0ULL;
         },
     });
 
-    register_csr(CsrDescriptor{
+    RegisterCsr(CsrDescriptor{
         csr::kMie,
         PrivMode::Machine,
         false,
         std::nullopt,
         [](const CsrBank& bank, const CpuState&) { return bank.mie_; },
         [](CsrBank& bank, CpuState&, uint64_t val) {
-            const uint64_t mask = bank.isa_.has_supervisor()
+            const uint64_t mask = bank.isa_.HasSupervisor()
                                       ? kMachineIrqMask
                                       : (csr::kIrqMsip | csr::kIrqMtip | csr::kIrqMeip);
             bank.mie_ = val & mask;
         },
     });
 
-    register_csr(CsrDescriptor{
+    RegisterCsr(CsrDescriptor{
         csr::kMtvec,
         PrivMode::Machine,
         false,
         std::nullopt,
         [](const CsrBank& bank, const CpuState&) { return bank.mtvec_; },
-        [](CsrBank& bank, CpuState&, uint64_t val) { bank.mtvec_ = legalize_tvec(val); },
+        [](CsrBank& bank, CpuState&, uint64_t val) { bank.mtvec_ = LegalizeTvec(val); },
     });
 
-    register_csr(CsrDescriptor{
+    RegisterCsr(CsrDescriptor{
         csr::kMcounteren,
         PrivMode::Machine,
         false,
         std::nullopt,
         [](const CsrBank& bank, const CpuState&) { return bank.mcounteren_; },
         [](CsrBank& bank, CpuState&, uint64_t val) {
-            const uint64_t mask = bank.isa_.has(IsaExt::Zicntr) ? 0x7ULL : 0ULL;
+            const uint64_t mask = bank.isa_.Has(IsaExt::Zicntr) ? 0x7ULL : 0ULL;
             bank.mcounteren_ = val & mask;
         },
     });
 
-    register_csr(CsrDescriptor{
+    RegisterCsr(CsrDescriptor{
         csr::kMenvcfg,
         PrivMode::Machine,
         false,
         std::nullopt,
         [](const CsrBank& bank, const CpuState&) { return bank.menvcfg_; },
         [](CsrBank& bank, CpuState&, uint64_t val) {
-            const uint64_t writable = bank.isa_.has(IsaExt::Sstc) ? csr::kMenvcfgStce : 0ULL;
+            const uint64_t writable = bank.isa_.Has(IsaExt::Sstc) ? csr::kMenvcfgStce : 0ULL;
             bank.menvcfg_ = val & writable;
             if ((bank.menvcfg_ & csr::kMenvcfgStce) != 0) {
                 // Clear any legacy software-written `STIP` once `Sstc` owns `STIP`.
@@ -559,7 +559,7 @@ void CsrBank::register_machine_csrs() {
         },
     });
 
-    register_csr(CsrDescriptor{
+    RegisterCsr(CsrDescriptor{
         csr::kMcountinhibit,
         PrivMode::Machine,
         false,
@@ -569,7 +569,7 @@ void CsrBank::register_machine_csrs() {
     });
 
     // Machine Trap Handling.
-    register_csr(CsrDescriptor{
+    RegisterCsr(CsrDescriptor{
         csr::kMscratch,
         PrivMode::Machine,
         false,
@@ -578,16 +578,16 @@ void CsrBank::register_machine_csrs() {
         [](CsrBank& bank, CpuState&, uint64_t val) { bank.mscratch_ = val; },
     });
 
-    register_csr(CsrDescriptor{
+    RegisterCsr(CsrDescriptor{
         csr::kMepc,
         PrivMode::Machine,
         false,
         std::nullopt,
         [](const CsrBank& bank, const CpuState&) { return bank.mepc_; },
-        [](CsrBank& bank, CpuState&, uint64_t val) { bank.mepc_ = val & ialign_mask(bank.isa_); },
+        [](CsrBank& bank, CpuState&, uint64_t val) { bank.mepc_ = val & IalignMask(bank.isa_); },
     });
 
-    register_csr(CsrDescriptor{
+    RegisterCsr(CsrDescriptor{
         csr::kMcause,
         PrivMode::Machine,
         false,
@@ -596,7 +596,7 @@ void CsrBank::register_machine_csrs() {
         [](CsrBank& bank, CpuState&, uint64_t val) { bank.mcause_ = val; },
     });
 
-    register_csr(CsrDescriptor{
+    RegisterCsr(CsrDescriptor{
         csr::kMtval,
         PrivMode::Machine,
         false,
@@ -605,18 +605,18 @@ void CsrBank::register_machine_csrs() {
         [](CsrBank& bank, CpuState&, uint64_t val) { bank.mtval_ = val; },
     });
 
-    register_csr(CsrDescriptor{
+    RegisterCsr(CsrDescriptor{
         csr::kMip,
         PrivMode::Machine,
         false,
         std::nullopt,
-        [](const CsrBank& bank, const CpuState&) { return bank.effective_mip(); },
+        [](const CsrBank& bank, const CpuState&) { return bank.EffectiveMip(); },
         [](CsrBank& bank, CpuState&, uint64_t val) {
-            if (!bank.isa_.has_supervisor()) {
+            if (!bank.isa_.HasSupervisor()) {
                 return;
             }
             uint64_t writable = csr::kIrqSsip | csr::kIrqSeip;
-            if (!bank.sstc_timer_active()) {
+            if (!bank.SstcTimerActive()) {
                 writable |= csr::kIrqStip;
             }
             bank.mip_ = (bank.mip_ & ~writable) | (val & writable);
@@ -624,7 +624,7 @@ void CsrBank::register_machine_csrs() {
     });
 
     // Machine Counters (`mcycle`, `minstret`).
-    register_csr(CsrDescriptor{
+    RegisterCsr(CsrDescriptor{
         csr::kMcycle,
         PrivMode::Machine,
         false,
@@ -633,7 +633,7 @@ void CsrBank::register_machine_csrs() {
         [](CsrBank& bank, CpuState& cpu, uint64_t val) { bank.mcycle_offset_ = val - cpu.instret; },
     });
 
-    register_csr(CsrDescriptor{
+    RegisterCsr(CsrDescriptor{
         csr::kMinstret,
         PrivMode::Machine,
         false,
@@ -644,7 +644,7 @@ void CsrBank::register_machine_csrs() {
 
     // Minimal Physical Memory Protection (PMP): even-numbered `pmpcfg0`/`pmpcfg2`
     // plus `pmpaddr0..15` stored without enforcing sub-page SoftTLB checks.
-    register_csr(CsrDescriptor{
+    RegisterCsr(CsrDescriptor{
         csr::kPmpcfg0,
         PrivMode::Machine,
         false,
@@ -653,7 +653,7 @@ void CsrBank::register_machine_csrs() {
         [](CsrBank& bank, CpuState&, uint64_t val) { bank.pmpcfg0_ = val & kPmpcfgWritableMask; },
     });
 
-    register_csr(CsrDescriptor{
+    RegisterCsr(CsrDescriptor{
         csr::kPmpcfg2,
         PrivMode::Machine,
         false,
@@ -663,7 +663,7 @@ void CsrBank::register_machine_csrs() {
     });
 
     for (std::size_t idx = 0; idx < kNumPmpRegions; ++idx) {
-        register_csr(CsrDescriptor{
+        RegisterCsr(CsrDescriptor{
             static_cast<uint16_t>(csr::kPmpaddr0 + idx),
             PrivMode::Machine,
             false,
@@ -677,7 +677,7 @@ void CsrBank::register_machine_csrs() {
 
     // Debug / Trace Triggers: spec-legal zero hardware triggers (`tdata1.type == 0`).
     for (const uint16_t addr : {csr::kTselect, csr::kTdata1, csr::kTdata2, csr::kTdata3}) {
-        register_csr(CsrDescriptor{
+        RegisterCsr(CsrDescriptor{
             addr,
             PrivMode::Machine,
             false,

@@ -15,33 +15,33 @@ namespace {
 
 constexpr size_t kInitialVaddrSlots = 4096;
 
-size_t vaddr_hash(uint64_t vaddr, size_t mask) noexcept {
+size_t VaddrHash(uint64_t vaddr, size_t mask) noexcept {
     return static_cast<size_t>(((vaddr * 0x9e3779b97f4a7c15ULL) >> 32) & mask);
 }
 
-bool is_active_code_u32(const CodeCache& cache, const void* addr) noexcept {
-    if (!cache.contains(addr) || cache.base() == nullptr) {
+bool IsActiveCodeU32(const CodeCache& cache, const void* addr) noexcept {
+    if (!cache.Contains(addr) || cache.Base() == nullptr) {
         return false;
     }
     const uintptr_t p = reinterpret_cast<uintptr_t>(addr);
-    const uintptr_t base = reinterpret_cast<uintptr_t>(cache.base());
+    const uintptr_t base = reinterpret_cast<uintptr_t>(cache.Base());
     if ((p % sizeof(uint32_t)) != 0U) {
         return false;
     }
     const size_t offset = static_cast<size_t>(p - base);
-    return offset <= cache.used_bytes() && sizeof(uint32_t) <= (cache.used_bytes() - offset);
+    return offset <= cache.UsedBytes() && sizeof(uint32_t) <= (cache.UsedBytes() - offset);
 }
 
 }  // namespace
 
 TbCache::TbCache(CodeCache& code_cache, JitBackend& backend, ExecStats* stats)
     : code_cache_(code_cache), backend_(backend), stats_(stats), vaddr_slots_(kInitialVaddrSlots) {
-    clear_jump_cache();
+    ClearJumpCache();
 }
 
-CompiledTb* TbCache::lookup_vaddr(uint64_t vaddr) const {
+CompiledTb* TbCache::LookupVaddr(uint64_t vaddr) const {
     const size_t mask = vaddr_slots_.size() - 1U;
-    size_t idx = vaddr_hash(vaddr, mask);
+    size_t idx = VaddrHash(vaddr, mask);
     while (true) {
         const VaddrSlot& slot = vaddr_slots_[idx];
         if (slot.gen != vaddr_gen_) {
@@ -54,19 +54,19 @@ CompiledTb* TbCache::lookup_vaddr(uint64_t vaddr) const {
     }
 }
 
-CompiledTb* TbCache::lookup_phys(const TbKey& key) const {
+CompiledTb* TbCache::LookupPhys(const TbKey& key) const {
     const auto it = phys_map_.find(key);
     return (it != phys_map_.end()) ? it->second : nullptr;
 }
 
-void TbCache::rehash_vaddr_slots(size_t new_capacity) {
+void TbCache::RehashVaddrSlots(size_t new_capacity) {
     std::vector<VaddrSlot> next(new_capacity);
     const size_t mask = new_capacity - 1U;
     for (const VaddrSlot& old : vaddr_slots_) {
         if (old.gen != vaddr_gen_) {
             continue;
         }
-        size_t idx = vaddr_hash(old.vaddr, mask);
+        size_t idx = VaddrHash(old.vaddr, mask);
         while (next[idx].gen == vaddr_gen_) {
             idx = (idx + 1U) & mask;
         }
@@ -75,7 +75,7 @@ void TbCache::rehash_vaddr_slots(size_t new_capacity) {
     vaddr_slots_ = std::move(next);
 }
 
-void TbCache::invalidate_vaddr_slots() noexcept {
+void TbCache::InvalidateVaddrSlots() noexcept {
     vaddr_count_ = 0;
     ++vaddr_gen_;
     if (vaddr_gen_ == 0ULL) {
@@ -86,15 +86,15 @@ void TbCache::invalidate_vaddr_slots() noexcept {
     }
 }
 
-void TbCache::bind_vaddr(uint64_t vaddr, CompiledTb& tb) {
+void TbCache::BindVaddr(uint64_t vaddr, CompiledTb& tb) {
     if (tb.entry == nullptr) {
         return;
     }
     if ((vaddr_count_ + 1U) * 2U >= vaddr_slots_.size()) {
-        rehash_vaddr_slots(vaddr_slots_.size() * 2U);
+        RehashVaddrSlots(vaddr_slots_.size() * 2U);
     }
     const size_t mask = vaddr_slots_.size() - 1U;
-    size_t idx = vaddr_hash(vaddr, mask);
+    size_t idx = VaddrHash(vaddr, mask);
     while (true) {
         VaddrSlot& slot = vaddr_slots_[idx];
         if (slot.gen != vaddr_gen_) {
@@ -110,11 +110,11 @@ void TbCache::bind_vaddr(uint64_t vaddr, CompiledTb& tb) {
         }
         idx = (idx + 1U) & mask;
     }
-    jump_cache_[jump_cache_index(vaddr)] = JumpCacheEntry{vaddr, tb.entry};
+    jump_cache_[JumpCacheIndex(vaddr)] = JumpCacheEntry{vaddr, tb.entry};
     jump_cache_dirty_ = true;
 }
 
-CompiledTb* TbCache::insert(const TbKey& key, uint64_t vaddr, const CompiledTb& tb) {
+CompiledTb* TbCache::Insert(const TbKey& key, uint64_t vaddr, const CompiledTb& tb) {
     if (tb.entry == nullptr) {
         return nullptr;
     }
@@ -133,11 +133,11 @@ CompiledTb* TbCache::insert(const TbKey& key, uint64_t vaddr, const CompiledTb& 
         }
     }
 
-    bind_vaddr(vaddr, *stored);
+    BindVaddr(vaddr, *stored);
     return stored;
 }
 
-void TbCache::chain(CompiledTb& from_tb, uint8_t slot, const CompiledTb& to_tb) {
+void TbCache::Chain(CompiledTb& from_tb, uint8_t slot, const CompiledTb& to_tb) {
     if (slot >= 2U) {
         throw std::out_of_range("TbCache::chain: exit slot must be 0 or 1");
     }
@@ -159,12 +159,12 @@ void TbCache::chain(CompiledTb& from_tb, uint8_t slot, const CompiledTb& to_tb) 
     if (existing != active_patches_.end()) {
         orig_insn = existing->second.orig_insn;
         have_orig = true;
-    } else if (is_active_code_u32(code_cache_, patch_addr)) {
+    } else if (IsActiveCodeU32(code_cache_, patch_addr)) {
         std::memcpy(&orig_insn, patch_addr, sizeof(orig_insn));
         have_orig = true;
     }
 
-    backend_.patch_direct_jump(code_cache_, patch_addr, to_tb.entry);
+    backend_.PatchDirectJump(code_cache_, patch_addr, to_tb.entry);
 
     // Any cross-page target (or page-straddling 0x...FFE start PC on either side)
     // depends on the active Sv39 virtual-to-physical translation and must be
@@ -194,9 +194,9 @@ void TbCache::chain(CompiledTb& from_tb, uint8_t slot, const CompiledTb& to_tb) 
     }
 }
 
-void TbCache::flush_vaddr_cache() {
-    invalidate_vaddr_slots();
-    clear_jump_cache();
+void TbCache::FlushVaddrCache() {
+    InvalidateVaddrSlots();
+    ClearJumpCache();
 
     // Page-straddling TBs starting at `0x...FFE` fetch their upper 16 bits from
     // the next virtual page (`P + 1`), so `phys_pc` of byte 0 alone cannot validate
@@ -216,8 +216,8 @@ void TbCache::flush_vaddr_cache() {
             if (it == active_patches_.end()) {
                 continue;
             }
-            if (is_active_code_u32(code_cache_, patch_addr)) {
-                code_cache_.patch_u32(patch_addr, it->second.orig_insn);
+            if (IsActiveCodeU32(code_cache_, patch_addr)) {
+                code_cache_.PatchU32(patch_addr, it->second.orig_insn);
             }
             active_patches_.erase(it);
         }
@@ -227,15 +227,15 @@ void TbCache::flush_vaddr_cache() {
     ++vaddr_flush_count_;
 }
 
-void TbCache::flush_all() {
-    code_cache_.reset();
+void TbCache::FlushAll() {
+    code_cache_.Reset();
     phys_map_.clear();
     straddle_phys_keys_.clear();
-    invalidate_vaddr_slots();
+    InvalidateVaddrSlots();
     tbs_.clear();
     active_patches_.clear();
     cross_page_addrs_.clear();
-    clear_jump_cache();
+    ClearJumpCache();
 
     ++flush_count_;
     if (stats_ != nullptr) {
@@ -243,7 +243,7 @@ void TbCache::flush_all() {
     }
 }
 
-void TbCache::clear_jump_cache() noexcept {
+void TbCache::ClearJumpCache() noexcept {
     if (!jump_cache_dirty_) {
         return;
     }

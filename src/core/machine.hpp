@@ -94,16 +94,16 @@ public:
 
     // Executes until HTIF `tohost` termination, `--max-insns`, interactive
     // `Ctrl-A x` / `SIGINT`, or an unrecoverable `WFI` halt. Returns process exit code.
-    int run();
+    int Run();
 
-    const ExecStats& stats() const noexcept { return stats_; }
-    double wall_seconds() const noexcept { return wall_seconds_; }
+    const ExecStats& Stats() const noexcept { return stats_; }
+    double WallSeconds() const noexcept { return wall_seconds_; }
 
-    Uart16550& uart() noexcept { return uart_; }
-    const CpuState& cpu() const noexcept { return cpu_; }
-    const CsrBank& csrs() const noexcept { return csrs_; }
-    const AddressSpace& bus() const noexcept { return bus_; }
-    AddressSpace& bus() noexcept { return bus_; }
+    Uart16550& Uart() noexcept { return uart_; }
+    const CpuState& Cpu() const noexcept { return cpu_; }
+    const CsrBank& Csrs() const noexcept { return csrs_; }
+    const AddressSpace& Bus() const noexcept { return bus_; }
+    AddressSpace& Bus() noexcept { return bus_; }
 
 private:
     struct JitState {
@@ -126,22 +126,22 @@ private:
         std::array<CrossPageHotEntry, kCrossPageHotSize> cross_page_hot{};
     };
 
-    void configure_tracing();
-    void flush_all_jit();
-    void flush_vaddr_jit();
+    void ConfigureTracing();
+    void FlushAllJit();
+    void FlushVaddrJit();
 
-    bool sync_after_slice(uint64_t max_expected_delta, int& exit_code);
-    void advance_clint_from_retired(uint64_t max_expected_delta);
-    void sync_irq_lines();
-    bool deliver_pending_irq();
-    bool poll_stdin(int timeout_ms, bool tty_active);
-    bool handle_wfi_idle(bool tty_active);
+    bool SyncAfterSlice(uint64_t max_expected_delta, int& exit_code);
+    void AdvanceClintFromRetired(uint64_t max_expected_delta);
+    void SyncIrqLines();
+    bool DeliverPendingIrq();
+    bool PollStdin(int timeout_ms, bool tty_active);
+    bool HandleWfiIdle(bool tty_active);
 
-    void run_ir_interp_step();
-    void run_jit_slice(uint64_t slice_budget);
-    CompiledTb* resolve_tb(Addr pc);
-    void raise_immediate_trap(const TrapCause& trap);
-    void print_stats_summary() const;
+    void RunIrInterpStep();
+    void RunJitSlice(uint64_t slice_budget);
+    CompiledTb* ResolveTb(Addr pc);
+    void RaiseImmediateTrap(const TrapCause& trap);
+    void PrintStatsSummary() const;
 
     MachineConfig cfg_;
     std::shared_ptr<spdlog::logger> logger_;

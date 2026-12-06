@@ -16,7 +16,7 @@
 namespace prism {
 namespace {
 
-std::optional<IrOp> map_rvm_ir_op(RvOpcode op) noexcept {
+std::optional<IrOp> MapRvmIrOp(RvOpcode op) noexcept {
     switch (op) {
         case RvOpcode::Mul:
             return IrOp::Mul;
@@ -51,11 +51,11 @@ std::optional<IrOp> map_rvm_ir_op(RvOpcode op) noexcept {
 
 }  // namespace
 
-TransStatus translate_rvm(TransContext& ctx, const DecodedInst& inst) {
-    const std::optional<IrOp> ir_op = map_rvm_ir_op(inst.op);
+TransStatus TranslateRvm(TransContext& ctx, const DecodedInst& inst) {
+    const std::optional<IrOp> ir_op = MapRvmIrOp(inst.op);
     if (!ir_op.has_value()) {
-        return emit_trap_exit(ctx, static_cast<uint64_t>(ExceptionCode::IllegalInstruction),
-                              inst.raw);
+        return EmitTrapExit(ctx, static_cast<uint64_t>(ExceptionCode::IllegalInstruction),
+                            inst.raw);
     }
 
     // RV64M arithmetic never raises traps; `rd == x0` can be dropped cleanly.
@@ -63,10 +63,10 @@ TransStatus translate_rvm(TransContext& ctx, const DecodedInst& inst) {
         return TransStatus::Continue;
     }
 
-    const IrTemp lhs = ctx.ir.emit_read_gpr(inst.rs1);
-    const IrTemp rhs = ctx.ir.emit_read_gpr(inst.rs2);
-    const IrTemp res = ctx.ir.emit_alu(*ir_op, lhs, rhs);
-    ctx.ir.emit_write_gpr(inst.rd, res);
+    const IrTemp lhs = ctx.ir.EmitReadGpr(inst.rs1);
+    const IrTemp rhs = ctx.ir.EmitReadGpr(inst.rs2);
+    const IrTemp res = ctx.ir.EmitAlu(*ir_op, lhs, rhs);
+    ctx.ir.EmitWriteGpr(inst.rd, res);
     return TransStatus::Continue;
 }
 

@@ -47,7 +47,7 @@ int main(int argc, char** argv) {
 
     try {
         prism::Machine machine(cfg);
-        return machine.run();
+        return machine.Run();
     } catch (const std::exception& ex) {
         std::cerr << "prism-rv error: " << ex.what() << '\n';
         return 1;

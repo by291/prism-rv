@@ -34,22 +34,22 @@ public:
 
     // Appends `len` bytes of machine code aligned to `align` bytes. Returns the
     // start pointer inside the cache, or `nullptr` if capacity would be exceeded.
-    uint8_t* emit(const uint8_t* bytes, size_t len, size_t align = 16);
+    uint8_t* Emit(const uint8_t* bytes, size_t len, size_t align = 16);
 
     // Atomically overwrites one 4-byte aligned instruction at `target_addr`
     // inside the active cache region under `W^X` and flushes I-cache.
-    void patch_u32(void* target_addr, uint32_t insn);
+    void PatchU32(void* target_addr, uint32_t insn);
 
     // Rewinds the bump allocator cursor to 0 without unmapping backing memory.
-    void reset() noexcept { used_ = 0; }
+    void Reset() noexcept { used_ = 0; }
 
-    uint8_t* base() const noexcept { return memory_.base(); }
-    size_t used_bytes() const noexcept { return used_; }
-    size_t capacity_bytes() const noexcept { return capacity_; }
-    size_t remaining_bytes() const noexcept { return capacity_ - used_; }
+    uint8_t* Base() const noexcept { return memory_.Base(); }
+    size_t UsedBytes() const noexcept { return used_; }
+    size_t CapacityBytes() const noexcept { return capacity_; }
+    size_t RemainingBytes() const noexcept { return capacity_ - used_; }
 
     // Returns `true` iff `addr` falls within `[base(), base() + capacity_bytes())`.
-    bool contains(const void* addr) const noexcept;
+    bool Contains(const void* addr) const noexcept;
 
 private:
     JitMemory memory_;     // Underlying `MAP_JIT` executable buffer.

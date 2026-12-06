@@ -167,56 +167,56 @@ public:
     explicit CsrBank(const IsaConfig& isa);
 
     // Registers (or replaces) a CSR descriptor for a 12-bit CSR address.
-    void register_csr(CsrDescriptor desc);
+    void RegisterCsr(CsrDescriptor desc);
 
     // Attempts a privilege- and extension-checked CSR read.
-    CsrResult read(uint16_t addr, const CpuState& cpu) const;
+    CsrResult Read(uint16_t addr, const CpuState& cpu) const;
 
     // Attempts a privilege- and extension-checked CSR write. Sets `context_changed`
     // to `true` on writes to translation/privilege-context CSRs (`satp`, `mstatus`,
     // `sstatus`, `menvcfg`, `stimecmp`) and `false` otherwise.
-    bool write(uint16_t addr, CpuState& cpu, uint64_t val, bool& context_changed);
+    bool Write(uint16_t addr, CpuState& cpu, uint64_t val, bool& context_changed);
 
     // Binds the CLINT `mtime` callback used by `time` (`Zicntr`) and `stimecmp` (`Sstc`).
-    void set_mtime_source(std::function<uint64_t()> fn);
+    void SetMtimeSource(std::function<uint64_t()> fn);
 
     // Asserts or clears hardware-driven interrupt pending bits (`MSIP`, `MTIP`,
     // `MEIP`, `SEIP`) without overwriting software-writable `mip` bits.
-    void set_irq_bits(uint64_t mask, bool asserted);
+    void SetIrqBits(uint64_t mask, bool asserted);
 
     // Returns the architectural `mip` value, dynamically ORing `STIP` (bit 5) when
     // `Sstc` is enabled, `menvcfg.STCE == 1`, and `mtime >= stimecmp`.
-    uint64_t effective_mip() const;
+    uint64_t EffectiveMip() const;
 
     // Direct fast getters for MMU, trap handling, and JIT control loops.
-    uint64_t satp() const noexcept { return satp_; }
-    uint64_t mstatus() const noexcept { return mstatus_; }
-    uint64_t sstatus() const noexcept;
-    uint64_t stvec() const noexcept { return stvec_; }
-    uint64_t mtvec() const noexcept { return mtvec_; }
-    uint64_t medeleg() const noexcept { return medeleg_; }
-    uint64_t mideleg() const noexcept { return mideleg_; }
-    uint64_t mie() const noexcept { return mie_; }
-    uint64_t stimecmp() const noexcept { return stimecmp_; }
-    uint64_t menvcfg() const noexcept { return menvcfg_; }
-    uint64_t mepc() const noexcept { return mepc_; }
-    uint64_t sepc() const noexcept { return sepc_; }
-    const IsaConfig& isa() const noexcept { return isa_; }
+    uint64_t Satp() const noexcept { return satp_; }
+    uint64_t Mstatus() const noexcept { return mstatus_; }
+    uint64_t Sstatus() const noexcept;
+    uint64_t Stvec() const noexcept { return stvec_; }
+    uint64_t Mtvec() const noexcept { return mtvec_; }
+    uint64_t Medeleg() const noexcept { return medeleg_; }
+    uint64_t Mideleg() const noexcept { return mideleg_; }
+    uint64_t Mie() const noexcept { return mie_; }
+    uint64_t Stimecmp() const noexcept { return stimecmp_; }
+    uint64_t Menvcfg() const noexcept { return menvcfg_; }
+    uint64_t Mepc() const noexcept { return mepc_; }
+    uint64_t Sepc() const noexcept { return sepc_; }
+    const IsaConfig& Isa() const noexcept { return isa_; }
 
 private:
-    friend void take_trap(CpuState& cpu, CsrBank& csrs, const TrapCause& trap);
-    friend bool exec_mret(CpuState& cpu, CsrBank& csrs);
-    friend bool exec_sret(CpuState& cpu, CsrBank& csrs);
+    friend void TakeTrap(CpuState& cpu, CsrBank& csrs, const TrapCause& trap);
+    friend bool ExecMret(CpuState& cpu, CsrBank& csrs);
+    friend bool ExecSret(CpuState& cpu, CsrBank& csrs);
 
-    const CsrDescriptor* find_descriptor(uint16_t addr) const noexcept;
-    bool can_access(const CsrDescriptor& desc, const CpuState& cpu) const noexcept;
-    bool is_dynamic_access_allowed(uint16_t addr, const CpuState& cpu) const noexcept;
-    uint64_t read_mtime() const;
-    bool sstc_timer_active() const noexcept;
+    const CsrDescriptor* FindDescriptor(uint16_t addr) const noexcept;
+    bool CanAccess(const CsrDescriptor& desc, const CpuState& cpu) const noexcept;
+    bool IsDynamicAccessAllowed(uint16_t addr, const CpuState& cpu) const noexcept;
+    uint64_t ReadMtime() const;
+    bool SstcTimerActive() const noexcept;
 
-    void register_unprivileged_csrs();
-    void register_supervisor_csrs();
-    void register_machine_csrs();
+    void RegisterUnprivilegedCsrs();
+    void RegisterSupervisorCsrs();
+    void RegisterMachineCsrs();
 
     IsaConfig isa_;
 

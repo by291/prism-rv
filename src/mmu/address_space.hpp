@@ -48,45 +48,45 @@ public:
     explicit AddressSpace(uint64_t dram_base, size_t dram_size);
 
     // Attaches a non-null MMIO `Device` covering `[base, base + size)`.
-    void register_mmio(uint64_t base, uint64_t size, Device* dev);
+    void RegisterMmio(uint64_t base, uint64_t size, Device* dev);
 
     // Returns a host pointer into guest DRAM if `[paddr, paddr + len)` lies
     // completely within DRAM, or `nullptr` otherwise (never returns a pointer
     // for MMIO or unmapped physical addresses).
-    uint8_t* dram_host_ptr(uint64_t paddr, size_t len) const;
+    uint8_t* DramHostPtr(uint64_t paddr, size_t len) const;
 
     // Returns `true` if `[paddr, paddr + len)` is backed completely by DRAM or by
     // a single registered MMIO window.
-    bool is_phys_mapped(uint64_t paddr, size_t len) const;
+    bool IsPhysMapped(uint64_t paddr, size_t len) const;
 
     // Reads `size` (`1`, `2`, `4`, or `8`) little-endian bytes from physical
     // address `paddr` into `out` (zero-extended). Returns `false` if unmapped or
     // `size` is unsupported.
-    bool read_phys(uint64_t paddr, uint8_t size, uint64_t& out);
+    bool ReadPhys(uint64_t paddr, uint8_t size, uint64_t& out);
 
     // Writes the low `size` (`1`, `2`, `4`, or `8`) little-endian bytes of `val`
     // to physical address `paddr`. Returns `false` if unmapped or `size` is
     // unsupported.
-    bool write_phys(uint64_t paddr, uint8_t size, uint64_t val);
+    bool WritePhys(uint64_t paddr, uint8_t size, uint64_t val);
 
     // Marks the 4 KiB physical DRAM page containing `paddr` as containing
     // translated guest code so writes never bypass invalidation via SoftTLB.
-    void mark_code_page(uint64_t paddr);
+    void MarkCodePage(uint64_t paddr);
 
     // Returns `true` if the 4 KiB physical DRAM page containing `paddr` is marked
     // as a compiled code page.
-    bool is_code_page(uint64_t paddr) const;
+    bool IsCodePage(uint64_t paddr) const;
 
     // Clears all compiled code-page markers (typically after flushing the entire
     // JIT translation-block cache).
-    void clear_all_code_pages();
+    void ClearAllCodePages();
 
-    uint64_t dram_base() const noexcept { return dram_base_; }
-    size_t dram_size() const noexcept { return dram_.size(); }
+    uint64_t DramBase() const noexcept { return dram_base_; }
+    size_t DramSize() const noexcept { return dram_.size(); }
 
 private:
-    const MmioRegion* find_mmio_region(uint64_t paddr, size_t len) const noexcept;
-    bool code_page_slot(uint64_t paddr, size_t& word_idx, uint64_t& bit_mask) const noexcept;
+    const MmioRegion* FindMmioRegion(uint64_t paddr, size_t len) const noexcept;
+    bool CodePageSlot(uint64_t paddr, size_t& word_idx, uint64_t& bit_mask) const noexcept;
 
     uint64_t dram_base_ = 0;
     // `mutable` allows `dram_host_ptr(...) const` to hand out writable guest RAM

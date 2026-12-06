@@ -48,23 +48,23 @@ public:
     //   "rv64imac_zicsr_zifencei_zicntr_sstc"
     // Parsing is case-insensitive and throws `std::invalid_argument` if the
     // string lacks an `rv64` base (`I` or `G`) or names an unknown extension.
-    static IsaConfig parse(std::string_view isa_str);
+    static IsaConfig Parse(std::string_view isa_str);
 
-    bool has(IsaExt ext) const noexcept;
-    void set(IsaExt ext, bool enabled = true) noexcept;
-    void enable(IsaExt ext) noexcept { set(ext, true); }
-    void disable(IsaExt ext) noexcept { set(ext, false); }
+    bool Has(IsaExt ext) const noexcept;
+    void Set(IsaExt ext, bool enabled = true) noexcept;
+    void Enable(IsaExt ext) noexcept { Set(ext, true); }
+    void Disable(IsaExt ext) noexcept { Set(ext, false); }
 
     // Computes the RV64 `misa` CSR value:
     // - Bits [63:62]: `MXL = 2` (64-bit XLEN)
     // - Bits [25:0]:  1-bit-per-letter standard extension flags (`A`..`Z`), plus
     //                 `S` (Supervisor) and `U` (User) mode capability bits.
     // Multi-letter `Z*`/`S*` extensions do not occupy bits in `misa`.
-    uint64_t misa_value() const noexcept;
+    uint64_t MisaValue() const noexcept;
 
-    bool has_supervisor() const noexcept { return has_supervisor_; }
-    bool has_user() const noexcept { return has_user_; }
-    uint64_t extension_mask() const noexcept { return ext_mask_; }
+    bool HasSupervisor() const noexcept { return has_supervisor_; }
+    bool HasUser() const noexcept { return has_user_; }
+    uint64_t ExtensionMask() const noexcept { return ext_mask_; }
 
 private:
     uint64_t ext_mask_ = 0;
