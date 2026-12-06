@@ -237,6 +237,12 @@ Status CsrBank::RegisterCsr(CsrDescriptor desc) {
 void CsrBank::RegisterCsrUnchecked(CsrDescriptor desc) {
   assert(desc.addr < kCsrSpaceSize);
 
+  // Normalize null CSR names so `Descriptors()` callers can safely assume
+  // every descriptor carries a valid non-null C-string.
+  if (desc.name == nullptr) {
+    desc.name = "";
+  }
+
   const int16_t existing = index_by_addr_[desc.addr];
   if (existing >= 0) {
     descriptors_[static_cast<std::size_t>(existing)] = std::move(desc);

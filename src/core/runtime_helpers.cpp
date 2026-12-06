@@ -59,16 +59,6 @@ uint64_t RaiseTrap(CpuState* cpu, const TrapCause& trap, uint64_t pc,
   return 0;
 }
 
-// Overflow-safe interval overlap check over `[a_start, a_start + a_len)` and
-// `[b_start, b_start + b_len)`.
-constexpr bool RangesOverlap(uint64_t a_start, uint64_t a_len, uint64_t b_start,
-                             uint64_t b_len) noexcept {
-  if (a_len == 0ULL || b_len == 0ULL) {
-    return false;
-  }
-  return (a_start < b_start) ? ((b_start - a_start) < a_len) : ((a_start - b_start) < b_len);
-}
-
 void InvalidateReservationIfOverlapping(CpuState& cpu, uint64_t paddr, uint64_t len) noexcept {
   if (!cpu.reservation_valid) {
     return;
@@ -160,16 +150,6 @@ bool ExecDramAtomicAmo(AmoOp op, uint8_t* dram_ptr, UInt src_val, std::memory_or
     default:
       return false;
   }
-}
-
-void FlushTranslationAndExitSlice(CpuState* cpu, RuntimeEnv* env, bool flush_tlb) {
-  if (flush_tlb && env->tlb != nullptr) {
-    env->tlb->FlushAll();
-  }
-  if (env->on_flush_vaddr_cache) {
-    env->on_flush_vaddr_cache();
-  }
-  cpu->exec_budget = 0;
 }
 
 }  // namespace
@@ -715,7 +695,8 @@ uint64_t HelperSfenceVma(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, u
     env->tlb->FlushVaddr(vaddr);
   }
 
-  FlushTranslationAndExitSlice(cpu, env, /*flush_tlb=*/false);
+  ApplyCsrWriteEffects(csr_effect::kFlushVaddr | csr_effect::kExitSlice, *cpu, *env->csrs, env->mmu,
+                       env->tlb, env->on_flush_vaddr_cache);
   return 0;
 }
 

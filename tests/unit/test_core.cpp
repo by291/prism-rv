@@ -274,6 +274,13 @@ TEST(CoreUtilsTest, AccessSizeWidthMaskAndIalignMask) {
   const prism::IsaConfig no_c = prism::IsaConfig::Parse("rv64ima").Value();
   EXPECT_EQ(with_c.IalignMask(), ~uint64_t{1});
   EXPECT_EQ(no_c.IalignMask(), ~uint64_t{3});
+
+  // `RangesOverlap`: half-open intervals, touching edges, zero lengths, and near-UINT64_MAX.
+  EXPECT_TRUE(prism::RangesOverlap(0x1000ULL, 0x100ULL, 0x1080ULL, 0x100ULL));
+  EXPECT_FALSE(prism::RangesOverlap(0x1000ULL, 0x100ULL, 0x1100ULL, 0x100ULL));
+  EXPECT_FALSE(prism::RangesOverlap(0x1000ULL, 0ULL, 0x1000ULL, 0x100ULL));
+  EXPECT_TRUE(
+      prism::RangesOverlap(~uint64_t{0} - 0xFFULL, 0x100ULL, ~uint64_t{0} - 0x10ULL, 0x10ULL));
 }
 
 }  // namespace

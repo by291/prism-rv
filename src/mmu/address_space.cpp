@@ -24,16 +24,6 @@ constexpr bool IsValidDramRange(uint64_t dram_base, size_t dram_size) noexcept {
   return dram_base <= std::numeric_limits<uint64_t>::max() - span_minus_one;
 }
 
-// Overflow-safe half-open interval overlap check for `[a_start, a_start + a_len)`
-// and `[b_start, b_start + b_len)` (touching boundaries do NOT overlap).
-constexpr bool RangesOverlap(uint64_t a_start, uint64_t a_len, uint64_t b_start,
-                             uint64_t b_len) noexcept {
-  if (a_len == 0ULL || b_len == 0ULL) {
-    return false;
-  }
-  return (a_start < b_start) ? ((b_start - a_start) < a_len) : ((a_start - b_start) < b_len);
-}
-
 }  // namespace
 
 Result<AddressSpace> AddressSpace::Create(uint64_t dram_base, size_t dram_size) {

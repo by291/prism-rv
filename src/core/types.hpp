@@ -60,6 +60,17 @@ constexpr uint64_t WidthMask(uint8_t bytes) noexcept {
   return (uint64_t{1} << (static_cast<uint64_t>(bytes) * 8ULL)) - 1ULL;
 }
 
+// Overflow-safe half-open interval overlap check for `[a_start, a_start + a_len)`
+// and `[b_start, b_start + b_len)`. Adjacent touching intervals (`a_end == b_start`)
+// and zero-length intervals do NOT overlap.
+constexpr bool RangesOverlap(uint64_t a_start, uint64_t a_len, uint64_t b_start,
+                             uint64_t b_len) noexcept {
+  if (a_len == 0ULL || b_len == 0ULL) {
+    return false;
+  }
+  return (a_start < b_start) ? ((b_start - a_start) < a_len) : ((a_start - b_start) < b_len);
+}
+
 // Human-readable label for trace logs and diagnostic dumps.
 constexpr std::string_view PrivModeName(PrivMode mode) noexcept {
   switch (mode) {

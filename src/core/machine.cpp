@@ -1290,8 +1290,7 @@ Result<CompiledTb*> Machine::ResolveTb(Hart& hart, Addr pc) {
     return hit;
   }
 
-  const uint64_t align_mask = isa_.Has(IsaExt::C) ? 1ULL : 3ULL;
-  if ((pc & align_mask) != 0ULL) {
+  if ((pc & ~isa_.IalignMask()) != 0ULL) {
     RaiseImmediateTrap(hart,
                        TrapCause::Exception(ExceptionCode::INSTRUCTION_ADDRESS_MISALIGNED, pc));
     return static_cast<CompiledTb*>(nullptr);
