@@ -251,19 +251,20 @@ struct TargetRegInfo {
 };
 ```
 
-- Provide **both** `MakeArm64TargetRegInfo()` (with `preserve_caller_saved_in_mem_slow_stub = true`, `early_clobber_dst = true` on `DIV*`/`REM*`) **and** `MakeX86_64TargetRegInfo()` (SysV `x86_64` pools, `tie_dst_to_src1 = true` on 2-addr ALU/shift ops, `clobber_mask` + `fixed_*` on `DIV*`/`REM*`/`MUL_H*` (`RAX|RDX`) and shifts (`RCX`), `preserve_caller_saved_in_mem_slow_stub = true`) so every `x86_64` allocator rule is thoroughly unit-tested in `test_reg_alloc.cpp` immediately!
+- Provide **both** `MakeArm64TargetRegInfo()` (with `preserve_caller_saved_in_mem_slow_stub = true`, `early_clobber_dst = true` on `DIV*`/`REM*`) **and** `MakeX86_64TargetRegInfo()` (SysV `x86_64` pools: `caller_saved = {RAX(0), RCX(1), RDX(2), RSI(6), RDI(7), R8(8), R9(9)}`, `callee_saved = {RBX(3), R15(15)}` with `RSP/RBP` frame, `R10/R11` scratch, `R12/R13/R14` pinned to `CpuState*`/`exec_budget`/`tlb_ptr`; `tie_dst_to_src1 = true` on 2-addr ALU/shift ops, `clobber_mask` + `fixed_*` on `DIV*`/`REM*`/`MUL_H*` (`RAX|RDX`) and variable shifts (`RCX`), `preserve_caller_saved_in_mem_slow_stub = true`) so every `x86_64` allocator rule is thoroughly unit-tested in `test_reg_alloc.cpp` immediately!
 
 ---
 
 ### 4.2 Upgraded Linear-Scan Semantics (`src/jit/reg_alloc.{hpp,cpp}`)
 
 1. **Dead-Destination Omission**:
-   - Track `read_count[t]` separately from `def_idx[t]`.
+   - Track `read_count[t]` separately from definitions.
    - Any temporary `t` that is defined (`inst.dst == t`) but **never read** (`read_count[t] == 0`) does **not** create a `LiveInterval`, leaving `locations[t] = TempLocation{}` (`IsUnused() == true`: `!is_spilled && reg == kNoPhysReg`).
-   - Backend helpers (`EmitCtx::DstReg`, `EmitCtx::CommitDst`, `MOV`) treat `loc.IsUnused()` cleanly: compute into a scratch reg if needed for side effects (e.g. `GUEST_LOAD` / `CALL_HELPER`) and skip storing/moving the dead result.
+   - Temps with `read_count[t] > 0` keep full def+use coverage (preserving non-SSA redefinition safety).
+   - Backend lowering (`arm64_lower.cpp`) skips pure dead definitions (0 emitted instructions) while still executing side-effecting ops (`GUEST_LOAD`, `CALL_HELPER`) and discarding their dead results (`DstReg` returns scratch, `CommitDst` is a no-op when `loc.IsUnused()`).
 2. **Half-Open Intervals `[start, end)` with `early_clobber_dst` Guard**:
    - Normal intervals expire when `entry.end <= current.start` (instead of `<`), allowing `dst` defined at `i` to reuse a source register whose last read is at `i`.
-   - Exception: if `target.op_constraints[block.insts[i].op].early_clobber_dst` is true, any source dying at `i` is held back from reuse for `inst.dst` (by delaying its release until after `i` is allocated, or marking its register in `forbidden_reg_mask` for `inst.dst`).
+   - Exception: if `target.op_constraints[block.insts[i].op].early_clobber_dst` is true, any source dying at `i` is excluded from `inst.dst`'s eligible registers (added to `inst.dst`'s `forbidden_reg_mask` or released after `inst.dst` is allocated).
    - **Spill slot coloring (`AssignSpillSlots`)** conservatively retains `slot_ends[slot] < iv.start` so spilled sources and destinations never alias the same stack slot within a single instruction lowering.
 3. **Clobber Masks & Preferred Register Allocation**:
    - Record all `clobber_sites` (`{inst_idx, clobber_mask}`) where `op_constraints[op].clobber_mask != 0` (excluding `SHL*`/`SHR*` if `inst.src2` is in `elided_temps`, since immediate shifts on `x86_64` do not clobber `RCX`!).
@@ -305,7 +306,7 @@ struct TargetRegInfo {
 Let `total_frame_bytes = AlignUp16(regalloc.spill_bytes_needed + regalloc.max_mem_slow_save_bytes)`.
 
 1. **Trampoline Change (`src/jit/arm64/trampoline.cpp`)**:
-   - `enter_jit` still allocates the default `kDefaultSpillFrameBytes = 512` (`sub sp, sp, #512`).
+   - `enter_jit` still allocates the default `kSpillFrameBytes = 512` (`sub sp, sp, #512`).
    - `exit_jit` replaces `add sp, sp, #512` with **`mov sp, x29`** (identical 1-instruction cost!). Because `x29` always points to the saved-register record, `exit_jit` safely unwinds ANY TB frame size, including mid-TB trap exits from mega-TBs!
 2. **Fast Path (`total_frame_bytes <= 512`, >99.99% of TBs)**:
    - **Zero** extra prologue or epilogue instructions in the TB!
@@ -315,14 +316,18 @@ Let `total_frame_bytes = AlignUp16(regalloc.spill_bytes_needed + regalloc.max_me
    - Immediately before any tail-chaining transfer to another TB (`EXIT_DIRECT` patchable `B`, and `JumpCache` `br x28` hit):
      - Emit `sub sp, x29, #512` (1 instruction) so the successor TB always enters with the standard 512B frame.
    - Direct exits to `exit_jit` (`exit_budget_label`, `exit_trap_label`, unchained `direct_stub`, `indirect_exit_common`) need **no** SP restore because `exit_jit` executes `mov sp, x29`.
-   - Cap maximum spill frame at `kMaxDynamicSpillFrameBytes = 32768` (4,096 8-byte slots, fitting ARM64's single-instruction `[sp, #imm]` unsigned scaled 8-byte offset range `0..32760` with zero extra address arithmetic).
+   - Cap maximum dynamic frame at `kMaxDynamicSpillFrameBytes = 32768` (4,096 8-byte slots, keeping every 8-byte slot offset `<= 32760`, which fits ARM64's single-instruction `[sp, #imm]` unsigned 12-bit scaled offset range).
 4. **Cold-Path `MemSlowStub` Save/Restore Protocol (`src/jit/arm64/arm64_stubs.cpp`)**:
    Inside each `MemSlowStub` with `live_mask = regalloc.mem_slow_live_caller_masks[stub.inst_idx]`:
-   1. **Save** every register `r` with `(live_mask >> r) & 1` into `[sp, #spill_bytes + k*8]` using `stp` pairs (and single `str` if odd count). Because we write to fixed offsets inside the TB frame rather than pushing onto `sp`:
-      - `sp` never shifts (spill loads inside `EmitMoveArgsToCAbi` remain exact!).
-      - A helper trap (`cbnz w16, ctx.exit_trap_label`) exits cleanly to `exit_jit` with zero stack leak!
+   1. **Save** every register `r` with `(live_mask >> r) & 1` into `[sp, #spill_bytes + k*8]`:
+      - Use `stp r_a, r_b, [sp, #off]` whenever `off <= 504` (ARM64 signed 7-bit scaled-by-8 `stp` immediate max) and a pair is available; fall back to `str r, [sp, #off]` for odd tails or mega-TB offsets `504 < off <= 32760`.
+      - Because we write to fixed offsets inside the TB frame rather than pushing onto `sp`:
+        - `sp` never shifts (spill loads inside `EmitMoveArgsToCAbi` remain exact!).
+        - A helper trap (`cbnz w16, ctx.exit_trap_label`) exits cleanly to `exit_jit` with zero stack leak!
    2. Run `EmitMoveArgsToCAbi(..., /*zero_unused=*/false)` + setup `packed_arg`/`guest_pc` + `EmitHelperBlrAndTrapCheck(...)`.
-   3. For `GUEST_LOAD`: if `(live_mask & (1ULL << 0)) != 0` (meaning another live temp owns `x0`), move `load_slow`'s return value `mov x16, x0` BEFORE restoring `live_mask`, then restore all saved registers via `ldp`/`ldr` from `[sp, #spill_bytes + k*8]`, and finally `ctx.CommitDst(inst.dst, x16)` (otherwise restore first, then `ctx.CommitDst(inst.dst, x0)`).
+   3. For `GUEST_LOAD`:
+      - If `(live_mask & (1ULL << 0)) != 0` (another live temp owns `x0`), move `load_slow`'s return value `mov x16, x0` BEFORE restoring `live_mask`, then restore all saved registers via `ldp`/`ldr` from `[sp, #spill_bytes + k*8]`, and finally `ctx.CommitDst(inst.dst, x16)`.
+      - Otherwise restore `live_mask` first, then `ctx.CommitDst(inst.dst, x0)` (which is a no-op if `inst.dst` is `IsUnused()`).
    4. For `GUEST_STORE`: restore all saved registers via `ldp`/`ldr` from `[sp, #spill_bytes + k*8]`.
    5. Branch back to `stub.resume_label`.
 
