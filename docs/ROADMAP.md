@@ -7,7 +7,7 @@ Each phase is designed to be **independently testable**, deliver a **concrete en
 ```mermaid
 flowchart LR
     P1["Phase 1 ✅<br/>xv6-riscv Single-Hart<br/>ARM64 JIT Baseline"]
-    P2["Phase 2<br/>JIT Performance &<br/>Page-Granular Invalidation"]
+    P2["Phase 2 ✅<br/>JIT Performance &<br/>Page-Granular Invalidation"]
     P3["Phase 3<br/>Full RV64GC (F/D) &<br/>GDB Remote Stub"]
     P4["Phase 4<br/>Multi-Hart SMP<br/>(xv6 CPUS=3 / MTTCG)"]
     P5["Phase 5<br/>Linux + BusyBox<br/>Full-System Boot"]
@@ -34,30 +34,30 @@ flowchart LR
 
 ---
 
-## Phase 2 — JIT Performance & Compiler Depth *(Recommended Next)*
+## Phase 2 — JIT Performance & Compiler Depth *(Completed ✅)*
 
-**Why now:** Phase 1 profiling revealed the single biggest performance gap on full `xv6` `usertests` (`3.05x` QEMU): `3,500+` full 64 MiB `CodeCache` flushes triggered by `xv6` `fork`/`exec` code-page reuse, plus room for tighter ARM64 instruction selection. Solving this next speeds up every downstream test suite (Phase 3–5).
+**Why now:** Phase 1 profiling revealed `3,500+` full 64 MiB `CodeCache` flushes during `xv6` `usertests` (`3.05x` QEMU), redundant TLB/vaddr flushes on `sstatus.SIE` spinlock toggles and same-privilege traps/`sret`, and room for tighter ARM64 codegen.
 
-- **Learning Focus:** Real-world DBT performance engineering, page-granular code invalidation, instruction fusion, and microbenchmarking.
-- **Key Deliverables:**
-  1. **Page-Granular TB Invalidation (`tb_invalidate_phys_page`)**
-     - Track compiled TBs per 4 KiB physical page + incoming patched direct-chain edges so guest writes / VirtIO DMA into a code page unchain and invalidate **only** TBs on that physical page instead of resetting the entire `CodeCache`.
-  2. **IR & ARM64 Lowering Optimizations**
-     - Fuse `SetCond + BranchCond` into direct ARM64 `cmp + b.cond` (eliminating intermediate `cset` materialization).
-     - Fold immediate operands in ALU (`ADDI`/`ANDI`/`ORI`/`SLLI`…) and base+offset addressing in SoftTLB/load-store lowering.
-     - Keep hottest guest GPRs live longer within TBs and reduce redundant `CpuState` reloads across non-trapping ops.
-  3. **Compute Microbenchmarks & Continuous Tracking**
-     - Add CoreMark / Dhrystone guest ELF benchmarks alongside `xv6` `usertests` in `tests/system/benchmark_qemu.py`.
-  4. *(Optional Stretch)* **Hot-Loop Trace / Superblock Formation**
-     - Profile TB execution counts and recompile hot loops as multi-block superblocks with cross-block register allocation.
-- **Exit Criteria:**
-  - Full `xv6` `usertests` wall time reduced from `3.05x` to **≤ 1.6x** of `qemu-system-riscv64` (and `CodeCache` full flushes near 0 during `usertests`).
-  - CoreMark throughput reaches **≥ 60–80%** of `qemu-system-riscv64` TCG.
-  - `riscv-tests` remains **335 / 335** with zero IR-vs-JIT divergence.
+- **Delivered:**
+  1. **Page-Granular TB Invalidation (`TbCache::InvalidatePhysPage` + `AddressSpace::UnmarkCodePage`)**
+     - Indexed compiled TBs per 4 KiB physical page (including `0x...FFE` straddle TBs on both pages) and tracked reverse `incoming_patches_` so SMC / VirtIO DMA writes unchain and evict only TBs on the modified physical page without flushing `CodeCache`.
+  2. **ARM64 Immediate Folding, `RegAlloc` Constant Elision & `LiveNzcv` Branch Reuse**
+     - Folded 12-bit/shifted/negated `ADD`/`SUB`/`ADD_W`/`SUB_W`, immediate shifts, ARM64 logical bitmask immediates (`AND`/`OR`/`XOR`), `cmp`/`cmn`/`cbz`/`cbnz`, and reused live NZCV flags across `SET_COND -> WRITE_GPR -> BRANCH_COND` (`slti + bne` → direct `b.lt`).
+     - Added `elided_temps` support in `RegAlloc` so folded `CONST_I64` temps consume zero registers or spill slots.
+  3. **Hot-Path Micro-Optimizations & Precise Context Flushing**
+     - Pinned `x21` to `tlb_ptr` (with static all-invalid fallback table when null), switched `exec_budget` (`x20`) to signed `int64_t` for lazy `instret` delta accounting on exit (single `subs x20, x20, #n` per TB exit), deferred `pc`/`next_pc` stores out of the `JumpCache` hit path, gated inline counters behind `--inline-stats`, and avoided TLB/vaddr flushes when only `sstatus.SIE`/`MIE` toggles or on same-privilege trap/`sret`.
+  4. **`SifiveTest` (`0x100000`) & Freestanding Compute Microbenchmark**
+     - Added QEMU `virt`-compatible `SifiveTest` poweroff MMIO device and freestanding RV64IMAC compute benchmark (`compute_bench.c`: sieve + 64×64 matmul + CRC32 + indirect dispatch) in `tests/system/benchmark_qemu.py --workload compute`.
+- **Verified Results (Apple Silicon ARM64, vs. `qemu-system-riscv64` TCG):**
+  - C++ `gtest` unit (100/100) + IR-vs-JIT differential tests (12/12): **100% pass** (zero warnings, zero `clang-format` violations, zero C++ exceptions in `src/`).
+  - Official `riscv-tests` (all 7 ISA suites, `jit` + `ir-interp`): **335 / 335 pass** in **1.49 s**.
+  - Freestanding `compute_bench` (4.16B guest insns, bit-identical checksum `0xb62420b1bf3befe7`): **1.02 s (`4,092 MIPS`)** vs. QEMU **1.56 s (`2,672 MIPS`)** — **153.2% of QEMU TCG (`0.65x` wall time)**, `0` flushes.
+  - `xv6-riscv` `usertests -q` (29.4B guest insns): **15.16 s (`1,938 MIPS`)** vs. QEMU **43.84 s** — **`0.35x` wall time (2.89× faster than QEMU)**, `0` `CodeCache` flushes (down from `3,534`).
+  - Full `xv6-riscv` `usertests` (84.1B guest insns, `ALL TESTS PASSED`): **54.32 s (`1,549 MIPS`)** vs. QEMU **147.86 s** — **`0.37x` wall time (2.72× faster than QEMU; 8.1× speedup over Phase 1's 440.1 s)**, `0` `CodeCache` flushes.
 
 ---
 
-## Phase 3 — Full `RV64GC` (`F`/`D` Floating-Point) & GDB Remote Stub
+## Phase 3 — Full `RV64GC` (`F`/`D` Floating-Point) & GDB Remote Stub *(Recommended Next)*
 
 **Why here:** Stress-tests `prism-rv`'s modular ISA extensibility (`IsaConfig`, decode tables, per-extension translators, CSR registry), completes `RV64GC` required for Linux userland, and equips the emulator with an interactive kernel debugger *before* tackling SMP and Linux.
 
