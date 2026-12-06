@@ -1,12 +1,14 @@
 // =============================================================================
-// tests/diff/test_ir_vs_jit.cpp — IR Interpreter vs ARM64 JIT Differential Tests
+// tests/diff/test_ir_vs_jit.cpp — IR Interpreter vs Host JIT Differential Tests
 // =============================================================================
 //
-// Translates identical RISC-V RV64IMAC/Zicsr/Privileged programs (and high
+// Translates identical RISC-V RV64GC/Zicsr/Privileged programs (and high
 // register-pressure synthetic `IrBlock`s) and executes them under BOTH the
-// reference `IrInterpreter` (`run_ir_block`) and `Arm64Backend` JIT +
-// `Arm64Trampoline`, asserting bit-identical:
-//   - All 32 guest GPRs (`cpu.gpr[0..31]`), `cpu.pc`, `cpu.priv`, `cpu.instret`
+// reference `IrInterpreter` (`RunIrBlock`) and the active host JIT backend
+// (`Arm64Backend` or `X86_64Backend`) + shared `JitTrampoline`, asserting
+// bit-identical:
+//   - All 32 guest GPRs (`cpu.gpr[0..31]`), FPRs (`cpu.fpr[0..31]`), `fcsr`,
+//     `cpu.pc`, `cpu.priv`, `cpu.instret`
 //   - Trap state (`cpu.trap_pending`, `cpu.pending_trap`)
 //   - Atomic reservation state (`reservation_valid`, `reservation_paddr`)
 //   - Entire guest DRAM contents
@@ -20,6 +22,7 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -39,10 +42,10 @@
 #include "ir/ir_op.hpp"
 #include "ir/ir_optimizer.hpp"
 #include "ir/ir_verifier.hpp"
-#include "jit/arm64/arm64_backend.hpp"
-#include "jit/arm64/trampoline.hpp"
 #include "jit/code_cache.hpp"
 #include "jit/jit_backend.hpp"
+#include "jit/jit_target.hpp"
+#include "jit/jit_trampoline.hpp"
 #include "jit/reg_alloc.hpp"
 #include "jit/target_reg_info.hpp"
 #include "jit/tb_cache.hpp"
@@ -54,8 +57,6 @@ namespace {
 
 using prism::Addr;
 using prism::AddressSpace;
-using prism::Arm64Backend;
-using prism::Arm64Trampoline;
 using prism::CodeCache;
 using prism::CompiledTb;
 using prism::CondCode;
@@ -71,7 +72,10 @@ using prism::IrOp;
 using prism::IrRuntimeHooks;
 using prism::IrTemp;
 using prism::IsaConfig;
+using prism::JitBackend;
+using prism::JitBackendOptions;
 using prism::JitExitReason;
+using prism::JitTrampoline;
 using prism::MemWidth;
 using prism::Mmu;
 using prism::PrivMode;
@@ -80,7 +84,20 @@ using prism::RegIdx;
 using prism::RuntimeEnv;
 using prism::RuntimeHelperTable;
 using prism::SoftTlb;
+using prism::TargetRegInfo;
 using prism::Translator;
+
+constexpr uint32_t kDefaultSpillFrameBytes = 512U;
+
+TargetRegInfo HostTargetRegInfo() {
+#if defined(PRISM_HOST_ARM64)
+  return prism::MakeArm64TargetRegInfo();
+#elif defined(PRISM_HOST_X86_64)
+  return prism::MakeX86_64TargetRegInfo();
+#else
+#error "Unsupported host architecture for prism_diff_tests"
+#endif
+}
 
 constexpr Addr kDramBase = 0x8000'0000ULL;
 constexpr size_t kDramSize = 256ULL * 1024ULL;
@@ -322,7 +339,7 @@ IrRuntimeHooks MakeRealIrHooks() {
   return hooks;
 }
 
-// Isolated emulator instance supporting either IR-interpreter or ARM64-JIT execution.
+// Isolated emulator instance supporting either IR-interpreter or host JIT execution.
 struct ExecEnv {
   IsaConfig isa = MakePhase1Isa();
   AddressSpace bus{kDramBase, kDramSize};
@@ -335,9 +352,11 @@ struct ExecEnv {
   RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
   IrRuntimeHooks ir_hooks = MakeRealIrHooks();
   Translator translator{isa, helpers};
-  Arm64Trampoline trampoline = Arm64Trampoline::Create().Value();
+  const JitTrampoline& trampoline = *prism::GetSharedHostTrampoline().Value();
   CodeCache code_cache = CodeCache::Create(4ULL * 1024ULL * 1024ULL).Value();
-  Arm64Backend backend{trampoline, helpers};
+  std::unique_ptr<JitBackend> backend_ptr =
+      prism::CreateHostJitBackend(trampoline, helpers).Value();
+  JitBackend& backend = *backend_ptr;
   int vaddr_flushes = 0;
 
   explicit ExecEnv(IsaConfig cfg_isa = MakePhase1Isa()) : isa(cfg_isa) {
@@ -978,9 +997,9 @@ TEST(IrVsJitDiffTest, HighRegisterPressureSpillingAndFourArgHelperCall) {
   std::string err;
   ASSERT_TRUE(prism::VerifyIr(block, &err)) << err;
 
-  const RegAllocResult ra = prism::AllocateRegisters(block, prism::MakeArm64TargetRegInfo());
+  const RegAllocResult ra = prism::AllocateRegisters(block, HostTargetRegInfo());
   EXPECT_GT(ra.spill_bytes_needed, 0U) << "Expected stack spill slots under 32-live pressure";
-  EXPECT_LE(ra.spill_bytes_needed, Arm64Trampoline::kSpillFrameBytes);
+  EXPECT_LE(ra.spill_bytes_needed, kDefaultSpillFrameBytes);
 
   ExecEnv ir_env;
   ExecEnv jit_env;
@@ -1177,13 +1196,19 @@ TEST(IrVsJitDiffTest, CapstoneDisassemblerProducesReadableArm64AndRv64) {
   ASSERT_NE(tb.entry, nullptr);
   ASSERT_GT(tb.code_size, 0U);
 
-  const auto arm_asm_res = Disassembler::DisassembleArm64(
-      static_cast<const uint8_t*>(tb.entry), tb.code_size, reinterpret_cast<uint64_t>(tb.entry));
-  ASSERT_TRUE(arm_asm_res.IsOk()) << arm_asm_res.GetStatus().Message();
-  const std::string& arm_asm = arm_asm_res.Value();
-  EXPECT_FALSE(arm_asm.empty());
-  EXPECT_NE(arm_asm.find("b.le"), std::string::npos) << arm_asm;
-  EXPECT_NE(arm_asm.find("str"), std::string::npos) << arm_asm;
+  const auto host_asm_res =
+      Disassembler::DisassembleHost(prism::CurrentHostArch(), static_cast<const uint8_t*>(tb.entry),
+                                    tb.code_size, reinterpret_cast<uint64_t>(tb.entry));
+  ASSERT_TRUE(host_asm_res.IsOk()) << host_asm_res.GetStatus().Message();
+  const std::string& host_asm = host_asm_res.Value();
+  EXPECT_FALSE(host_asm.empty());
+#if defined(PRISM_HOST_ARM64)
+  EXPECT_NE(host_asm.find("b.le"), std::string::npos) << host_asm;
+  EXPECT_NE(host_asm.find("str"), std::string::npos) << host_asm;
+#elif defined(PRISM_HOST_X86_64)
+  EXPECT_NE(host_asm.find("jle"), std::string::npos) << host_asm;
+  EXPECT_NE(host_asm.find("mov"), std::string::npos) << host_asm;
+#endif
 }
 
 TEST(IrVsJitDiffTest, SpilledOperandsAcrossGuestMemoryDivRemSetCondAndIndirectExit) {
@@ -1265,7 +1290,7 @@ TEST(IrVsJitDiffTest, SpilledOperandsAcrossGuestMemoryDivRemSetCondAndIndirectEx
   std::string err;
   ASSERT_TRUE(prism::VerifyIr(block, &err)) << err;
 
-  const RegAllocResult ra = prism::AllocateRegisters(block, prism::MakeArm64TargetRegInfo());
+  const RegAllocResult ra = prism::AllocateRegisters(block, HostTargetRegInfo());
   EXPECT_GT(ra.spill_bytes_needed, 0U);
   EXPECT_TRUE(ra.locations[t_addr].is_spilled || ra.locations[t_next_pc].is_spilled ||
               ra.locations[t_lhs].is_spilled);
@@ -1550,14 +1575,21 @@ TEST(IrVsJitDiffTest, Arm64ImmediateFoldingLogicalBitmasksAndLiveNzcvReuse) {
       const auto tb_res = dis_env.backend.Compile(blk, dis_env.code_cache);
       ASSERT_TRUE(tb_res.IsOk()) << tb_res.GetStatus().Message();
       const CompiledTb& tb0 = tb_res.Value();
-      const auto arm_res =
-          Disassembler::DisassembleArm64(static_cast<const uint8_t*>(tb0.entry), tb0.code_size,
-                                         reinterpret_cast<uint64_t>(tb0.entry));
-      ASSERT_TRUE(arm_res.IsOk()) << arm_res.GetStatus().Message();
-      const std::string& arm = arm_res.Value();
-      EXPECT_NE(arm.find("add "), std::string::npos) << arm;
-      EXPECT_NE(arm.find("#7"), std::string::npos) << arm;
-      EXPECT_NE(arm.find("cbz "), std::string::npos) << arm;
+      const auto host_res = Disassembler::DisassembleHost(
+          prism::CurrentHostArch(), static_cast<const uint8_t*>(tb0.entry), tb0.code_size,
+          reinterpret_cast<uint64_t>(tb0.entry));
+      ASSERT_TRUE(host_res.IsOk()) << host_res.GetStatus().Message();
+      const std::string& host_asm = host_res.Value();
+#if defined(PRISM_HOST_ARM64)
+      EXPECT_NE(host_asm.find("add "), std::string::npos) << host_asm;
+      EXPECT_NE(host_asm.find("#7"), std::string::npos) << host_asm;
+      EXPECT_NE(host_asm.find("cbz "), std::string::npos) << host_asm;
+#elif defined(PRISM_HOST_X86_64)
+      EXPECT_NE(host_asm.find("add "), std::string::npos) << host_asm;
+      EXPECT_NE(host_asm.find(", 7"), std::string::npos) << host_asm;
+      EXPECT_NE(host_asm.find("test "), std::string::npos) << host_asm;
+      EXPECT_NE(host_asm.find("je "), std::string::npos) << host_asm;
+#endif
     }
 
     // Program B: `slti a0, a1, 10; bne a0, x0, +8; addi a2, x0, 1; ecall`
@@ -1582,27 +1614,45 @@ TEST(IrVsJitDiffTest, Arm64ImmediateFoldingLogicalBitmasksAndLiveNzcvReuse) {
       const auto tb_res = dis_env.backend.Compile(blk, dis_env.code_cache);
       ASSERT_TRUE(tb_res.IsOk()) << tb_res.GetStatus().Message();
       const CompiledTb& tb0 = tb_res.Value();
-      const auto arm_res =
-          Disassembler::DisassembleArm64(static_cast<const uint8_t*>(tb0.entry), tb0.code_size,
-                                         reinterpret_cast<uint64_t>(tb0.entry));
-      ASSERT_TRUE(arm_res.IsOk()) << arm_res.GetStatus().Message();
-      const std::string& arm = arm_res.Value();
-      EXPECT_NE(arm.find("cmp "), std::string::npos) << arm;
-      EXPECT_NE(arm.find("#0xa"), std::string::npos) << arm;
-      EXPECT_NE(arm.find("b.lt "), std::string::npos) << arm;
+      const auto host_res = Disassembler::DisassembleHost(
+          prism::CurrentHostArch(), static_cast<const uint8_t*>(tb0.entry), tb0.code_size,
+          reinterpret_cast<uint64_t>(tb0.entry));
+      ASSERT_TRUE(host_res.IsOk()) << host_res.GetStatus().Message();
+      const std::string& host_asm = host_res.Value();
+#if defined(PRISM_HOST_ARM64)
+      EXPECT_NE(host_asm.find("cmp "), std::string::npos) << host_asm;
+      EXPECT_NE(host_asm.find("#0xa"), std::string::npos) << host_asm;
+      EXPECT_NE(host_asm.find("b.lt "), std::string::npos) << host_asm;
 
       // Count `cmp` instructions in the TB: exactly 2 should appear
       // (`cmp x20, #0` at TB entry + `cmp x..., #0xa` for `slti`), with
       // zero `cbz`/`cbnz` because `bne` reuses live NZCV directly via `b.lt`!
       size_t cmp_count = 0;
       size_t pos = 0;
-      while ((pos = arm.find("cmp ", pos)) != std::string::npos) {
+      while ((pos = host_asm.find("cmp ", pos)) != std::string::npos) {
         ++cmp_count;
         pos += 4;
       }
-      EXPECT_EQ(cmp_count, 2U) << "Expected entry cmp + single slti cmp in:\n" << arm;
-      EXPECT_EQ(arm.find("cbz "), std::string::npos) << arm;
-      EXPECT_EQ(arm.find("cbnz "), std::string::npos) << arm;
+      EXPECT_EQ(cmp_count, 2U) << "Expected entry cmp + single slti cmp in:\n" << host_asm;
+      EXPECT_EQ(host_asm.find("cbz "), std::string::npos) << host_asm;
+      EXPECT_EQ(host_asm.find("cbnz "), std::string::npos) << host_asm;
+#elif defined(PRISM_HOST_X86_64)
+      // Verify `slti a0, a1, 10; bne a0, x0, +8` folds `#0xa` into `cmp` and
+      // reuses live EFLAGS directly via `jl` with ONLY ONE `test` (the TB entry
+      // `test r13, r13` budget guard) and ONE `cmp` (`cmp r..., 0xa`)!
+      EXPECT_NE(host_asm.find("cmp "), std::string::npos) << host_asm;
+      EXPECT_NE(host_asm.find("0xa"), std::string::npos) << host_asm;
+      EXPECT_NE(host_asm.find("jl "), std::string::npos) << host_asm;
+
+      size_t test_count = 0;
+      size_t pos = 0;
+      while ((pos = host_asm.find("test ", pos)) != std::string::npos) {
+        ++test_count;
+        pos += 5;
+      }
+      EXPECT_EQ(test_count, 1U) << "Expected only entry budget test (LiveFlags reused) in:\n"
+                                << host_asm;
+#endif
     }
 
     // Program C: `slti a0, a1, 10; ld a3, 0(a4); bne a0, x0, +8; addi a2, x0, 1; ecall`
@@ -1751,13 +1801,15 @@ TEST(IrVsJitDiffTest, LazyInstretOvershootNullTlbFallbackAndInlineStatsConfig) {
     IrBlock blk =
         env_off.translator.TranslateBlock(env_off.cpu, env_off.csrs, env_off.mmu, kDramBase);
 
-    Arm64Backend backend_off(env_off.trampoline, env_off.helpers,
-                             prism::Arm64BackendConfig{.enable_inline_stats = false});
-    Arm64Backend backend_on(env_off.trampoline, env_off.helpers,
-                            prism::Arm64BackendConfig{.enable_inline_stats = true});
+    auto backend_off = prism::CreateHostJitBackend(env_off.trampoline, env_off.helpers,
+                                                   JitBackendOptions{.enable_inline_stats = false})
+                           .Value();
+    auto backend_on = prism::CreateHostJitBackend(env_off.trampoline, env_off.helpers,
+                                                  JitBackendOptions{.enable_inline_stats = true})
+                          .Value();
 
-    const auto tb_off_res = backend_off.Compile(blk, env_off.code_cache);
-    const auto tb_on_res = backend_on.Compile(blk, env_off.code_cache);
+    const auto tb_off_res = backend_off->Compile(blk, env_off.code_cache);
+    const auto tb_on_res = backend_on->Compile(blk, env_off.code_cache);
     ASSERT_TRUE(tb_off_res.IsOk()) << tb_off_res.GetStatus().Message();
     ASSERT_TRUE(tb_on_res.IsOk()) << tb_on_res.GetStatus().Message();
     const CompiledTb& tb_off = tb_off_res.Value();
