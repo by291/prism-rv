@@ -96,6 +96,9 @@ class RspParser {
     IN_BODY,
     CSUM_HI,
     CSUM_LO,
+    DISCARD_OVERSIZED,
+    DISCARD_CSUM_HI,
+    DISCARD_CSUM_LO,
   };
 
   State state_ = State::IDLE;

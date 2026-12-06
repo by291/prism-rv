@@ -224,9 +224,44 @@ void RspParser::Feed(std::span<const uint8_t> bytes) {
           body_.push_back(static_cast<char>(b));
           running_sum_ = static_cast<uint8_t>(running_sum_ + b);
         } else {
-          // Discard oversized/malformed frames rather than growing unboundedly.
+          // Reject oversized frames with `BAD_CHECKSUM` and discard all remaining
+          // payload/checksum bytes until `#xx` completes or a fresh `$` arrives,
+          // preventing embedded `+`/`-`/`0x03` bytes from firing stray events.
+          events_.push_back(RspEvent{RspEventKind::BAD_CHECKSUM, {}});
           body_.clear();
           running_sum_ = 0;
+          state_ = State::DISCARD_OVERSIZED;
+        }
+        break;
+
+      case State::DISCARD_OVERSIZED:
+        if (b == '#') {
+          state_ = State::DISCARD_CSUM_HI;
+        } else if (b == '$') {
+          body_.clear();
+          running_sum_ = 0;
+          state_ = State::IN_BODY;
+        }
+        break;
+
+      case State::DISCARD_CSUM_HI:
+        if (b == '$') {
+          body_.clear();
+          running_sum_ = 0;
+          state_ = State::IN_BODY;
+        } else if (HexNibble(static_cast<char>(b)) >= 0) {
+          state_ = State::DISCARD_CSUM_LO;
+        } else {
+          state_ = State::IDLE;
+        }
+        break;
+
+      case State::DISCARD_CSUM_LO:
+        if (b == '$') {
+          body_.clear();
+          running_sum_ = 0;
+          state_ = State::IN_BODY;
+        } else {
           state_ = State::IDLE;
         }
         break;

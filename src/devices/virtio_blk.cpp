@@ -37,6 +37,47 @@ void SetHighU32(uint64_t& reg, uint32_t hi) noexcept {
   reg = (reg & 0x0000'0000'FFFF'FFFFULL) | (static_cast<uint64_t>(hi) << 32);
 }
 
+// Atomically loads a 16-bit virtqueue ring index (`avail->idx`) with acquire
+// semantics so subsequent descriptor/payload reads observe guest writes that
+// happened-before the index publication (VirtIO 1.2 §2.7). Falls back to
+// `memcpy` + acquire fence if a malformed guest passes an unaligned ring base.
+bool AtomicLoadRingU16Acquire(const AddressSpace& bus, uint64_t paddr, uint16_t& out) noexcept {
+  uint8_t* ptr = bus.DramHostPtr(paddr, sizeof(uint16_t));
+  if (ptr == nullptr) {
+    return false;
+  }
+
+  if ((reinterpret_cast<uintptr_t>(ptr) % alignof(uint16_t)) == 0U) {
+    out = std::atomic_ref<uint16_t>(*reinterpret_cast<uint16_t*>(ptr))
+              .load(std::memory_order_acquire);
+    return true;
+  }
+
+  std::memcpy(&out, ptr, sizeof(out));
+  std::atomic_thread_fence(std::memory_order_acquire);
+  return true;
+}
+
+// Atomically publishes a 16-bit virtqueue ring index (`used->idx`) with release
+// semantics so remote harts observing the new index are guaranteed to see the
+// preceding DMA payload and `used.ring` entry writes.
+bool AtomicStoreRingU16Release(AddressSpace& bus, uint64_t paddr, uint16_t val) noexcept {
+  uint8_t* ptr = bus.DramHostPtr(paddr, sizeof(uint16_t));
+  if (ptr == nullptr) {
+    return false;
+  }
+
+  if ((reinterpret_cast<uintptr_t>(ptr) % alignof(uint16_t)) == 0U) {
+    std::atomic_ref<uint16_t>(*reinterpret_cast<uint16_t*>(ptr))
+        .store(val, std::memory_order_release);
+    return true;
+  }
+
+  std::atomic_thread_fence(std::memory_order_release);
+  std::memcpy(ptr, &val, sizeof(val));
+  return true;
+}
+
 }  // namespace
 
 VirtioBlk::VirtioBlk(AddressSpace& bus, Plic& plic, uint32_t irq,
@@ -318,8 +359,10 @@ void VirtioBlk::ProcessQueue() {
   }
 
   // `avail->idx` lives at offset +2 in the Driver Area (`QueueDriver`).
+  // Strict lock hierarchy: `VirtioBlk::mu_` -> leaf locks (`Plic::mu_`,
+  // `Hart::smc_mu`), never reversed.
   uint16_t avail_idx = 0U;
-  if (!DmaRead(queue_driver_ + 2ULL, &avail_idx, sizeof(avail_idx))) {
+  if (!AtomicLoadRingU16Acquire(bus_, queue_driver_ + 2ULL, avail_idx)) {
     return;
   }
 
@@ -349,13 +392,14 @@ void VirtioBlk::ProcessQueue() {
       break;
     }
 
-    // Release barrier ensures DMA payload and `used.ring` entry become visible
-    // to remote harts strictly before `used.idx` advances.
-    std::atomic_thread_fence(std::memory_order_release);
+    // Atomically publish `used->idx` with release semantics so DMA payload and
+    // `used.ring` writes (plus any SMC page invalidations) become visible to
+    // remote harts strictly before `used->idx` advances.
     const uint16_t next_used_idx = static_cast<uint16_t>(used_idx + 1U);
-    if (!DmaWrite(queue_device_ + 2ULL, &next_used_idx, sizeof(next_used_idx))) {
+    if (!AtomicStoreRingU16Release(bus_, queue_device_ + 2ULL, next_used_idx)) {
       break;
     }
+    NotifyCodePages(queue_device_ + 2ULL, sizeof(next_used_idx));
     processed_any = true;
   }
 

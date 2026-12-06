@@ -202,6 +202,9 @@ class MockGdbTarget : public prism::GdbTarget {
   }
 
   bool WriteReg(uint32_t regnum, std::span<const uint8_t> data) override {
+    if (fail_write_reg_.has_value() && regnum == *fail_write_reg_) {
+      return false;
+    }
     if (regnum == 0U) {
       return data.size() == 8U;  // `x0` writes are architectural no-ops.
     }
@@ -283,6 +286,9 @@ class MockGdbTarget : public prism::GdbTarget {
   std::vector<uint8_t> mem_;
   std::unordered_set<prism::Addr> sw_bps_;
   std::unordered_set<prism::Addr> hw_bps_;
+  std::optional<uint32_t> fail_write_reg_;
+
+  void AddExtraCsr(uint16_t addr, const char* name) { csrs_.push_back({addr, name}); }
 
  private:
   static bool AppendLe64(uint64_t v, std::vector<uint8_t>& out) {
@@ -1066,6 +1072,116 @@ TEST(GdbMachineReviewFixesTest, GdbWriteFrmInvalidFlushesVaddrCacheAndTrapsDynam
   ASSERT_TRUE(run_res.IsOk());
   EXPECT_EQ(run_res.Value(), 0);
   EXPECT_EQ(machine->Cpu().gpr[11], 99ULL);
+}
+
+TEST(GdbRspTest, OversizedPacketEmitsBadChecksumAndSwallowsRemainder) {
+  RspParser parser;
+
+  // Exceed `kMaxPacketBytes` and embed stray `+`, `0x03`, and `-` bytes in the tail
+  // before the frame terminator `#00`, followed by a valid `$g#67` packet.
+  std::string stream;
+  stream.reserve(RspParser::kMaxPacketBytes + 64U);
+  stream.push_back('$');
+  stream.append(RspParser::kMaxPacketBytes + 16U, 'a');
+  stream.append("+\x03-#00$g#67");
+
+  parser.Feed(
+      std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(stream.data()), stream.size()));
+
+  // Must report a single `BAD_CHECKSUM` for the oversized frame without parsing
+  // trailing body bytes (`+`, `0x03`, `-`) as stray events, then yield `"g"`.
+  const auto e1 = parser.PopEvent();
+  ASSERT_TRUE(e1.has_value());
+  EXPECT_EQ(e1->kind, RspEventKind::BAD_CHECKSUM);
+
+  const auto e2 = parser.PopEvent();
+  ASSERT_TRUE(e2.has_value());
+  EXPECT_EQ(e2->kind, RspEventKind::PACKET);
+  EXPECT_EQ(e2->payload, "g");
+
+  EXPECT_FALSE(parser.PopEvent().has_value());
+}
+
+TEST(GdbStubTest, XferFeaturesRespectsEscapedLengthBoundAndPacketSize) {
+  const auto isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+  MockGdbTarget target(isa);
+
+  // Add enough CSR entries (including escapable `#`/`$` chars) to exceed the
+  // 4096-byte advertised `PacketSize` and exercise binary-escape expansion.
+  target.AddExtraCsr(0x101U, "csr#$special");
+  for (uint16_t i = 0; i < 90U; ++i) {
+    target.AddExtraCsr(static_cast<uint16_t>(0x800U + i), "long_csr_entry_name");
+  }
+
+  auto stub = prism::GdbStub::CreateForTest(target);
+  prism::GdbAction action = prism::GdbAction::NONE;
+
+  // Verify small chunk lengths (including `0`, `16`) and oversized requests
+  // (`0x2000` > `PacketSize=4096`) never exceed the wire payload bound (`4092`).
+  const std::string zero_len = stub->HandlePacketForTest("qXfer:features:read:target.xml:0,0",
+                                                         prism::GdbStopReason::TRAP, action);
+  EXPECT_EQ(zero_len, "m");
+
+  const std::string big_req = stub->HandlePacketForTest(
+      "qXfer:features:read:riscv-64bit-csr.xml:0,2000", prism::GdbStopReason::TRAP, action);
+  ASSERT_FALSE(big_req.empty());
+  EXPECT_LE(big_req.size(), 4092U);
+  EXPECT_EQ(big_req[0], 'm');
+
+  // Paginate the entire `riscv-64bit-csr.xml` in 16-byte slices and verify every
+  // escaped chunk stays within `1 + 16` bytes and reassembles losslessly.
+  std::string reassembled;
+  uint64_t offset = 0;
+  for (int iter = 0; iter < 2048; ++iter) {
+    const std::string req = fmt::format("qXfer:features:read:riscv-64bit-csr.xml:{:x},10", offset);
+    const std::string reply = stub->HandlePacketForTest(req, prism::GdbStopReason::TRAP, action);
+    ASSERT_FALSE(reply.empty());
+    ASSERT_TRUE(reply[0] == 'm' || reply[0] == 'l');
+    EXPECT_LE(reply.size(), 1U + 16U);
+
+    std::string unescaped;
+    ASSERT_TRUE(prism::gdb::UnescapeBinary(std::string_view(reply).substr(1U), unescaped));
+    ASSERT_FALSE(unescaped.empty());
+    reassembled.append(unescaped);
+    offset += unescaped.size();
+    if (reply[0] == 'l') {
+      break;
+    }
+  }
+
+  EXPECT_NE(reassembled.find("csr#$special"), std::string::npos);
+  EXPECT_NE(reassembled.find("</feature>"), std::string::npos);
+}
+
+TEST(GdbStubTest, WriteAllRegsRollsBackOnMidLoopFailure) {
+  const auto isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+  MockGdbTarget target(isa);
+  auto stub = prism::GdbStub::CreateForTest(target);
+
+  // Seed distinctive initial values for `x1..x12` and `pc`.
+  prism::GdbAction action = prism::GdbAction::NONE;
+  for (uint32_t r = 1U; r <= 12U; ++r) {
+    const std::string pkt = fmt::format("P{:x}={}", r, EncodeRegLe64(0x1000ULL + r));
+    ASSERT_EQ(stub->HandlePacketForTest(pkt, prism::GdbStopReason::TRAP, action), "OK");
+  }
+  ASSERT_EQ(stub->HandlePacketForTest("P20=" + EncodeRegLe64(0x8000'1234ULL),
+                                      prism::GdbStopReason::TRAP, action),
+            "OK");
+
+  // Inject a write failure at register 10 and send a `G` packet modifying all 33 regs.
+  target.fail_write_reg_ = 10U;
+  std::string g_write = "G";
+  for (uint32_t r = 0U; r < 33U; ++r) {
+    g_write.append(EncodeRegLe64(0xDEAD'0000ULL + r));
+  }
+
+  EXPECT_EQ(stub->HandlePacketForTest(g_write, prism::GdbStopReason::TRAP, action), "E01");
+
+  // Registers `x1..x9` written before the failure at `x10` must be rolled back!
+  for (uint32_t r = 1U; r <= 12U; ++r) {
+    EXPECT_EQ(target.gpr_[r], 0x1000ULL + r) << "Register x" << r << " was not rolled back";
+  }
+  EXPECT_EQ(target.pc_, 0x8000'1234ULL);
 }
 
 }  // namespace

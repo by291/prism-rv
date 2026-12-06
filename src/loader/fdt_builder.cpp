@@ -5,12 +5,20 @@
 #include "loader/fdt_builder.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#if defined(__linux__)
+#include <fcntl.h>
+#include <sys/random.h>
+#include <unistd.h>
+#include <cerrno>
+#endif
 
 #include <fmt/format.h>
 
@@ -108,13 +116,52 @@ void FillRngSeed(std::array<uint8_t, 32>& seed) noexcept {
 #if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__)
   ::arc4random_buf(seed.data(), seed.size());
 #else
-  // Deterministic non-zero fallback on platforms without `arc4random_buf`.
-  uint64_t state = 0x9E3779B97F4A7C15ULL;
-  for (size_t i = 0; i < seed.size(); ++i) {
-    state ^= state >> 12;
-    state ^= state << 25;
-    state ^= state >> 27;
-    seed[i] = static_cast<uint8_t>((state * 0x2545F4914F6CDD1DULL) >> 56);
+  size_t filled = 0U;
+#if defined(__linux__)
+  // Prefer Linux `getrandom(2)` (exception-free, no fd exhaustion) and fall
+  // back to `/dev/urandom` if unavailable in minimal container environments.
+  while (filled < seed.size()) {
+    const ssize_t n = ::getrandom(seed.data() + filled, seed.size() - filled, 0);
+    if (n > 0) {
+      filled += static_cast<size_t>(n);
+      continue;
+    }
+    if (n < 0 && errno == EINTR) {
+      continue;
+    }
+    break;
+  }
+
+  if (filled < seed.size()) {
+    const int fd = ::open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+      while (filled < seed.size()) {
+        const ssize_t n = ::read(fd, seed.data() + filled, seed.size() - filled);
+        if (n > 0) {
+          filled += static_cast<size_t>(n);
+          continue;
+        }
+        if (n < 0 && errno == EINTR) {
+          continue;
+        }
+        break;
+      }
+      ::close(fd);
+    }
+  }
+#endif
+
+  if (filled < seed.size()) {
+    // Non-constant clock-mixed fallback if OS entropy is unavailable.
+    const uint64_t ticks =
+        static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+    uint64_t state = 0x9E3779B97F4A7C15ULL ^ ticks;
+    for (size_t i = filled; i < seed.size(); ++i) {
+      state ^= state >> 12;
+      state ^= state << 25;
+      state ^= state >> 27;
+      seed[i] = static_cast<uint8_t>((state * 0x2545F4914F6CDD1DULL) >> 56);
+    }
   }
 #endif
 }

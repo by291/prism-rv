@@ -715,14 +715,37 @@ std::string GdbStub::HandleXferFeatures(std::string_view args) {
     return "l";
   }
 
-  const size_t avail = doc.size() - static_cast<size_t>(offset);
-  const size_t take = static_cast<size_t>(std::min<uint64_t>(length, avail));
-  const bool is_last = (offset + take) >= doc.size();
+  // Cap escaped binary data to both the caller's requested `length` and our
+  // advertised `PacketSize=4096` (`4096 - 4` framing bytes - `1` prefix byte = 4091),
+  // walking raw bytes so binary escaping (`#`, `$`, `}`, `*` -> 2 bytes) never
+  // inflates the reply past the wire limit or splits an escape sequence.
+  constexpr uint64_t kMaxXferDataBytes = 4096ULL - 4ULL - 1ULL;
+  const size_t max_escaped_data =
+      static_cast<size_t>(std::min<uint64_t>(length, kMaxXferDataBytes));
 
   std::string reply;
-  reply.reserve(take + 1U);
-  reply.push_back(is_last ? 'l' : 'm');
-  reply.append(gdb::EscapeBinary(std::string_view(doc).substr(static_cast<size_t>(offset), take)));
+  reply.reserve(max_escaped_data + 1U);
+  reply.push_back('m');
+
+  size_t raw_pos = static_cast<size_t>(offset);
+  while (raw_pos < doc.size()) {
+    const char ch = doc[raw_pos];
+    const bool needs_escape = (ch == '#' || ch == '$' || ch == '}' || ch == '*');
+    const size_t wire_cost = needs_escape ? 2U : 1U;
+    if ((reply.size() - 1U) + wire_cost > max_escaped_data) {
+      break;
+    }
+
+    if (needs_escape) {
+      reply.push_back('}');
+      reply.push_back(static_cast<char>(static_cast<uint8_t>(ch) ^ 0x20U));
+    } else {
+      reply.push_back(ch);
+    }
+    ++raw_pos;
+  }
+
+  reply[0] = (raw_pos >= doc.size()) ? 'l' : 'm';
   return reply;
 }
 
@@ -747,9 +770,21 @@ std::string GdbStub::HandleWriteAllRegs(std::string_view hex) {
     return "E01";
   }
 
+  // Snapshot original register values first so a mid-loop write failure can
+  // roll back earlier mutations instead of leaving core registers half-updated.
+  std::array<std::vector<uint8_t>, kGdbRegCountCore> saved_regs;
+  for (uint32_t i = 0; i < kGdbRegCountCore; ++i) {
+    if (!target_.ReadReg(i, saved_regs[i])) {
+      return "E01";
+    }
+  }
+
   for (uint32_t i = 0; i < kGdbRegCountCore; ++i) {
     const std::span<const uint8_t> slice(bytes.data() + static_cast<size_t>(i) * 8U, 8U);
     if (!target_.WriteReg(i, slice)) {
+      for (uint32_t j = 0; j < i; ++j) {
+        (void)target_.WriteReg(j, saved_regs[j]);
+      }
       return "E01";
     }
   }
