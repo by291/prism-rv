@@ -86,6 +86,9 @@ target_link_libraries(prism_mmu
   PRIVATE
     prism_warnings
 )
+# Sv39 PTE reads and atomic A/D CAS updates use `std::atomic_ref<uint64_t>` over
+# `uint8_t`-backed guest DRAM.
+target_compile_options(prism_mmu PRIVATE -fno-strict-aliasing)
 
 # QEMU `virt` memory-mapped I/O peripherals (SiFive Test, CLINT, PLIC, UART, VirtIO-blk).
 add_library(prism_devices STATIC
@@ -212,6 +215,8 @@ target_link_libraries(prism_machine
     prism_runtime
     prism_warnings
 )
+# HTIF `tohost` polling uses `std::atomic_ref<uint64_t>` over `uint8_t`-backed DRAM.
+target_compile_options(prism_machine PRIVATE -fno-strict-aliasing)
 
 # Top-level full-system RISC-V emulator executable.
 add_executable(prism-rv
