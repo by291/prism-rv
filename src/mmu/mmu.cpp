@@ -654,7 +654,41 @@ bool Mmu::DebugWrite(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, s
   return true;
 }
 
-bool Mmu::Store(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size, uint64_t val) {
+bool Mmu::ReadTranslatedPhys(uint64_t paddr, uint8_t size, uint64_t& out) {
+  if (!IsValidAccessSize(size)) {
+    return false;
+  }
+
+  uint8_t buf[8] = {};
+  if (!ReadPhysBytes(paddr, size, buf, /*peek=*/false)) {
+    return false;
+  }
+
+  uint64_t value = 0;
+  std::memcpy(&value, buf, size);
+  out = value;
+  return true;
+}
+
+bool Mmu::StoreTranslatedPhys(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint64_t paddr,
+                              uint8_t size, uint64_t val) {
+  if (!IsValidAccessSize(size)) {
+    return false;
+  }
+
+  uint8_t buf[8] = {};
+  std::memcpy(buf, &val, size);
+  if (!WritePhysBytes(paddr, size, buf)) {
+    return false;
+  }
+
+  const bool use_tlb = SyncTlbContext(cpu, csrs, AccessType::STORE);
+  HandleStoreTlbAndSmc(vaddr, paddr, use_tlb);
+  return true;
+}
+
+bool Mmu::Store(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size, uint64_t val,
+                StorePhysInfo* phys_out) {
   if (!IsValidAccessSize(size)) {
     SetTrap(cpu, AccessFaultFor(AccessType::STORE, vaddr));
     return false;
@@ -670,6 +704,18 @@ bool Mmu::Store(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size
       if (tlb_.LoadWriteTagAtomic(vaddr) == page_vaddr) {
         const uintptr_t host_addr = static_cast<uintptr_t>(vaddr) + slot.host_addend;
         std::memcpy(reinterpret_cast<void*>(host_addr), &val, size);
+
+        if (phys_out != nullptr) {
+          // Every writable SoftTLB entry points into contiguous guest DRAM, so
+          // subtracting `DramHostPtr(DramBase(), 0)` recovers the exact physical
+          // address in O(1) without repeating Sv39 translation.
+          const uintptr_t dram_base_host =
+              reinterpret_cast<uintptr_t>(bus_.DramHostPtr(bus_.DramBase(), 0));
+          phys_out->paddr1 = bus_.DramBase() + static_cast<uint64_t>(host_addr - dram_base_host);
+          phys_out->len1 = size;
+          phys_out->paddr2 = 0ULL;
+          phys_out->len2 = 0U;
+        }
         return true;
       }
     }
@@ -688,6 +734,12 @@ bool Mmu::Store(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size
     }
 
     HandleStoreTlbAndSmc(vaddr, res.paddr, use_tlb);
+    if (phys_out != nullptr) {
+      phys_out->paddr1 = res.paddr;
+      phys_out->len1 = size;
+      phys_out->paddr2 = 0ULL;
+      phys_out->len2 = 0U;
+    }
     return true;
   }
 
@@ -752,6 +804,12 @@ bool Mmu::Store(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size
 
   HandleStoreTlbAndSmc(vaddr, walk1.translate.paddr, use_tlb);
   HandleStoreTlbAndSmc(vaddr2, walk2.translate.paddr, use_tlb);
+  if (phys_out != nullptr) {
+    phys_out->paddr1 = walk1.translate.paddr;
+    phys_out->len1 = static_cast<uint8_t>(first_len);
+    phys_out->paddr2 = walk2.translate.paddr;
+    phys_out->len2 = static_cast<uint8_t>(second_len);
+  }
   return true;
 }
 

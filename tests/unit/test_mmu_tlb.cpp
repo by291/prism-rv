@@ -1095,4 +1095,77 @@ TEST(MmuTlbTest, TranslateDebugMatchesWalkSv39GeometryAndBypassesPermissionsAndA
   EXPECT_EQ(mmu.TranslateDebug(cpu, csrs, va_4k), va_4k);
 }
 
+TEST(MmuTlbTest, StoreReportsTranslatedPhysicalSlicesAndTranslatedPhysHelpersHandleMmioAndSmc) {
+  AddressSpace bus(kDramBase, kDramSize);
+  SoftTlb tlb;
+  std::vector<uint64_t> smc_pages;
+  Mmu mmu(bus, tlb, [&](uint64_t page) { smc_pages.push_back(page); });
+  CsrBank csrs(MakePhase1Isa());
+  CpuState cpu{};
+  cpu.priv = PrivMode::SUPERVISOR;
+
+  MockMmioDevice mmio;
+  const uint64_t mmio_base = 0x1000'0000ULL;
+  ASSERT_TRUE(bus.RegisterMmio(mmio_base, 0x1000ULL, &mmio).IsOk());
+
+  // Map two non-contiguous Sv39 4 KiB pages (`va0` -> `pa0`, `va1` -> `pa1`).
+  const uint64_t l2_pt = kDramBase + 0x4000ULL;
+  const uint64_t l1_pt = kDramBase + 0x5000ULL;
+  const uint64_t l0_pt = kDramBase + 0x6000ULL;
+  const uint64_t va0 = 0x0000'0000'1000'0000ULL;
+  const uint64_t va1 = va0 + prism::kPageSize;
+  const uint64_t pa0 = kDramBase + 0xA000ULL;
+  const uint64_t pa1 = kDramBase + 0xC000ULL;
+  MapSv394k(bus, l2_pt, l1_pt, l0_pt, va0, pa0, kPteV | kPteR | kPteW | kPteA | kPteD);
+  MapSv394k(bus, l2_pt, l1_pt, l0_pt, va1, pa1, kPteV | kPteR | kPteW | kPteA | kPteD);
+
+  bool ctx_changed = false;
+  ASSERT_TRUE(csrs.Write(prism::csr::kSatp, cpu, MakeSv39Satp(l2_pt), ctx_changed));
+
+  // 1. Single-page `Store` (cold TLB miss, then warm SoftTLB fast-path hit)
+  //    both report exact `paddr1` / `len1` and `len2 == 0`.
+  prism::StorePhysInfo info_miss{};
+  ASSERT_TRUE(mmu.Store(cpu, csrs, va0 + 0x120ULL, 8, 0x1122'3344'5566'7788ULL, &info_miss));
+  EXPECT_EQ(info_miss.paddr1, pa0 + 0x120ULL);
+  EXPECT_EQ(info_miss.len1, 8U);
+  EXPECT_EQ(info_miss.len2, 0U);
+
+  prism::StorePhysInfo info_hit{};
+  ASSERT_TRUE(mmu.Store(cpu, csrs, va0 + 0x128ULL, 4, 0xAABB'CCDDU, &info_hit));
+  EXPECT_EQ(info_hit.paddr1, pa0 + 0x128ULL);
+  EXPECT_EQ(info_hit.len1, 4U);
+  EXPECT_EQ(info_hit.len2, 0U);
+
+  // 2. Cross-page 8-byte `Store` straddling `va0 + 0xFFC` reports both slices.
+  prism::StorePhysInfo info_cross{};
+  ASSERT_TRUE(mmu.Store(cpu, csrs, va0 + 0xFFCULL, 8, 0xDEAD'BEEF'CAFE'BABEULL, &info_cross));
+  EXPECT_EQ(info_cross.paddr1, pa0 + 0xFFCULL);
+  EXPECT_EQ(info_cross.len1, 4U);
+  EXPECT_EQ(info_cross.paddr2, pa1);
+  EXPECT_EQ(info_cross.len2, 4U);
+
+  // 3. `ReadTranslatedPhys` and `StoreTranslatedPhys` on MMIO + DRAM code page.
+  mmio.next_read_value = 0x5566'7788ULL;
+  uint64_t mmio_read = 0;
+  ASSERT_TRUE(mmu.ReadTranslatedPhys(mmio_base + 0x10ULL, 4, mmio_read));
+  EXPECT_EQ(mmio_read, 0x5566'7788ULL);
+
+  ASSERT_TRUE(mmu.StoreTranslatedPhys(cpu, csrs, mmio_base + 0x10ULL, mmio_base + 0x10ULL, 4,
+                                      0x99AA'BBCCULL));
+  EXPECT_EQ(mmio.last_written, 0x99AA'BBCCULL);
+
+  // Code-page write via `StoreTranslatedPhys` fires SMC callback and clears write_tag.
+  bus.MarkCodePage(pa0);
+  smc_pages.clear();
+  ASSERT_TRUE(mmu.StoreTranslatedPhys(cpu, csrs, va0 + 0x20ULL, pa0 + 0x20ULL, 4, 0x1357'2468ULL));
+  ASSERT_EQ(smc_pages.size(), 1U);
+  EXPECT_EQ(smc_pages[0], pa0);
+  EXPECT_EQ(tlb.EntryFor(va0).write_tag, prism::kInvalidTlbTag);
+
+  // Unmapped physical address returns false without mutating `cpu.trap_pending`.
+  EXPECT_FALSE(mmu.ReadTranslatedPhys(0x9000'0000ULL, 4, mmio_read));
+  EXPECT_FALSE(mmu.StoreTranslatedPhys(cpu, csrs, 0x9000'0000ULL, 0x9000'0000ULL, 4, 0ULL));
+  EXPECT_FALSE(cpu.trap_pending);
+}
+
 }  // namespace

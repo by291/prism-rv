@@ -82,33 +82,6 @@ void InvalidateReservationIfOverlapping(CpuState& cpu, uint64_t paddr, uint64_t 
   }
 }
 
-void InvalidateReservationForStore(CpuState& cpu, const CsrBank& csrs, Mmu& mmu, uint64_t vaddr,
-                                   uint8_t size) {
-  if (!cpu.reservation_valid) {
-    return;
-  }
-
-  const uint64_t page_offset = vaddr & kPageMask;
-  if (page_offset + size <= kPageSize) {
-    const TranslateResult tr = mmu.Translate(cpu, csrs, vaddr, AccessType::STORE);
-    if (tr.ok) {
-      InvalidateReservationIfOverlapping(cpu, tr.paddr, size);
-    }
-    return;
-  }
-
-  const size_t first_len = static_cast<size_t>(kPageSize - page_offset);
-  const size_t second_len = size - first_len;
-  const TranslateResult tr1 = mmu.Translate(cpu, csrs, vaddr, AccessType::STORE);
-  if (tr1.ok) {
-    InvalidateReservationIfOverlapping(cpu, tr1.paddr, first_len);
-  }
-  const TranslateResult tr2 = mmu.Translate(cpu, csrs, vaddr + first_len, AccessType::STORE);
-  if (tr2.ok) {
-    InvalidateReservationIfOverlapping(cpu, tr2.paddr, second_len);
-  }
-}
-
 template <typename UInt, typename SInt>
 bool EvalAmoOp(AmoOp op, UInt old_val, UInt src_val, UInt& out_val) noexcept {
   const SInt old_s = static_cast<SInt>(old_val);
@@ -284,11 +257,22 @@ uint64_t HelperStoreSlow(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, u
   }
 
   const uint8_t size = MemWidthBytes(width);
-  if (!env->mmu->Store(*cpu, *env->csrs, vaddr, size, val)) {
+  StorePhysInfo phys_info{};
+  StorePhysInfo* phys_out = cpu->reservation_valid ? &phys_info : nullptr;
+  if (!env->mmu->Store(*cpu, *env->csrs, vaddr, size, val, phys_out)) {
     return RaiseTrap(cpu, cpu->pending_trap, pc, insns);
   }
 
-  InvalidateReservationForStore(*cpu, *env->csrs, *env->mmu, vaddr, size);
+  // Reuse the physical slice(s) already translated by `Mmu::Store` to clear
+  // any overlapping LR/SC reservation without repeating Sv39 translation.
+  if (phys_out != nullptr) {
+    if (phys_info.len1 > 0U) {
+      InvalidateReservationIfOverlapping(*cpu, phys_info.paddr1, phys_info.len1);
+    }
+    if (phys_info.len2 > 0U) {
+      InvalidateReservationIfOverlapping(*cpu, phys_info.paddr2, phys_info.len2);
+    }
+  }
   return 0;
 }
 
@@ -436,21 +420,18 @@ uint64_t HelperAmo(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
     }
   }
 
-  // Fallback path for MMIO atomics or standalone unit harnesses without `env->bus`.
+  // Fallback path for MMIO atomics or standalone unit harnesses without `env->bus`:
+  // reuse `tr.paddr` directly via `ReadTranslatedPhys` / `StoreTranslatedPhys`
+  // instead of re-translating `vaddr` twice.
   std::unique_lock<std::mutex> mmio_lock;
   if (env->mmio_amo_mutex != nullptr) {
     mmio_lock = std::unique_lock<std::mutex>(*env->mmio_amo_mutex);
   }
 
   uint64_t raw_old = 0;
-  if (!env->mmu->Load(*cpu, *env->csrs, vaddr, size, raw_old)) {
-    TrapCause fault = cpu->pending_trap;
-    if (fault.code == static_cast<uint64_t>(ExceptionCode::LOAD_ACCESS_FAULT)) {
-      fault.code = static_cast<uint64_t>(ExceptionCode::STORE_AMO_ACCESS_FAULT);
-    } else if (fault.code == static_cast<uint64_t>(ExceptionCode::LOAD_PAGE_FAULT)) {
-      fault.code = static_cast<uint64_t>(ExceptionCode::STORE_AMO_PAGE_FAULT);
-    }
-    return RaiseTrap(cpu, fault, pc, insns);
+  if (!env->mmu->ReadTranslatedPhys(tr.paddr, size, raw_old)) {
+    return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::STORE_AMO_ACCESS_FAULT, vaddr), pc,
+                     insns);
   }
 
   uint64_t new_val = 0;
@@ -470,8 +451,9 @@ uint64_t HelperAmo(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
     ret_val = raw_old;
   }
 
-  if (!env->mmu->Store(*cpu, *env->csrs, vaddr, size, new_val)) {
-    return RaiseTrap(cpu, cpu->pending_trap, pc, insns);
+  if (!env->mmu->StoreTranslatedPhys(*cpu, *env->csrs, vaddr, tr.paddr, size, new_val)) {
+    return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::STORE_AMO_ACCESS_FAULT, vaddr), pc,
+                     insns);
   }
 
   InvalidateReservationIfOverlapping(*cpu, tr.paddr, size);
@@ -525,8 +507,9 @@ uint64_t HelperLr(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t
   }
 
   if (!loaded_dram) {
-    if (!env->mmu->Load(*cpu, *env->csrs, vaddr, size, raw)) {
-      return RaiseTrap(cpu, cpu->pending_trap, pc, insns);
+    if (!env->mmu->ReadTranslatedPhys(tr.paddr, size, raw)) {
+      return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::LOAD_ACCESS_FAULT, vaddr), pc,
+                       insns);
     }
   }
 
@@ -613,8 +596,9 @@ uint64_t HelperSc(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t
     }
   }
 
-  if (!env->mmu->Store(*cpu, *env->csrs, vaddr, size, src_val)) {
-    return RaiseTrap(cpu, cpu->pending_trap, pc, insns);
+  if (!env->mmu->StoreTranslatedPhys(*cpu, *env->csrs, vaddr, tr.paddr, size, src_val)) {
+    return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::STORE_AMO_ACCESS_FAULT, vaddr), pc,
+                     insns);
   }
 
   return 0ULL;

@@ -72,6 +72,17 @@ struct FetchResult {
   TrapCause fault{};
 };
 
+// Translated physical slice(s) written by `Mmu::Store` (1 slice for single-page
+// stores, 2 slices for cross-page unaligned stores). Allows callers such as
+// `HelperStoreSlow` to invalidate overlapping LR/SC reservations without
+// repeating Sv39 page-table translation.
+struct StorePhysInfo {
+  uint64_t paddr1 = 0;
+  uint8_t len1 = 0;
+  uint64_t paddr2 = 0;
+  uint8_t len2 = 0;
+};
+
 // RISC-V Sv39 MMU coordinating `AddressSpace`, `SoftTlb`, and SMC callbacks.
 class Mmu {
  public:
@@ -89,8 +100,17 @@ class Mmu {
   // On failure, sets `cpu.trap_pending = true` and `cpu.pending_trap` and
   // returns `false`.
   bool Load(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size, uint64_t& out);
-  bool Store(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size, uint64_t val);
+  bool Store(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size, uint64_t val,
+             StorePhysInfo* phys_out = nullptr);
   bool Fetch(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size, uint64_t& out);
+
+  // Physical read/write helpers for callers that already performed and validated
+  // `Mmu::Translate` (e.g. `HelperLr`/`HelperSc`/`HelperAmo` non-DRAM fallbacks),
+  // avoiding redundant Sv39 page-table walks. Neither method mutates
+  // `cpu.trap_pending`; `StoreTranslatedPhys` maintains SoftTLB/SMC coherence.
+  bool ReadTranslatedPhys(uint64_t paddr, uint8_t size, uint64_t& out);
+  bool StoreTranslatedPhys(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint64_t paddr,
+                           uint8_t size, uint64_t val);
 
   // Side-effect-free instruction fetch for frontend translation.
   // Returns `FetchResult{ok, value, fault}` without mutating `CpuState`
