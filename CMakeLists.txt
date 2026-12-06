@@ -200,7 +200,10 @@ target_link_libraries(prism_loader
 # Full-system QEMU `virt` machine orchestration, JIT/IR loop, and interrupts.
 add_library(prism_machine STATIC
   src/core/machine.cpp
+  src/machine/execution_engine.cpp
+  src/machine/gdb_adapter.cpp
   src/machine/host_console.cpp
+  src/machine/smp_coordinator.cpp
   src/machine/virt_board.cpp
 )
 target_link_libraries(prism_machine

@@ -9,7 +9,10 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <cstring>
+#include <memory>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "core/cpu_state.hpp"
@@ -18,7 +21,11 @@
 #include "core/runtime_helpers.hpp"
 #include "devices/virt_map.hpp"
 #include "ir/ir_op.hpp"
+#include "machine/execution_engine.hpp"
+#include "machine/gdb_adapter.hpp"
+#include "machine/hart_context.hpp"
 #include "machine/host_console.hpp"
+#include "machine/smp_coordinator.hpp"
 #include "machine/virt_board.hpp"
 #include "mmu/mmu.hpp"
 #include "mmu/soft_tlb.hpp"
@@ -169,6 +176,130 @@ TEST(MachineComponentsTest, VirtBoardRegistersVirtMapDevicesAndSyncsIrqLines) {
   EXPECT_TRUE(stop_flag.load(std::memory_order_acquire));
   EXPECT_EQ(exit_code, 0);
   EXPECT_EQ(cpu.exec_budget, 0);
+}
+
+TEST(MachineComponentsTest, SmpCoordinatorSmcQueueAndUnifiedWfiHandling) {
+  const prism::IsaConfig isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+  const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
+
+  prism::VirtBoardConfig bcfg{};
+  bcfg.ram_mb = 4;
+  bcfg.num_harts = 2U;
+  bcfg.isa = isa;
+  auto board_res = prism::VirtBoard::Create(bcfg);
+  ASSERT_TRUE(board_res.IsOk()) << board_res.GetStatus().Message();
+  prism::VirtBoard& board = *board_res.Value();
+
+  HostConsole console(/*enable_stdin=*/false, /*stdin_fd=*/-1);
+  std::vector<std::unique_ptr<prism::HartContext>> harts;
+  harts.push_back(std::make_unique<prism::HartContext>(0U, isa, helpers, board.Bus(), nullptr,
+                                                       /*smp_mode=*/true));
+  harts.push_back(std::make_unique<prism::HartContext>(1U, isa, helpers, board.Bus(), nullptr,
+                                                       /*smp_mode=*/true));
+
+  prism::SmpCoordinator smp(board, isa, harts, console, /*logger=*/nullptr);
+
+  // 1. Mark code page on both harts, broadcast from hart 0: hart 0 invalidates
+  //    synchronously while hart 1 receives a queued remote SMC entry.
+  const prism::Addr code_page = prism::virt_map::kDramBase;
+  smp.MarkHartCodePage(*harts[0], code_page);
+  smp.MarkHartCodePage(*harts[1], code_page);
+  EXPECT_EQ(board.Bus().CodePageHartMask(code_page), 0x3U);
+
+  harts[0]->cpu.exec_budget = 100;
+  harts[1]->cpu.exec_budget = 100;
+  smp.BroadcastCodePageWrite(code_page + 16ULL, /*origin_hart_id=*/0);
+  EXPECT_EQ(board.Bus().CodePageHartMask(code_page), 0x2U);
+  EXPECT_EQ(harts[0]->cpu.exec_budget, 0);
+  EXPECT_TRUE(harts[1]->has_pending_smc.load(std::memory_order_acquire));
+  EXPECT_EQ(harts[1]->cpu.exec_budget, 100);  // Remote hart's budget untouched!
+
+  smp.DrainPendingSmc(*harts[1]);
+  EXPECT_FALSE(harts[1]->has_pending_smc.load(std::memory_order_acquire));
+  EXPECT_EQ(board.Bus().CodePageHartMask(code_page), 0U);
+  EXPECT_EQ(harts[1]->cpu.exec_budget, 0);
+
+  // 2. First caller wins `RequestStop(exit_code)`.
+  smp.RequestStop(42);
+  smp.RequestStop(99);
+  EXPECT_TRUE(smp.StopRequested());
+  EXPECT_EQ(smp.FinalExitCode(), 42);
+  smp.ResetRunState();
+  EXPECT_FALSE(smp.StopRequested());
+
+  // 3. Single-hart unified `HandleWfiIdle`: advances virtual CLINT to armed `mtimecmp`.
+  harts.pop_back();
+  harts[0]->env.wfi_requested = true;
+  ASSERT_TRUE(
+      harts[0]
+          ->csrs.DebugWriteWithEffects(prism::csr::kMie, harts[0]->cpu, prism::csr::kIrqMtip)
+          .ok);
+  ASSERT_TRUE(board.Bus().WritePhys(prism::virt_map::kClintBase + prism::Clint::kMtimecmpOffset, 8U,
+                                    500ULL));
+
+  const prism::WfiOutcome outcome = smp.HandleWfiIdle(*harts[0], /*gdb_stub=*/nullptr);
+  EXPECT_TRUE(outcome.keep_running);
+  EXPECT_FALSE(outcome.gdb_interrupted);
+  EXPECT_FALSE(harts[0]->env.wfi_requested);
+  EXPECT_GE(board.ClintDev().Mtime(), 500ULL);
+}
+
+TEST(MachineComponentsTest, ExecutionEngineIrAndJitStepAndBreakpoints) {
+  const prism::IsaConfig isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+  const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
+
+  prism::VirtBoardConfig bcfg{};
+  bcfg.ram_mb = 4;
+  bcfg.num_harts = 1U;
+  bcfg.isa = isa;
+  auto board_res = prism::VirtBoard::Create(bcfg);
+  ASSERT_TRUE(board_res.IsOk()) << board_res.GetStatus().Message();
+  prism::VirtBoard& board = *board_res.Value();
+
+  // Write two `addi` instructions at `kDramBase`:
+  //   0x8000_0000: addi x10, x0, 7   (0x00700513)
+  //   0x8000_0004: addi x11, x10, 5  (0x00550593)
+  const std::array<uint32_t, 2> insns = {0x00700513U, 0x00550593U};
+  uint8_t* dram = board.Bus().DramHostPtr(prism::virt_map::kDramBase, sizeof(insns));
+  ASSERT_NE(dram, nullptr);
+  std::memcpy(dram, insns.data(), sizeof(insns));
+
+  prism::HartContext hart(0U, isa, helpers, board.Bus(), nullptr, /*smp_mode=*/false);
+  hart.cpu.pc = prism::virt_map::kDramBase;
+  hart.cpu.priv = prism::PrivMode::MACHINE;
+  hart.cpu.tlb_ptr = hart.tlb.Data();
+  hart.cpu.machine_ptr = &hart.env;
+  hart.env.csrs = &hart.csrs;
+  hart.env.mmu = &hart.mmu;
+  hart.env.tlb = &hart.tlb;
+  hart.env.bus = &board.Bus();
+  hart.env.stats = &hart.stats;
+
+  // Test JIT engine hitting a breakpoint on instruction 1 without executing it.
+  prism::ExecutionOptions opts{};
+  opts.code_cache_bytes = 2ULL * 1024ULL * 1024ULL;
+  prism::ExecutionCallbacks cbs{};
+  auto jit_res = prism::CreateJitExecutionEngine(hart, isa, board.Bus(), helpers, opts, cbs);
+  ASSERT_TRUE(jit_res.IsOk()) << jit_res.GetStatus().Message();
+  hart.engine = std::move(jit_res).Value();
+
+  prism::MachineGdbAdapter gdb_adapter(hart, isa, [&]() { hart.engine->FlushAll(hart); });
+  EXPECT_FALSE(gdb_adapter.CsrList().empty());
+  EXPECT_TRUE(gdb_adapter.AddBreakpoint(prism::virt_map::kDramBase + 4ULL, /*is_hw=*/false));
+  EXPECT_EQ(gdb_adapter.BreakpointStopReason(prism::virt_map::kDramBase + 4ULL),
+            prism::GdbStopReason::SW_BREAK);
+
+  auto slice_res = hart.engine->RunSlice(hart, 64ULL, &gdb_adapter.AllBreakpoints());
+  ASSERT_TRUE(slice_res.IsOk()) << slice_res.GetStatus().Message();
+  EXPECT_TRUE(slice_res.Value().hit_breakpoint);
+  EXPECT_EQ(hart.cpu.gpr[10], 7ULL);
+  EXPECT_EQ(hart.cpu.gpr[11], 0ULL);
+  EXPECT_EQ(hart.cpu.pc, prism::virt_map::kDramBase + 4ULL);
+
+  // Single-stepping executes instruction 1 via shared IR without polluting JIT caches.
+  hart.engine->StepOne(hart, &gdb_adapter.AllBreakpoints());
+  EXPECT_EQ(hart.cpu.gpr[11], 12ULL);
+  EXPECT_EQ(hart.cpu.pc, prism::virt_map::kDramBase + 8ULL);
 }
 
 }  // namespace
