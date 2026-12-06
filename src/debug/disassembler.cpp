@@ -1,6 +1,12 @@
 // =============================================================================
 // debug/disassembler.cpp — Capstone RV64 & ARM64 Disassembler Implementation
 // =============================================================================
+//
+// Caches one lazily initialized RAII Capstone handle per `(arch, mode)` inside
+// `thread_local` storage so repeated `--dump-asm` or diagnostic calls avoid
+// repeated `cs_open`/`cs_close` allocations while remaining lock-free and
+// leak-free across multi-hart / multi-threaded execution.
+// =============================================================================
 
 #include "debug/disassembler.hpp"
 
@@ -12,36 +18,53 @@
 namespace prism {
 namespace {
 
-struct CapstoneHandleGuard {
-  csh handle = 0;
-
-  ~CapstoneHandleGuard() {
-    if (handle != 0) {
-      cs_close(&handle);
+// Thread-local RAII wrapper owning a single configured Capstone handle.
+// Opens the handle once on first use in a thread and closes it automatically
+// via `cs_close` when the owning thread exits.
+class CapstoneHandleGuard {
+ public:
+  CapstoneHandleGuard(cs_arch arch, cs_mode mode) noexcept {
+    open_err_ = cs_open(arch, mode, &handle_);
+    if (open_err_ == CS_ERR_OK) {
+      // Keep disassembling across unrecognized words/padding rather than aborting early.
+      (void)cs_option(handle_, CS_OPT_SKIPDATA, CS_OPT_ON);
     }
   }
+
+  ~CapstoneHandleGuard() {
+    if (handle_ != 0) {
+      cs_close(&handle_);
+    }
+  }
+
+  CapstoneHandleGuard(const CapstoneHandleGuard&) = delete;
+  CapstoneHandleGuard& operator=(const CapstoneHandleGuard&) = delete;
+  CapstoneHandleGuard(CapstoneHandleGuard&&) = delete;
+  CapstoneHandleGuard& operator=(CapstoneHandleGuard&&) = delete;
+
+  csh Handle() const noexcept { return handle_; }
+  cs_err OpenError() const noexcept { return open_err_; }
+
+ private:
+  csh handle_ = 0;
+  cs_err open_err_ = CS_ERR_OK;
 };
 
-Result<std::string> DisassembleBuffer(cs_arch arch, cs_mode mode, const uint8_t* code, size_t size,
-                                      uint64_t start_addr) {
+Result<std::string> DisassembleWithHandle(const CapstoneHandleGuard& guard, const uint8_t* code,
+                                          size_t size, uint64_t start_addr) {
   if (code == nullptr || size == 0) {
     return std::string{};
   }
 
-  CapstoneHandleGuard guard{};
-  const cs_err open_err = cs_open(arch, mode, &guard.handle);
-  if (open_err != CS_ERR_OK) {
+  if (guard.OpenError() != CS_ERR_OK) {
     return Status::Errorf(ErrorCode::INTERNAL_ERROR, "Disassembler: cs_open failed: {}",
-                          cs_strerror(open_err));
+                          cs_strerror(guard.OpenError()));
   }
 
-  // Keep disassembling across unrecognized words/padding rather than aborting early.
-  (void)cs_option(guard.handle, CS_OPT_SKIPDATA, CS_OPT_ON);
-
   cs_insn* insns = nullptr;
-  const size_t count = cs_disasm(guard.handle, code, size, start_addr, 0, &insns);
+  const size_t count = cs_disasm(guard.Handle(), code, size, start_addr, 0, &insns);
   if (count == 0) {
-    const cs_err err = cs_errno(guard.handle);
+    const cs_err err = cs_errno(guard.Handle());
     if (err != CS_ERR_OK) {
       return Status::Errorf(ErrorCode::INTERNAL_ERROR, "Disassembler: cs_disasm failed: {}",
                             cs_strerror(err));
@@ -67,13 +90,15 @@ Result<std::string> DisassembleBuffer(cs_arch arch, cs_mode mode, const uint8_t*
 }  // namespace
 
 Result<std::string> Disassembler::DisassembleRv64(const uint8_t* code, size_t size, Addr start_pc) {
-  const cs_mode mode = static_cast<cs_mode>(CS_MODE_RISCV64 | CS_MODE_RISCVC);
-  return DisassembleBuffer(CS_ARCH_RISCV, mode, code, size, start_pc);
+  thread_local const CapstoneHandleGuard kRv64Handle(
+      CS_ARCH_RISCV, static_cast<cs_mode>(CS_MODE_RISCV64 | CS_MODE_RISCVC));
+  return DisassembleWithHandle(kRv64Handle, code, size, start_pc);
 }
 
 Result<std::string> Disassembler::DisassembleArm64(const uint8_t* code, size_t size,
                                                    uint64_t start_addr) {
-  return DisassembleBuffer(CS_ARCH_ARM64, CS_MODE_ARM, code, size, start_addr);
+  thread_local const CapstoneHandleGuard kArm64Handle(CS_ARCH_ARM64, CS_MODE_ARM);
+  return DisassembleWithHandle(kArm64Handle, code, size, start_addr);
 }
 
 }  // namespace prism

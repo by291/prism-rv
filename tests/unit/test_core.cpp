@@ -1,8 +1,12 @@
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <string>
+#include <thread>
 #include <type_traits>
+#include <vector>
 
 #include "core/cpu_state.hpp"
 #include "core/isa_config.hpp"
@@ -11,6 +15,7 @@
 #include "core/tb_spec_flags.hpp"
 #include "core/trap.hpp"
 #include "core/types.hpp"
+#include "debug/disassembler.hpp"
 
 namespace {
 
@@ -281,6 +286,91 @@ TEST(CoreUtilsTest, AccessSizeWidthMaskAndIalignMask) {
   EXPECT_FALSE(prism::RangesOverlap(0x1000ULL, 0ULL, 0x1000ULL, 0x100ULL));
   EXPECT_TRUE(
       prism::RangesOverlap(~uint64_t{0} - 0xFFULL, 0x100ULL, ~uint64_t{0} - 0x10ULL, 0x10ULL));
+}
+
+TEST(DisassemblerTest, RepeatedAndMultiThreadedReuseProducesIdenticalOutput) {
+  // Empty and null buffers return empty strings without touching Capstone state.
+  const auto empty_rv = prism::Disassembler::DisassembleRv64(nullptr, 0, 0x8000'0000ULL);
+  ASSERT_TRUE(empty_rv.IsOk()) << empty_rv.GetStatus().Message();
+  EXPECT_TRUE(empty_rv.Value().empty());
+
+  const auto empty_arm = prism::Disassembler::DisassembleArm64(nullptr, 0, 0x1000ULL);
+  ASSERT_TRUE(empty_arm.IsOk()) << empty_arm.GetStatus().Message();
+  EXPECT_TRUE(empty_arm.Value().empty());
+
+  // RV64 + RVC sample: `addi x1, x0, 1` (0x00100093), `c.nop` (0x0001),
+  // invalid 16-bit word (0x0000 -> exercises `CS_OPT_SKIPDATA`), `ret` (0x00008067).
+  const std::array<uint8_t, 12> rv_bytes{
+      0x93, 0x00, 0x10, 0x00,  // addi ra, zero, 1
+      0x01, 0x00,              // c.nop
+      0x00, 0x00,              // invalid word (SKIPDATA)
+      0x67, 0x80, 0x00, 0x00,  // ret
+  };
+
+  // ARM64 sample: `movz x0, #42` (0xD2800540), `nop` (0xD503201F), `ret` (0xD65F03C0).
+  const std::array<uint8_t, 12> arm_bytes{
+      0x40, 0x05, 0x80, 0xD2,  // mov x0, #0x2a
+      0x1F, 0x20, 0x03, 0xD5,  // nop
+      0xC0, 0x03, 0x5F, 0xD6,  // ret
+  };
+
+  const auto baseline_rv =
+      prism::Disassembler::DisassembleRv64(rv_bytes.data(), rv_bytes.size(), 0x8000'0000ULL);
+  ASSERT_TRUE(baseline_rv.IsOk()) << baseline_rv.GetStatus().Message();
+  EXPECT_FALSE(baseline_rv.Value().empty());
+  EXPECT_NE(baseline_rv.Value().find("0x0000000080000000:"), std::string::npos);
+
+  const auto baseline_arm =
+      prism::Disassembler::DisassembleArm64(arm_bytes.data(), arm_bytes.size(), 0x1000'0000ULL);
+  ASSERT_TRUE(baseline_arm.IsOk()) << baseline_arm.GetStatus().Message();
+  EXPECT_FALSE(baseline_arm.Value().empty());
+  EXPECT_NE(baseline_arm.Value().find("0x0000000010000000:"), std::string::npos);
+
+  // Repeated single-thread invocations reuse the thread-local Capstone handles
+  // without state drift across valid and SKIPDATA inputs.
+  for (int i = 0; i < 32; ++i) {
+    const auto rv_res =
+        prism::Disassembler::DisassembleRv64(rv_bytes.data(), rv_bytes.size(), 0x8000'0000ULL);
+    ASSERT_TRUE(rv_res.IsOk());
+    EXPECT_EQ(rv_res.Value(), baseline_rv.Value());
+
+    const auto arm_res =
+        prism::Disassembler::DisassembleArm64(arm_bytes.data(), arm_bytes.size(), 0x1000'0000ULL);
+    ASSERT_TRUE(arm_res.IsOk());
+    EXPECT_EQ(arm_res.Value(), baseline_arm.Value());
+  }
+
+  // Concurrent multi-threaded execution initializes independent thread-local
+  // handles and closes them cleanly on thread exit.
+  constexpr size_t kNumThreads = 4;
+  std::array<bool, kNumThreads> thread_ok{};
+  std::vector<std::thread> workers;
+  workers.reserve(kNumThreads);
+
+  for (size_t t = 0; t < kNumThreads; ++t) {
+    workers.emplace_back([&, t]() {
+      bool ok = true;
+      for (int i = 0; i < 64; ++i) {
+        const auto rv_res =
+            prism::Disassembler::DisassembleRv64(rv_bytes.data(), rv_bytes.size(), 0x8000'0000ULL);
+        const auto arm_res = prism::Disassembler::DisassembleArm64(
+            arm_bytes.data(), arm_bytes.size(), 0x1000'0000ULL);
+        if (!rv_res.IsOk() || rv_res.Value() != baseline_rv.Value() || !arm_res.IsOk() ||
+            arm_res.Value() != baseline_arm.Value()) {
+          ok = false;
+          break;
+        }
+      }
+      thread_ok[t] = ok;
+    });
+  }
+
+  for (std::thread& worker : workers) {
+    worker.join();
+  }
+  for (size_t t = 0; t < kNumThreads; ++t) {
+    EXPECT_TRUE(thread_ok[t]) << "Worker thread " << t << " observed mismatched disassembly";
+  }
 }
 
 }  // namespace
