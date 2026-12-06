@@ -1128,4 +1128,108 @@ TEST(IrTest, OpTableMetadataAndForEachIrUseCoverAllOpcodes) {
   EXPECT_EQ(collect_uses(call), (std::vector<prism::IrTemp>{1, 2, 5}));
 }
 
+TEST(IrTest, OptimizerPreservesGprCacheAcrossPreservesGprHelperAndTracksLoadSetCondExt) {
+  auto dummy_helper =
+      +[](prism::CpuState*, uint64_t, uint64_t, uint64_t, uint64_t) -> uint64_t { return 0ULL; };
+
+  auto count_op = [](const prism::IrBlock& blk, prism::IrOp op) {
+    size_t n = 0;
+    for (const prism::IrInst& inst : blk.insts) {
+      if (inst.op == op) {
+        ++n;
+      }
+    }
+    return n;
+  };
+
+  // 1. `CallHelperEffect::PRESERVES_GPR` flushes dirty GPRs before the call and
+  //    invalidates FPRs, while keeping read-only GPR cache entries warm.
+  {
+    prism::IrBuilder b(0x8000'1000ULL);
+    const prism::IrTemp g5_a = b.EmitReadGpr(5);
+    const prism::IrTemp f1_a = b.EmitReadFpr(1);
+    b.EmitWriteGpr(7, g5_a);  // Dirty GPR before call -> must flush before helper.
+    (void)b.EmitCallHelper(reinterpret_cast<void*>(dummy_helper), {f1_a}, false,
+                           prism::CallHelperEffect::PRESERVES_GPR);
+    const prism::IrTemp g5_b = b.EmitReadGpr(5);
+    const prism::IrTemp f1_b = b.EmitReadFpr(1);
+    b.EmitWriteGpr(6, g5_b);
+    b.EmitWriteFpr(2, f1_b);
+    b.EmitExitDirect(0, 0x8000'1004ULL, 1);
+
+    prism::IrBlock blk = b.TakeBlock();
+    prism::OptimizeIr(blk);
+    std::string err;
+    ASSERT_TRUE(prism::VerifyIr(blk, &err)) << err;
+
+    EXPECT_EQ(count_op(blk, prism::IrOp::READ_GPR), 1U);  // `x5` survived!
+    EXPECT_EQ(count_op(blk, prism::IrOp::READ_FPR), 2U);  // `f1` invalidated!
+    EXPECT_EQ(count_op(blk, prism::IrOp::WRITE_GPR), 2U);
+
+    // Dirty `x7` must be flushed strictly before `CALL_HELPER`.
+    size_t write_x7_idx = blk.insts.size();
+    size_t call_idx = blk.insts.size();
+    for (size_t i = 0; i < blk.insts.size(); ++i) {
+      if (blk.insts[i].op == prism::IrOp::WRITE_GPR && blk.insts[i].subop == 7U) {
+        write_x7_idx = i;
+      }
+      if (blk.insts[i].op == prism::IrOp::CALL_HELPER) {
+        call_idx = i;
+      }
+    }
+    EXPECT_LT(write_x7_idx, call_idx);
+  }
+
+  // 2. `CallHelperEffect::CLOBBER_ALL` still invalidates the GPR cache.
+  {
+    prism::IrBuilder b(0x8000'1000ULL);
+    const prism::IrTemp g5_a = b.EmitReadGpr(5);
+    (void)b.EmitCallHelper(reinterpret_cast<void*>(dummy_helper), {g5_a}, false,
+                           prism::CallHelperEffect::CLOBBER_ALL);
+    const prism::IrTemp g5_b = b.EmitReadGpr(5);
+    b.EmitWriteGpr(6, g5_b);
+    b.EmitExitDirect(0, 0x8000'1004ULL, 1);
+
+    prism::IrBlock blk = b.TakeBlock();
+    prism::OptimizeIr(blk);
+    EXPECT_EQ(count_op(blk, prism::IrOp::READ_GPR), 2U);
+  }
+
+  // 3. `GUEST_LOAD` signed/unsigned widths and `SET_COND` propagate `is_sext32`/`is_zext32`.
+  {
+    prism::IrBuilder b(0x8000'2000ULL);
+    const prism::IrTemp addr = b.EmitReadGpr(10);
+    const prism::IrTemp s32 = b.EmitGuestLoad(prism::MemWidth::I32, addr);
+    const prism::IrTemp u32 = b.EmitGuestLoad(prism::MemWidth::U32, addr);
+    const prism::IrTemp cmp = b.EmitSetCond(prism::CondCode::LT, s32, u32);
+
+    // All 4 redundant extensions below must fold away to `MOV` -> DCE:
+    b.EmitWriteGpr(5, b.EmitAlu(prism::IrOp::SEXT32, s32));
+    b.EmitWriteGpr(6, b.EmitAlu(prism::IrOp::ZEXT32, u32));
+    b.EmitWriteGpr(7, b.EmitAlu(prism::IrOp::SEXT32, cmp));
+    b.EmitWriteGpr(8, b.EmitAlu(prism::IrOp::ZEXT32, cmp));
+    b.EmitExitDirect(0, 0x8000'2004ULL, 1);
+
+    prism::IrBlock blk = b.TakeBlock();
+    prism::OptimizeIr(blk);
+    std::string err;
+    ASSERT_TRUE(prism::VerifyIr(blk, &err)) << err;
+    EXPECT_EQ(count_op(blk, prism::IrOp::SEXT32), 0U);
+    EXPECT_EQ(count_op(blk, prism::IrOp::ZEXT32), 0U);
+  }
+
+  // 4. Negative check: `GUEST_LOAD(U32)` is zero-extended, NOT sign-extended!
+  {
+    prism::IrBuilder b(0x8000'3000ULL);
+    const prism::IrTemp addr = b.EmitReadGpr(10);
+    const prism::IrTemp u32 = b.EmitGuestLoad(prism::MemWidth::U32, addr);
+    b.EmitWriteGpr(5, b.EmitAlu(prism::IrOp::SEXT32, u32));
+    b.EmitExitDirect(0, 0x8000'3004ULL, 1);
+
+    prism::IrBlock blk = b.TakeBlock();
+    prism::OptimizeIr(blk);
+    EXPECT_EQ(count_op(blk, prism::IrOp::SEXT32), 1U);
+  }
+}
+
 }  // namespace

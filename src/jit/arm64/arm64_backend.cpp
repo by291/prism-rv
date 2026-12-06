@@ -116,11 +116,10 @@ enum class FoldSlot : uint8_t {
 // Backend-internal immediate-folding and branch-target plan for one `IrBlock`.
 struct Arm64FoldingPlan {
   std::vector<uint8_t> elided_temps;       // Non-zero iff `CONST_I64` needs no reg/materialization.
-  std::vector<uint8_t> is_const;           // Non-zero iff temp has a single `CONST_I64` def.
-  std::vector<uint64_t> const_val;         // Constant value for single-def `CONST_I64` temps.
+  std::vector<uint8_t> is_const;           // Non-zero iff temp is a `CONST_I64` definition.
+  std::vector<uint64_t> const_val;         // Constant value for `CONST_I64` temps.
   std::vector<FoldSlot> fold_slot;         // Per-instruction immediate-folding choice.
   std::vector<uint8_t> is_branch_target;   // Non-zero iff any `BRANCH_COND` targets this inst.
-  std::vector<uint32_t> def_count;         // Reusable scratch: per-temp def counts.
   std::vector<uint32_t> use_count;         // Reusable scratch: per-temp use counts.
   std::vector<uint32_t> folded_use_count;  // Reusable scratch: per-temp folded use counts.
 };
@@ -174,9 +173,7 @@ void AnalyzeArm64Folding(const IrBlock& block, Arm64FoldingPlan& plan) {
     return;
   }
 
-  plan.def_count.assign(block.temp_count, 0U);
   plan.use_count.assign(block.temp_count, 0U);
-  auto& def_count = plan.def_count;
   auto& use_count = plan.use_count;
 
   auto record_use = [&](IrTemp t) {
@@ -185,28 +182,17 @@ void AnalyzeArm64Folding(const IrBlock& block, Arm64FoldingPlan& plan) {
     }
   };
 
-  // Pass 1: count definitions/uses, capture `CONST_I64` values, and mark
-  // every `BRANCH_COND` destination index so `LiveNzcv` clears at join points.
+  // Pass 1: count uses, capture strict-SSA `CONST_I64` values, and mark every
+  // `BRANCH_COND` destination index so `LiveNzcv` clears at join points.
   for (const IrInst& inst : block.insts) {
-    if (inst.dst != kInvalidTemp && inst.dst < block.temp_count) {
-      ++def_count[inst.dst];
-      if (inst.op == IrOp::CONST_I64) {
-        plan.is_const[inst.dst] = 1U;
-        plan.const_val[inst.dst] = inst.imm;
-      }
+    if (inst.op == IrOp::CONST_I64 && inst.dst != kInvalidTemp && inst.dst < block.temp_count) {
+      plan.is_const[inst.dst] = 1U;
+      plan.const_val[inst.dst] = inst.imm;
     }
 
     ForEachIrUse(inst, record_use);
     if (inst.op == IrOp::BRANCH_COND && inst.imm < block.insts.size()) {
       plan.is_branch_target[static_cast<size_t>(inst.imm)] = 1U;
-    }
-  }
-
-  // Only single-definition `CONST_I64` temporaries have an immutable constant
-  // value across the entire `IrBlock`.
-  for (IrTemp t = 0; t < block.temp_count; ++t) {
-    if (plan.is_const[t] != 0U && def_count[t] != 1U) {
-      plan.is_const[t] = 0U;
     }
   }
 
