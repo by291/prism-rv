@@ -1390,4 +1390,231 @@ TEST(IrVsJitDiffTest, MidTbFaultingStoreAndHelperCallPrecision) {
     EXPECT_EQ(jit_env.cpu.instret, 1ULL);
 }
 
+TEST(IrVsJitDiffTest, Arm64ImmediateFoldingLogicalBitmasksAndLiveNzcvReuse) {
+    // 1. Differential execution of immediate-folded ADD/SUB/ADD_W/SUB_W (0, +1,
+    //    +4095, +4096 shifted 1<<12, -1, -2048, out-of-range 0x123456), immediate
+    //    shifts (0, 1, 31, 63), logical bitmasks (valid ARM64 masks 0xFF, 0xFFF,
+    //    ~0xFFFULL, 0x5555555555555555ULL AND non-bitmask 0x123 fallback), and
+    //    comparisons against constants.
+    {
+        IrBuilder b(kDramBase);
+        b.SetCurrentGuestPc(kDramBase, 0);
+
+        const IrTemp x10 = b.EmitReadGpr(10);
+        const IrTemp x11 = b.EmitReadGpr(11);
+
+        // ADD / SUB / ADD_W / SUB_W with 0, +1, +4095, +4096 (lsl #12), -1, -2048,
+        // and out-of-range 0x123456 (must fall back cleanly without folding).
+        const std::array<uint64_t, 7> add_imms = {
+            0ULL,
+            1ULL,
+            4095ULL,
+            4096ULL,
+            static_cast<uint64_t>(-1LL),
+            static_cast<uint64_t>(-2048LL),
+            0x123456ULL,
+        };
+        IrTemp acc = x10;
+        for (uint64_t imm : add_imms) {
+            const IrTemp c1 = b.EmitConst(imm);
+            acc = b.EmitAlu(IrOp::ADD, acc, c1);
+            const IrTemp c2 = b.EmitConst(imm);
+            acc = b.EmitAlu(IrOp::SUB, acc, c2);
+            const IrTemp c3 = b.EmitConst(imm);
+            acc = b.EmitAlu(IrOp::ADD, c3, acc);  // Commutative src1 fold.
+            const IrTemp c4 = b.EmitConst(imm);
+            acc = b.EmitAlu(IrOp::ADD_W, acc, c4);
+            const IrTemp c5 = b.EmitConst(imm);
+            acc = b.EmitAlu(IrOp::SUB_W, acc, c5);
+        }
+
+        // Immediate shifts: 0, 1, 31, 63 (64-bit and 32-bit W forms).
+        IrTemp sh = x11;
+        for (uint64_t shamt : {uint64_t{0}, uint64_t{1}, uint64_t{31}, uint64_t{63}}) {
+            const IrTemp c_l = b.EmitConst(shamt);
+            const IrTemp r1 = b.EmitAlu(IrOp::SHL, sh, c_l);
+            const IrTemp c_ru = b.EmitConst(shamt);
+            const IrTemp r2 = b.EmitAlu(IrOp::SHR_U, sh, c_ru);
+            const IrTemp c_rs = b.EmitConst(shamt);
+            const IrTemp r3 = b.EmitAlu(IrOp::SHR_S, sh, c_rs);
+            const IrTemp c_lw = b.EmitConst(shamt);
+            const IrTemp r4 = b.EmitAlu(IrOp::SHL_W, sh, c_lw);
+            const IrTemp c_ruw = b.EmitConst(shamt);
+            const IrTemp r5 = b.EmitAlu(IrOp::SHR_UW, sh, c_ruw);
+            const IrTemp c_rsw = b.EmitConst(shamt);
+            const IrTemp r6 = b.EmitAlu(IrOp::SHR_SW, sh, c_rsw);
+            sh = b.EmitAlu(IrOp::XOR, r1, r2);
+            sh = b.EmitAlu(IrOp::XOR, sh, r3);
+            sh = b.EmitAlu(IrOp::XOR, sh, r4);
+            sh = b.EmitAlu(IrOp::XOR, sh, r5);
+            sh = b.EmitAlu(IrOp::XOR, sh, r6);
+        }
+
+        // Logical bitmask immediates (valid ARM64 masks + non-bitmask 0x123 fallback).
+        const std::array<uint64_t, 5> bitmasks = {
+            0xFFULL, 0xFFFULL, ~0xFFFULL, 0x5555'5555'5555'5555ULL, 0x123ULL,
+        };
+        IrTemp logic = acc;
+        for (uint64_t mask : bitmasks) {
+            const IrTemp m_and = b.EmitConst(mask);
+            const IrTemp t_and = b.EmitAlu(IrOp::AND, logic, m_and);
+            const IrTemp m_or = b.EmitConst(mask);
+            const IrTemp t_or = b.EmitAlu(IrOp::OR, t_and, m_or);
+            const IrTemp m_xor = b.EmitConst(mask);
+            logic = b.EmitAlu(IrOp::XOR, t_or, m_xor);
+        }
+
+        // SET_COND with positive, negative (`cmn`), shifted `lsl #12` (+4096 / -4096),
+        // and `src1`-constant swapped forms.
+        const IrTemp c_pos = b.EmitConst(100);
+        const IrTemp c_neg = b.EmitConst(static_cast<uint64_t>(-5LL));
+        const IrTemp c_pos_shift = b.EmitConst(4096ULL);
+        const IrTemp c_neg_shift = b.EmitConst(static_cast<uint64_t>(-4096LL));
+        const IrTemp c_zero = b.EmitConst(0);
+        const IrTemp s1 = b.EmitSetCond(CondCode::LT, x10, c_pos);
+        const IrTemp s2 = b.EmitSetCond(CondCode::LT_U, x10, c_neg);
+        const IrTemp s3 = b.EmitSetCond(CondCode::GE, x10, c_neg);
+        const IrTemp s4 = b.EmitSetCond(CondCode::LT_U, c_zero, x11);  // snez!
+        const IrTemp s5 = b.EmitSetCond(CondCode::LT, c_zero, x10);    // sgtz!
+        const IrTemp s6 = b.EmitSetCond(CondCode::GE, x10, c_pos_shift);
+        const IrTemp s7 = b.EmitSetCond(CondCode::LT, x10, c_neg_shift);
+
+        b.EmitWriteGpr(12, acc);
+        b.EmitWriteGpr(13, sh);
+        b.EmitWriteGpr(14, logic);
+        b.EmitWriteGpr(15, s1);
+        b.EmitWriteGpr(16, s2);
+        b.EmitWriteGpr(17, s3);
+        b.EmitWriteGpr(18, s4);
+        b.EmitWriteGpr(19, s5);
+        b.EmitWriteGpr(20, s6);
+        b.EmitWriteGpr(21, s7);
+        b.EmitExitDirect(0, kDramBase + 4ULL, 1);
+
+        IrBlock block = b.TakeBlock();
+        std::string err;
+        ASSERT_TRUE(prism::VerifyIr(block, &err)) << err;
+
+        const std::array<std::pair<uint64_t, uint64_t>, 4> test_inputs = {{
+            {0ULL, 0ULL},
+            {static_cast<uint64_t>(-1LL), 0x8000'0000'0000'0001ULL},
+            {static_cast<uint64_t>(-5LL), 0xFFFF'FFFF'8000'1234ULL},
+            {42ULL, 0x1234'5678'9ABC'DEF0ULL},
+        }};
+
+        for (const auto& [v10, v11] : test_inputs) {
+            ExecEnv ir_env;
+            ExecEnv jit_env;
+            ir_env.cpu.pc = kDramBase;
+            jit_env.cpu.pc = kDramBase;
+            ir_env.cpu.gpr[10] = v10;
+            jit_env.cpu.gpr[10] = v10;
+            ir_env.cpu.gpr[11] = v11;
+            jit_env.cpu.gpr[11] = v11;
+
+            prism::RunIrBlock(block, ir_env.cpu, ir_env.ir_hooks);
+            const auto tb_res = jit_env.backend.Compile(block, jit_env.code_cache);
+            ASSERT_TRUE(tb_res.IsOk()) << tb_res.GetStatus().Message();
+            jit_env.cpu.exec_budget = 100;
+            ASSERT_TRUE(jit_env.trampoline.Enter(jit_env.cpu, tb_res.Value().entry).IsOk());
+            AssertStatesIdentical(ir_env, jit_env, "arm64_imm_folding_block");
+        }
+    }
+
+    // 2. Real RV64 `addi` + `andi` + `beq`/`bne` vs `x0` + `slti a0, a1, 10; bne a0, x0, target`
+    //    Disassemble ARM64 output to verify immediate forms (`add x..., #`, `cbz`/`cbnz`,
+    //    and `b.lt` without an extra `cmp` on `slti + bne`)!
+    {
+        // Program A: `addi a0, a1, 7; beq a0, x0, +8; addi a2, x0, 1; ecall`
+        std::vector<uint8_t> prog_cbz;
+        PushU32(prog_cbz, EncodeI(7, 11, 0U, 10, 0x13U));  // addi a0, a1, 7
+        PushU32(prog_cbz, EncodeB(8, 0, 10, 0U, 0x63U));   // beq a0, x0, +8
+        PushU32(prog_cbz, EncodeI(1, 0, 0U, 12, 0x13U));   // addi a2, x0, 1
+        PushU32(prog_cbz, 0x00000073U);                    // ecall
+
+        for (uint64_t a1_val : {static_cast<uint64_t>(-7LL), uint64_t{5}}) {
+            CpuState init{};
+            init.pc = kDramBase;
+            init.gpr[11] = a1_val;
+            RunAndCompare(prog_cbz, init, {}, /*max_tbs=*/4);
+        }
+        {
+            ExecEnv dis_env;
+            dis_env.WriteBytes(kDramBase, prog_cbz);
+            const IrBlock blk = dis_env.translator.TranslateBlock(dis_env.cpu, dis_env.csrs,
+                                                                  dis_env.mmu, kDramBase);
+            const auto tb_res = dis_env.backend.Compile(blk, dis_env.code_cache);
+            ASSERT_TRUE(tb_res.IsOk()) << tb_res.GetStatus().Message();
+            const CompiledTb& tb0 = tb_res.Value();
+            const auto arm_res = Disassembler::DisassembleArm64(
+                static_cast<const uint8_t*>(tb0.entry), tb0.code_size,
+                reinterpret_cast<uint64_t>(tb0.entry));
+            ASSERT_TRUE(arm_res.IsOk()) << arm_res.GetStatus().Message();
+            const std::string& arm = arm_res.Value();
+            EXPECT_NE(arm.find("add "), std::string::npos) << arm;
+            EXPECT_NE(arm.find("#7"), std::string::npos) << arm;
+            EXPECT_NE(arm.find("cbz "), std::string::npos) << arm;
+        }
+
+        // Program B: `slti a0, a1, 10; bne a0, x0, +8; addi a2, x0, 1; ecall`
+        // Must reuse live NZCV from `cmp a1, #10` and emit `b.lt` directly with only ONE `cmp`!
+        std::vector<uint8_t> prog_slti_bne;
+        PushU32(prog_slti_bne, EncodeI(10, 11, 2U, 10, 0x13U));  // slti a0, a1, 10
+        PushU32(prog_slti_bne, EncodeB(8, 0, 10, 1U, 0x63U));    // bne a0, x0, +8
+        PushU32(prog_slti_bne, EncodeI(1, 0, 0U, 12, 0x13U));    // addi a2, x0, 1
+        PushU32(prog_slti_bne, 0x00000073U);                     // ecall
+
+        for (uint64_t a1_val : {uint64_t{3}, uint64_t{10}, uint64_t{25}}) {
+            CpuState init{};
+            init.pc = kDramBase;
+            init.gpr[11] = a1_val;
+            RunAndCompare(prog_slti_bne, init, {}, /*max_tbs=*/4);
+        }
+        {
+            ExecEnv dis_env;
+            dis_env.WriteBytes(kDramBase, prog_slti_bne);
+            const IrBlock blk = dis_env.translator.TranslateBlock(dis_env.cpu, dis_env.csrs,
+                                                                  dis_env.mmu, kDramBase);
+            const auto tb_res = dis_env.backend.Compile(blk, dis_env.code_cache);
+            ASSERT_TRUE(tb_res.IsOk()) << tb_res.GetStatus().Message();
+            const CompiledTb& tb0 = tb_res.Value();
+            const auto arm_res = Disassembler::DisassembleArm64(
+                static_cast<const uint8_t*>(tb0.entry), tb0.code_size,
+                reinterpret_cast<uint64_t>(tb0.entry));
+            ASSERT_TRUE(arm_res.IsOk()) << arm_res.GetStatus().Message();
+            const std::string& arm = arm_res.Value();
+            EXPECT_NE(arm.find("cmp "), std::string::npos) << arm;
+            EXPECT_NE(arm.find("#0xa"), std::string::npos) << arm;
+            EXPECT_NE(arm.find("b.lt "), std::string::npos) << arm;
+
+            size_t cmp_count = 0;
+            size_t pos = 0;
+            while ((pos = arm.find("cmp ", pos)) != std::string::npos) {
+                ++cmp_count;
+                pos += 4;
+            }
+            EXPECT_EQ(cmp_count, 1U) << "Expected single cmp (reused NZCV) in:\n" << arm;
+        }
+
+        // Program C: `slti a0, a1, 10; ld a3, 0(a4); bne a0, x0, +8; addi a2, x0, 1; ecall`
+        // Intervening `ld` clobbers NZCV (SoftTLB tag check), so `LiveNzcv` MUST be
+        // invalidated and `bne` MUST test `a0` directly (`cbnz`), producing bit-identical
+        // results for both taken and not-taken cases!
+        std::vector<uint8_t> prog_clobbered_nzcv;
+        PushU32(prog_clobbered_nzcv, EncodeI(10, 11, 2U, 10, 0x13U));  // slti a0, a1, 10
+        PushU32(prog_clobbered_nzcv, EncodeI(0, 14, 3U, 13, 0x03U));   // ld a3, 0(a4)
+        PushU32(prog_clobbered_nzcv, EncodeB(8, 0, 10, 1U, 0x63U));    // bne a0, x0, +8
+        PushU32(prog_clobbered_nzcv, EncodeI(1, 0, 0U, 12, 0x13U));    // addi a2, x0, 1
+        PushU32(prog_clobbered_nzcv, 0x00000073U);                     // ecall
+
+        for (uint64_t a1_val : {uint64_t{3}, uint64_t{10}, uint64_t{25}}) {
+            CpuState init{};
+            init.pc = kDramBase;
+            init.gpr[11] = a1_val;
+            init.gpr[14] = kDramBase + 0x4000ULL;
+            RunAndCompare(prog_clobbered_nzcv, init, {}, /*max_tbs=*/4);
+        }
+    }
+}
+
 }  // namespace

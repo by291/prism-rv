@@ -54,6 +54,10 @@ struct RegAllocResult {
 };
 
 // Performs intra-TB linear-scan register allocation over `block` for `target`.
-RegAllocResult AllocateRegisters(const IrBlock& block, const TargetRegInfo& target);
+// When `elided_temps` is non-null, any temp with `(*elided_temps)[t] != 0`
+// (for example, a `CONST_I64` folded into an ARM64 immediate operand) is
+// skipped and consumes neither a physical register nor a stack spill slot.
+RegAllocResult AllocateRegisters(const IrBlock& block, const TargetRegInfo& target,
+                                 const std::vector<uint8_t>* elided_temps = nullptr);
 
 }  // namespace prism

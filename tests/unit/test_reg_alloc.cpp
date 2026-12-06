@@ -599,4 +599,62 @@ TEST(RegAllocTest, OddSpillCountAlignsToSixteenAndSequentialSpillsReuseSlots) {
     EXPECT_EQ(res.spill_bytes_needed, 32U);
 }
 
+TEST(RegAllocTest, ElidedTempsConsumeNoRegistersOrSpillSlots) {
+    // A 4-register synthetic pool would normally spill heavily when 10 `CONST_I64`
+    // temps are simultaneously live alongside 4 live GPR temps. Marking those 10
+    // constants in `elided_temps` must skip allocating registers or spill slots
+    // for them so `spill_bytes_needed == 0`.
+    const prism::TargetRegInfo four_reg_target{
+        .caller_saved = {0, 1},
+        .callee_saved = {22, 23},
+        .spill_slot_bytes = 8,
+    };
+
+    prism::IrBuilder b(0x80000000ULL);
+    // Keep 3 GPR temps live across the loop so that together with each `ADD`
+    // destination (closed intervals `[start, end]`), peak non-elided live count
+    // is exactly 4 — fitting the 4-register pool with 0 spills once constants
+    // are elided, while spilling heavily when the 10 constants are not elided.
+    std::vector<prism::IrTemp> gpr_temps;
+    for (int i = 0; i < 3; ++i) {
+        gpr_temps.push_back(b.EmitReadGpr(static_cast<prism::RegIdx>(10 + i)));
+    }
+
+    std::vector<prism::IrTemp> const_temps;
+    for (int i = 0; i < 10; ++i) {
+        const_temps.push_back(b.EmitConst(static_cast<uint64_t>(i + 1)));
+    }
+
+    // Consume all 10 constants after all 3 GPR temps are live; if constants were
+    // not elided, 13 temps would overlap simultaneously on a 4-register pool.
+    for (int i = 0; i < 10; ++i) {
+        const prism::IrTemp base = gpr_temps[static_cast<size_t>(i % 3)];
+        const prism::IrTemp sum = b.EmitAlu(prism::IrOp::ADD, base, const_temps[i]);
+        b.EmitWriteGpr(static_cast<prism::RegIdx>(10 + (i % 3)), sum);
+        gpr_temps[static_cast<size_t>(i % 3)] = sum;
+    }
+    b.EmitExitDirect(0, 0x80000028ULL, 10);
+
+    std::string err;
+    ASSERT_TRUE(prism::VerifyIr(b.Block(), &err)) << err;
+
+    // Baseline without `elided_temps` must spill on the 4-register pool.
+    const prism::RegAllocResult baseline = prism::AllocateRegisters(b.Block(), four_reg_target);
+    EXPECT_GT(baseline.spill_bytes_needed, 0U);
+
+    // With all 10 constants marked elided, none receive registers or spill slots.
+    std::vector<uint8_t> elided(b.Block().temp_count, 0U);
+    for (prism::IrTemp c : const_temps) {
+        elided[c] = 1U;
+    }
+
+    const prism::RegAllocResult res = prism::AllocateRegisters(b.Block(), four_reg_target, &elided);
+    ASSERT_EQ(res.locations.size(), b.Block().temp_count);
+    EXPECT_EQ(res.spill_bytes_needed, 0U);
+    for (prism::IrTemp c : const_temps) {
+        EXPECT_FALSE(res.locations[c].is_spilled) << "elided temp t" << c;
+        EXPECT_EQ(res.locations[c].reg, prism::kNoPhysReg) << "elided temp t" << c;
+    }
+}
+
 }  // namespace

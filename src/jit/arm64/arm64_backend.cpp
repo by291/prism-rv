@@ -96,6 +96,235 @@ Status MakeAsmError(asmjit::Error err, const char* step) {
                           asmjit::DebugUtils::errorAsString(err));
 }
 
+// Which operand slot (if any) of an IR instruction is folded into an inline
+// ARM64 immediate operand instead of reading a materialized `CONST_I64` temp.
+enum class FoldSlot : uint8_t {
+    NONE = 0,  // Neither operand is folded; emit register-register form.
+    SRC1 = 1,  // `inst.src1` is folded as an immediate (commutative ops / swapped cmp).
+    SRC2 = 2,  // `inst.src2` is folded as an immediate.
+};
+
+// Backend-internal immediate-folding and branch-target plan for one `IrBlock`.
+struct Arm64FoldingPlan {
+    std::vector<uint8_t> elided_temps;  // Non-zero iff `CONST_I64` needs no reg/materialization.
+    std::vector<uint8_t> is_const;      // Non-zero iff temp has a single `CONST_I64` def.
+    std::vector<uint64_t> const_val;    // Constant value for single-def `CONST_I64` temps.
+    std::vector<FoldSlot> fold_slot;    // Per-instruction immediate-folding choice.
+    std::vector<uint8_t> is_branch_target;  // Non-zero iff any `BRANCH_COND` targets this inst.
+};
+
+// Tracks whether ARM64 NZCV flags currently reflect the comparison of a prior
+// `SET_COND` instruction, allowing a subsequent `BRANCH_COND(EQ/NE, dst, 0)`
+// (e.g., RV64 `slti a0, a1, 10; bne a0, x0, target`) to branch directly on
+// live flags without emitting an extra `cmp` or `cbz`/`cbnz`.
+struct LiveNzcv {
+    IrTemp temp = kInvalidTemp;                                 // `SET_COND` dst holding 0/1.
+    asmjit::arm::CondCode arm_cc = asmjit::arm::CondCode::kEQ;  // Condition where `temp == 1`.
+
+    void Clear() noexcept { temp = kInvalidTemp; }
+};
+
+bool IsArm64AddSubImm(uint64_t val) noexcept {
+    return asmjit::arm::Utils::isAddSubImm(val);
+}
+
+bool CanFoldAddSub64(uint64_t val) noexcept {
+    return IsArm64AddSubImm(val) || IsArm64AddSubImm(0ULL - val);
+}
+
+bool CanFoldAddSub32(uint64_t val) noexcept {
+    const uint32_t imm32 = static_cast<uint32_t>(val);
+    const uint32_t neg32 = static_cast<uint32_t>(0U - imm32);
+    return IsArm64AddSubImm(imm32) || IsArm64AddSubImm(neg32);
+}
+
+bool IsArm64LogicalImm64(uint64_t val) noexcept {
+    return asmjit::arm::Utils::isLogicalImm(val, 64);
+}
+
+bool CanFoldCmp64(uint64_t val) noexcept {
+    // Both `cmp x, #val` (`val` encodable) and `cmn x, #-val` (`-val` encodable,
+    // `val != 0`) produce identical N/Z/C/V flags to `cmp x, x_const`.
+    return IsArm64AddSubImm(val) || IsArm64AddSubImm(0ULL - val);
+}
+
+// Scans a verified `IrBlock` once to identify single-definition `CONST_I64`
+// temporaries eligible for ARM64 immediate folding, per-instruction fold slots,
+// and branch-target indices (for conservative `LiveNzcv` invalidation).
+Arm64FoldingPlan AnalyzeArm64Folding(const IrBlock& block) {
+    Arm64FoldingPlan plan{};
+    plan.elided_temps.assign(block.temp_count, 0U);
+    plan.is_const.assign(block.temp_count, 0U);
+    plan.const_val.assign(block.temp_count, 0ULL);
+    plan.fold_slot.assign(block.insts.size(), FoldSlot::NONE);
+    plan.is_branch_target.assign(block.insts.size(), 0U);
+
+    if (block.temp_count == 0 || block.insts.empty()) {
+        return plan;
+    }
+
+    std::vector<uint32_t> def_count(block.temp_count, 0U);
+    std::vector<uint32_t> use_count(block.temp_count, 0U);
+
+    auto record_use = [&](IrTemp t) {
+        if (t != kInvalidTemp && t < block.temp_count) {
+            ++use_count[t];
+        }
+    };
+
+    // Pass 1: count definitions/uses, capture `CONST_I64` values, and mark
+    // every `BRANCH_COND` destination index so `LiveNzcv` clears at join points.
+    for (const IrInst& inst : block.insts) {
+        if (inst.dst != kInvalidTemp && inst.dst < block.temp_count) {
+            ++def_count[inst.dst];
+            if (inst.op == IrOp::CONST_I64) {
+                plan.is_const[inst.dst] = 1U;
+                plan.const_val[inst.dst] = inst.imm;
+            }
+        }
+
+        switch (inst.op) {
+            case IrOp::CONST_I64:
+            case IrOp::READ_GPR:
+            case IrOp::EXIT_DIRECT:
+                break;
+
+            case IrOp::MOV:
+            case IrOp::SEXT32:
+            case IrOp::ZEXT32:
+            case IrOp::WRITE_GPR:
+            case IrOp::GUEST_LOAD:
+            case IrOp::EXIT_INDIRECT:
+                record_use(inst.src1);
+                break;
+
+            case IrOp::BRANCH_COND:
+                record_use(inst.src1);
+                record_use(inst.src2);
+                if (inst.imm < block.insts.size()) {
+                    plan.is_branch_target[static_cast<size_t>(inst.imm)] = 1U;
+                }
+                break;
+
+            case IrOp::CALL_HELPER: {
+                const uint8_t argc = std::min<uint8_t>(inst.helper_argc, 4);
+                for (uint8_t i = 0; i < argc; ++i) {
+                    record_use(inst.helper_args[i]);
+                }
+                break;
+            }
+
+            default:
+                record_use(inst.src1);
+                record_use(inst.src2);
+                break;
+        }
+    }
+
+    // Only single-definition `CONST_I64` temporaries have an immutable constant
+    // value across the entire `IrBlock`.
+    for (IrTemp t = 0; t < block.temp_count; ++t) {
+        if (plan.is_const[t] != 0U && def_count[t] != 1U) {
+            plan.is_const[t] = 0U;
+        }
+    }
+
+    // Pass 2: pick at most one folded immediate operand per instruction and
+    // track how many uses of each constant are satisfied via immediate folding.
+    std::vector<uint32_t> folded_use_count(block.temp_count, 0U);
+    auto is_single_const = [&](IrTemp t) -> bool {
+        return t != kInvalidTemp && t < block.temp_count && plan.is_const[t] != 0U;
+    };
+
+    for (size_t i = 0; i < block.insts.size(); ++i) {
+        const IrInst& inst = block.insts[i];
+        FoldSlot chosen = FoldSlot::NONE;
+
+        switch (inst.op) {
+            case IrOp::ADD:
+                if (is_single_const(inst.src2) && CanFoldAddSub64(plan.const_val[inst.src2])) {
+                    chosen = FoldSlot::SRC2;
+                } else if (is_single_const(inst.src1) &&
+                           CanFoldAddSub64(plan.const_val[inst.src1])) {
+                    chosen = FoldSlot::SRC1;
+                }
+                break;
+
+            case IrOp::SUB:
+                if (is_single_const(inst.src2) && CanFoldAddSub64(plan.const_val[inst.src2])) {
+                    chosen = FoldSlot::SRC2;
+                }
+                break;
+
+            case IrOp::ADD_W:
+                if (is_single_const(inst.src2) && CanFoldAddSub32(plan.const_val[inst.src2])) {
+                    chosen = FoldSlot::SRC2;
+                } else if (is_single_const(inst.src1) &&
+                           CanFoldAddSub32(plan.const_val[inst.src1])) {
+                    chosen = FoldSlot::SRC1;
+                }
+                break;
+
+            case IrOp::SUB_W:
+                if (is_single_const(inst.src2) && CanFoldAddSub32(plan.const_val[inst.src2])) {
+                    chosen = FoldSlot::SRC2;
+                }
+                break;
+
+            case IrOp::SHL:
+            case IrOp::SHR_U:
+            case IrOp::SHR_S:
+            case IrOp::SHL_W:
+            case IrOp::SHR_UW:
+            case IrOp::SHR_SW:
+                if (is_single_const(inst.src2)) {
+                    chosen = FoldSlot::SRC2;
+                }
+                break;
+
+            case IrOp::AND:
+            case IrOp::OR:
+            case IrOp::XOR:
+                if (is_single_const(inst.src2) && IsArm64LogicalImm64(plan.const_val[inst.src2])) {
+                    chosen = FoldSlot::SRC2;
+                } else if (is_single_const(inst.src1) &&
+                           IsArm64LogicalImm64(plan.const_val[inst.src1])) {
+                    chosen = FoldSlot::SRC1;
+                }
+                break;
+
+            case IrOp::SET_COND:
+            case IrOp::BRANCH_COND:
+                if (is_single_const(inst.src2) && CanFoldCmp64(plan.const_val[inst.src2])) {
+                    chosen = FoldSlot::SRC2;
+                } else if (is_single_const(inst.src1) && CanFoldCmp64(plan.const_val[inst.src1])) {
+                    chosen = FoldSlot::SRC1;
+                }
+                break;
+
+            default:
+                break;
+        }
+
+        plan.fold_slot[i] = chosen;
+        if (chosen == FoldSlot::SRC1) {
+            ++folded_use_count[inst.src1];
+        } else if (chosen == FoldSlot::SRC2) {
+            ++folded_use_count[inst.src2];
+        }
+    }
+
+    // Elide a `CONST_I64` temp iff EVERY use in the block is folded into an
+    // immediate slot, ensuring `RegAlloc` skips allocating a register or spill.
+    for (IrTemp t = 0; t < block.temp_count; ++t) {
+        if (plan.is_const[t] != 0U && use_count[t] > 0U && folded_use_count[t] == use_count[t]) {
+            plan.elided_temps[t] = 1U;
+        }
+    }
+
+    return plan;
+}
+
 // Deferred out-of-line slow-path stub descriptor for `GuestLoad` / `GuestStore`.
 struct MemSlowStub {
     IrInst inst;
@@ -107,10 +336,12 @@ struct MemSlowStub {
 struct EmitCtx {
     asmjit::a64::Assembler& a;
     const IrBlock& block;
+    const Arm64FoldingPlan& folding;
     const RegAllocResult& regalloc;
     const RuntimeHelperTable& helpers;
     void* exit_epilogue_addr = nullptr;
     Status error = Status::Ok();
+    LiveNzcv live_nzcv{};
 
     std::vector<asmjit::Label> inst_labels;
     asmjit::Label exit_budget_label;
@@ -126,10 +357,12 @@ struct EmitCtx {
     bool needs_indirect_exit = false;
     std::vector<MemSlowStub> mem_slow_stubs;
 
-    EmitCtx(asmjit::a64::Assembler& assembler, const IrBlock& ir_block, const RegAllocResult& ra,
+    EmitCtx(asmjit::a64::Assembler& assembler, const IrBlock& ir_block,
+            const Arm64FoldingPlan& fold_plan, const RegAllocResult& ra,
             const RuntimeHelperTable& helper_table, void* epilogue_addr)
         : a(assembler),
           block(ir_block),
+          folding(fold_plan),
           regalloc(ra),
           helpers(helper_table),
           exit_epilogue_addr(epilogue_addr),
@@ -218,6 +451,151 @@ asmjit::arm::CondCode ToArmCc(EmitCtx& ctx, CondCode cc) {
         ctx.error = Status::Error(ErrorCode::INVALID_ARGUMENT, "Arm64Backend: invalid IR CondCode");
     }
     return asmjit::arm::CondCode::kEQ;
+}
+
+// Returns the ARM64 condition for `(src2 <op> src1)` when the constant operand
+// was in `src1` and we emit `cmp/cmn src2, #imm` (`c < a` becomes `a > c`, etc.).
+asmjit::arm::CondCode SwapArmCc(EmitCtx& ctx, CondCode cc) {
+    switch (cc) {
+        case CondCode::EQ:
+            return asmjit::arm::CondCode::kEQ;
+        case CondCode::NE:
+            return asmjit::arm::CondCode::kNE;
+        case CondCode::LT:
+            return asmjit::arm::CondCode::kGT;
+        case CondCode::LT_U:
+            return asmjit::arm::CondCode::kHI;
+        case CondCode::GE:
+            return asmjit::arm::CondCode::kLE;
+        case CondCode::GE_U:
+            return asmjit::arm::CondCode::kLS;
+    }
+    if (ctx.error.IsOk()) {
+        ctx.error = Status::Error(ErrorCode::INVALID_ARGUMENT, "Arm64Backend: invalid IR CondCode");
+    }
+    return asmjit::arm::CondCode::kEQ;
+}
+
+// Returns the logical inverse of an ARM64 condition code (used when `BRANCH_COND`
+// tests `EQ 0` against a live NZCV result from a preceding `SET_COND`).
+asmjit::arm::CondCode InvertArmCc(asmjit::arm::CondCode cc) noexcept {
+    switch (cc) {
+        case asmjit::arm::CondCode::kEQ:
+            return asmjit::arm::CondCode::kNE;
+        case asmjit::arm::CondCode::kNE:
+            return asmjit::arm::CondCode::kEQ;
+        case asmjit::arm::CondCode::kLT:
+            return asmjit::arm::CondCode::kGE;
+        case asmjit::arm::CondCode::kGE:
+            return asmjit::arm::CondCode::kLT;
+        case asmjit::arm::CondCode::kGT:
+            return asmjit::arm::CondCode::kLE;
+        case asmjit::arm::CondCode::kLE:
+            return asmjit::arm::CondCode::kGT;
+        case asmjit::arm::CondCode::kLO:
+            return asmjit::arm::CondCode::kHS;
+        case asmjit::arm::CondCode::kHS:
+            return asmjit::arm::CondCode::kLO;
+        case asmjit::arm::CondCode::kHI:
+            return asmjit::arm::CondCode::kLS;
+        case asmjit::arm::CondCode::kLS:
+            return asmjit::arm::CondCode::kHI;
+        default:
+            return asmjit::arm::negateCond(cc);
+    }
+}
+
+// Emits a 64-bit immediate `add`/`sub` (switching `add` <-> `sub` for negated
+// immediates and using `lsl #12` for shifted 12-bit values).
+void EmitAddSubImm64(EmitCtx& ctx, const asmjit::a64::GpX& d, const asmjit::a64::GpX& a1,
+                     bool is_sub, uint64_t val) {
+    if (val == 0ULL) {
+        if (d.id() != a1.id()) {
+            ctx.Check(ctx.a.mov(d, a1), "mov addsub_imm0");
+        }
+        return;
+    }
+
+    bool use_sub = is_sub;
+    uint64_t mag = val;
+    if (!IsArm64AddSubImm(val)) {
+        use_sub = !is_sub;
+        mag = 0ULL - val;
+    }
+
+    if (mag <= 0xFFFULL) {
+        if (use_sub) {
+            ctx.Check(ctx.a.sub(d, a1, mag), "sub imm64");
+        } else {
+            ctx.Check(ctx.a.add(d, a1, mag), "add imm64");
+        }
+    } else {
+        if (use_sub) {
+            ctx.Check(ctx.a.sub(d, a1, mag >> 12, asmjit::arm::lsl(12)), "sub imm64 lsl12");
+        } else {
+            ctx.Check(ctx.a.add(d, a1, mag >> 12, asmjit::arm::lsl(12)), "add imm64 lsl12");
+        }
+    }
+}
+
+// Emits a 32-bit immediate `add`/`sub` (prior to `sxtw`) using 32-bit modular
+// negation so negative RV64 `addiw` immediates fold into `sub w..., #mag`.
+void EmitAddSubImm32(EmitCtx& ctx, const asmjit::a64::GpW& d, const asmjit::a64::GpW& a1,
+                     bool is_sub, uint64_t val) {
+    const uint32_t imm32 = static_cast<uint32_t>(val);
+    if (imm32 == 0U) {
+        if (d.id() != a1.id()) {
+            ctx.Check(ctx.a.mov(d, a1), "mov addsubw_imm0");
+        }
+        return;
+    }
+
+    bool use_sub = is_sub;
+    uint32_t mag = imm32;
+    if (!IsArm64AddSubImm(imm32)) {
+        use_sub = !is_sub;
+        mag = static_cast<uint32_t>(0U - imm32);
+    }
+
+    if (mag <= 0xFFFU) {
+        if (use_sub) {
+            ctx.Check(ctx.a.sub(d, a1, mag), "sub imm32");
+        } else {
+            ctx.Check(ctx.a.add(d, a1, mag), "add imm32");
+        }
+    } else {
+        if (use_sub) {
+            ctx.Check(ctx.a.sub(d, a1, mag >> 12, asmjit::arm::lsl(12)), "sub imm32 lsl12");
+        } else {
+            ctx.Check(ctx.a.add(d, a1, mag >> 12, asmjit::arm::lsl(12)), "add imm32 lsl12");
+        }
+    }
+}
+
+// Emits `cmp reg, #val` (when `val` is encodable, including `0`) or
+// `cmn reg, #-val` (for negative encodable values `-4095..-1` or shifted).
+void EmitCmpImm64(EmitCtx& ctx, const asmjit::a64::GpX& reg, uint64_t val) {
+    if (IsArm64AddSubImm(val)) {
+        if (val <= 0xFFFULL) {
+            ctx.Check(ctx.a.cmp(reg, val), "cmp imm64");
+        } else {
+            // `cmp reg, #imm, lsl #12` is architectural alias for `subs xzr, reg, #imm, lsl #12`.
+            ctx.Check(ctx.a.subs(asmjit::a64::xzr, reg, val >> 12, asmjit::arm::lsl(12)),
+                      "cmp imm64 lsl12");
+        }
+        return;
+    }
+
+    // `val != 0` is guaranteed because `0` passes `IsArm64AddSubImm(0)` above,
+    // so `cmn reg, #neg` sets identical N/Z/C/V flags to `cmp reg, #val`.
+    const uint64_t neg = 0ULL - val;
+    if (neg <= 0xFFFULL) {
+        ctx.Check(ctx.a.cmn(reg, neg), "cmn imm64");
+    } else {
+        // `cmn reg, #imm, lsl #12` is architectural alias for `adds xzr, reg, #imm, lsl #12`.
+        ctx.Check(ctx.a.adds(asmjit::a64::xzr, reg, neg >> 12, asmjit::arm::lsl(12)),
+                  "cmn imm64 lsl12");
+    }
 }
 
 // Emits an arbitrary 64-bit constant into `rd` using `movz` + non-zero `movk`.
@@ -574,13 +952,34 @@ void EmitUnsignedDivRem(EmitCtx& ctx, const IrInst& inst, bool is_rem, bool is_w
 void EmitInst(EmitCtx& ctx, size_t idx) {
     asmjit::a64::Assembler& a = ctx.a;
     const IrInst& inst = ctx.block.insts[idx];
+    const FoldSlot fold = ctx.folding.fold_slot[idx];
     ctx.Check(a.bind(ctx.inst_labels[idx]), "bind inst_label");
+
+    // Any incoming branch target merges control flow from another path whose
+    // NZCV flags may differ, so conservatively invalidate `live_nzcv`.
+    if (ctx.folding.is_branch_target[idx] != 0U) {
+        ctx.live_nzcv.Clear();
+    }
+
+    // Helper for flag-preserving ops: keep `live_nzcv` intact unless this
+    // instruction overwrites the temp currently associated with NZCV.
+    auto clear_nzcv_if_redefined = [&](IrTemp dst) {
+        if (dst != kInvalidTemp && dst == ctx.live_nzcv.temp) {
+            ctx.live_nzcv.Clear();
+        }
+    };
 
     switch (inst.op) {
         case IrOp::CONST_I64: {
+            // Constants whose uses are all folded into immediate operands are
+            // skipped completely (zero machine instructions, zero registers).
+            if (ctx.folding.elided_temps[inst.dst] != 0U) {
+                return;
+            }
             const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x16);
             EmitMovU64(ctx, d, inst.imm);
             ctx.CommitDst(inst.dst, d);
+            clear_nzcv_if_redefined(inst.dst);
             return;
         }
 
@@ -600,6 +999,7 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
                 ctx.LoadSpill(asmjit::a64::x16, src_loc.spill_offset);
                 ctx.StoreSpill(asmjit::a64::x16, dst_loc.spill_offset);
             }
+            clear_nzcv_if_redefined(inst.dst);
             return;
         }
 
@@ -613,6 +1013,7 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
                           "ldr gpr");
             }
             ctx.CommitDst(inst.dst, d);
+            clear_nzcv_if_redefined(inst.dst);
             return;
         }
 
@@ -638,9 +1039,57 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
         case IrOp::SHL:
         case IrOp::SHR_U:
         case IrOp::SHR_S: {
+            const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x28);
+
+            if (fold != FoldSlot::NONE) {
+                const IrTemp var_temp = (fold == FoldSlot::SRC2) ? inst.src1 : inst.src2;
+                const IrTemp imm_temp = (fold == FoldSlot::SRC2) ? inst.src2 : inst.src1;
+                const uint64_t imm_val = ctx.folding.const_val[imm_temp];
+                const asmjit::a64::GpX a1 = ctx.ReadTemp(var_temp, asmjit::a64::x16);
+
+                switch (inst.op) {
+                    case IrOp::ADD:
+                        EmitAddSubImm64(ctx, d, a1, /*is_sub=*/false, imm_val);
+                        break;
+                    case IrOp::SUB:
+                        EmitAddSubImm64(ctx, d, a1, /*is_sub=*/true, imm_val);
+                        break;
+                    case IrOp::AND:
+                        ctx.Check(a.and_(d, a1, imm_val), "and imm");
+                        break;
+                    case IrOp::OR:
+                        ctx.Check(a.orr(d, a1, imm_val), "orr imm");
+                        break;
+                    case IrOp::XOR:
+                        ctx.Check(a.eor(d, a1, imm_val), "eor imm");
+                        break;
+                    case IrOp::SHL:
+                    case IrOp::SHR_U:
+                    case IrOp::SHR_S: {
+                        const uint32_t shamt = static_cast<uint32_t>(imm_val & 63ULL);
+                        if (shamt == 0U) {
+                            if (d.id() != a1.id()) {
+                                ctx.Check(a.mov(d, a1), "mov shift0");
+                            }
+                        } else if (inst.op == IrOp::SHL) {
+                            ctx.Check(a.lsl(d, a1, shamt), "lsl imm");
+                        } else if (inst.op == IrOp::SHR_U) {
+                            ctx.Check(a.lsr(d, a1, shamt), "lsr imm");
+                        } else {
+                            ctx.Check(a.asr(d, a1, shamt), "asr imm");
+                        }
+                        break;
+                    }
+                    default:
+                        break;
+                }
+                ctx.CommitDst(inst.dst, d);
+                clear_nzcv_if_redefined(inst.dst);
+                return;
+            }
+
             const asmjit::a64::GpX a1 = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
             const asmjit::a64::GpX a2 = ctx.ReadTemp(inst.src2, asmjit::a64::x17);
-            const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x28);
             switch (inst.op) {
                 case IrOp::ADD:
                     ctx.Check(a.add(d, a1, a2), "add");
@@ -679,6 +1128,7 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
                     break;
             }
             ctx.CommitDst(inst.dst, d);
+            clear_nzcv_if_redefined(inst.dst);
             return;
         }
 
@@ -692,32 +1142,41 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
             ctx.Check(a.and_(asmjit::a64::x16, asmjit::a64::x16, a2), "and sign_corr");
             ctx.Check(a.sub(d, asmjit::a64::x28, asmjit::a64::x16), "sub mulhsu");
             ctx.CommitDst(inst.dst, d);
+            clear_nzcv_if_redefined(inst.dst);
             return;
         }
 
         case IrOp::DIV:
             EmitSignedDivRem(ctx, inst, /*is_rem=*/false, /*is_w=*/false);
+            ctx.live_nzcv.Clear();
             return;
         case IrOp::REM:
             EmitSignedDivRem(ctx, inst, /*is_rem=*/true, /*is_w=*/false);
+            ctx.live_nzcv.Clear();
             return;
         case IrOp::DIV_W:
             EmitSignedDivRem(ctx, inst, /*is_rem=*/false, /*is_w=*/true);
+            ctx.live_nzcv.Clear();
             return;
         case IrOp::REM_W:
             EmitSignedDivRem(ctx, inst, /*is_rem=*/true, /*is_w=*/true);
+            ctx.live_nzcv.Clear();
             return;
         case IrOp::DIV_U:
             EmitUnsignedDivRem(ctx, inst, /*is_rem=*/false, /*is_w=*/false);
+            ctx.live_nzcv.Clear();
             return;
         case IrOp::REM_U:
             EmitUnsignedDivRem(ctx, inst, /*is_rem=*/true, /*is_w=*/false);
+            ctx.live_nzcv.Clear();
             return;
         case IrOp::DIV_UW:
             EmitUnsignedDivRem(ctx, inst, /*is_rem=*/false, /*is_w=*/true);
+            ctx.live_nzcv.Clear();
             return;
         case IrOp::REM_UW:
             EmitUnsignedDivRem(ctx, inst, /*is_rem=*/true, /*is_w=*/true);
+            ctx.live_nzcv.Clear();
             return;
 
         case IrOp::ADD_W:
@@ -726,9 +1185,51 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
         case IrOp::SHL_W:
         case IrOp::SHR_UW:
         case IrOp::SHR_SW: {
+            const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x28);
+
+            if (fold != FoldSlot::NONE) {
+                const IrTemp var_temp = (fold == FoldSlot::SRC2) ? inst.src1 : inst.src2;
+                const IrTemp imm_temp = (fold == FoldSlot::SRC2) ? inst.src2 : inst.src1;
+                const uint64_t imm_val = ctx.folding.const_val[imm_temp];
+                const asmjit::a64::GpX a1 = ctx.ReadTemp(var_temp, asmjit::a64::x16);
+
+                switch (inst.op) {
+                    case IrOp::ADD_W:
+                        EmitAddSubImm32(ctx, d.w(), a1.w(), /*is_sub=*/false, imm_val);
+                        ctx.Check(a.sxtw(d, d.w()), "sxtw");
+                        break;
+                    case IrOp::SUB_W:
+                        EmitAddSubImm32(ctx, d.w(), a1.w(), /*is_sub=*/true, imm_val);
+                        ctx.Check(a.sxtw(d, d.w()), "sxtw");
+                        break;
+                    case IrOp::SHL_W:
+                    case IrOp::SHR_UW:
+                    case IrOp::SHR_SW: {
+                        const uint32_t shamt = static_cast<uint32_t>(imm_val & 31ULL);
+                        if (shamt == 0U) {
+                            ctx.Check(a.sxtw(d, a1.w()), "sxtw shiftw0");
+                        } else {
+                            if (inst.op == IrOp::SHL_W) {
+                                ctx.Check(a.lsl(d.w(), a1.w(), shamt), "lslw imm");
+                            } else if (inst.op == IrOp::SHR_UW) {
+                                ctx.Check(a.lsr(d.w(), a1.w(), shamt), "lsrw imm");
+                            } else {
+                                ctx.Check(a.asr(d.w(), a1.w(), shamt), "asrw imm");
+                            }
+                            ctx.Check(a.sxtw(d, d.w()), "sxtw");
+                        }
+                        break;
+                    }
+                    default:
+                        break;
+                }
+                ctx.CommitDst(inst.dst, d);
+                clear_nzcv_if_redefined(inst.dst);
+                return;
+            }
+
             const asmjit::a64::GpX a1 = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
             const asmjit::a64::GpX a2 = ctx.ReadTemp(inst.src2, asmjit::a64::x17);
-            const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x28);
             switch (inst.op) {
                 case IrOp::ADD_W:
                     ctx.Check(a.add(d.w(), a1.w(), a2.w()), "addw");
@@ -753,6 +1254,7 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
             }
             ctx.Check(a.sxtw(d, d.w()), "sxtw");
             ctx.CommitDst(inst.dst, d);
+            clear_nzcv_if_redefined(inst.dst);
             return;
         }
 
@@ -761,6 +1263,7 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
             const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x16);
             ctx.Check(a.sxtw(d, s.w()), "sxtw");
             ctx.CommitDst(inst.dst, d);
+            clear_nzcv_if_redefined(inst.dst);
             return;
         }
 
@@ -769,20 +1272,38 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
             const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x16);
             ctx.Check(a.mov(d.w(), s.w()), "zext32");
             ctx.CommitDst(inst.dst, d);
+            clear_nzcv_if_redefined(inst.dst);
             return;
         }
 
         case IrOp::SET_COND: {
-            const asmjit::a64::GpX a1 = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
-            const asmjit::a64::GpX a2 = ctx.ReadTemp(inst.src2, asmjit::a64::x17);
+            const CondCode cc = static_cast<CondCode>(inst.subop);
             const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x28);
-            ctx.Check(a.cmp(a1, a2), "cmp set_cond");
-            ctx.Check(a.cset(d, ToArmCc(ctx, static_cast<CondCode>(inst.subop))), "cset");
+            asmjit::arm::CondCode arm_cc = ToArmCc(ctx, cc);
+
+            if (fold == FoldSlot::SRC2) {
+                const asmjit::a64::GpX a1 = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
+                EmitCmpImm64(ctx, a1, ctx.folding.const_val[inst.src2]);
+            } else if (fold == FoldSlot::SRC1) {
+                const asmjit::a64::GpX a2 = ctx.ReadTemp(inst.src2, asmjit::a64::x16);
+                EmitCmpImm64(ctx, a2, ctx.folding.const_val[inst.src1]);
+                arm_cc = SwapArmCc(ctx, cc);
+            } else {
+                const asmjit::a64::GpX a1 = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
+                const asmjit::a64::GpX a2 = ctx.ReadTemp(inst.src2, asmjit::a64::x17);
+                ctx.Check(a.cmp(a1, a2), "cmp set_cond");
+            }
+
+            ctx.Check(a.cset(d, arm_cc), "cset");
             ctx.CommitDst(inst.dst, d);
+            // Record the live NZCV flags so a following `BRANCH_COND(EQ/NE, dst, 0)`
+            // across flag-preserving `WRITE_GPR` can branch directly on `arm_cc`.
+            ctx.live_nzcv = LiveNzcv{inst.dst, arm_cc};
             return;
         }
 
         case IrOp::GUEST_LOAD: {
+            ctx.live_nzcv.Clear();
             const asmjit::Label slow_label = a.newLabel();
             const asmjit::Label resume_label = a.newLabel();
             const asmjit::a64::GpX vaddr_reg =
@@ -820,6 +1341,7 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
         }
 
         case IrOp::GUEST_STORE: {
+            ctx.live_nzcv.Clear();
             const asmjit::Label slow_label = a.newLabel();
             const asmjit::Label resume_label = a.newLabel();
             const asmjit::a64::GpX vaddr_reg =
@@ -850,16 +1372,57 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
         }
 
         case IrOp::BRANCH_COND: {
+            const CondCode cc = static_cast<CondCode>(inst.subop);
+            const asmjit::Label target_label = ctx.inst_labels[static_cast<size_t>(inst.imm)];
+
+            if (fold != FoldSlot::NONE) {
+                const IrTemp var_temp = (fold == FoldSlot::SRC2) ? inst.src1 : inst.src2;
+                const IrTemp imm_temp = (fold == FoldSlot::SRC2) ? inst.src2 : inst.src1;
+                const uint64_t imm_val = ctx.folding.const_val[imm_temp];
+
+                // Fast path 1: `EQ`/`NE` against `0` can directly reuse live NZCV
+                // flags from an earlier `SET_COND` (zero `cmp`, zero `cbz`/`cbnz`),
+                // or otherwise emit a single-instruction `cbz`/`cbnz`.
+                if (imm_val == 0ULL && (cc == CondCode::EQ || cc == CondCode::NE)) {
+                    if (ctx.live_nzcv.temp != kInvalidTemp && ctx.live_nzcv.temp == var_temp) {
+                        const asmjit::arm::CondCode br_cc = (cc == CondCode::NE)
+                                                                ? ctx.live_nzcv.arm_cc
+                                                                : InvertArmCc(ctx.live_nzcv.arm_cc);
+                        ctx.Check(a.b(br_cc, target_label), "b.cc live_nzcv");
+                        ctx.live_nzcv.Clear();
+                        return;
+                    }
+
+                    const asmjit::a64::GpX reg = ctx.ReadTemp(var_temp, asmjit::a64::x16);
+                    if (cc == CondCode::EQ) {
+                        ctx.Check(a.cbz(reg, target_label), "cbz br_cond");
+                    } else {
+                        ctx.Check(a.cbnz(reg, target_label), "cbnz br_cond");
+                    }
+                    ctx.live_nzcv.Clear();
+                    return;
+                }
+
+                // Fast path 2: immediate `cmp`/`cmn` + `b.<cc>`.
+                const asmjit::a64::GpX reg = ctx.ReadTemp(var_temp, asmjit::a64::x16);
+                EmitCmpImm64(ctx, reg, imm_val);
+                const asmjit::arm::CondCode arm_cc =
+                    (fold == FoldSlot::SRC2) ? ToArmCc(ctx, cc) : SwapArmCc(ctx, cc);
+                ctx.Check(a.b(arm_cc, target_label), "b.cc imm");
+                ctx.live_nzcv.Clear();
+                return;
+            }
+
             const asmjit::a64::GpX a1 = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
             const asmjit::a64::GpX a2 = ctx.ReadTemp(inst.src2, asmjit::a64::x17);
             ctx.Check(a.cmp(a1, a2), "cmp br_cond");
-            ctx.Check(a.b(ToArmCc(ctx, static_cast<CondCode>(inst.subop)),
-                          ctx.inst_labels[static_cast<size_t>(inst.imm)]),
-                      "b.cc");
+            ctx.Check(a.b(ToArmCc(ctx, cc), target_label), "b.cc");
+            ctx.live_nzcv.Clear();
             return;
         }
 
         case IrOp::EXIT_DIRECT: {
+            ctx.live_nzcv.Clear();
             const uint8_t slot = inst.subop;
             EmitRetireAndConsumeBudget(ctx, inst.insns_so_far);
             ctx.direct_slot_used[slot] = true;
@@ -872,6 +1435,7 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
         }
 
         case IrOp::EXIT_INDIRECT: {
+            ctx.live_nzcv.Clear();
             ctx.needs_indirect_exit = true;
             const asmjit::a64::GpX target = ctx.ReadTemp(inst.src1, asmjit::a64::x0);
             if (target.id() != asmjit::a64::x0.id()) {
@@ -920,6 +1484,7 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
         }
 
         case IrOp::CALL_HELPER: {
+            ctx.live_nzcv.Clear();
             EmitMoveArgsToCAbi(ctx, inst.helper_args, inst.helper_argc);
             EmitHelperBlrAndTrapCheck(ctx, inst.imm);
             if (inst.dst != kInvalidTemp) {
@@ -1049,7 +1614,9 @@ Result<CompiledTb> Arm64Backend::Compile(const IrBlock& block, CodeCache& cache)
                              "Arm64Backend::Compile: trampoline exit epilogue is null");
     }
 
-    const RegAllocResult regalloc = AllocateRegisters(block, MakeArm64TargetRegInfo());
+    const Arm64FoldingPlan folding = AnalyzeArm64Folding(block);
+    const RegAllocResult regalloc =
+        AllocateRegisters(block, MakeArm64TargetRegInfo(), &folding.elided_temps);
     if (regalloc.spill_bytes_needed > Arm64Trampoline::kSpillFrameBytes) {
         return Status::Errorf(
             ErrorCode::JIT_ERROR,
@@ -1064,7 +1631,7 @@ Result<CompiledTb> Arm64Backend::Compile(const IrBlock& block, CodeCache& cache)
     }
     asmjit::a64::Assembler a(&code);
 
-    EmitCtx ctx(a, block, regalloc, helpers_, trampoline_.ExitEpilogueAddr());
+    EmitCtx ctx(a, block, folding, regalloc, helpers_, trampoline_.ExitEpilogueAddr());
 
     // TB Entry Budget Check: if remaining `exec_budget` (`x20`) is 0, exit
     // immediately at `block.start_pc` before executing any instruction.
