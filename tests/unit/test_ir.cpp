@@ -935,4 +935,43 @@ TEST(IrTest, FenceOpVerifiesPrintsSurvivesOptimizerAndInterprets) {
   EXPECT_EQ(cpu.pc, 0x80000008ULL);
 }
 
+TEST(IrTest, ReusableIrOptScratchMatchesFreshOptimizeAcrossDiverseBlocks) {
+  prism::IrOptScratch shared_scratch{};
+
+  auto build_block = [](uint64_t seed, bool with_branch) {
+    prism::IrBuilder b(0x80000000ULL + seed * 0x100ULL);
+    const prism::IrTemp r1 = b.EmitReadGpr(1);
+    const prism::IrTemp c1 = b.EmitConst(seed + 7ULL);
+    const prism::IrTemp sum = b.EmitAlu(prism::IrOp::ADD, r1, c1);
+    b.EmitWriteGpr(2, sum);
+    const prism::IrTemp r2 = b.EmitReadGpr(2);
+    const prism::IrTemp zero = b.EmitConst(0ULL);
+    const prism::IrTemp same = b.EmitAlu(prism::IrOp::ADD, r2, zero);
+    b.EmitWriteGpr(3, same);
+    if (with_branch) {
+      const size_t br = b.EmitBranchCond(prism::CondCode::EQ, same, zero, 0);
+      b.EmitExitDirect(0, 0x80000100ULL, 2);
+      const size_t taken = b.NextInstIndex();
+      b.EmitWriteGpr(4, b.EmitConst(99ULL));
+      b.EmitExitDirect(1, 0x80000200ULL, 2);
+      b.PatchBranchTarget(br, taken);
+    } else {
+      b.EmitExitDirect(0, 0x80000040ULL, 2);
+    }
+    return b.TakeBlock();
+  };
+
+  for (uint64_t i = 0; i < 6; ++i) {
+    prism::IrBlock fresh = build_block(i, (i % 2U) == 0U);
+    prism::IrBlock reused = fresh;
+
+    prism::OptimizeIr(fresh);
+    prism::OptimizeIr(reused, shared_scratch);
+
+    ASSERT_TRUE(prism::VerifyIr(fresh));
+    ASSERT_TRUE(prism::VerifyIr(reused));
+    EXPECT_EQ(prism::PrintIr(reused), prism::PrintIr(fresh));
+  }
+}
+
 }  // namespace

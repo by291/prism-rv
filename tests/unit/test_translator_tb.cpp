@@ -965,8 +965,9 @@ TEST(TranslatorTbTest, SstatusSieToggleAndSamePrivSretPreserveTlbAndVaddrCache) 
   // Program in S-mode:
   //   +0:  csrrci x0, sstatus, 2     (disable SIE: no TLB flush, no vaddr flush, keeps budget)
   //   +4:  csrrsi x0, sstatus, 2     (enable  SIE: no TLB flush, no vaddr flush, zeroes budget)
-  //   +8:  csrrs  x0, sstatus, x10   (set SUM: translation bit changed -> flushes TLB & vaddr!)
-  //   +12: sret                      (SPP=S -> S->S return: preserves TLB & vaddr, zeroes budget)
+  //   +8:  csrrs  x0, sstatus, x10   (set SUM: switches SoftTlb bank, no TLB/vaddr flush, zeroes
+  //   budget) +12: sret                      (SPP=S -> S->S return: preserves TLB & vaddr, zeroes
+  //   budget)
   CodeStreamWriter code(h.bus, kDramBase);
   code.Emit32(EncodeI(static_cast<int32_t>(prism::csr::kSstatus), 2, 7U, 0, 0x73U));  // csrrci
   code.Emit32(EncodeI(static_cast<int32_t>(prism::csr::kSstatus), 2, 6U, 0, 0x73U));  // csrrsi

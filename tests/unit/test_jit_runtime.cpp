@@ -673,4 +673,42 @@ TEST(JitRuntimeTest, Arm64BackendLowersFenceToDmbIsh) {
   EXPECT_EQ(cpu.pc, 0x80000008ULL);
 }
 
+TEST(JitRuntimeTest, Arm64BackendReuseScratchCleanlyAfterCompileError) {
+  auto trampoline_res = prism::Arm64Trampoline::Create();
+  ASSERT_TRUE(trampoline_res.IsOk()) << trampoline_res.GetStatus().Message();
+  prism::Arm64Trampoline trampoline = std::move(trampoline_res).Value();
+
+  auto cache_res = prism::CodeCache::Create(1024 * 1024);
+  ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
+  prism::CodeCache cache = std::move(cache_res).Value();
+
+  const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
+  prism::Arm64Backend backend(trampoline, helpers);
+
+  // 1. Trigger a `VerifyIr` failure (empty block without terminator).
+  prism::IrBlock invalid_block{};
+  invalid_block.start_pc = 0x80000000ULL;
+  auto err_res = backend.Compile(invalid_block, cache);
+  ASSERT_FALSE(err_res.IsOk());
+  EXPECT_EQ(err_res.GetStatus().Code(), prism::ErrorCode::INVALID_ARGUMENT);
+
+  // 2. Subsequent valid compiles reusing the same soft-reset `CodeHolder` and
+  //    scratch buffers must succeed cleanly with exact execution results.
+  for (uint64_t val : {123ULL, 456ULL}) {
+    prism::IrBuilder b(0x80000000ULL + val * 4ULL);
+    const prism::IrTemp c = b.EmitConst(val);
+    b.EmitWriteGpr(10, c);
+    b.EmitExitDirect(0, 0x80000100ULL, 1);
+
+    auto ok_res = backend.Compile(b.Block(), cache);
+    ASSERT_TRUE(ok_res.IsOk()) << ok_res.GetStatus().Message();
+
+    prism::CpuState cpu{};
+    cpu.exec_budget = 10;
+    ASSERT_TRUE(trampoline.Enter(cpu, ok_res.Value().entry).IsOk());
+    EXPECT_EQ(cpu.gpr[10], val);
+    EXPECT_EQ(cpu.pc, 0x80000100ULL);
+  }
+}
+
 }  // namespace

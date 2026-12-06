@@ -1271,4 +1271,49 @@ TEST(ChainingTest, ThreeBankPrivVaddrJumpCacheIsolationAndPatchOwnerLookup) {
   }
 }
 
+TEST(ChainingTest, StraddleMultiVaAliasesInvalidateIndependentlyAcrossPageAndVaddrFlush) {
+  JitHarness h;
+
+  constexpr uint64_t kP0 = kDramBase + 0x10000ULL;
+  constexpr uint64_t kP1 = kDramBase + 0x11000ULL;
+  constexpr uint64_t kP2 = kDramBase + 0x12000ULL;
+  constexpr uint64_t kVa1 = 0x10FFEULL;
+  constexpr uint64_t kVa2 = 0x20FFEULL;
+  const TbKey shared_key{kP0 + 0xFFEULL, PrivMode::USER, 3U};
+
+  uint8_t code1[16]{};
+  uint8_t code2[16]{};
+
+  CompiledTb tb1{};
+  tb1.entry = code1;
+  tb1.code_size = 16U;
+  tb1.start_pc = kVa1;
+
+  CompiledTb tb2{};
+  tb2.entry = code2;
+  tb2.code_size = 16U;
+  tb2.start_pc = kVa2;
+
+  // Insert two distinct `0x...FFE` straddling TBs sharing `shared_key` (`P0+0xFFE`),
+  // spanning different second physical pages (`P1` vs `P2`).
+  h.tb_cache.SetActivePriv(PrivMode::USER);
+  CompiledTb* stored1 = h.tb_cache.Insert(shared_key, kVa1, tb1, kP1);
+  CompiledTb* stored2 = h.tb_cache.Insert(shared_key, kVa2, tb2, kP2);
+  ASSERT_NE(stored1, nullptr);
+  ASSERT_NE(stored2, nullptr);
+  EXPECT_EQ(h.tb_cache.LookupPhys(shared_key), stored2);
+
+  // Evicting `P1` invalidates `stored1` ONLY and must NOT remove `stored2` from
+  // `straddle_tbs_` or `phys_table_`.
+  EXPECT_EQ(h.tb_cache.InvalidatePhysPage(kP1), 1U);
+  EXPECT_TRUE(stored1->invalidated);
+  EXPECT_FALSE(stored2->invalidated);
+  EXPECT_EQ(h.tb_cache.LookupPhys(shared_key), stored2);
+
+  // A subsequent `FlushVaddrCache` MUST still invalidate `stored2` and clear `shared_key`.
+  h.tb_cache.FlushVaddrCache();
+  EXPECT_TRUE(stored2->invalidated);
+  EXPECT_EQ(h.tb_cache.LookupPhys(shared_key), nullptr);
+}
+
 }  // namespace

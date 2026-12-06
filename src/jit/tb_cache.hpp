@@ -214,7 +214,6 @@ class TbCache {
 
   void PhysInsertOrReplace(const TbKey& key, CompiledTb* tb);
   bool PhysEraseIfMatches(const TbKey& key, const CompiledTb* expected_tb) noexcept;
-  void PhysEraseKey(const TbKey& key) noexcept;
   void RehashPhysTable(size_t new_capacity);
 
   void RegisterPatchOwner(void* patch_addr, CompiledTb* tb, uint8_t slot);
@@ -240,7 +239,10 @@ class TbCache {
   size_t patch_owner_count_ = 0;
 
   std::unordered_map<uint64_t, std::vector<CompiledTb*>> page_tbs_;
-  std::vector<TbKey> straddle_phys_keys_;
+  // Tracks individual `0x...FFE` straddling `CompiledTb*` instances rather than
+  // `TbKey`s so multi-VA aliases to the same physical `0x...FFE` page are each
+  // invalidated independently without erasing a sibling alias.
+  std::vector<CompiledTb*> straddle_tbs_;
 
   // Per-privilege vaddr lookup tables and inline `JumpCache`s (`U`, `S`, `M`).
   std::array<PrivVaddrBank, kNumPrivBanks> priv_banks_{};

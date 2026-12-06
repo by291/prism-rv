@@ -176,25 +176,6 @@ bool TbCache::PhysEraseIfMatches(const TbKey& key, const CompiledTb* expected_tb
   }
 }
 
-void TbCache::PhysEraseKey(const TbKey& key) noexcept {
-  const size_t mask = phys_table_.size() - 1U;
-  size_t idx = TbKeyHash{}(key)&mask;
-  while (true) {
-    PhysSlot& slot = phys_table_[idx];
-    if (slot.state == kSlotEmpty) {
-      return;
-    }
-    if (slot.state == kSlotOccupied && slot.key == key) {
-      slot.tb = nullptr;
-      slot.state = kSlotTombstone;
-      --phys_count_;
-      ++phys_tombstones_;
-      return;
-    }
-    idx = (idx + 1U) & mask;
-  }
-}
-
 void TbCache::RehashPatchOwners(size_t new_capacity) {
   std::vector<PatchOwnerSlot> next(new_capacity);
   const size_t mask = new_capacity - 1U;
@@ -358,7 +339,7 @@ CompiledTb* TbCache::Insert(const TbKey& key, uint64_t vaddr, const CompiledTb& 
     }
 
     if ((tb.start_pc & kPageMask) == (kPageSize - 2ULL)) {
-      straddle_phys_keys_.push_back(key);
+      straddle_tbs_.push_back(stored);
     }
 
     for (uint8_t slot = 0U; slot < 2U; ++slot) {
@@ -471,18 +452,20 @@ void TbCache::FlushVaddrCache() {
   // Page-straddling TBs starting at `0x...FFE` fetch their upper 16 bits from
   // the next virtual page (`P + 1`), so `phys_pc` of byte 0 alone cannot validate
   // them across Sv39 `satp` / `sfence.vma` switches.
-  if (!straddle_phys_keys_.empty()) {
-    for (const TbKey& key : straddle_phys_keys_) {
-      if (CompiledTb* const tb = LookupPhys(key)) {
-        tb->invalidated = true;
-        DetachTbFromPage(tb->phys_page0, tb);
-        if (tb->phys_page1 != kInvalidPhysPage) {
-          DetachTbFromPage(tb->phys_page1, tb);
-        }
-        PhysEraseKey(key);
+  if (!straddle_tbs_.empty()) {
+    for (CompiledTb* const tb : straddle_tbs_) {
+      if (tb == nullptr || tb->invalidated) {
+        continue;
       }
+      tb->invalidated = true;
+      DetachTbFromPage(tb->phys_page0, tb);
+      if (tb->phys_page1 != kInvalidPhysPage) {
+        DetachTbFromPage(tb->phys_page1, tb);
+      }
+      const TbKey key{tb->key_phys_pc, tb->key_priv, tb->key_flags};
+      (void)PhysEraseIfMatches(key, tb);
     }
-    straddle_phys_keys_.clear();
+    straddle_tbs_.clear();
   }
 
   if (!cross_page_addrs_.empty()) {
@@ -537,9 +520,8 @@ size_t TbCache::InvalidatePhysPage(uint64_t paddr) {
       const TbKey key{tb->key_phys_pc, tb->key_priv, tb->key_flags};
       (void)PhysEraseIfMatches(key, tb);
       if ((tb->start_pc & kPageMask) == (kPageSize - 2ULL)) {
-        straddle_phys_keys_.erase(
-            std::remove(straddle_phys_keys_.begin(), straddle_phys_keys_.end(), key),
-            straddle_phys_keys_.end());
+        straddle_tbs_.erase(std::remove(straddle_tbs_.begin(), straddle_tbs_.end(), tb),
+                            straddle_tbs_.end());
       }
 
       // If this was a `0x...FFE` straddling TB, detach it from its sibling page.
@@ -627,7 +609,7 @@ void TbCache::FlushAll() {
   patch_owner_count_ = 0U;
 
   page_tbs_.clear();
-  straddle_phys_keys_.clear();
+  straddle_tbs_.clear();
   InvalidateAllVaddrSlots();
   tbs_.clear();
   active_patches_.clear();
