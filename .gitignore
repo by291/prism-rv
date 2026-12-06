@@ -13,6 +13,9 @@ compile_commands.json
 # vcpkg manifest artifacts if installed outside build/
 vcpkg_installed/
 
+# Local temporary workloads & downloaded guest OS images (e.g., tmp/linux)
+tmp/
+
 # Python virtual environment and caches
 .venv/
 __pycache__/

@@ -23,7 +23,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
 
 PRISM_BIN="${PRISM_RV_BIN:-${REPO_ROOT}/build/prism-rv}"
-LINUX_DIR="${LINUX_WORKLOAD_DIR:-/tmp/prism-rv-workloads/linux}"
+LINUX_DIR="${LINUX_WORKLOAD_DIR:-}"
 BIOS_PATH="${OPENSBI_BIOS:-}"
 KERNEL_PATH=""
 INITRD_PATH=""
@@ -35,6 +35,7 @@ SHOW_STATS=0
 USE_QEMU=0
 PERSIST_DISK=0
 NO_DISK=0
+AUTO_FETCH=0
 GDB_ADDR=""
 EXTRA_ARGS=()
 
@@ -48,10 +49,11 @@ Options:
   --stats            Print JIT statistics on exit (prism-rv only)
   --qemu             Launch the same artifacts in qemu-system-riscv64 instead
   --gdb [ADDR]       Start GDB stub on ADDR (default: 1234; prism-rv only)
+  --fetch            Auto-run scripts/fetch-linux.sh if Linux artifacts are missing
   --persist          Attach disk image directly (persist writes instead of temp copy)
   --no-disk          Boot without attaching a VirtIO-blk disk image
   --linux-dir <DIR>  Directory containing Image, initramfs.cpio.gz, disk.ext4
-                     (default: ${LINUX_DIR})
+                     (default: tmp/linux, falling back to /tmp/prism-rv-workloads/linux)
   --bios <FILE>      Override OpenSBI fw_dynamic/fw_jump binary path
   --kernel <FILE>    Override Linux Image path
   --initrd <FILE>    Override initramfs.cpio.gz path
@@ -61,7 +63,7 @@ Options:
 
 Examples:
   ./scripts/run-linux.sh
-  ./scripts/run-linux.sh --smp 3 --stats
+  ./scripts/run-linux.sh --fetch --smp 3 --stats
   ./scripts/run-linux.sh --qemu --smp 1
   ./scripts/run-linux.sh -- --exec ir-interp
 
@@ -100,6 +102,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --persist)
       PERSIST_DISK=1
+      shift
+      ;;
+    --fetch)
+      AUTO_FETCH=1
       shift
       ;;
     --no-disk)
@@ -146,6 +152,23 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+# Auto-discover Linux workload directory if not explicitly specified:
+# prefer persistent `tmp/linux`, then legacy `/tmp/prism-rv-workloads/linux`.
+if [[ -z "${LINUX_DIR}" ]]; then
+  if [[ -f "${REPO_ROOT}/tmp/linux/Image" ]]; then
+    LINUX_DIR="${REPO_ROOT}/tmp/linux"
+  elif [[ -f "/tmp/prism-rv-workloads/linux/Image" ]]; then
+    LINUX_DIR="/tmp/prism-rv-workloads/linux"
+  else
+    LINUX_DIR="${REPO_ROOT}/tmp/linux"
+  fi
+fi
+
+# Auto-fetch artifacts into `${LINUX_DIR}` when requested and missing.
+if [[ ${AUTO_FETCH} -eq 1 && ( ! -f "${KERNEL_PATH:-${LINUX_DIR}/Image}" || ! -f "${INITRD_PATH:-${LINUX_DIR}/initramfs.cpio.gz}" ) ]]; then
+  "${SCRIPT_DIR}/fetch-linux.sh" --out-dir "${LINUX_DIR}"
+fi
+
 # Resolve OpenSBI firmware if not explicitly provided.
 if [[ -z "${BIOS_PATH}" ]]; then
   for candidate in \
@@ -184,13 +207,13 @@ fi
 
 if [[ ! -f "${KERNEL_PATH}" ]]; then
   echo "error: Linux kernel Image not found at '${KERNEL_PATH}'." >&2
-  echo "Pass --linux-dir <dir> or --kernel <Image>." >&2
+  echo "Run './scripts/fetch-linux.sh' first (or pass --fetch / --linux-dir <dir>)." >&2
   exit 1
 fi
 
 if [[ ! -f "${INITRD_PATH}" ]]; then
   echo "error: initramfs not found at '${INITRD_PATH}'." >&2
-  echo "Pass --linux-dir <dir> or --initrd <initramfs.cpio.gz>." >&2
+  echo "Run './scripts/fetch-linux.sh' first (or pass --fetch / --linux-dir <dir>)." >&2
   exit 1
 fi
 

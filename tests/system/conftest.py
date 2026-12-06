@@ -75,12 +75,14 @@ def resolve_xv6_dir() -> Optional[Path]:
 
 
 def resolve_linux_workload_dir() -> Optional[Path]:
-    """Return configured LINUX_WORKLOAD_DIR (or /tmp/prism-rv-workloads/linux if present)."""
+    """Return configured LINUX_WORKLOAD_DIR (or tmp/linux, then /tmp/prism-rv-workloads/linux)."""
     raw = os.environ.get("LINUX_WORKLOAD_DIR", "").strip()
     if raw:
         return Path(raw).expanduser()
-    default_dir = Path("/tmp/prism-rv-workloads/linux")
-    return default_dir if default_dir.is_dir() else None
+    for candidate in (REPO_ROOT / "tmp" / "linux", Path("/tmp/prism-rv-workloads/linux")):
+        if (candidate / "Image").is_file():
+            return candidate
+    return None
 
 
 def resolve_opensbi_bios(linux_dir: Optional[Path] = None) -> Optional[Path]:
