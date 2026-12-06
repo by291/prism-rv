@@ -112,7 +112,8 @@ enum class IrOp : uint8_t {
 
   // Control flow and TB exits.
   BRANCH_COND,    // If `eval_cond(CondCode(subop), src1, src2)` jump to IR idx `imm`
-  EXIT_DIRECT,    // Exit TB to constant `next_pc = imm` via patch slot `subop` (`0` or `1`)
+  EXIT_DIRECT,    // Exit TB to `imm` (absolute PC, or signed delta from `pc_page_base` when pcrel)
+                  // via slot `subop` (`0` or `1`)
   EXIT_INDIRECT,  // Exit TB to dynamic `next_pc = src1` (probing `JumpCache` in JIT)
   EXIT_TRAP,      // Exit TB immediately after a synchronous trap helper (no patch slot)
 

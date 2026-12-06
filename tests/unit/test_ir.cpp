@@ -960,22 +960,26 @@ TEST(IrTest, ReadPcPageBaseVerifyPrintOptimizeCseAndRelocatedInterp) {
   const prism::IrTemp zero = b.EmitConst(0ULL);
   const size_t br = b.EmitBranchCond(prism::CondCode::NE, trigger, zero, 0);
 
-  // Fallthrough: cross-page exit (`+0x2000` relative to `0x10000000`).
+  // Fallthrough: cross-page exit (`+0x2080` relative to `0x10000000`).
   b.EmitExitDirect(0, 0x10002080ULL, 3);
 
-  // Taken path: faulting load at `0x10000048` (offset `0x48`).
+  // Taken path: faulting load at `0x10000048` (offset `0x48`), followed by a
+  // backward cross-page exit (`-0x1000` relative to `0x10000000`).
   const size_t taken = b.NextInstIndex();
   b.SetCurrentGuestPc(0x10000048ULL, 2);
   const prism::IrTemp bad_addr = b.EmitConst(0xDEAD0000ULL);
   (void)b.EmitGuestLoad(prism::MemWidth::U64, bad_addr);
-  b.EmitExitDirect(1, 0x1000004CULL, 3);
+  b.EmitExitDirect(1, 0x0FFFF000ULL, 3);
   b.PatchBranchTarget(br, taken);
 
   prism::IrBlock block = b.TakeBlock();
   std::string err;
   ASSERT_TRUE(prism::VerifyIr(block, &err)) << err;
-  EXPECT_NE(prism::PrintIr(block).find(", pcrel"), std::string::npos);
-  EXPECT_NE(prism::PrintIr(block).find("read_pc_page_base"), std::string::npos);
+  const std::string printed = prism::PrintIr(block);
+  EXPECT_NE(printed.find(", pcrel"), std::string::npos);
+  EXPECT_NE(printed.find("read_pc_page_base"), std::string::npos);
+  EXPECT_NE(printed.find("rel=+0x2080"), std::string::npos);
+  EXPECT_NE(printed.find("rel=-0x1000"), std::string::npos);
 
   prism::OptimizeIr(block);
   ASSERT_TRUE(prism::VerifyIr(block, &err)) << err;
@@ -1008,6 +1012,22 @@ TEST(IrTest, ReadPcPageBaseVerifyPrintOptimizeCseAndRelocatedInterp) {
   ASSERT_TRUE(cpu_fault.trap_pending);
   EXPECT_EQ(cpu_fault.pc, 0x30000048ULL);
   EXPECT_EQ(cpu_fault.instret, 2ULL);
+
+  // Execute relocated to `VA3 = 0x30000000` with a succeeding load hook:
+  // taken path exits via backward cross-page delta `rel=-0x1000` -> `0x2FFFF000`.
+  prism::CpuState cpu_back{};
+  cpu_back.pc_page_base = 0x30000000ULL;
+  cpu_back.gpr[7] = 1ULL;
+  prism::IrRuntimeHooks ok_hooks{};
+  ok_hooks.guest_load = [](prism::CpuState&, prism::Addr, prism::MemWidth, prism::Addr, uint16_t,
+                           uint64_t& out) {
+    out = 0ULL;
+    return true;
+  };
+  prism::RunIrBlock(block, cpu_back, ok_hooks);
+  EXPECT_FALSE(cpu_back.trap_pending);
+  EXPECT_EQ(cpu_back.pc, 0x2FFFF000ULL);
+  EXPECT_EQ(cpu_back.next_pc, 0x2FFFF000ULL);
 }
 
 TEST(IrTest, TempCountTracksAllocationsAndSaturatesAtInvalidTemp) {

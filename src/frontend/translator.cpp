@@ -21,8 +21,6 @@
 namespace prism {
 namespace {
 
-constexpr uint64_t kStraddlePageOffset = kPageSize - 2ULL;  // `0xFFE`
-
 // Consumes a fetch trap recorded by `Mmu::fetch` so `translate_block` itself
 // never leaves `cpu.trap_pending == true`, and either emits a fault-raising TB
 // (when instruction #0 faulted) or ends the TB cleanly before the faulting PC.
@@ -63,15 +61,20 @@ Translator::Translator(const IsaConfig& isa, const RuntimeHelperTable& helpers,
 IrBlock Translator::TranslateBlock(CpuState& cpu, const CsrBank& csrs, Mmu& mmu, Addr start_pc,
                                    const std::unordered_set<Addr>* breakpoints,
                                    uint32_t max_insns_override, bool pcrel) {
+  return TranslateBlock(cpu, csrs, mmu, start_pc, breakpoints, max_insns_override,
+                        TbSpecFlags::Capture(csrs, cpu, start_pc, pcrel));
+}
+
+IrBlock Translator::TranslateBlock(CpuState& cpu, const CsrBank& csrs, Mmu& mmu, Addr start_pc,
+                                   const std::unordered_set<Addr>* breakpoints,
+                                   uint32_t max_insns_override, TbSpecFlags spec) {
   // Never allow PC-relative compilation for `0x...FFE` page-straddling starts,
   // whose upper parcel and fetch faults depend on the adjacent virtual page.
-  pcrel = pcrel && ((start_pc & kPageMask) != kStraddlePageOffset);
+  const bool pcrel = spec.pcrel && !TbSpecFlags::IsStraddlePc(start_pc);
 
   IrBuilder builder(start_pc);
   builder.SetPcRel(pcrel);
-  const uint8_t fs_state = csrs.FsState();
-  const bool frm_invalid = (((cpu.fcsr >> csr::kFrmShift) & csr::kFrmMask) >= 5ULL);
-  TransContext ctx{builder, helpers_, start_pc, 0, fs_state, frm_invalid, pcrel};
+  TransContext ctx{builder, helpers_, start_pc, 0, spec.fs_state, spec.frm_invalid, pcrel};
   Addr pc = start_pc;
   uint16_t insns = 0;
 

@@ -1516,20 +1516,24 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
       ctx.live_nzcv.Clear();
       const uint8_t slot = inst.subop;
       const uint64_t start_page = ctx.block.start_pc & ~kPageMask;
-      const bool same_page = ((inst.imm & ~kPageMask) == start_page);
 
-      if (ctx.block.pcrel && !same_page) {
-        // Cross-page direct exits from a PC-relative TB cannot share a fixed
-        // host `B` patch slot across distinct ASLR mappings. Compute the target
-        // VA `pc_page_base + (inst.imm - start_page)` and probe `JumpCache`.
-        EmitLoadPcRelAddr(ctx, asmjit::a64::x0, asmjit::a64::x16, inst.imm - start_page);
-        EmitIndirectJumpCacheProbe(ctx, inst.insns_so_far);
-        return;
+      if (ctx.block.pcrel) {
+        // In PC-relative blocks, `inst.imm` is the signed byte delta relative
+        // to `pc_page_base`; same-page targets satisfy `(inst.imm & ~0xFFF) == 0`.
+        const bool same_page = (inst.imm & ~kPageMask) == 0ULL;
+        if (!same_page) {
+          // Cross-page direct exits from a PC-relative TB cannot share a fixed
+          // host `B` patch slot across distinct ASLR mappings. Compute target VA
+          // `pc_page_base + inst.imm` and probe `JumpCache`.
+          EmitLoadPcRelAddr(ctx, asmjit::a64::x0, asmjit::a64::x16, inst.imm);
+          EmitIndirectJumpCacheProbe(ctx, inst.insns_so_far);
+          return;
+        }
       }
 
       EmitConsumeBudget(ctx, inst.insns_so_far);
       ctx.direct_slot_used[slot] = true;
-      ctx.direct_exit_targets[slot] = inst.imm;
+      ctx.direct_exit_targets[slot] = ctx.block.pcrel ? (start_page + inst.imm) : inst.imm;
       // Single patchable 32-bit `B` instruction overwritten in place by
       // `PatchDirectJump` during direct block chaining.
       ctx.Check(a.bind(ctx.direct_patch_labels[slot]), "bind direct_patch");

@@ -148,7 +148,11 @@ void IrBuilder::PatchBranchTarget(size_t branch_inst_idx, uint64_t target_inst_i
 void IrBuilder::EmitExitDirect(uint8_t exit_slot, Addr next_pc, uint16_t insns_executed) {
   IrInst inst = MakeBaseInst(IrOp::EXIT_DIRECT);
   inst.subop = exit_slot;
-  inst.imm = next_pc;
+  // In PC-relative (`pcrel`) blocks, store the signed two's-complement byte
+  // delta relative to `start_pc & ~kPageMask` so every IR consumer (printer,
+  // interpreter, JIT backends) computes `pc_page_base + inst.imm` directly
+  // without re-deriving page offsets from `block.start_pc`.
+  inst.imm = block_.pcrel ? (next_pc - (block_.start_pc & ~kPageMask)) : next_pc;
   inst.insns_so_far = insns_executed;
   block_.guest_insn_count = std::max<uint32_t>(block_.guest_insn_count, insns_executed);
   block_.insts.push_back(inst);

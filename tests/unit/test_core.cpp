@@ -8,6 +8,7 @@
 #include "core/isa_config.hpp"
 #include "core/stats.hpp"
 #include "core/status.hpp"
+#include "core/tb_spec_flags.hpp"
 #include "core/trap.hpp"
 #include "core/types.hpp"
 
@@ -113,6 +114,31 @@ TEST(IsaConfigTest, ImplementedVsReservedExtensions) {
   const std::string missing = reserved_res.Value().FormatUnimplemented();
   EXPECT_NE(missing.find("v"), std::string::npos);
   EXPECT_NE(missing.find("zbb"), std::string::npos);
+}
+
+TEST(TbSpecFlagsTest, RoundTripAndFrmStraddlePredicates) {
+  // Valid rounding modes `0..4` return false; reserved `5..7` return true.
+  for (uint32_t frm = 0U; frm < 8U; ++frm) {
+    const uint32_t fcsr = frm << prism::csr::kFrmShift;
+    EXPECT_EQ(prism::TbSpecFlags::IsFrmInvalid(fcsr), frm >= 5U);
+  }
+
+  // Only offset `0xFFE` within a 4 KiB page straddles a page boundary.
+  EXPECT_FALSE(prism::TbSpecFlags::IsStraddlePc(0x8000'0FFCU));
+  EXPECT_TRUE(prism::TbSpecFlags::IsStraddlePc(0x8000'0FFEU));
+  EXPECT_FALSE(prism::TbSpecFlags::IsStraddlePc(0x8000'1000U));
+
+  // Verify raw bit packing round-trips every field losslessly.
+  const prism::TbSpecFlags flags{/*satp_active=*/true, /*straddle=*/false, /*fs_state=*/2U,
+                                 /*frm_invalid=*/true, /*pcrel=*/true};
+  const uint32_t raw = flags.ToRaw();
+  const prism::TbSpecFlags decoded = prism::TbSpecFlags::FromRaw(raw);
+  EXPECT_EQ(decoded.satp_active, flags.satp_active);
+  EXPECT_EQ(decoded.straddle, flags.straddle);
+  EXPECT_EQ(decoded.fs_state, flags.fs_state);
+  EXPECT_EQ(decoded.frm_invalid, flags.frm_invalid);
+  EXPECT_EQ(decoded.pcrel, flags.pcrel);
+  EXPECT_EQ(decoded, flags);
 }
 
 TEST(StatusTest, OkErrorAndResultOperations) {

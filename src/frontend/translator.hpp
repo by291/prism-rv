@@ -25,6 +25,7 @@
 #include "core/csr.hpp"
 #include "core/isa_config.hpp"
 #include "core/runtime_helpers.hpp"
+#include "core/tb_spec_flags.hpp"
 #include "core/types.hpp"
 #include "ir/ir_block.hpp"
 #include "ir/ir_optimizer.hpp"
@@ -54,6 +55,12 @@ class Translator {
   IrBlock TranslateBlock(CpuState& cpu, const CsrBank& csrs, Mmu& mmu, Addr start_pc,
                          const std::unordered_set<Addr>* breakpoints = nullptr,
                          uint32_t max_insns_override = 0, bool pcrel = false);
+
+  // Overload taking pre-captured `TbSpecFlags` so `Machine` and `TbCache`
+  // guarantee exact agreement between `TbKey::flags` and frontend specialization.
+  IrBlock TranslateBlock(CpuState& cpu, const CsrBank& csrs, Mmu& mmu, Addr start_pc,
+                         const std::unordered_set<Addr>* breakpoints, uint32_t max_insns_override,
+                         TbSpecFlags spec);
 
   uint32_t MaxTbInsns() const noexcept { return max_tb_insns_; }
 

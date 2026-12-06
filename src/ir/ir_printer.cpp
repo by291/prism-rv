@@ -100,8 +100,16 @@ std::string PrintIr(const IrBlock& block) {
         break;
 
       case IrOp::EXIT_DIRECT:
-        out += fmt::format("exit_direct slot={}, next_pc=0x{:08x}, insns={}\n", inst.subop,
-                           inst.imm, inst.insns_so_far);
+        if (block.pcrel) {
+          const int64_t rel = static_cast<int64_t>(inst.imm);
+          const char sign = (rel < 0) ? '-' : '+';
+          const uint64_t mag = (rel < 0) ? (uint64_t{0} - inst.imm) : inst.imm;
+          out += fmt::format("exit_direct slot={}, rel={}0x{:x}, insns={}\n", inst.subop, sign, mag,
+                             inst.insns_so_far);
+        } else {
+          out += fmt::format("exit_direct slot={}, next_pc=0x{:08x}, insns={}\n", inst.subop,
+                             inst.imm, inst.insns_so_far);
+        }
         break;
 
       case IrOp::EXIT_INDIRECT:

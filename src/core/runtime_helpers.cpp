@@ -30,6 +30,7 @@
 #include "core/cpu_state.hpp"
 #include "core/csr.hpp"
 #include "core/stats.hpp"
+#include "core/tb_spec_flags.hpp"
 #include "core/trap.hpp"
 #include "core/types.hpp"
 #include "ir/ir_op.hpp"
@@ -302,7 +303,7 @@ uint64_t HelperCsr(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
 
   bool context_changed = false;
   const uint64_t old_mstatus = env->csrs->Mstatus();
-  const bool old_frm_invalid = (((cpu->fcsr >> csr::kFrmShift) & csr::kFrmMask) >= 5ULL);
+  const bool old_frm_invalid = TbSpecFlags::IsFrmInvalid(cpu->fcsr);
   if (should_write) {
     // Per RISC-V Privileged Spec §3.1.9, `CSRRS`/`CSRRC` on `mip`/`sip` return
     // the logical-OR of software and hardware lines in `rd`, but the RMW update
@@ -368,7 +369,7 @@ uint64_t HelperCsr(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
       // Writing FP CSRs may transition `mstatus.FS` to `Dirty` or flip `frm_invalid`
       // (`frm >= 5`), both encoded in `TbKey::flags`; flush vaddr/JumpCache only.
       const uint64_t fs_changed = (old_mstatus ^ env->csrs->Mstatus()) & csr::kMstatusFsMask;
-      const bool new_frm_invalid = (((cpu->fcsr >> csr::kFrmShift) & csr::kFrmMask) >= 5ULL);
+      const bool new_frm_invalid = TbSpecFlags::IsFrmInvalid(cpu->fcsr);
       if (fs_changed != 0ULL || old_frm_invalid != new_frm_invalid) {
         FlushTranslationAndExitSlice(cpu, env, /*flush_tlb=*/false);
       }

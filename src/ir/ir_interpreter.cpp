@@ -175,9 +175,9 @@ void RunIrBlock(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hooks
         break;
 
       case IrOp::EXIT_DIRECT: {
-        const Addr target_pc = block.pcrel
-                                   ? (cpu.pc_page_base + (inst.imm - (block.start_pc & ~kPageMask)))
-                                   : inst.imm;
+        // For `pcrel` blocks, `inst.imm` is already the signed delta relative
+        // to `pc_page_base` (two's-complement unsigned addition wraps identically).
+        const Addr target_pc = block.pcrel ? (cpu.pc_page_base + inst.imm) : inst.imm;
         cpu.pc = target_pc;
         cpu.next_pc = target_pc;
         cpu.instret += inst.insns_so_far;

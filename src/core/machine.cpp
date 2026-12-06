@@ -25,6 +25,7 @@
 #include <fmt/format.h>
 #include <spdlog/sinks/stdout_color_sinks.h>
 
+#include "core/tb_spec_flags.hpp"
 #include "core/trap.hpp"
 #include "debug/disassembler.hpp"
 #include "debug/gdb_stub.hpp"
@@ -42,7 +43,6 @@ constexpr uint64_t kHtifSliceBudget = 256ULL;
 constexpr uint64_t kStdinPollInsnInterval = 65536ULL;
 constexpr uint64_t kGdbPollInsnInterval = 65536ULL;
 constexpr uint32_t kMaxJitHopsPerSlice = 256U;
-constexpr uint64_t kStraddlePageOffset = kPageSize - 2ULL;
 
 volatile std::sig_atomic_t g_sigint_received = 0;
 
@@ -175,16 +175,6 @@ uint64_t ComputeWallWfiWaitUs(uint64_t ticks_left, uint64_t hz) noexcept {
                           ? ((ticks_left * kUsPerSec) / safe_hz)
                           : (ticks_left / std::max<uint64_t>(1ULL, safe_hz / kUsPerSec));
   return std::clamp(us, kMinWaitUs, kMaxWaitUs);
-}
-
-uint32_t BuildTbFlags(const CsrBank& csrs, const CpuState& cpu, Addr pc, bool pcrel) noexcept {
-  const uint32_t satp_active = ((csrs.Satp() >> csr::kSatpModeShift) != 0ULL) ? 1U : 0U;
-  const uint32_t straddle = ((pc & kPageMask) == kStraddlePageOffset) ? 2U : 0U;
-  const uint32_t fs_state = static_cast<uint32_t>(csrs.FsState()) << 2;
-  const uint32_t frm_invalid = ((((cpu.fcsr >> csr::kFrmShift) & csr::kFrmMask) >= 5ULL) ? 1U : 0U)
-                               << 4;
-  const uint32_t pcrel_flag = pcrel ? (1U << 5) : 0U;
-  return satp_active | straddle | fs_state | frm_invalid | pcrel_flag;
 }
 
 void StoreLe64(uint64_t val, std::vector<uint8_t>& out) {
@@ -346,13 +336,13 @@ class Machine::GdbAdapter final : public GdbTarget {
       }
       const uint16_t addr = static_cast<uint16_t>(regnum - kGdbRegCsrBase);
       const uint8_t old_fs_state = hart.csrs.FsState();
-      const bool old_frm_invalid = (((hart.cpu.fcsr >> csr::kFrmShift) & csr::kFrmMask) >= 5ULL);
+      const bool old_frm_invalid = TbSpecFlags::IsFrmInvalid(hart.cpu.fcsr);
       bool context_changed = false;
       if (!hart.csrs.DebugWrite(addr, hart.cpu, LoadLe64(data), context_changed)) {
         return false;
       }
       const uint8_t new_fs_state = hart.csrs.FsState();
-      const bool new_frm_invalid = (((hart.cpu.fcsr >> csr::kFrmShift) & csr::kFrmMask) >= 5ULL);
+      const bool new_frm_invalid = TbSpecFlags::IsFrmInvalid(hart.cpu.fcsr);
       if (context_changed) {
         if (addr == csr::kSatp) {
           hart.mmu.FlushSv39Tlb();
@@ -1426,24 +1416,24 @@ Result<CompiledTb*> Machine::ResolveTb(Hart& hart, Addr pc) {
   }
 
   const bool has_bps = (hart.hart_id == 0U && !all_breakpoints_.empty());
-  const bool pcrel = !has_bps && (hart.cpu.priv == PrivMode::USER) &&
-                     ((hart.csrs.Satp() >> csr::kSatpModeShift) != 0ULL) &&
-                     ((pc & kPageMask) != kStraddlePageOffset);
+  const bool allow_pcrel = !has_bps && (hart.cpu.priv == PrivMode::USER) &&
+                           ((hart.csrs.Satp() >> csr::kSatpModeShift) != 0ULL);
+  const TbSpecFlags spec = TbSpecFlags::Capture(hart.csrs, hart.cpu, pc, allow_pcrel);
 
-  const TbKey key{tr.paddr, hart.cpu.priv, BuildTbFlags(hart.csrs, hart.cpu, pc, pcrel)};
+  const TbKey key{tr.paddr, hart.cpu.priv, spec.ToRaw()};
   if (CompiledTb* phys_hit = hart.jit->tb_cache.LookupPhys(key)) {
-    if (pcrel || phys_hit->start_pc == pc) {
+    if (spec.pcrel || phys_hit->start_pc == pc) {
       hart.jit->tb_cache.BindVaddr(pc, *phys_hit);
       return phys_hit;
     }
   }
 
-  if ((pc & kPageMask) != kStraddlePageOffset) {
+  if (!spec.straddle) {
     MarkHartCodePage(hart, tr.paddr);
   }
 
   const auto* bps = has_bps ? &all_breakpoints_ : nullptr;
-  IrBlock block = hart.translator.TranslateBlock(hart.cpu, hart.csrs, hart.mmu, pc, bps, 0U, pcrel);
+  IrBlock block = hart.translator.TranslateBlock(hart.cpu, hart.csrs, hart.mmu, pc, bps, 0U, spec);
   if (cfg_.dump_ir) {
     logger_->info("[ir] hart={} pc=0x{:x}\n{}", hart.hart_id, pc, PrintIr(block));
   }
@@ -1461,7 +1451,7 @@ Result<CompiledTb*> Machine::ResolveTb(Hart& hart, Addr pc) {
     if (!mark_and_check_straddle()) {
       return static_cast<CompiledTb*>(nullptr);
     }
-    block = hart.translator.TranslateBlock(hart.cpu, hart.csrs, hart.mmu, pc, bps, 0U, pcrel);
+    block = hart.translator.TranslateBlock(hart.cpu, hart.csrs, hart.mmu, pc, bps, 0U, spec);
     compiled_res = hart.jit->backend.Compile(block, hart.jit->code_cache);
     if (!compiled_res.IsOk()) {
       return compiled_res.GetStatus();
