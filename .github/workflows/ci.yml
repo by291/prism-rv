@@ -26,7 +26,7 @@ concurrency:
 jobs:
   format:
     name: Format (clang-format)
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -93,7 +93,7 @@ jobs:
 
   linux-arm64:
     name: Linux ARM64 (Release + Debug + ASan/UBSan)
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-26.04-arm
     env:
       VCPKG_DEFAULT_BINARY_CACHE: ${{ runner.temp }}/vcpkg-cache
       # On Linux ARM64 runners, use system CMake/Ninja instead of x86_64 prebuilts.
@@ -154,7 +154,7 @@ jobs:
 
   linux-x86_64:
     name: Linux x86_64 (Release Build + Non-JIT CTest)
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     env:
       VCPKG_DEFAULT_BINARY_CACHE: ${{ runner.temp }}/vcpkg-cache
     steps:

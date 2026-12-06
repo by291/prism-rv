@@ -56,6 +56,7 @@ target_link_libraries(prism_core
   PUBLIC
     fmt::fmt
     spdlog::spdlog
+    Threads::Threads
   PRIVATE
     prism_warnings
 )
@@ -104,7 +105,6 @@ target_link_libraries(prism_devices
     prism_core
     prism_mmu
   PRIVATE
-    Threads::Threads
     prism_warnings
 )
 # VirtIO ring indices use `std::atomic_ref<uint16_t>` over `uint8_t`-backed DRAM.
@@ -248,7 +248,6 @@ target_link_libraries(prism_machine
   PUBLIC
     prism_core
   PRIVATE
-    Threads::Threads
     prism_debug
     prism_devices
     prism_frontend
@@ -305,7 +304,6 @@ target_link_libraries(prism_unit_tests PRIVATE
   prism_mmu
   prism_runtime
   prism_warnings
-  Threads::Threads
   elfio::elfio
   GTest::gtest_main
 )

@@ -8,6 +8,8 @@
 // factory so upper layers (`JitExecutionEngine`, `Machine`) never include
 // `jit/arm64/...` or `jit/x86_64/...` headers directly:
 //   - `CurrentHostArch()`: compile-time host ISA (`ARM64` or `X86_64`).
+//   - `HostHasJitBackend()`: compile-time flag indicating whether a native JIT
+//     backend is enabled for the active host ISA (`IR_INTERP` works on all).
 //   - `GetSharedHostTrampoline()`: returns the process-wide immutable
 //     `JitTrampoline` initialized once via `std::call_once` and safely shared
 //     across all SMP hart threads.
