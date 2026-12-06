@@ -21,6 +21,7 @@
 // `Arm64Backend`, `Arm64Trampoline`, or `AsmJit`.
 // =============================================================================
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -48,6 +49,7 @@ class CsrBank;
 class GdbStub;
 struct HartContext;
 class HostConsole;
+class IoEventLoop;
 class MachineGdbAdapter;
 class SmpCoordinator;
 class Uart16550;
@@ -130,6 +132,7 @@ class Machine {
   Machine(const MachineConfig& cfg, const IsaConfig& isa);
 
   void ConfigureTracing();
+  void SyncGdbWatch(bool arm);
   Status RunHartLoop(HartContext& hart, bool is_primary);
   bool SyncAfterSlice(HartContext& hart, uint64_t max_expected_delta, int& exit_code);
   void AdvanceClintFromRetired(HartContext& hart, uint64_t max_expected_delta);
@@ -144,20 +147,23 @@ class Machine {
   std::mutex mmio_amo_mutex_;
 
   // Destruction order is exact reverse of declaration:
-  // `gdb_stub_` -> `gdb_adapter_` -> `smp_` -> `harts_` -> `board_` -> `console_`.
+  // `gdb_stub_` -> `gdb_adapter_` -> `io_loop_` -> `smp_` -> `harts_` -> `board_` -> `console_`.
   std::unique_ptr<HostConsole> console_;
   std::unique_ptr<VirtBoard> board_;
   std::vector<std::unique_ptr<HartContext>> harts_;
   std::unique_ptr<SmpCoordinator> smp_;
+  std::unique_ptr<IoEventLoop> io_loop_;
   std::unique_ptr<MachineGdbAdapter> gdb_adapter_;
   std::unique_ptr<GdbStub> gdb_stub_;
 
   ExecStats stats_{};
-  uint64_t next_stdin_poll_insns_ = 0;
   uint64_t next_gdb_poll_insns_ = 0;
   uint64_t insns_per_tick_ = 1;
   double wall_seconds_ = 0.0;
 
+  std::atomic<bool> gdb_wake_requested_{false};
+  uint64_t gdb_watch_id_ = 0ULL;
+  int watched_gdb_fd_ = -1;
   bool gdb_wfi_interrupted_ = false;
   bool trace_tb_ = false;
   bool trace_trap_ = false;

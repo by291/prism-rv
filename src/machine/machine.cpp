@@ -28,6 +28,7 @@
 #include "machine/gdb_adapter.hpp"
 #include "machine/hart_context.hpp"
 #include "machine/host_console.hpp"
+#include "machine/io_event_loop.hpp"
 #include "machine/smp_coordinator.hpp"
 #include "machine/virt_board.hpp"
 
@@ -36,7 +37,6 @@ namespace {
 
 constexpr uint64_t kDefaultSliceBudget = 4096ULL;
 constexpr uint64_t kHtifSliceBudget = 256ULL;
-constexpr uint64_t kStdinPollInsnInterval = 65536ULL;
 constexpr uint64_t kGdbPollInsnInterval = 65536ULL;
 
 }  // namespace
@@ -121,13 +121,14 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
       raw->smp_->BroadcastCodePageWrite(paddr, /*origin_hart_id=*/-1);
     }
   };
-  if (cfg.num_harts > 1U) {
-    board_cfg.on_irq_wake = [raw = machine.get()]() {
-      if (raw->smp_ != nullptr) {
-        raw->smp_->NotifyWakeAll();
-      }
-    };
-  }
+  // Wire `on_irq_wake` unconditionally for both `--smp 1` and `--smp N` so
+  // async host I/O events (UART RX, future VirtIO-net/console) wake parked WFI
+  // harts immediately on a single unified path.
+  board_cfg.on_irq_wake = [raw = machine.get()]() {
+    if (raw->smp_ != nullptr) {
+      raw->smp_->NotifyWakeAll();
+    }
+  };
 
   auto board_res = VirtBoard::Create(board_cfg);
   if (!board_res.IsOk()) {
@@ -135,9 +136,15 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
   }
   machine->board_ = std::move(board_res).Value();
 
-  // 3. Create the SMP coordinator managing cross-hart SMC, WFI, and stop state.
+  // 3. Create the SMP coordinator and portable host async I/O event loop.
   machine->smp_ = std::make_unique<SmpCoordinator>(*machine->board_, machine->isa_, machine->harts_,
                                                    *machine->console_, machine->logger_);
+
+  auto io_loop_res = IoEventLoop::Create();
+  if (!io_loop_res.IsOk()) {
+    return io_loop_res.GetStatus();
+  }
+  machine->io_loop_ = std::move(io_loop_res).Value();
 
   // 4. Construct per-hart contexts, pluggable execution engines, and runtime hooks.
   const bool smp_mode = (cfg.num_harts > 1U);
@@ -392,6 +399,44 @@ void Machine::PrintStatsSummary() const {
              stats_.code_cache_flushes, stats_.page_invalidations);
 }
 
+void Machine::SyncGdbWatch(bool arm) {
+  if (io_loop_ == nullptr) {
+    return;
+  }
+
+  if (!arm || gdb_stub_ == nullptr) {
+    if (gdb_watch_id_ != kInvalidWatchId) {
+      io_loop_->RemoveFd(gdb_watch_id_);
+      gdb_watch_id_ = kInvalidWatchId;
+      watched_gdb_fd_ = -1;
+    }
+    return;
+  }
+
+  const int fd = gdb_stub_->PollFd();
+  if (fd < 0) {
+    SyncGdbWatch(false);
+    return;
+  }
+
+  if (fd != watched_gdb_fd_) {
+    SyncGdbWatch(false);
+    gdb_watch_id_ = io_loop_->AddFd(
+        fd, PollEvents::kRead,
+        [this](int /*fd*/, PollEvents /*revents*/) {
+          gdb_wake_requested_.store(true, std::memory_order_release);
+          smp_->NotifyWakeAll();
+        },
+        /*oneshot=*/true);
+    watched_gdb_fd_ = fd;
+    return;
+  }
+
+  if (gdb_watch_id_ != kInvalidWatchId) {
+    (void)io_loop_->UpdateFd(gdb_watch_id_, PollEvents::kRead);
+  }
+}
+
 Status Machine::RunHartLoop(HartContext& hart, bool is_primary) {
   int exit_code = 0;
   const uint64_t base_slice_budget =
@@ -402,11 +447,21 @@ Status Machine::RunHartLoop(HartContext& hart, bool is_primary) {
   GdbStopReason gdb_stop_reason = GdbStopReason::TRAP;
   if (is_primary) {
     next_gdb_poll_insns_ = hart.stats.guest_insns + kGdbPollInsnInterval;
+    if (gdb_stub_ != nullptr && !gdb_stopped) {
+      SyncGdbWatch(true);
+    }
   }
 
   const auto* active_bps =
       (is_primary && gdb_adapter_ != nullptr) ? &gdb_adapter_->AllBreakpoints() : nullptr;
-  auto uart_rx_sink = [this](uint8_t b) { board_->Uart().PushRxByte(b); };
+
+  auto has_external_wake_sources = [this]() -> bool {
+    return io_loop_ != nullptr && io_loop_->HasActiveFdWatches();
+  };
+  auto extra_wake_ready = [this, is_primary]() -> bool {
+    return is_primary && gdb_stub_ != nullptr &&
+           gdb_wake_requested_.load(std::memory_order_acquire);
+  };
 
   for (;;) {
     if (console_->SigintReceived()) {
@@ -422,20 +477,27 @@ Status Machine::RunHartLoop(HartContext& hart, bool is_primary) {
 
     // Primary-hart GDB session servicing (Ctrl-C polling, step, continue, kill).
     if (is_primary && gdb_stub_ != nullptr) {
-      if (gdb_wfi_interrupted_) {
+      const bool gdb_event =
+          gdb_wfi_interrupted_ || gdb_wake_requested_.exchange(false, std::memory_order_acq_rel);
+      if (!gdb_stopped && (gdb_event || hart.stats.guest_insns >= next_gdb_poll_insns_)) {
         gdb_wfi_interrupted_ = false;
-        gdb_stopped = true;
-        gdb_stop_reason = GdbStopReason::INTERRUPT;
-      } else if (!gdb_stopped && hart.stats.guest_insns >= next_gdb_poll_insns_) {
         next_gdb_poll_insns_ = hart.stats.guest_insns + kGdbPollInsnInterval;
         if (gdb_stub_->PollRunning()) {
           gdb_stopped = true;
           gdb_stop_reason = GdbStopReason::INTERRUPT;
           hart.env.wfi_requested = false;
+        } else if (gdb_event) {
+          // One-shot watch fired on non-interrupt data or fd transition; re-arm.
+          SyncGdbWatch(true);
         }
       }
 
       if (gdb_stopped) {
+        // Synchronously detach the GDB fd from `IoEventLoop` before entering
+        // `ServeUntilResume` so `IoEventLoop` never polls a socket owned by `GdbStub`.
+        SyncGdbWatch(false);
+        gdb_wake_requested_.store(false, std::memory_order_release);
+
         const GdbAction action = gdb_stub_->ServeUntilResume(
             gdb_stop_reason, exit_code, [this]() { return console_->SigintReceived(); });
         if (action == GdbAction::KILL) {
@@ -445,6 +507,7 @@ Status Machine::RunHartLoop(HartContext& hart, bool is_primary) {
         if (action == GdbAction::DETACH) {
           gdb_stopped = false;
           next_gdb_poll_insns_ = hart.stats.guest_insns + kGdbPollInsnInterval;
+          SyncGdbWatch(true);
           continue;
         }
         if (action == GdbAction::STEP) {
@@ -473,20 +536,8 @@ Status Machine::RunHartLoop(HartContext& hart, bool is_primary) {
           }
           gdb_stopped = false;
           next_gdb_poll_insns_ = hart.stats.guest_insns + kGdbPollInsnInterval;
+          SyncGdbWatch(true);
         }
-      }
-    }
-
-    // Also poll stdin when Hart 0 wakes briefly from `WFI` while sibling harts
-    // remain active so UART RX input and `Ctrl-A x` are never starved.
-    if (is_primary && console_->CanPollStdin() &&
-        (hart.env.wfi_requested || hart.stats.guest_insns >= next_stdin_poll_insns_)) {
-      if (hart.stats.guest_insns >= next_stdin_poll_insns_) {
-        next_stdin_poll_insns_ = hart.stats.guest_insns + kStdinPollInsnInterval;
-      }
-      if (console_->PollStdin(/*timeout_ms=*/0, uart_rx_sink)) {
-        smp_->RequestStop(0);
-        break;
       }
     }
 
@@ -501,8 +552,8 @@ Status Machine::RunHartLoop(HartContext& hart, bool is_primary) {
     }
 
     if (hart.env.wfi_requested) {
-      const WfiOutcome wfi = smp_->HandleWfiIdle(hart, is_primary ? gdb_stub_.get() : nullptr);
-      if (wfi.gdb_interrupted) {
+      const WfiOutcome wfi = smp_->HandleWfiIdle(hart, has_external_wake_sources, extra_wake_ready);
+      if (wfi.external_wake) {
         gdb_wfi_interrupted_ = true;
       }
       if (!wfi.keep_running) {
@@ -548,11 +599,21 @@ Status Machine::RunHartLoop(HartContext& hart, bool is_primary) {
 
 Result<int> Machine::Run() {
   smp_->ResetRunState();
-  next_stdin_poll_insns_ = 0;
+  gdb_wake_requested_.store(false, std::memory_order_release);
   gdb_wfi_interrupted_ = false;
 
-  // Activate raw TTY mode (if interactive) and `SIGINT` capture for this run.
+  // Activate raw TTY mode (if interactive) and `SIGINT` capture for this run,
+  // attach stdin to `IoEventLoop`, and start the background host I/O thread.
   auto console_session = console_->BeginSession();
+  console_->AttachToEventLoop(
+      *io_loop_, [this](uint8_t b) { board_->Uart().PushRxByte(b); },
+      [this]() { smp_->RequestStop(0); }, [this]() { smp_->NotifyWakeAll(); });
+
+  if (const Status io_st = io_loop_->Start(); !io_st.IsOk()) {
+    console_->DetachFromEventLoop();
+    return io_st;
+  }
+
   const auto t_start = std::chrono::steady_clock::now();
 
   Status primary_st = Status::Ok();
@@ -580,6 +641,12 @@ Result<int> Machine::Run() {
       }
     }
   }
+
+  // Tear down all host I/O watches and join the I/O thread strictly BEFORE
+  // `console_session` restores host termios or `VirtBoard` can be destroyed.
+  SyncGdbWatch(false);
+  console_->DetachFromEventLoop();
+  io_loop_->Stop();
 
   const auto t_end = std::chrono::steady_clock::now();
   wall_seconds_ = std::chrono::duration<double>(t_end - t_start).count();

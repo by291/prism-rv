@@ -1,10 +1,10 @@
 // =============================================================================
-// machine/host_console.cpp — POSIX Raw Terminal, Stdin Multiplexing, & SIGINT
+// machine/host_console.cpp — POSIX Raw Terminal, Event-Loop Stdin, & SIGINT
 // =============================================================================
 
 #include "machine/host_console.hpp"
 
-#include <poll.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <termios.h>
 #include <unistd.h>
@@ -97,8 +97,52 @@ bool HostConsole::Session::TtyActive() const noexcept {
 HostConsole::HostConsole(bool enable_stdin, int stdin_fd) noexcept
     : enable_stdin_(enable_stdin), stdin_fd_(stdin_fd) {}
 
+HostConsole::~HostConsole() {
+  DetachFromEventLoop();
+}
+
 HostConsole::Session HostConsole::BeginSession() {
   return Session(std::make_unique<Session::Impl>(*this, stdin_fd_, enable_stdin_));
+}
+
+void HostConsole::AttachToEventLoop(IoEventLoop& loop, std::function<void(uint8_t)> on_rx_byte,
+                                    std::function<void()> on_exit_requested,
+                                    std::function<void()> on_eof_notify) {
+  DetachFromEventLoop();
+
+  if (!CanPollStdin() || stdin_fd_ < 0) {
+    return;
+  }
+
+  // Detect already-closed stdin upfront (e.g. headless runs launched with fd 0
+  // closed) so we never register an invalid fd on `IoEventLoop`.
+  if (::fcntl(stdin_fd_, F_GETFD) < 0) {
+    stdin_eof_.store(true, std::memory_order_release);
+    if (on_eof_notify) {
+      on_eof_notify();
+    }
+    return;
+  }
+
+  attached_loop_ = &loop;
+  const WatchId id = loop.AddFd(
+      stdin_fd_, PollEvents::kRead,
+      [this, rx_cb = std::move(on_rx_byte), exit_cb = std::move(on_exit_requested),
+       eof_cb = std::move(on_eof_notify)](int /*fd*/, PollEvents revents) {
+        HandleStdinEvent(revents, rx_cb, exit_cb, eof_cb);
+      },
+      /*oneshot=*/false);
+  watch_id_.store(id, std::memory_order_release);
+}
+
+void HostConsole::DetachFromEventLoop() {
+  IoEventLoop* loop = attached_loop_;
+  const WatchId id = watch_id_.exchange(kInvalidWatchId, std::memory_order_acq_rel);
+  attached_loop_ = nullptr;
+
+  if (loop != nullptr && id != kInvalidWatchId) {
+    loop->RemoveFd(id);
+  }
 }
 
 bool HostConsole::SigintReceived() const noexcept {
@@ -152,81 +196,54 @@ bool HostConsole::ProcessInputBytes(std::span<const uint8_t> bytes, bool tty_act
   return false;
 }
 
-bool HostConsole::ReadReadyStdin(const std::function<void(uint8_t)>& on_rx_byte,
-                                 bool& rx_received) {
+void HostConsole::DetachSelfOnEof(const std::function<void()>& on_eof_notify) {
+  stdin_eof_.store(true, std::memory_order_release);
+
+  IoEventLoop* loop = attached_loop_;
+  const WatchId id = watch_id_.exchange(kInvalidWatchId, std::memory_order_acq_rel);
+  if (loop != nullptr && id != kInvalidWatchId) {
+    loop->RemoveFd(id);
+  }
+
+  if (on_eof_notify) {
+    on_eof_notify();
+  }
+}
+
+void HostConsole::HandleStdinEvent(PollEvents revents,
+                                   const std::function<void(uint8_t)>& on_rx_byte,
+                                   const std::function<void()>& on_exit_requested,
+                                   const std::function<void()>& on_eof_notify) {
+  if (HasEvent(revents, PollEvents::kError) && !HasEvent(revents, PollEvents::kRead)) {
+    DetachSelfOnEof(on_eof_notify);
+    return;
+  }
+
+  if (!HasEvent(revents, PollEvents::kRead) && !HasEvent(revents, PollEvents::kHangUp)) {
+    return;
+  }
+
   uint8_t buf[64];
   const ssize_t n = ::read(stdin_fd_, buf, sizeof(buf));
   if (n == 0) {
-    stdin_eof_.store(true, std::memory_order_release);
-    return false;
+    DetachSelfOnEof(on_eof_notify);
+    return;
   }
 
   if (n < 0) {
     if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
-      return false;
+      return;
     }
-    stdin_eof_.store(true, std::memory_order_release);
-    return false;
+    DetachSelfOnEof(on_eof_notify);
+    return;
   }
 
-  rx_received = true;
-  return ProcessInputBytes(std::span<const uint8_t>(buf, static_cast<size_t>(n)), TtyActive(),
-                           on_rx_byte);
-}
-
-bool HostConsole::PollStdin(int timeout_ms, const std::function<void(uint8_t)>& on_rx_byte) {
-  const ConsolePollResult res = PollWithExtraFd(/*extra_fd=*/-1, timeout_ms, on_rx_byte);
-  return res.exit_requested;
-}
-
-ConsolePollResult HostConsole::PollWithExtraFd(int extra_fd, int timeout_ms,
-                                               const std::function<void(uint8_t)>& on_rx_byte) {
-  ConsolePollResult res{};
-
-  const bool poll_stdin = CanPollStdin() && stdin_fd_ >= 0;
-  const bool poll_extra = (extra_fd >= 0);
-  if (!poll_stdin && !poll_extra) {
-    return res;
-  }
-
-  struct pollfd pfds[2]{};
-  nfds_t nfds = 0;
-  int stdin_idx = -1;
-  int extra_idx = -1;
-
-  if (poll_stdin) {
-    stdin_idx = static_cast<int>(nfds);
-    pfds[nfds].fd = stdin_fd_;
-    pfds[nfds].events = POLLIN;
-    ++nfds;
-  }
-
-  if (poll_extra) {
-    extra_idx = static_cast<int>(nfds);
-    pfds[nfds].fd = extra_fd;
-    pfds[nfds].events = POLLIN;
-    ++nfds;
-  }
-
-  const int ready = ::poll(pfds, nfds, timeout_ms);
-  if (ready <= 0) {
-    return res;
-  }
-
-  if (extra_idx >= 0 && (pfds[extra_idx].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0) {
-    res.extra_fd_ready = true;
-  }
-
-  if (stdin_idx >= 0) {
-    const short revents = pfds[stdin_idx].revents;
-    if ((revents & (POLLERR | POLLNVAL)) != 0 && (revents & POLLIN) == 0) {
-      stdin_eof_.store(true, std::memory_order_release);
-    } else if ((revents & (POLLIN | POLLHUP)) != 0) {
-      res.exit_requested = ReadReadyStdin(on_rx_byte, res.rx_received);
+  if (ProcessInputBytes(std::span<const uint8_t>(buf, static_cast<size_t>(n)), TtyActive(),
+                        on_rx_byte)) {
+    if (on_exit_requested) {
+      on_exit_requested();
     }
   }
-
-  return res;
 }
 
 void HostConsole::WriteStdoutByte(uint8_t byte) noexcept {

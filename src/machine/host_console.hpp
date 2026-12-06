@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// machine/host_console.hpp — Host Terminal, Stdin Polling, & SIGINT Session
+// machine/host_console.hpp — Host Terminal, Event-Loop Stdin, & SIGINT Session
 // =============================================================================
 //
 // Isolates all host-OS interactive console concerns from `Machine` and
@@ -11,11 +11,12 @@
 //     and installing/restoring the `SIGINT` handler cleanly.
 //   - QEMU-style `Ctrl-A` escape state machine (`Ctrl-A x`/`X` exits cleanly,
 //     `Ctrl-A Ctrl-A` forwards literal `0x01`, `Ctrl-A <c>` forwards both).
-//   - Multiplexed `poll()` (`PollWithExtraFd`) combining `stdin` and an
-//     optional extra descriptor (such as the GDB stub socket) in one wait.
+//   - Event-driven stdin attachment (`AttachToEventLoop` / `DetachFromEventLoop`)
+//     registered on `IoEventLoop` so CPU hart loops incur zero stdin polling
+//     overhead and EOF/HUP transitions detach cleanly and wake parked WFI harts.
 //   - `EINTR`-safe byte-at-a-time stdout writer for the default UART TX sink.
 //
-// HEADER HYGIENE: keeps all POSIX `<termios.h>`, `<poll.h>`, `<signal.h>`, and
+// HEADER HYGIENE: keeps all POSIX `<termios.h>`, `<fcntl.h>`, `<signal.h>`, and
 // `<unistd.h>` includes strictly inside `host_console.cpp`.
 // =============================================================================
 
@@ -25,14 +26,9 @@
 #include <memory>
 #include <span>
 
-namespace prism {
+#include "machine/io_event_loop.hpp"
 
-// Result of a multiplexed console poll over `stdin` and an optional extra fd.
-struct ConsolePollResult {
-  bool exit_requested = false;  // Interactive `Ctrl-A x` received on TTY stdin.
-  bool extra_fd_ready = false;  // Optional `extra_fd` signaled `POLLIN`/`POLLHUP`/`POLLERR`.
-  bool rx_received = false;     // At least one byte was delivered to the RX callback.
-};
+namespace prism {
 
 // Encapsulates host console input/output, raw TTY lifecycle, and `SIGINT` state.
 class HostConsole {
@@ -61,7 +57,7 @@ class HostConsole {
 
   // Constructs a console bound to `stdin_fd` (default POSIX `STDIN_FILENO = 0`).
   explicit HostConsole(bool enable_stdin = true, int stdin_fd = 0) noexcept;
-  ~HostConsole() = default;
+  ~HostConsole();
 
   HostConsole(const HostConsole&) = delete;
   HostConsole& operator=(const HostConsole&) = delete;
@@ -69,6 +65,16 @@ class HostConsole {
   // Starts a run session: clears prior EOF, `Ctrl-A`, and `SIGINT` state, and
   // enters raw terminal mode if `enable_stdin` is true and `stdin_fd_` is a TTY.
   Session BeginSession();
+
+  // Attaches `stdin_fd_` to `loop` when enabled and open (`fcntl(F_GETFD) >= 0`).
+  // If `stdin_fd_` is already closed at attach time, marks EOF immediately
+  // without adding an invalid fd watch.
+  void AttachToEventLoop(IoEventLoop& loop, std::function<void(uint8_t)> on_rx_byte,
+                         std::function<void()> on_exit_requested,
+                         std::function<void()> on_eof_notify = {});
+
+  // Synchronously detaches the active stdin watch from its `IoEventLoop`.
+  void DetachFromEventLoop();
 
   // Returns `true` if `SIGINT` (or a test-injected interrupt) has been observed.
   bool SigintReceived() const noexcept;
@@ -79,7 +85,7 @@ class HostConsole {
   // Test hook allowing deterministic interrupt simulation without OS signals.
   void TriggerInterruptForTest() noexcept;
 
-  // Returns `true` while stdin polling is enabled and EOF/error has not occurred.
+  // Returns `true` while stdin input is enabled and EOF/error has not occurred.
   bool CanPollStdin() const noexcept {
     return enable_stdin_ && !stdin_eof_.load(std::memory_order_acquire);
   }
@@ -92,23 +98,20 @@ class HostConsole {
   bool ProcessInputBytes(std::span<const uint8_t> bytes, bool tty_active,
                          const std::function<void(uint8_t)>& on_rx_byte);
 
-  // Polls `stdin_fd_` up to `timeout_ms` milliseconds and feeds available bytes
-  // to `on_rx_byte`. Returns `true` iff `Ctrl-A x` exit was requested.
-  bool PollStdin(int timeout_ms, const std::function<void(uint8_t)>& on_rx_byte);
-
-  // Multiplexes `stdin_fd_` (when `CanPollStdin()`) and `extra_fd` (when >= 0)
-  // in a single OS poll call.
-  ConsolePollResult PollWithExtraFd(int extra_fd, int timeout_ms,
-                                    const std::function<void(uint8_t)>& on_rx_byte);
-
   // Writes a single byte to host stdout, retrying automatically on `EINTR`.
   static void WriteStdoutByte(uint8_t byte) noexcept;
 
  private:
-  bool ReadReadyStdin(const std::function<void(uint8_t)>& on_rx_byte, bool& rx_received);
+  void HandleStdinEvent(PollEvents revents, const std::function<void(uint8_t)>& on_rx_byte,
+                        const std::function<void()>& on_exit_requested,
+                        const std::function<void()>& on_eof_notify);
+  void DetachSelfOnEof(const std::function<void()>& on_eof_notify);
 
   bool enable_stdin_ = true;
   int stdin_fd_ = 0;
+
+  IoEventLoop* attached_loop_ = nullptr;
+  std::atomic<WatchId> watch_id_{kInvalidWatchId};
 
   std::atomic<bool> stdin_eof_{false};
   std::atomic<bool> tty_active_{false};

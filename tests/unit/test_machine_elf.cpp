@@ -6,11 +6,14 @@
 
 #include <unistd.h>
 
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <elfio/elfio.hpp>
@@ -856,6 +859,15 @@ class ScopedStdinRedirect {
 
   void CloseStdin() { ::close(STDIN_FILENO); }
 
+  void CloseWriteEnd() {
+    if (pipe_write_fd_ >= 0) {
+      ::close(pipe_write_fd_);
+      pipe_write_fd_ = -1;
+    }
+  }
+
+  int WriteEndFd() const noexcept { return pipe_write_fd_; }
+
   bool RedirectToOpenPipe() {
     int fds[2] = {-1, -1};
     if (::pipe(fds) != 0) {
@@ -932,7 +944,9 @@ TEST(MachineElfTest, ClosedStdinHaltsCleanlyOnWfi) {
       cfg.uart_tx_callback = [&stdin_guard, &closed](uint8_t b) {
         if (b == 'W' && !closed) {
           closed = true;
-          stdin_guard.CloseStdin();
+          // Close the pipe write end to deliver standard POSIX POLLHUP/EOF to
+          // `IoEventLoop` rather than closing fd 0 out from under `poll()`.
+          stdin_guard.CloseWriteEnd();
         }
       };
 
@@ -1182,6 +1196,94 @@ TEST(MachineElfTest, Rv64imacIsaStrictlyTrapsFpInstructionsEndToEnd) {
     EXPECT_EQ(run_res.Value(), 0);
     EXPECT_EQ(machine.Cpu().gpr[10],
               static_cast<uint64_t>(prism::ExceptionCode::ILLEGAL_INSTRUCTION));
+  }
+}
+
+TEST(MachineElfTest, SingleHartWfiWakesImmediatelyOnAsyncUartIrq) {
+  TempElfFile elf_file("single_hart_async_uart_wfi");
+  std::vector<uint8_t> code;
+
+  // Configure PLIC context 0 (M-mode) to accept UART IRQ 10:
+  //   *(uint32_t*)(0x0C00'0000 + 10*4) = 1     (priority[10] = 1)
+  //   *(uint32_t*)(0x0C00'2000)        = 1<<10 (enable ctx 0 IRQ 10)
+  //   *(uint32_t*)(0x0C20'0000)        = 0     (threshold ctx 0 = 0)
+  PushU32(code, EncodeLui(0x0C000U, 5));
+  PushU32(code, EncodeAddi(1, 0, 6));
+  PushU32(code, EncodeSw(40, 6, 5));
+  PushU32(code, EncodeLui(0x0C002U, 5));
+  PushU32(code, EncodeAddi(1024, 0, 6));
+  PushU32(code, EncodeSw(0, 6, 5));
+  PushU32(code, EncodeLui(0x0C200U, 5));
+  PushU32(code, EncodeSw(0, 0, 5));
+
+  // Enable UART RX IRQ (`IER = 1`) and transmit `'R'` so the test thread knows
+  // the guest is armed and about to park in `WFI`.
+  PushU32(code, EncodeLui(static_cast<uint32_t>(kUartBase >> 12), 7));
+  PushU32(code, EncodeAddi(1, 0, 6));
+  PushU32(code, EncodeSb(1, 6, 7));  // UART IER = RX_ENABLE
+  PushU32(code, EncodeAddi('R', 0, 6));
+  PushU32(code, EncodeSb(0, 6, 7));  // UART THR = 'R'
+
+  // Enable `mie.MEIE` (`1 << 11 = 2048`) with `mstatus.MIE = 0` so `WFI` wakes
+  // locally on PLIC IRQ 10 without needing a trap handler, then read RBR into `a0`
+  // and trigger clean poweroff via SiFive Test (`0x0010_0000 = 0x5555`).
+  PushU32(code, EncodeLui(1U, 6));
+  PushU32(code, EncodeSrli(1, 6, 6));  // x6 = 2048 (`MEIE`)
+  PushU32(code, EncodeCsrrw(0, prism::csr::kMie, 6));
+  PushU32(code, EncodeWfi());
+  PushU32(code, EncodeI(0, 7, 4U, 10, 0x03U));  // lbu a0, 0(x7) (UART RBR)
+
+  PushU32(code, EncodeLui(0x00100U, 8));        // SiFive Test base (`0x100000`)
+  PushU32(code, EncodeLui(0x5U, 9));            // 0x5000
+  PushU32(code, EncodeAddi(0x555, 9, 9));       // 0x5555 (`kSifiveFinisherPass`)
+  PushU32(code, EncodeSw(0, 9, 8));
+  PushU32(code, EncodeJal(0, 0));
+
+  WriteRv64Elf(elf_file.path, kDramBase, kDramBase, kDramBase, code);
+
+  for (const auto mode : SupportedExecModes()) {
+    ScopedStdinRedirect stdin_guard;
+    ASSERT_TRUE(stdin_guard.RedirectToOpenPipe());
+    const int write_fd = stdin_guard.WriteEndFd();
+    ASSERT_GE(write_fd, 0);
+
+    std::atomic<bool> sender_started{false};
+    std::thread sender;
+
+    MachineConfig cfg;
+    cfg.kernel_path = elf_file.path.string();
+    cfg.ram_mb = 4;
+    cfg.exec_mode = mode;
+    cfg.enable_htif = false;
+    cfg.enable_stdin = true;
+    cfg.uart_tx_callback = [&](uint8_t b) {
+      if (b == 'R' && !sender_started.exchange(true, std::memory_order_acq_rel)) {
+        sender = std::thread([write_fd]() {
+          std::this_thread::sleep_for(std::chrono::milliseconds(15));
+          const char ch = 'Q';
+          (void)::write(write_fd, &ch, 1);
+        });
+      }
+    };
+
+    auto machine_res = Machine::Create(cfg);
+    ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
+    Machine& machine = *machine_res.Value();
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto run_res = machine.Run();
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
+            .count();
+    if (sender.joinable()) {
+      sender.join();
+    }
+
+    ASSERT_TRUE(run_res.IsOk()) << run_res.GetStatus().Message();
+    EXPECT_EQ(run_res.Value(), 0);
+    EXPECT_TRUE(sender_started.load(std::memory_order_acquire));
+    EXPECT_EQ(machine.Cpu().gpr[10], static_cast<uint64_t>('Q'));
+    EXPECT_LT(elapsed_ms, 500);
   }
 }
 

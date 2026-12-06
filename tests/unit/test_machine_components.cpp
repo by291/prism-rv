@@ -34,7 +34,6 @@
 
 namespace {
 
-using prism::ConsolePollResult;
 using prism::HostConsole;
 
 TEST(MachineComponentsTest, HostConsoleEscapeSequenceAndPassthroughBehavior) {
@@ -81,14 +80,12 @@ TEST(MachineComponentsTest, HostConsoleEscapeSequenceAndPassthroughBehavior) {
   EXPECT_FALSE(console.SigintReceived());
 }
 
-TEST(MachineComponentsTest, HostConsolePollWithExtraFdAndEofHandling) {
+TEST(MachineComponentsTest, HostConsoleEventLoopAttachmentAndEofHandling) {
   int stdin_pipe[2] = {-1, -1};
-  int extra_pipe[2] = {-1, -1};
   ASSERT_EQ(::pipe(stdin_pipe), 0);
-  ASSERT_EQ(::pipe(extra_pipe), 0);
 
   struct PipeGuard {
-    int fds[4];
+    int fds[2];
     ~PipeGuard() {
       for (int fd : fds) {
         if (fd >= 0) {
@@ -96,33 +93,43 @@ TEST(MachineComponentsTest, HostConsolePollWithExtraFdAndEofHandling) {
         }
       }
     }
-  } guard{{stdin_pipe[0], stdin_pipe[1], extra_pipe[0], extra_pipe[1]}};
+  } guard{{stdin_pipe[0], stdin_pipe[1]}};
+
+  auto loop_res = prism::IoEventLoop::Create();
+  ASSERT_TRUE(loop_res.IsOk()) << loop_res.GetStatus().Message();
+  prism::IoEventLoop& loop = *loop_res.Value();
 
   HostConsole console(/*enable_stdin=*/true, stdin_pipe[0]);
   auto session = console.BeginSession();
   EXPECT_FALSE(session.TtyActive());
   EXPECT_TRUE(console.CanPollStdin());
 
-  // Write to both pipes and verify one multiplexed poll sees both sources.
-  const char stdin_msg[] = "hi";
-  const char extra_msg[] = "!";
-  ASSERT_EQ(::write(stdin_pipe[1], stdin_msg, 2), 2);
-  ASSERT_EQ(::write(extra_pipe[1], extra_msg, 1), 1);
-
   std::string received;
-  const ConsolePollResult res =
-      console.PollWithExtraFd(extra_pipe[0], /*timeout_ms=*/50,
-                              [&](uint8_t b) { received.push_back(static_cast<char>(b)); });
-  EXPECT_FALSE(res.exit_requested);
-  EXPECT_TRUE(res.extra_fd_ready);
-  EXPECT_TRUE(res.rx_received);
+  bool exit_requested = false;
+  bool eof_notified = false;
+  console.AttachToEventLoop(
+      loop, [&](uint8_t b) { received.push_back(static_cast<char>(b)); },
+      [&]() { exit_requested = true; }, [&]() { eof_notified = true; });
+  EXPECT_TRUE(loop.HasActiveFdWatches());
+
+  // Writing bytes to the pipe delivers them via `IoEventLoop::PollOnce`.
+  const char stdin_msg[] = "hi";
+  ASSERT_EQ(::write(stdin_pipe[1], stdin_msg, 2), 2);
+  EXPECT_EQ(loop.PollOnce(/*timeout_ms=*/50), 1U);
+  EXPECT_FALSE(exit_requested);
+  EXPECT_FALSE(eof_notified);
   EXPECT_EQ(received, "hi");
 
-  // Closing the write end of stdin pipe triggers EOF on the next poll.
+  // Closing the write end of stdin pipe triggers EOF, detaches the watch, and
+  // invokes `on_eof_notify` so parked WFI harts wake immediately.
   ::close(stdin_pipe[1]);
   guard.fds[1] = -1;
-  EXPECT_FALSE(console.PollStdin(/*timeout_ms=*/50, [&](uint8_t) {}));
+  EXPECT_EQ(loop.PollOnce(/*timeout_ms=*/50), 1U);
   EXPECT_FALSE(console.CanPollStdin());
+  EXPECT_TRUE(eof_notified);
+  EXPECT_FALSE(loop.HasActiveFdWatches());
+
+  console.DetachFromEventLoop();
 }
 
 TEST(MachineComponentsTest, VirtBoardRegistersVirtMapDevicesAndSyncsIrqLines) {
@@ -239,9 +246,9 @@ TEST(MachineComponentsTest, SmpCoordinatorSmcQueueAndUnifiedWfiHandling) {
   ASSERT_TRUE(board.Bus().WritePhys(prism::virt_map::kClintBase + prism::Clint::kMtimecmpOffset, 8U,
                                     500ULL));
 
-  const prism::WfiOutcome outcome = smp.HandleWfiIdle(*harts[0], /*gdb_stub=*/nullptr);
+  const prism::WfiOutcome outcome = smp.HandleWfiIdle(*harts[0]);
   EXPECT_TRUE(outcome.keep_running);
-  EXPECT_FALSE(outcome.gdb_interrupted);
+  EXPECT_FALSE(outcome.external_wake);
   EXPECT_FALSE(harts[0]->env.wfi_requested);
   EXPECT_GE(board.ClintDev().Mtime(), 500ULL);
 }

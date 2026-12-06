@@ -20,6 +20,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -34,7 +35,6 @@ class logger;
 
 namespace prism {
 
-class GdbStub;
 struct HartContext;
 class HostConsole;
 class IsaConfig;
@@ -42,8 +42,8 @@ class VirtBoard;
 
 // Outcome of one `WFI` idle pass on a hart.
 struct WfiOutcome {
-  bool keep_running = true;      // `false` signals clean halt/exit for this hart.
-  bool gdb_interrupted = false;  // `true` when GDB `Ctrl-C` or late attach broke `WFI`.
+  bool keep_running = true;    // `false` signals clean halt/exit for this hart.
+  bool external_wake = false;  // `true` when `extra_wake_ready()` broke `WFI` (e.g. GDB).
 };
 
 // Coordinates cross-hart SMC coherence, `WFI` sleep/wake, and shutdown state.
@@ -93,16 +93,18 @@ class SmpCoordinator {
   void InvalidateHartCodePage(HartContext& hart, uint64_t page_base);
   void FlushAllHartJit(HartContext& hart);
 
-  // Unified single-hart and multi-hart `WFI` idle handler.
-  WfiOutcome HandleWfiIdle(HartContext& hart, GdbStub* gdb_stub);
+  // Unified single-hart and multi-hart `WFI` idle handler backed by `wake_cv_`.
+  // `has_external_wake_sources` reports whether host I/O sources (such as open
+  // stdin, GDB, or async VirtIO sockets) can still wake an idle guest with no
+  // armed timers; `extra_wake_ready` signals non-IRQ wakeups (such as GDB).
+  WfiOutcome HandleWfiIdle(HartContext& hart,
+                           const std::function<bool()>& has_external_wake_sources = {},
+                           const std::function<bool()>& extra_wake_ready = {});
 
  private:
   // Computes the earliest enabled timer deadline (`MTIP` or `Sstc` `STIP`) for
   // `hart`. Returns `true` if a deadline is already `<= mtime` (immediate wake).
   bool ComputeNextTimerDeadline(HartContext& hart, uint64_t& next_timer_out) const noexcept;
-
-  WfiOutcome HandleWfiSingleHart(HartContext& hart, uint64_t next_timer, GdbStub* gdb_stub);
-  WfiOutcome HandleWfiMultiHart(HartContext& hart, uint64_t next_timer);
 
   VirtBoard& board_;
   const IsaConfig& isa_;
