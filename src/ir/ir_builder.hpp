@@ -74,6 +74,9 @@ class IrBuilder {
   IrTemp EmitCallHelper(void* fn, std::initializer_list<IrTemp> args = {}, bool has_ret = true);
   IrTemp EmitCallHelper(void* fn, const IrTemp* args, uint8_t argc, bool has_ret = true);
 
+  // Full inner-shareable memory ordering barrier (`FENCE` -> ARM64 `dmb ish`).
+  void EmitFence();
+
   const IrBlock& Block() const noexcept { return block_; }
   IrBlock& MutableBlock() noexcept { return block_; }
   IrBlock TakeBlock() noexcept;

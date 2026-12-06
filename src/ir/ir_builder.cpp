@@ -177,6 +177,10 @@ IrTemp IrBuilder::EmitCallHelper(void* fn, const IrTemp* args, uint8_t argc, boo
   return inst.dst;
 }
 
+void IrBuilder::EmitFence() {
+  block_.insts.push_back(MakeBaseInst(IrOp::FENCE));
+}
+
 IrBlock IrBuilder::TakeBlock() noexcept {
   IrBlock taken = std::move(block_);
   block_ = IrBlock{};

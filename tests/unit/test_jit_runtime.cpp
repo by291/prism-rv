@@ -627,4 +627,50 @@ TEST(JitRuntimeTest, Arm64BackendReadWriteFprAndLiveNzcvPreservation) {
   EXPECT_EQ(cpu.pc, 0x80000020ULL);
 }
 
+TEST(JitRuntimeTest, Arm64BackendLowersFenceToDmbIsh) {
+  auto trampoline_res = prism::Arm64Trampoline::Create();
+  ASSERT_TRUE(trampoline_res.IsOk()) << trampoline_res.GetStatus().Message();
+  prism::Arm64Trampoline trampoline = std::move(trampoline_res).Value();
+
+  auto cache_res = prism::CodeCache::Create(1024 * 1024);
+  ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
+  prism::CodeCache cache = std::move(cache_res).Value();
+
+  const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
+  prism::Arm64Backend backend(trampoline, helpers);
+
+  prism::IrBuilder b(0x80000000ULL);
+  const prism::IrTemp v = b.EmitConst(77ULL);
+  b.EmitWriteGpr(5, v);
+  b.EmitFence();
+  b.EmitExitDirect(0, 0x80000008ULL, 2);
+
+  std::string err;
+  ASSERT_TRUE(prism::VerifyIr(b.Block(), &err)) << err;
+
+  auto compiled_res = backend.Compile(b.Block(), cache);
+  ASSERT_TRUE(compiled_res.IsOk()) << compiled_res.GetStatus().Message();
+  const prism::CompiledTb tb = compiled_res.Value();
+
+  // Verify the emitted ARM64 machine code contains `dmb ish` (`0xD5033BBF`).
+  constexpr uint32_t kArm64DmbIsh = 0xD503'3BBFU;
+  const auto* words = static_cast<const uint32_t*>(tb.entry);
+  const size_t num_words = tb.code_size / sizeof(uint32_t);
+  bool found_dmb_ish = false;
+  for (size_t i = 0; i < num_words; ++i) {
+    if (words[i] == kArm64DmbIsh) {
+      found_dmb_ish = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(found_dmb_ish);
+
+  // Execute the compiled TB and verify architectural side effects.
+  prism::CpuState cpu{};
+  cpu.exec_budget = 10;
+  ASSERT_TRUE(trampoline.Enter(cpu, tb.entry).IsOk());
+  EXPECT_EQ(cpu.gpr[5], 77ULL);
+  EXPECT_EQ(cpu.pc, 0x80000008ULL);
+}
+
 }  // namespace

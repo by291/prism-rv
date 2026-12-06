@@ -905,4 +905,34 @@ TEST(IrTest, ReadWriteFprVerifierPrinterInterpreterAndOptimizerIncludingF0) {
   }
 }
 
+TEST(IrTest, FenceOpVerifiesPrintsSurvivesOptimizerAndInterprets) {
+  prism::IrBuilder b(0x80000000ULL);
+  const prism::IrTemp c = b.EmitConst(42ULL);
+  b.EmitWriteGpr(10, c);
+  b.EmitFence();
+  b.EmitExitDirect(0, 0x80000008ULL, 2);
+
+  std::string err;
+  ASSERT_TRUE(prism::VerifyIr(b.Block(), &err)) << err;
+  EXPECT_NE(prism::PrintIr(b.Block()).find("fence"), std::string::npos);
+
+  // `OptimizeIr` must preserve `IrOp::FENCE` (side-effecting memory barrier).
+  prism::IrBlock opt = b.Block();
+  prism::OptimizeIr(opt);
+  ASSERT_TRUE(prism::VerifyIr(opt, &err)) << err;
+
+  bool has_fence = false;
+  for (const prism::IrInst& inst : opt.insts) {
+    if (inst.op == prism::IrOp::FENCE) {
+      has_fence = true;
+    }
+  }
+  EXPECT_TRUE(has_fence);
+
+  prism::CpuState cpu{};
+  prism::RunIrBlock(opt, cpu, prism::IrRuntimeHooks{});
+  EXPECT_EQ(cpu.gpr[10], 42ULL);
+  EXPECT_EQ(cpu.pc, 0x80000008ULL);
+}
+
 }  // namespace

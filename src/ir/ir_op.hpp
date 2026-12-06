@@ -114,6 +114,9 @@ enum class IrOp : uint8_t {
 
   // C-ABI runtime helper call: `uint64_t fn(CpuState*, a0, a1, a2, a3)`.
   CALL_HELPER,  // Invokes `imm` (`fn*`) with `helper_args[0..helper_argc-1]`; optional `dst`
+
+  // Full inner-shareable memory barrier (`FENCE` -> ARM64 `dmb ish` / C++ `seq_cst` fence).
+  FENCE,
 };
 
 // Returns the canonical lowercase mnemonic for `op`.
@@ -201,6 +204,8 @@ constexpr std::string_view IrOpName(IrOp op) noexcept {
       return "exit_indirect";
     case IrOp::CALL_HELPER:
       return "call_helper";
+    case IrOp::FENCE:
+      return "fence";
   }
 
   return "unknown";
@@ -269,7 +274,7 @@ constexpr uint8_t MemWidthBytes(MemWidth width) noexcept {
 
 // True for valid `IrOp` enumerators.
 constexpr bool IsValidIrOp(IrOp op) noexcept {
-  return static_cast<uint8_t>(op) <= static_cast<uint8_t>(IrOp::CALL_HELPER);
+  return static_cast<uint8_t>(op) <= static_cast<uint8_t>(IrOp::FENCE);
 }
 
 // True for 2-operand pure integer ALU ops (`Add`..`ShrSW`).
@@ -308,7 +313,8 @@ constexpr bool IrOpIsGprBarrier(IrOp op) noexcept {
 // True for ops that have observable side effects and must survive DCE even if
 // their `dst` is unused (`GuestLoad` can fault or trigger MMIO read effects).
 constexpr bool IrOpHasSideEffects(IrOp op) noexcept {
-  return op == IrOp::WRITE_GPR || op == IrOp::WRITE_FPR || IrOpIsGprBarrier(op);
+  return op == IrOp::WRITE_GPR || op == IrOp::WRITE_FPR || op == IrOp::FENCE ||
+         IrOpIsGprBarrier(op);
 }
 
 // Sign-extends the low 32 bits of `v` into a 64-bit unsigned representation.

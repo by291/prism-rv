@@ -1526,6 +1526,11 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
       }
       return;
     }
+
+    case IrOp::FENCE:
+      // Lower RISC-V `FENCE` directly to ARM64 full inner-shareable memory barrier.
+      ctx.Check(a.dmb(asmjit::a64::Predicate::DB::kISH), "dmb ish");
+      return;
   }
 }
 

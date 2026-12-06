@@ -263,8 +263,9 @@ TransStatus TranslateRvi(TransContext& ctx, const DecodedInst& inst) {
       return EmitSetCond(ctx, inst, CondCode::LT_U, /*is_imm=*/false);
 
     case RvOpcode::FENCE:
-      // Single-hart Phase 1 executes sequentially on the host; `FENCE` is an
-      // architectural NOP that continues the current Translation Block.
+      // Emit a native inner-shareable memory ordering barrier (`dmb ish` on ARM64)
+      // while staying inside the current Translation Block.
+      ctx.ir.EmitFence();
       return TransStatus::CONTINUE;
 
     default:

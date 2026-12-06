@@ -5,6 +5,7 @@
 #include "ir/ir_interpreter.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -193,6 +194,10 @@ void RunIrBlock(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hooks
         }
         break;
       }
+
+      case IrOp::FENCE:
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        break;
     }
 
     ++ip;

@@ -121,6 +121,10 @@ std::string PrintIr(const IrBlock& block) {
         break;
       }
 
+      case IrOp::FENCE:
+        out += "fence\n";
+        break;
+
       default:
         if (IrOpIsBinaryAlu(inst.op)) {
           out += fmt::format("{} = {} {}, {}\n", FormatTemp(inst.dst), IrOpName(inst.op),

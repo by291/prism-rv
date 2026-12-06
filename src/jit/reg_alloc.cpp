@@ -101,6 +101,9 @@ void ForEachUse(const IrInst& inst, Fn&& fn) {
       }
       return;
     }
+
+    case IrOp::FENCE:
+      return;
   }
 }
 
