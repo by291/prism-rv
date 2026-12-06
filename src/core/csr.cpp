@@ -4,7 +4,7 @@
 
 #include "core/csr.hpp"
 
-#include <stdexcept>
+#include <cassert>
 #include <utility>
 
 namespace prism {
@@ -111,11 +111,18 @@ CsrBank::CsrBank(const IsaConfig& isa) : isa_(isa), misa_(isa.MisaValue()) {
     RegisterMachineCsrs();
 }
 
-void CsrBank::RegisterCsr(CsrDescriptor desc) {
+Status CsrBank::RegisterCsr(CsrDescriptor desc) {
     if (desc.addr >= kCsrSpaceSize) {
-        throw std::invalid_argument("CSR address must be a 12-bit value (< 4096)");
+        return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                             "CSR address must be a 12-bit value (< 4096)");
     }
 
+    RegisterCsrUnchecked(std::move(desc));
+    return Status::Ok();
+}
+
+void CsrBank::RegisterCsrUnchecked(CsrDescriptor desc) {
+    assert(desc.addr < kCsrSpaceSize);
     const int16_t existing = index_by_addr_[desc.addr];
     if (existing >= 0) {
         descriptors_[static_cast<std::size_t>(existing)] = std::move(desc);
@@ -251,7 +258,7 @@ uint64_t CsrBank::Sstatus() const noexcept {
 }
 
 void CsrBank::RegisterUnprivilegedCsrs() {
-    RegisterCsr(CsrDescriptor{
+    RegisterCsrUnchecked(CsrDescriptor{
         csr::kCycle,
         PrivMode::USER,
         true,
@@ -260,7 +267,7 @@ void CsrBank::RegisterUnprivilegedCsrs() {
         {},
     });
 
-    RegisterCsr(CsrDescriptor{
+    RegisterCsrUnchecked(CsrDescriptor{
         csr::kTime,
         PrivMode::USER,
         true,
@@ -269,7 +276,7 @@ void CsrBank::RegisterUnprivilegedCsrs() {
         {},
     });
 
-    RegisterCsr(CsrDescriptor{
+    RegisterCsrUnchecked(CsrDescriptor{
         csr::kInstret,
         PrivMode::USER,
         true,
@@ -281,7 +288,7 @@ void CsrBank::RegisterUnprivilegedCsrs() {
 
 void CsrBank::RegisterSupervisorCsrs() {
     // Supervisor Trap Setup.
-    RegisterCsr(CsrDescriptor{
+    RegisterCsrUnchecked(CsrDescriptor{
         csr::kSstatus,
         PrivMode::SUPERVISOR,
         false,
@@ -292,7 +299,7 @@ void CsrBank::RegisterSupervisorCsrs() {
         },
     });
 
-    RegisterCsr(CsrDescriptor{
+    RegisterCsrUnchecked(CsrDescriptor{
         csr::kSie,
         PrivMode::SUPERVISOR,
         false,
@@ -306,7 +313,7 @@ void CsrBank::RegisterSupervisorCsrs() {
         },
     });
 
-    RegisterCsr(CsrDescriptor{
+    RegisterCsrUnchecked(CsrDescriptor{
         csr::kStvec,
         PrivMode::SUPERVISOR,
         false,
@@ -315,7 +322,7 @@ void CsrBank::RegisterSupervisorCsrs() {
         [](CsrBank& bank, CpuState&, uint64_t val) { bank.stvec_ = LegalizeTvec(val); },
     });
 
-    RegisterCsr(CsrDescriptor{
+    RegisterCsrUnchecked(CsrDescriptor{
         csr::kScounteren,
         PrivMode::SUPERVISOR,
         false,
@@ -328,7 +335,7 @@ void CsrBank::RegisterSupervisorCsrs() {
     });
 
     // Supervisor Configuration (`senvcfg`, WARL 0 in Phase 1).
-    RegisterCsr(CsrDescriptor{
+    RegisterCsrUnchecked(CsrDescriptor{
         csr::kSenvcfg,
         PrivMode::SUPERVISOR,
         false,
@@ -338,7 +345,7 @@ void CsrBank::RegisterSupervisorCsrs() {
     });
 
     // Supervisor Trap Handling.
-    RegisterCsr(CsrDescriptor{
+    RegisterCsrUnchecked(CsrDescriptor{
         csr::kSscratch,
         PrivMode::SUPERVISOR,
         false,
@@ -347,7 +354,7 @@ void CsrBank::RegisterSupervisorCsrs() {
         [](CsrBank& bank, CpuState&, uint64_t val) { bank.sscratch_ = val; },
     });
 
-    RegisterCsr(CsrDescriptor{
+    RegisterCsrUnchecked(CsrDescriptor{
         csr::kSepc,
         PrivMode::SUPERVISOR,
         false,
@@ -356,7 +363,7 @@ void CsrBank::RegisterSupervisorCsrs() {
         [](CsrBank& bank, CpuState&, uint64_t val) { bank.sepc_ = val & IalignMask(bank.isa_); },
     });
 
-    RegisterCsr(CsrDescriptor{
+    RegisterCsrUnchecked(CsrDescriptor{
         csr::kScause,
         PrivMode::SUPERVISOR,
         false,
@@ -365,7 +372,7 @@ void CsrBank::RegisterSupervisorCsrs() {
         [](CsrBank& bank, CpuState&, uint64_t val) { bank.scause_ = val; },
     });
 
-    RegisterCsr(CsrDescriptor{
+    RegisterCsrUnchecked(CsrDescriptor{
         csr::kStval,
         PrivMode::SUPERVISOR,
         false,
@@ -374,7 +381,7 @@ void CsrBank::RegisterSupervisorCsrs() {
         [](CsrBank& bank, CpuState&, uint64_t val) { bank.stval_ = val; },
     });
 
-    RegisterCsr(CsrDescriptor{
+    RegisterCsrUnchecked(CsrDescriptor{
         csr::kSip,
         PrivMode::SUPERVISOR,
         false,
@@ -390,7 +397,7 @@ void CsrBank::RegisterSupervisorCsrs() {
     });
 
     // Supervisor Timer Compare (`Sstc` extension).
-    RegisterCsr(CsrDescriptor{
+    RegisterCsrUnchecked(CsrDescriptor{
         csr::kStimecmp,
         PrivMode::SUPERVISOR,
         false,
@@ -400,7 +407,7 @@ void CsrBank::RegisterSupervisorCsrs() {
     });
 
     // Supervisor Address Translation and Protection (`Sv39` / `Bare` WARL).
-    RegisterCsr(CsrDescriptor{
+    RegisterCsrUnchecked(CsrDescriptor{
         csr::kSatp,
         PrivMode::SUPERVISOR,
         false,
@@ -418,7 +425,7 @@ void CsrBank::RegisterSupervisorCsrs() {
 
 void CsrBank::RegisterMachineCsrs() {
     // Machine Information Registers (architecturally read-only).
-    RegisterCsr(CsrDescriptor{
+    RegisterCsrUnchecked(CsrDescriptor{
         csr::kMvendorid,
         PrivMode::MACHINE,
         true,
@@ -427,7 +434,7 @@ void CsrBank::RegisterMachineCsrs() {
         {},
     });
 
-    RegisterCsr(CsrDescriptor{
+    RegisterCsrUnchecked(CsrDescriptor{
         csr::kMarchid,
         PrivMode::MACHINE,
         true,
@@ -436,7 +443,7 @@ void CsrBank::RegisterMachineCsrs() {
         {},
     });
 
-    RegisterCsr(CsrDescriptor{
+    RegisterCsrUnchecked(CsrDescriptor{
         csr::kMimpid,
         PrivMode::MACHINE,
         true,
@@ -445,7 +452,7 @@ void CsrBank::RegisterMachineCsrs() {
         {},
     });
 
-    RegisterCsr(CsrDescriptor{
+    RegisterCsrUnchecked(CsrDescriptor{
         csr::kMhartid,
         PrivMode::MACHINE,
         true,
@@ -454,7 +461,7 @@ void CsrBank::RegisterMachineCsrs() {
         {},
     });
 
-    RegisterCsr(CsrDescriptor{
+    RegisterCsrUnchecked(CsrDescriptor{
         csr::kMconfigptr,
         PrivMode::MACHINE,
         true,
@@ -464,7 +471,7 @@ void CsrBank::RegisterMachineCsrs() {
     });
 
     // Machine Trap Setup.
-    RegisterCsr(CsrDescriptor{
+    RegisterCsrUnchecked(CsrDescriptor{
         csr::kMstatus,
         PrivMode::MACHINE,
         false,
@@ -477,7 +484,7 @@ void CsrBank::RegisterMachineCsrs() {
 
     // `misa` sits in the RW address space (`0x301`); per WARL spec, fixed
     // implementations silently ignore writes without raising an exception.
-    RegisterCsr(CsrDescriptor{
+    RegisterCsrUnchecked(CsrDescriptor{
         csr::kMisa,
         PrivMode::MACHINE,
         false,
@@ -486,7 +493,7 @@ void CsrBank::RegisterMachineCsrs() {
         [](CsrBank&, CpuState&, uint64_t) {},
     });
 
-    RegisterCsr(CsrDescriptor{
+    RegisterCsrUnchecked(CsrDescriptor{
         csr::kMedeleg,
         PrivMode::MACHINE,
         false,
@@ -497,7 +504,7 @@ void CsrBank::RegisterMachineCsrs() {
         },
     });
 
-    RegisterCsr(CsrDescriptor{
+    RegisterCsrUnchecked(CsrDescriptor{
         csr::kMideleg,
         PrivMode::MACHINE,
         false,
@@ -508,7 +515,7 @@ void CsrBank::RegisterMachineCsrs() {
         },
     });
 
-    RegisterCsr(CsrDescriptor{
+    RegisterCsrUnchecked(CsrDescriptor{
         csr::kMie,
         PrivMode::MACHINE,
         false,
@@ -522,7 +529,7 @@ void CsrBank::RegisterMachineCsrs() {
         },
     });
 
-    RegisterCsr(CsrDescriptor{
+    RegisterCsrUnchecked(CsrDescriptor{
         csr::kMtvec,
         PrivMode::MACHINE,
         false,
@@ -531,7 +538,7 @@ void CsrBank::RegisterMachineCsrs() {
         [](CsrBank& bank, CpuState&, uint64_t val) { bank.mtvec_ = LegalizeTvec(val); },
     });
 
-    RegisterCsr(CsrDescriptor{
+    RegisterCsrUnchecked(CsrDescriptor{
         csr::kMcounteren,
         PrivMode::MACHINE,
         false,
@@ -543,7 +550,7 @@ void CsrBank::RegisterMachineCsrs() {
         },
     });
 
-    RegisterCsr(CsrDescriptor{
+    RegisterCsrUnchecked(CsrDescriptor{
         csr::kMenvcfg,
         PrivMode::MACHINE,
         false,
@@ -559,7 +566,7 @@ void CsrBank::RegisterMachineCsrs() {
         },
     });
 
-    RegisterCsr(CsrDescriptor{
+    RegisterCsrUnchecked(CsrDescriptor{
         csr::kMcountinhibit,
         PrivMode::MACHINE,
         false,
@@ -569,7 +576,7 @@ void CsrBank::RegisterMachineCsrs() {
     });
 
     // Machine Trap Handling.
-    RegisterCsr(CsrDescriptor{
+    RegisterCsrUnchecked(CsrDescriptor{
         csr::kMscratch,
         PrivMode::MACHINE,
         false,
@@ -578,7 +585,7 @@ void CsrBank::RegisterMachineCsrs() {
         [](CsrBank& bank, CpuState&, uint64_t val) { bank.mscratch_ = val; },
     });
 
-    RegisterCsr(CsrDescriptor{
+    RegisterCsrUnchecked(CsrDescriptor{
         csr::kMepc,
         PrivMode::MACHINE,
         false,
@@ -587,7 +594,7 @@ void CsrBank::RegisterMachineCsrs() {
         [](CsrBank& bank, CpuState&, uint64_t val) { bank.mepc_ = val & IalignMask(bank.isa_); },
     });
 
-    RegisterCsr(CsrDescriptor{
+    RegisterCsrUnchecked(CsrDescriptor{
         csr::kMcause,
         PrivMode::MACHINE,
         false,
@@ -596,7 +603,7 @@ void CsrBank::RegisterMachineCsrs() {
         [](CsrBank& bank, CpuState&, uint64_t val) { bank.mcause_ = val; },
     });
 
-    RegisterCsr(CsrDescriptor{
+    RegisterCsrUnchecked(CsrDescriptor{
         csr::kMtval,
         PrivMode::MACHINE,
         false,
@@ -605,7 +612,7 @@ void CsrBank::RegisterMachineCsrs() {
         [](CsrBank& bank, CpuState&, uint64_t val) { bank.mtval_ = val; },
     });
 
-    RegisterCsr(CsrDescriptor{
+    RegisterCsrUnchecked(CsrDescriptor{
         csr::kMip,
         PrivMode::MACHINE,
         false,
@@ -624,7 +631,7 @@ void CsrBank::RegisterMachineCsrs() {
     });
 
     // Machine Counters (`mcycle`, `minstret`).
-    RegisterCsr(CsrDescriptor{
+    RegisterCsrUnchecked(CsrDescriptor{
         csr::kMcycle,
         PrivMode::MACHINE,
         false,
@@ -633,7 +640,7 @@ void CsrBank::RegisterMachineCsrs() {
         [](CsrBank& bank, CpuState& cpu, uint64_t val) { bank.mcycle_offset_ = val - cpu.instret; },
     });
 
-    RegisterCsr(CsrDescriptor{
+    RegisterCsrUnchecked(CsrDescriptor{
         csr::kMinstret,
         PrivMode::MACHINE,
         false,
@@ -644,7 +651,7 @@ void CsrBank::RegisterMachineCsrs() {
 
     // Minimal Physical Memory Protection (PMP): even-numbered `pmpcfg0`/`pmpcfg2`
     // plus `pmpaddr0..15` stored without enforcing sub-page SoftTLB checks.
-    RegisterCsr(CsrDescriptor{
+    RegisterCsrUnchecked(CsrDescriptor{
         csr::kPmpcfg0,
         PrivMode::MACHINE,
         false,
@@ -653,7 +660,7 @@ void CsrBank::RegisterMachineCsrs() {
         [](CsrBank& bank, CpuState&, uint64_t val) { bank.pmpcfg0_ = val & kPmpcfgWritableMask; },
     });
 
-    RegisterCsr(CsrDescriptor{
+    RegisterCsrUnchecked(CsrDescriptor{
         csr::kPmpcfg2,
         PrivMode::MACHINE,
         false,
@@ -663,7 +670,7 @@ void CsrBank::RegisterMachineCsrs() {
     });
 
     for (std::size_t idx = 0; idx < kNumPmpRegions; ++idx) {
-        RegisterCsr(CsrDescriptor{
+        RegisterCsrUnchecked(CsrDescriptor{
             static_cast<uint16_t>(csr::kPmpaddr0 + idx),
             PrivMode::MACHINE,
             false,
@@ -677,7 +684,7 @@ void CsrBank::RegisterMachineCsrs() {
 
     // Debug / Trace Triggers: spec-legal zero hardware triggers (`tdata1.type == 0`).
     for (const uint16_t addr : {csr::kTselect, csr::kTdata1, csr::kTdata2, csr::kTdata3}) {
-        RegisterCsr(CsrDescriptor{
+        RegisterCsrUnchecked(CsrDescriptor{
             addr,
             PrivMode::MACHINE,
             false,

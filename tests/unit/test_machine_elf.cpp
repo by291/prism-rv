@@ -10,7 +10,6 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -18,6 +17,7 @@
 
 #include "core/csr.hpp"
 #include "core/machine.hpp"
+#include "core/status.hpp"
 #include "core/types.hpp"
 #include "loader/elf_loader.hpp"
 #include "mmu/address_space.hpp"
@@ -251,7 +251,9 @@ TEST(ElfLoaderTest, LoadsPtLoadSegmentsZeroFillsBssAndExtractsTohost) {
     ASSERT_NE(bss_ptr, nullptr);
     std::memset(bss_ptr, 0xAA, 64);
 
-    const LoadedElf loaded = prism::LoadElf64(elf_file.path.string(), bus);
+    const auto loaded_res = prism::LoadElf64(elf_file.path.string(), bus);
+    ASSERT_TRUE(loaded_res.IsOk()) << loaded_res.GetStatus().Message();
+    const LoadedElf& loaded = loaded_res.Value();
     EXPECT_EQ(loaded.entry_pc, kDramBase);
     ASSERT_TRUE(loaded.tohost_addr.has_value());
     EXPECT_EQ(*loaded.tohost_addr, kTohostAddr);
@@ -269,29 +271,39 @@ TEST(ElfLoaderTest, LoadsPtLoadSegmentsZeroFillsBssAndExtractsTohost) {
 
 TEST(ElfLoaderTest, RejectsMissingOrInvalidElfAndHandlesMissingTohost) {
     AddressSpace bus(kDramBase, 1024ULL * 1024ULL);
-    EXPECT_THROW(prism::LoadElf64("/nonexistent/path/to/kernel.elf", bus), std::runtime_error);
+    const auto missing = prism::LoadElf64("/nonexistent/path/to/kernel.elf", bus);
+    EXPECT_FALSE(missing.IsOk());
+    EXPECT_EQ(missing.GetStatus().Code(), prism::ErrorCode::IO_ERROR);
 
     TempElfFile no_tohost("no_tohost");
     WriteRv64Elf(no_tohost.path, kDramBase, kDramBase, kDramBase, {0x13, 0x00, 0x00, 0x00}, 0,
                  std::nullopt);
-    const LoadedElf loaded = prism::LoadElf64(no_tohost.path.string(), bus);
+    const auto loaded_res = prism::LoadElf64(no_tohost.path.string(), bus);
+    ASSERT_TRUE(loaded_res.IsOk()) << loaded_res.GetStatus().Message();
+    const LoadedElf& loaded = loaded_res.Value();
     EXPECT_EQ(loaded.entry_pc, kDramBase);
     EXPECT_FALSE(loaded.tohost_addr.has_value());
 
     TempElfFile elf32("elf32");
     WriteRv64Elf(elf32.path, kDramBase, kDramBase, kDramBase, {0x13, 0x00, 0x00, 0x00}, 0,
                  std::nullopt, ELFIO::ELFCLASS32, ELFIO::EM_RISCV);
-    EXPECT_THROW(prism::LoadElf64(elf32.path.string(), bus), std::runtime_error);
+    const auto elf32_res = prism::LoadElf64(elf32.path.string(), bus);
+    EXPECT_FALSE(elf32_res.IsOk());
+    EXPECT_EQ(elf32_res.GetStatus().Code(), prism::ErrorCode::ELF_ERROR);
 
     TempElfFile wrong_arch("wrong_arch");
     WriteRv64Elf(wrong_arch.path, kDramBase, kDramBase, kDramBase, {0x90, 0x90, 0x90, 0x90}, 0,
                  std::nullopt, ELFIO::ELFCLASS64, ELFIO::EM_X86_64);
-    EXPECT_THROW(prism::LoadElf64(wrong_arch.path.string(), bus), std::runtime_error);
+    const auto wrong_arch_res = prism::LoadElf64(wrong_arch.path.string(), bus);
+    EXPECT_FALSE(wrong_arch_res.IsOk());
+    EXPECT_EQ(wrong_arch_res.GetStatus().Code(), prism::ErrorCode::ELF_ERROR);
 
     TempElfFile out_of_ram("out_of_ram");
     WriteRv64Elf(out_of_ram.path, kDramBase + 0x1000'0000ULL, kDramBase + 0x1000'0000ULL,
                  kDramBase + 0x1000'0000ULL, {0x13, 0x00, 0x00, 0x00});
-    EXPECT_THROW(prism::LoadElf64(out_of_ram.path.string(), bus), std::runtime_error);
+    const auto out_of_ram_res = prism::LoadElf64(out_of_ram.path.string(), bus);
+    EXPECT_FALSE(out_of_ram_res.IsOk());
+    EXPECT_EQ(out_of_ram_res.GetStatus().Code(), prism::ErrorCode::ELF_ERROR);
 }
 
 TEST(MachineElfTest, HelloUartAndHtifPassInIrInterpAndJit) {
@@ -326,9 +338,12 @@ TEST(MachineElfTest, HelloUartAndHtifPassInIrInterpAndJit) {
         cfg.enable_stdin = false;
         cfg.uart_tx_callback = [&uart_out](uint8_t b) { uart_out.push_back(static_cast<char>(b)); };
 
-        Machine machine(cfg);
-        const int exit_code = machine.Run();
-        EXPECT_EQ(exit_code, 0);
+        auto machine_res = Machine::Create(cfg);
+        ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
+        Machine& machine = *machine_res.Value();
+        const auto exit_res = machine.Run();
+        ASSERT_TRUE(exit_res.IsOk()) << exit_res.GetStatus().Message();
+        EXPECT_EQ(exit_res.Value(), 0);
         EXPECT_EQ(uart_out, "Hi\n");
         EXPECT_GT(machine.Stats().guest_insns, 0ULL);
         if (mode == MachineConfig::ExecMode::JIT) {
@@ -460,9 +475,12 @@ TEST(MachineElfTest, SupervisorSstcTimerInterruptViaWfiInIrInterpAndJit) {
         cfg.enable_stdin = false;
         cfg.uart_tx_callback = [&uart_out](uint8_t b) { uart_out.push_back(static_cast<char>(b)); };
 
-        Machine machine(cfg);
-        const int exit_code = machine.Run();
-        EXPECT_EQ(exit_code, 0);
+        auto machine_res = Machine::Create(cfg);
+        ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
+        Machine& machine = *machine_res.Value();
+        const auto exit_res = machine.Run();
+        ASSERT_TRUE(exit_res.IsOk()) << exit_res.GetStatus().Message();
+        EXPECT_EQ(exit_res.Value(), 0);
         EXPECT_EQ(uart_out, "TD");
         EXPECT_EQ(machine.Cpu().priv, PrivMode::SUPERVISOR);
         EXPECT_GT(machine.Stats().guest_insns, 0ULL);
@@ -488,8 +506,11 @@ TEST(MachineElfTest, HtifFailureCodeAndMaxInsnsTermination) {
         cfg.enable_htif = true;
         cfg.enable_stdin = false;
 
-        Machine machine(cfg);
-        EXPECT_EQ(machine.Run(), 5);
+        auto machine_res = Machine::Create(cfg);
+        ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
+        const auto run_res = machine_res.Value()->Run();
+        ASSERT_TRUE(run_res.IsOk()) << run_res.GetStatus().Message();
+        EXPECT_EQ(run_res.Value(), 5);
     }
 
     TempElfFile spin_elf("max_insns");
@@ -509,8 +530,12 @@ TEST(MachineElfTest, HtifFailureCodeAndMaxInsnsTermination) {
         cfg.enable_stdin = false;
         cfg.max_insns = 150;
 
-        Machine machine(cfg);
-        EXPECT_EQ(machine.Run(), 0);
+        auto machine_res = Machine::Create(cfg);
+        ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
+        Machine& machine = *machine_res.Value();
+        const auto run_res = machine.Run();
+        ASSERT_TRUE(run_res.IsOk()) << run_res.GetStatus().Message();
+        EXPECT_EQ(run_res.Value(), 0);
         EXPECT_GE(machine.Stats().guest_insns, 150ULL);
         EXPECT_LE(machine.Stats().guest_insns, 300ULL);
     }
@@ -618,11 +643,15 @@ TEST(MachineElfTest, UartRxInterruptViaPlicInSupervisorMode) {
         cfg.enable_stdin = false;
         cfg.uart_tx_callback = [&uart_out](uint8_t b) { uart_out.push_back(static_cast<char>(b)); };
 
-        Machine machine(cfg);
+        auto machine_res = Machine::Create(cfg);
+        ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
+        Machine& machine = *machine_res.Value();
         // Inject byte into UART RX FIFO before starting run(); once guest enables
         // IER.RX + PLIC + SIE, SEIP fires immediately.
         machine.Uart().PushRxByte('Z');
-        EXPECT_EQ(machine.Run(), 0);
+        const auto run_res = machine.Run();
+        ASSERT_TRUE(run_res.IsOk()) << run_res.GetStatus().Message();
+        EXPECT_EQ(run_res.Value(), 0);
         EXPECT_EQ(uart_out, "Z");
         uint64_t tohost_val = 0;
         ASSERT_TRUE(machine.Bus().ReadPhys(kTohostAddr, 8, tohost_val));
@@ -721,8 +750,12 @@ TEST(MachineElfTest, Sv39PagingSmcAndFenceIInIrInterpAndJit) {
         cfg.enable_stdin = false;
         cfg.uart_tx_callback = [&uart_out](uint8_t b) { uart_out.push_back(static_cast<char>(b)); };
 
-        Machine machine(cfg);
-        EXPECT_EQ(machine.Run(), 0);
+        auto machine_res = Machine::Create(cfg);
+        ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
+        Machine& machine = *machine_res.Value();
+        const auto run_res = machine.Run();
+        ASSERT_TRUE(run_res.IsOk()) << run_res.GetStatus().Message();
+        EXPECT_EQ(run_res.Value(), 0);
         EXPECT_EQ(uart_out, "123");
         if (mode == MachineConfig::ExecMode::JIT) {
             EXPECT_GE(machine.Stats().code_cache_flushes, 2ULL);
@@ -769,8 +802,12 @@ TEST(MachineElfTest, FenceIWithoutSmcPreservesCodeCacheAndTracksTlbHits) {
     cfg.enable_htif = true;
     cfg.enable_stdin = false;
 
-    Machine machine(cfg);
-    EXPECT_EQ(machine.Run(), 0);
+    auto machine_res = Machine::Create(cfg);
+    ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
+    Machine& machine = *machine_res.Value();
+    const auto run_res = machine.Run();
+    ASSERT_TRUE(run_res.IsOk()) << run_res.GetStatus().Message();
+    EXPECT_EQ(run_res.Value(), 0);
 
     uint64_t sum = 0;
     ASSERT_TRUE(machine.Bus().ReadPhys(kDataAddr + 8ULL, 8, sum));
@@ -852,10 +889,14 @@ TEST(MachineElfTest, ClosedStdinHaltsCleanlyOnWfi) {
             cfg.enable_htif = false;
             cfg.enable_stdin = true;
 
-            Machine machine(cfg);
+            auto machine_res = Machine::Create(cfg);
+            ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
+            Machine& machine = *machine_res.Value();
             ScopedStdinRedirect stdin_guard;
             stdin_guard.CloseStdin();
-            EXPECT_EQ(machine.Run(), 0);
+            const auto run_res = machine.Run();
+            ASSERT_TRUE(run_res.IsOk()) << run_res.GetStatus().Message();
+            EXPECT_EQ(run_res.Value(), 0);
             EXPECT_LE(machine.Stats().guest_insns, 16ULL);
         }
 
@@ -877,8 +918,12 @@ TEST(MachineElfTest, ClosedStdinHaltsCleanlyOnWfi) {
                 }
             };
 
-            Machine machine(cfg);
-            EXPECT_EQ(machine.Run(), 0);
+            auto machine_res = Machine::Create(cfg);
+            ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
+            Machine& machine = *machine_res.Value();
+            const auto run_res = machine.Run();
+            ASSERT_TRUE(run_res.IsOk()) << run_res.GetStatus().Message();
+            EXPECT_EQ(run_res.Value(), 0);
             EXPECT_TRUE(closed);
             EXPECT_LE(machine.Stats().guest_insns, 16ULL);
         }
@@ -903,8 +948,12 @@ TEST(MachineElfTest, DirectUnchainedAtMaxInsnsDoesNotSpeculativelyFaultNextPc) {
         cfg.enable_stdin = false;
         cfg.max_insns = 2;
 
-        Machine machine(cfg);
-        EXPECT_EQ(machine.Run(), 0);
+        auto machine_res = Machine::Create(cfg);
+        ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
+        Machine& machine = *machine_res.Value();
+        const auto run_res = machine.Run();
+        ASSERT_TRUE(run_res.IsOk()) << run_res.GetStatus().Message();
+        EXPECT_EQ(run_res.Value(), 0);
         EXPECT_EQ(machine.Stats().guest_insns, 2ULL);
         EXPECT_EQ(machine.Cpu().gpr[10], 42ULL);
         EXPECT_EQ(machine.Cpu().pc, kDramBase - 4ULL);
@@ -912,6 +961,38 @@ TEST(MachineElfTest, DirectUnchainedAtMaxInsnsDoesNotSpeculativelyFaultNextPc) {
         const auto mcause = machine.Csrs().Read(prism::csr::kMcause, machine.Cpu());
         ASSERT_TRUE(mcause.ok);
         EXPECT_EQ(mcause.value, 0ULL);
+    }
+}
+
+TEST(MachineElfTest, RejectsInvalidMachineConfigWithoutExceptions) {
+    {
+        MachineConfig cfg;
+        const auto res = Machine::Create(cfg);
+        EXPECT_FALSE(res.IsOk());
+        EXPECT_EQ(res.GetStatus().Code(), prism::ErrorCode::INVALID_ARGUMENT);
+    }
+    {
+        MachineConfig cfg;
+        cfg.kernel_path = "/nonexistent/kernel.elf";
+        cfg.ram_mb = 0;
+        const auto res = Machine::Create(cfg);
+        EXPECT_FALSE(res.IsOk());
+        EXPECT_EQ(res.GetStatus().Code(), prism::ErrorCode::INVALID_ARGUMENT);
+    }
+    {
+        MachineConfig cfg;
+        cfg.kernel_path = "/nonexistent/kernel.elf";
+        cfg.isa_str = "rv32i";
+        const auto res = Machine::Create(cfg);
+        EXPECT_FALSE(res.IsOk());
+        EXPECT_EQ(res.GetStatus().Code(), prism::ErrorCode::INVALID_ARGUMENT);
+    }
+    {
+        MachineConfig cfg;
+        cfg.kernel_path = "/nonexistent/kernel.elf";
+        const auto res = Machine::Create(cfg);
+        EXPECT_FALSE(res.IsOk());
+        EXPECT_EQ(res.GetStatus().Code(), prism::ErrorCode::IO_ERROR);
     }
 }
 

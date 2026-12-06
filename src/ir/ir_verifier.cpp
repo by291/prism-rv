@@ -40,6 +40,9 @@ bool VerifyIr(const IrBlock& block, std::string* err) {
     if (block.insts.empty()) {
         return Fail(err, "IrBlock contains no instructions");
     }
+    if (block.temp_overflow) {
+        return Fail(err, "IrBlock exceeded maximum virtual temporary count");
+    }
     if (block.temp_count > kInvalidTemp) {
         return Fail(err, fmt::format("temp_count {} collides with kInvalidTemp", block.temp_count));
     }

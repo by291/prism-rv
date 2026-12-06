@@ -34,8 +34,10 @@ class IrBuilder {
     Addr CurrentGuestPc() const noexcept { return current_pc_; }
     uint16_t CurrentInsnsSoFar() const noexcept { return current_insns_so_far_; }
 
-    // Allocates a fresh virtual temporary ID (`0..temp_count-1`).
+    // Allocates a fresh virtual temporary ID (`0..temp_count-1`). Returns
+    // `kInvalidTemp` and records overflow if `temp_count` hits `kInvalidTemp`.
     IrTemp AllocTemp();
+    bool HasOverflow() const noexcept { return block_.temp_overflow; }
 
     // Constants, moves, and guest GPR transfers.
     IrTemp EmitConst(uint64_t value);

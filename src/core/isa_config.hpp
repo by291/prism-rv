@@ -16,6 +16,8 @@
 #include <cstdint>
 #include <string_view>
 
+#include "core/status.hpp"
+
 namespace prism {
 
 // Individual RISC-V ISA extensions gated explicitly by `IsaConfig`.
@@ -46,9 +48,9 @@ class IsaConfig {
 
     // Parses a canonical RV64 ISA string such as:
     //   "rv64imac_zicsr_zifencei_zicntr_sstc"
-    // Parsing is case-insensitive and throws `std::invalid_argument` if the
-    // string lacks an `rv64` base (`I` or `G`) or names an unknown extension.
-    static IsaConfig Parse(std::string_view isa_str);
+    // Parsing is case-insensitive and returns `ErrorCode::INVALID_ARGUMENT` if
+    // the string lacks an `rv64` base (`I` or `G`) or names an unknown extension.
+    static Result<IsaConfig> Parse(std::string_view isa_str);
 
     bool Has(IsaExt ext) const noexcept;
     void Set(IsaExt ext, bool enabled = true) noexcept;

@@ -66,7 +66,7 @@ constexpr uint32_t EncodeAmo(uint32_t funct5, bool aq, bool rl, RegIdx rs2, RegI
 }
 
 IsaConfig DefaultRv64Isa() {
-    return IsaConfig::Parse("rv64imac_zicsr_zifencei_zicntr_sstc");
+    return IsaConfig::Parse("rv64imac_zicsr_zifencei_zicntr_sstc").Value();
 }
 
 TEST(DecoderTest, Rv64iUpperJumpsBranchesLoadsStoresAluAndFence) {

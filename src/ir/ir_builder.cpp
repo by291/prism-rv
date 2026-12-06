@@ -5,7 +5,6 @@
 #include "ir/ir_builder.hpp"
 
 #include <algorithm>
-#include <stdexcept>
 #include <utility>
 
 namespace prism {
@@ -26,7 +25,8 @@ void IrBuilder::SetGuestInsnCount(uint32_t count) noexcept {
 
 IrTemp IrBuilder::AllocTemp() {
     if (block_.temp_count >= kInvalidTemp) {
-        throw std::overflow_error("IrBuilder exceeded maximum virtual temporary count");
+        block_.temp_overflow = true;
+        return kInvalidTemp;
     }
     return block_.temp_count++;
 }

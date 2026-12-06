@@ -5,7 +5,6 @@
 #include "core/isa_config.hpp"
 
 #include <cctype>
-#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -49,29 +48,29 @@ constexpr uint64_t MisaLetterBit(char letter) noexcept {
     return uint64_t{1} << static_cast<uint32_t>(letter - 'A');
 }
 
-void EnableSingleLetterExt(IsaConfig& cfg, char letter) {
+Status EnableSingleLetterExt(IsaConfig& cfg, char letter) {
     switch (letter) {
         case 'i':
             cfg.Enable(IsaExt::I);
-            return;
+            return Status::Ok();
         case 'm':
             cfg.Enable(IsaExt::M);
-            return;
+            return Status::Ok();
         case 'a':
             cfg.Enable(IsaExt::A);
-            return;
+            return Status::Ok();
         case 'c':
             cfg.Enable(IsaExt::C);
-            return;
+            return Status::Ok();
         case 'f':
             cfg.Enable(IsaExt::F);
-            return;
+            return Status::Ok();
         case 'd':
             cfg.Enable(IsaExt::D);
-            return;
+            return Status::Ok();
         case 'v':
             cfg.Enable(IsaExt::V);
-            return;
+            return Status::Ok();
         case 'g':
             // Per the RISC-V Unprivileged Spec, `G` is shorthand for IMAFD + Zicsr + Zifencei.
             cfg.Enable(IsaExt::I);
@@ -81,14 +80,14 @@ void EnableSingleLetterExt(IsaConfig& cfg, char letter) {
             cfg.Enable(IsaExt::D);
             cfg.Enable(IsaExt::ZICSR);
             cfg.Enable(IsaExt::ZIFENCEI);
-            return;
+            return Status::Ok();
         default:
-            throw std::invalid_argument(std::string("Unsupported single-letter RV64 extension: '") +
-                                        letter + "'");
+            return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
+                                  "Unsupported single-letter RV64 extension: '{}'", letter);
     }
 }
 
-void EnableMultiLetterExt(IsaConfig& cfg, std::string_view token) {
+Status EnableMultiLetterExt(IsaConfig& cfg, std::string_view token) {
     if (token == "zicsr") {
         cfg.Enable(IsaExt::ZICSR);
     } else if (token == "zifencei") {
@@ -100,51 +99,58 @@ void EnableMultiLetterExt(IsaConfig& cfg, std::string_view token) {
     } else if (token == "zbb") {
         cfg.Enable(IsaExt::ZBB);
     } else {
-        throw std::invalid_argument("Unsupported multi-letter RV64 extension: " +
-                                    std::string(token));
+        return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
+                              "Unsupported multi-letter RV64 extension: {}", token);
     }
+    return Status::Ok();
 }
 
 }  // namespace
 
-IsaConfig IsaConfig::Parse(std::string_view isa_str) {
+Result<IsaConfig> IsaConfig::Parse(std::string_view isa_str) {
     const std::string lower = ToLowerAscii(isa_str);
     if (lower.size() <= 4 || lower.compare(0, 4, "rv64") != 0) {
-        throw std::invalid_argument("ISA string must begin with 'rv64' and include base ISA: " +
-                                    std::string(isa_str));
+        return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
+                              "ISA string must begin with 'rv64' and include base ISA: {}",
+                              isa_str);
     }
 
     const std::vector<std::string_view> tokens =
         SplitUnderscores(std::string_view(lower).substr(4));
     if (tokens.empty() || tokens.front().empty()) {
-        throw std::invalid_argument("ISA string is missing base extension letters: " +
-                                    std::string(isa_str));
+        return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
+                              "ISA string is missing base extension letters: {}", isa_str);
     }
 
     IsaConfig cfg;
 
     // Token 0 carries the unseparated single-letter standard extensions (e.g., "imac" or "gc").
     for (const char ch : tokens.front()) {
-        EnableSingleLetterExt(cfg, ch);
+        const Status st = EnableSingleLetterExt(cfg, ch);
+        if (!st.IsOk()) {
+            return st;
+        }
     }
 
     if (!cfg.Has(IsaExt::I)) {
-        throw std::invalid_argument("RV64 ISA string must include base integer ISA 'i' or 'g': " +
-                                    std::string(isa_str));
+        return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
+                              "RV64 ISA string must include base integer ISA 'i' or 'g': {}",
+                              isa_str);
     }
 
     // Subsequent underscore-separated tokens specify multi-letter Z*/S* extensions
     // (or an underscore-separated single-letter extension such as `_v`).
     for (std::size_t idx = 1; idx < tokens.size(); ++idx) {
         if (tokens[idx].empty()) {
-            throw std::invalid_argument("ISA string contains empty extension segment: " +
-                                        std::string(isa_str));
+            return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
+                                  "ISA string contains empty extension segment: {}", isa_str);
         }
 
-        if (tokens[idx].size() == 1) {
-            EnableSingleLetterExt(cfg, tokens[idx].front());
-        } else {
-            EnableMultiLetterExt(cfg, tokens[idx]);
+        const Status st = (tokens[idx].size() == 1)
+                              ? EnableSingleLetterExt(cfg, tokens[idx].front())
+                              : EnableMultiLetterExt(cfg, tokens[idx]);
+        if (!st.IsOk()) {
+            return st;
         }
     }
 

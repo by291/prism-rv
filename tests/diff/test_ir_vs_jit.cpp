@@ -103,7 +103,7 @@ constexpr uint64_t MakeSv39Satp(uint64_t root_pt_paddr, uint16_t asid = 0) noexc
 }
 
 IsaConfig MakePhase1Isa() {
-    return IsaConfig::Parse("rv64imac_zicsr_zifencei_zicntr_sstc");
+    return IsaConfig::Parse("rv64imac_zicsr_zifencei_zicntr_sstc").Value();
 }
 
 // -----------------------------------------------------------------------------
@@ -335,8 +335,8 @@ struct ExecEnv {
     RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
     IrRuntimeHooks ir_hooks = MakeRealIrHooks();
     Translator translator{isa, helpers};
-    Arm64Trampoline trampoline{};
-    CodeCache code_cache{4ULL * 1024ULL * 1024ULL};
+    Arm64Trampoline trampoline = Arm64Trampoline::Create().Value();
+    CodeCache code_cache = CodeCache::Create(4ULL * 1024ULL * 1024ULL).Value();
     Arm64Backend backend{trampoline, helpers};
     int vaddr_flushes = 0;
     int all_tb_flushes = 0;
@@ -367,9 +367,14 @@ struct ExecEnv {
     CompiledTb StepJitTb(uint64_t budget = 1000) {
         cpu.exec_budget = budget;
         IrBlock block = translator.TranslateBlock(cpu, csrs, mmu, cpu.pc);
-        CompiledTb tb = backend.Compile(block, code_cache);
+        auto tb_res = backend.Compile(block, code_cache);
+        EXPECT_TRUE(tb_res.IsOk()) << tb_res.GetStatus().Message();
+        if (!tb_res.IsOk()) {
+            return CompiledTb{};
+        }
+        CompiledTb tb = tb_res.Value();
         EXPECT_NE(tb.entry, nullptr);
-        trampoline.Enter(cpu, tb.entry);
+        EXPECT_TRUE(trampoline.Enter(cpu, tb.entry).IsOk());
         return tb;
     }
 };
@@ -678,8 +683,8 @@ TEST(IrVsJitDiffTest, InlineSoftTlbHitMissMmioAndCrossPageReviewFocus1) {
         ExecEnv jit_env;
         MockMmioDevice ir_mmio;
         MockMmioDevice jit_mmio;
-        ir_env.bus.RegisterMmio(kMmioBase, 0x1000ULL, &ir_mmio);
-        jit_env.bus.RegisterMmio(kMmioBase, 0x1000ULL, &jit_mmio);
+        ASSERT_TRUE(ir_env.bus.RegisterMmio(kMmioBase, 0x1000ULL, &ir_mmio).IsOk());
+        ASSERT_TRUE(jit_env.bus.RegisterMmio(kMmioBase, 0x1000ULL, &jit_mmio).IsOk());
 
         auto init_state = [](CpuState& c) {
             c.pc = kDramBase;
@@ -983,9 +988,11 @@ TEST(IrVsJitDiffTest, HighRegisterPressureSpillingAndFourArgHelperCall) {
     jit_env.cpu.exec_budget = 100;
 
     prism::RunIrBlock(block, ir_env.cpu, ir_env.ir_hooks);
-    const CompiledTb tb = jit_env.backend.Compile(block, jit_env.code_cache);
+    const auto tb_res = jit_env.backend.Compile(block, jit_env.code_cache);
+    ASSERT_TRUE(tb_res.IsOk()) << tb_res.GetStatus().Message();
+    const CompiledTb& tb = tb_res.Value();
     ASSERT_NE(tb.entry, nullptr);
-    jit_env.trampoline.Enter(jit_env.cpu, tb.entry);
+    ASSERT_TRUE(jit_env.trampoline.Enter(jit_env.cpu, tb.entry).IsOk());
 
     AssertStatesIdentical(ir_env, jit_env, "high_pressure_spill_4arg_helper");
     EXPECT_EQ(jit_env.cpu.exec_budget, 99ULL);
@@ -1004,11 +1011,13 @@ TEST(IrVsJitDiffTest, TbBudgetExhaustionPatchDirectJumpAndLrScStoreInvalidation)
 
         IrBlock block = jit_env.translator.TranslateBlock(jit_env.cpu, jit_env.csrs, jit_env.mmu,
                                                           jit_env.cpu.pc);
-        CompiledTb tb = jit_env.backend.Compile(block, jit_env.code_cache);
+        const auto tb_res = jit_env.backend.Compile(block, jit_env.code_cache);
+        ASSERT_TRUE(tb_res.IsOk()) << tb_res.GetStatus().Message();
+        const CompiledTb& tb = tb_res.Value();
         ASSERT_NE(tb.entry, nullptr);
 
         jit_env.cpu.exec_budget = 0;
-        jit_env.trampoline.Enter(jit_env.cpu, tb.entry);
+        ASSERT_TRUE(jit_env.trampoline.Enter(jit_env.cpu, tb.entry).IsOk());
         EXPECT_EQ(jit_env.cpu.gpr[10], 0ULL);
         EXPECT_EQ(jit_env.cpu.instret, 7ULL);
         EXPECT_EQ(jit_env.cpu.pc, kDramBase);
@@ -1033,18 +1042,24 @@ TEST(IrVsJitDiffTest, TbBudgetExhaustionPatchDirectJumpAndLrScStoreInvalidation)
             jit_env.translator.TranslateBlock(jit_env.cpu, jit_env.csrs, jit_env.mmu, kDramBase);
         IrBlock b2 = jit_env.translator.TranslateBlock(jit_env.cpu, jit_env.csrs, jit_env.mmu,
                                                        kDramBase + 12ULL);
-        CompiledTb tb1 = jit_env.backend.Compile(b1, jit_env.code_cache);
-        CompiledTb tb2 = jit_env.backend.Compile(b2, jit_env.code_cache);
+        const auto tb1_res = jit_env.backend.Compile(b1, jit_env.code_cache);
+        const auto tb2_res = jit_env.backend.Compile(b2, jit_env.code_cache);
+        ASSERT_TRUE(tb1_res.IsOk()) << tb1_res.GetStatus().Message();
+        ASSERT_TRUE(tb2_res.IsOk()) << tb2_res.GetStatus().Message();
+        const CompiledTb& tb1 = tb1_res.Value();
+        const CompiledTb& tb2 = tb2_res.Value();
         ASSERT_NE(tb1.entry, nullptr);
         ASSERT_NE(tb2.entry, nullptr);
         ASSERT_NE(tb1.exit_patch_addrs[0], nullptr);
         EXPECT_EQ(tb1.exit_targets[0], kDramBase + 12ULL);
 
-        jit_env.backend.PatchDirectJump(jit_env.code_cache, tb1.exit_patch_addrs[0], tb2.entry);
+        ASSERT_TRUE(
+            jit_env.backend.PatchDirectJump(jit_env.code_cache, tb1.exit_patch_addrs[0], tb2.entry)
+                .IsOk());
 
         jit_env.cpu.pc = kDramBase;
         jit_env.cpu.exec_budget = 1;  // > 0 on TB1 entry; clamped to 0 after TB1's 2 insns!
-        jit_env.trampoline.Enter(jit_env.cpu, tb1.entry);
+        ASSERT_TRUE(jit_env.trampoline.Enter(jit_env.cpu, tb1.entry).IsOk());
 
         EXPECT_EQ(jit_env.cpu.gpr[10], 11ULL);  // TB1 executed, TB2 did NOT execute!
         EXPECT_EQ(jit_env.cpu.instret, 2ULL);
@@ -1140,8 +1155,10 @@ TEST(IrVsJitDiffTest, CapstoneDisassemblerProducesReadableArm64AndRv64) {
     PushU16(rv_prog, EncodeCAddi(10, 1));             // c.addi a0, 1
     PushU32(rv_prog, EncodeJ(0, 0, 0x6FU));           // j .
 
-    const std::string rv_asm =
+    const auto rv_asm_res =
         Disassembler::DisassembleRv64(rv_prog.data(), rv_prog.size(), kDramBase);
+    ASSERT_TRUE(rv_asm_res.IsOk()) << rv_asm_res.GetStatus().Message();
+    const std::string& rv_asm = rv_asm_res.Value();
     EXPECT_FALSE(rv_asm.empty());
     EXPECT_NE(rv_asm.find("addi"), std::string::npos) << rv_asm;
     EXPECT_NE(rv_asm.find("sd"), std::string::npos) << rv_asm;
@@ -1150,12 +1167,16 @@ TEST(IrVsJitDiffTest, CapstoneDisassemblerProducesReadableArm64AndRv64) {
     jit_env.WriteBytes(kDramBase, rv_prog);
     IrBlock block =
         jit_env.translator.TranslateBlock(jit_env.cpu, jit_env.csrs, jit_env.mmu, kDramBase);
-    const CompiledTb tb = jit_env.backend.Compile(block, jit_env.code_cache);
+    const auto tb_res = jit_env.backend.Compile(block, jit_env.code_cache);
+    ASSERT_TRUE(tb_res.IsOk()) << tb_res.GetStatus().Message();
+    const CompiledTb& tb = tb_res.Value();
     ASSERT_NE(tb.entry, nullptr);
     ASSERT_GT(tb.code_size, 0U);
 
-    const std::string arm_asm = Disassembler::DisassembleArm64(
+    const auto arm_asm_res = Disassembler::DisassembleArm64(
         static_cast<const uint8_t*>(tb.entry), tb.code_size, reinterpret_cast<uint64_t>(tb.entry));
+    ASSERT_TRUE(arm_asm_res.IsOk()) << arm_asm_res.GetStatus().Message();
+    const std::string& arm_asm = arm_asm_res.Value();
     EXPECT_FALSE(arm_asm.empty());
     EXPECT_NE(arm_asm.find("cbz"), std::string::npos) << arm_asm;
     EXPECT_NE(arm_asm.find("str"), std::string::npos) << arm_asm;
@@ -1261,13 +1282,15 @@ TEST(IrVsJitDiffTest, SpilledOperandsAcrossGuestMemoryDivRemSetCondAndIndirectEx
     seed(ir_env);
     seed(jit_env);
 
-    const CompiledTb tb = jit_env.backend.Compile(block, jit_env.code_cache);
+    const auto tb_res = jit_env.backend.Compile(block, jit_env.code_cache);
+    ASSERT_TRUE(tb_res.IsOk()) << tb_res.GetStatus().Message();
+    const CompiledTb& tb = tb_res.Value();
     ASSERT_NE(tb.entry, nullptr);
 
     // Pass 1: cold SoftTLB (spilled slow path).
     prism::RunIrBlock(block, ir_env.cpu, ir_env.ir_hooks);
     jit_env.cpu.exec_budget = 100;
-    jit_env.trampoline.Enter(jit_env.cpu, tb.entry);
+    ASSERT_TRUE(jit_env.trampoline.Enter(jit_env.cpu, tb.entry).IsOk());
     AssertStatesIdentical(ir_env, jit_env, "spilled_mem_cold");
 
     // Pass 2: warm SoftTLB (spilled fast path, zero tlb_misses!).
@@ -1278,7 +1301,7 @@ TEST(IrVsJitDiffTest, SpilledOperandsAcrossGuestMemoryDivRemSetCondAndIndirectEx
     jit_env.cpu.gpr[14] = 0x0102'0304'0506'0708ULL;
     prism::RunIrBlock(block, ir_env.cpu, ir_env.ir_hooks);
     jit_env.cpu.exec_budget = 100;
-    jit_env.trampoline.Enter(jit_env.cpu, tb.entry);
+    ASSERT_TRUE(jit_env.trampoline.Enter(jit_env.cpu, tb.entry).IsOk());
     AssertStatesIdentical(ir_env, jit_env, "spilled_mem_warm");
     EXPECT_EQ(jit_env.stats.tlb_misses, 0ULL);
 }

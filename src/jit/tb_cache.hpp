@@ -35,6 +35,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "core/status.hpp"
 #include "core/types.hpp"
 #include "jit/code_cache.hpp"
 #include "jit/jit_backend.hpp"
@@ -114,7 +115,7 @@ class TbCache {
 
     // Patches `from_tb.exit_patch_addrs[slot]` to jump directly to `to_tb.entry`.
     // Records cross-page patches so `flush_vaddr_cache()` can unchain them safely.
-    void Chain(CompiledTb& from_tb, uint8_t slot, const CompiledTb& to_tb);
+    Status Chain(CompiledTb& from_tb, uint8_t slot, const CompiledTb& to_tb);
 
     // Clears virtual-address mappings, invalidates `jump_cache_`, and unchains any
     // cross-4 KiB-page direct jumps (called on `satp` write or `sfence.vma`).

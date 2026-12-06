@@ -13,6 +13,7 @@
 #include <optional>
 #include <string>
 
+#include "core/status.hpp"
 #include "core/types.hpp"
 #include "mmu/address_space.hpp"
 
@@ -25,7 +26,7 @@ struct LoadedElf {
 };
 
 // Validates and loads an RV64 little-endian ELF64 file at `path` into `bus`,
-// throwing `std::runtime_error` on I/O, format, architecture, or bounds errors.
-LoadedElf LoadElf64(const std::string& path, AddressSpace& bus);
+// returning `ErrorCode::IO_ERROR` or `ErrorCode::ELF_ERROR` on failure.
+Result<LoadedElf> LoadElf64(const std::string& path, AddressSpace& bus);
 
 }  // namespace prism

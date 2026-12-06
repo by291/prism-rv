@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <string>
 
+#include "core/status.hpp"
 #include "core/types.hpp"
 
 namespace prism {
@@ -22,10 +23,11 @@ namespace prism {
 class Disassembler {
   public:
     // Disassembles `size` bytes of RV64 + RVC guest machine code starting at `start_pc`.
-    static std::string DisassembleRv64(const uint8_t* code, size_t size, Addr start_pc);
+    static Result<std::string> DisassembleRv64(const uint8_t* code, size_t size, Addr start_pc);
 
     // Disassembles `size` bytes of host ARM64 machine code starting at `start_addr`.
-    static std::string DisassembleArm64(const uint8_t* code, size_t size, uint64_t start_addr);
+    static Result<std::string> DisassembleArm64(const uint8_t* code, size_t size,
+                                                uint64_t start_addr);
 };
 
 }  // namespace prism

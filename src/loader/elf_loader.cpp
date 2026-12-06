@@ -7,7 +7,6 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
-#include <stdexcept>
 #include <string>
 
 #include <fmt/format.h>
@@ -15,22 +14,24 @@
 
 namespace prism {
 
-LoadedElf LoadElf64(const std::string& path, AddressSpace& bus) {
+Result<LoadedElf> LoadElf64(const std::string& path, AddressSpace& bus) {
     ELFIO::elfio reader;
     if (!reader.load(path)) {
-        throw std::runtime_error(fmt::format("load_elf64: failed to load ELF file '{}'", path));
+        return Status::Errorf(ErrorCode::IO_ERROR, "LoadElf64: failed to load ELF file '{}'", path);
     }
 
     if (reader.get_class() != ELFIO::ELFCLASS64) {
-        throw std::runtime_error(fmt::format("load_elf64: '{}' is not an ELF64 executable", path));
+        return Status::Errorf(ErrorCode::ELF_ERROR, "LoadElf64: '{}' is not an ELF64 executable",
+                              path);
     }
     if (reader.get_encoding() != ELFIO::ELFDATA2LSB) {
-        throw std::runtime_error(
-            fmt::format("load_elf64: '{}' is not little-endian (ELFDATA2LSB)", path));
+        return Status::Errorf(ErrorCode::ELF_ERROR,
+                              "LoadElf64: '{}' is not little-endian (ELFDATA2LSB)", path);
     }
     if (reader.get_machine() != ELFIO::EM_RISCV) {
-        throw std::runtime_error(fmt::format("load_elf64: '{}' is not a RISC-V ELF (machine={})",
-                                             path, reader.get_machine()));
+        return Status::Errorf(ErrorCode::ELF_ERROR,
+                              "LoadElf64: '{}' is not a RISC-V ELF (machine={})", path,
+                              reader.get_machine());
     }
 
     for (const auto& seg : reader.segments) {
@@ -44,13 +45,14 @@ LoadedElf LoadElf64(const std::string& path, AddressSpace& bus) {
             continue;
         }
         if (filesz > memsz) {
-            throw std::runtime_error(
-                fmt::format("load_elf64: PT_LOAD segment in '{}' has p_filesz ({}) > p_memsz ({})",
-                            path, filesz, memsz));
+            return Status::Errorf(ErrorCode::ELF_ERROR,
+                                  "LoadElf64: PT_LOAD segment in '{}' has p_filesz ({}) > p_memsz "
+                                  "({})",
+                                  path, filesz, memsz);
         }
         if (memsz > std::numeric_limits<size_t>::max()) {
-            throw std::runtime_error(
-                fmt::format("load_elf64: PT_LOAD segment in '{}' exceeds host size_t", path));
+            return Status::Errorf(ErrorCode::ELF_ERROR,
+                                  "LoadElf64: PT_LOAD segment in '{}' exceeds host size_t", path);
         }
 
         // Prefer `p_paddr` (used by bare-metal/riscv-tests and xv6); fall back to
@@ -62,17 +64,19 @@ LoadedElf LoadElf64(const std::string& path, AddressSpace& bus) {
 
         uint8_t* const dst = bus.DramHostPtr(paddr, static_cast<size_t>(memsz));
         if (dst == nullptr) {
-            throw std::runtime_error(fmt::format(
-                "load_elf64: PT_LOAD segment [0x{:x}, +0x{:x}) in '{}' falls outside guest DRAM "
+            return Status::Errorf(
+                ErrorCode::ELF_ERROR,
+                "LoadElf64: PT_LOAD segment [0x{:x}, +0x{:x}) in '{}' falls outside guest DRAM "
                 "[0x{:x}, +0x{:x})",
-                paddr, memsz, path, bus.DramBase(), bus.DramSize()));
+                paddr, memsz, path, bus.DramBase(), bus.DramSize());
         }
 
         if (filesz > 0ULL) {
             const char* const payload = seg->get_data();
             if (payload == nullptr) {
-                throw std::runtime_error(
-                    fmt::format("load_elf64: failed to read PT_LOAD segment data in '{}'", path));
+                return Status::Errorf(ErrorCode::ELF_ERROR,
+                                      "LoadElf64: failed to read PT_LOAD segment data in '{}'",
+                                      path);
             }
             std::memcpy(dst, payload, static_cast<size_t>(filesz));
         }

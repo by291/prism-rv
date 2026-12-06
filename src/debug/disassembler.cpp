@@ -7,7 +7,6 @@
 #include <capstone/capstone.h>
 #include <fmt/format.h>
 
-#include <stdexcept>
 #include <string>
 
 namespace prism {
@@ -23,17 +22,17 @@ struct CapstoneHandleGuard {
     }
 };
 
-std::string DisassembleBuffer(cs_arch arch, cs_mode mode, const uint8_t* code, size_t size,
-                              uint64_t start_addr) {
+Result<std::string> DisassembleBuffer(cs_arch arch, cs_mode mode, const uint8_t* code, size_t size,
+                                      uint64_t start_addr) {
     if (code == nullptr || size == 0) {
-        return {};
+        return std::string{};
     }
 
     CapstoneHandleGuard guard{};
     const cs_err open_err = cs_open(arch, mode, &guard.handle);
     if (open_err != CS_ERR_OK) {
-        throw std::runtime_error(std::string("Disassembler: cs_open failed: ") +
-                                 cs_strerror(open_err));
+        return Status::Errorf(ErrorCode::INTERNAL_ERROR, "Disassembler: cs_open failed: {}",
+                              cs_strerror(open_err));
     }
 
     // Keep disassembling across unrecognized words/padding rather than aborting early.
@@ -44,10 +43,10 @@ std::string DisassembleBuffer(cs_arch arch, cs_mode mode, const uint8_t* code, s
     if (count == 0) {
         const cs_err err = cs_errno(guard.handle);
         if (err != CS_ERR_OK) {
-            throw std::runtime_error(std::string("Disassembler: cs_disasm failed: ") +
-                                     cs_strerror(err));
+            return Status::Errorf(ErrorCode::INTERNAL_ERROR, "Disassembler: cs_disasm failed: {}",
+                                  cs_strerror(err));
         }
-        return {};
+        return std::string{};
     }
 
     std::string out;
@@ -67,12 +66,13 @@ std::string DisassembleBuffer(cs_arch arch, cs_mode mode, const uint8_t* code, s
 
 }  // namespace
 
-std::string Disassembler::DisassembleRv64(const uint8_t* code, size_t size, Addr start_pc) {
+Result<std::string> Disassembler::DisassembleRv64(const uint8_t* code, size_t size, Addr start_pc) {
     const cs_mode mode = static_cast<cs_mode>(CS_MODE_RISCV64 | CS_MODE_RISCVC);
     return DisassembleBuffer(CS_ARCH_RISCV, mode, code, size, start_pc);
 }
 
-std::string Disassembler::DisassembleArm64(const uint8_t* code, size_t size, uint64_t start_addr) {
+Result<std::string> Disassembler::DisassembleArm64(const uint8_t* code, size_t size,
+                                                   uint64_t start_addr) {
     return DisassembleBuffer(CS_ARCH_ARM64, CS_MODE_ARM, code, size, start_addr);
 }
 

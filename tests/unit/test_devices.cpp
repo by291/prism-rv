@@ -597,10 +597,10 @@ TEST(DevicesTest, CrossPageDmaCodePageInvalidationAndAddressSpaceMmioDispatch) {
                   [&](uint64_t page) { invalidated_pages.push_back(page); });
     blk.AttachMemoryImage(std::vector<uint8_t>(16ULL * 1024ULL, 0U));
 
-    bus.RegisterMmio(Clint::kBaseAddr, Clint::kSize, &clint);
-    bus.RegisterMmio(Plic::kBaseAddr, Plic::kSize, &plic);
-    bus.RegisterMmio(Uart16550::kBaseAddr, Uart16550::kSize, &uart);
-    bus.RegisterMmio(VirtioBlk::kBaseAddr, VirtioBlk::kSize, &blk);
+    ASSERT_TRUE(bus.RegisterMmio(Clint::kBaseAddr, Clint::kSize, &clint).IsOk());
+    ASSERT_TRUE(bus.RegisterMmio(Plic::kBaseAddr, Plic::kSize, &plic).IsOk());
+    ASSERT_TRUE(bus.RegisterMmio(Uart16550::kBaseAddr, Uart16550::kSize, &uart).IsOk());
+    ASSERT_TRUE(bus.RegisterMmio(VirtioBlk::kBaseAddr, VirtioBlk::kSize, &blk).IsOk());
 
     // Verify bus MMIO dispatch across all 4 QEMU `virt` devices.
     uint64_t val = 0;

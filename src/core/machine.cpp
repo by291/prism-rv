@@ -19,7 +19,6 @@
 #include <cstring>
 #include <limits>
 #include <sstream>
-#include <stdexcept>
 #include <string>
 
 #include <fmt/format.h>
@@ -109,13 +108,15 @@ void WriteStdoutByte(uint8_t byte) {
     }
 }
 
-size_t ComputeDramBytes(size_t ram_mb) {
+Result<size_t> ComputeDramBytes(size_t ram_mb) {
     if (ram_mb == 0U) {
-        throw std::invalid_argument("MachineConfig::ram_mb must be greater than 0");
+        return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                             "MachineConfig::ram_mb must be greater than 0");
     }
     constexpr size_t kBytesPerMb = 1024ULL * 1024ULL;
     if (ram_mb > std::numeric_limits<size_t>::max() / kBytesPerMb) {
-        throw std::overflow_error("MachineConfig::ram_mb overflows host address space");
+        return Status::Error(ErrorCode::OVERFLOW_ERROR,
+                             "MachineConfig::ram_mb overflows host address space");
     }
     return ram_mb * kBytesPerMb;
 }
@@ -128,18 +129,33 @@ uint32_t BuildTbFlags(const CsrBank& csrs, Addr pc) noexcept {
 
 }  // namespace
 
-Machine::JitState::JitState(const RuntimeHelperTable& helpers, ExecStats* stats)
-    : trampoline(),
-      code_cache(),
+Machine::JitState::JitState(Arm64Trampoline tramp, CodeCache cache,
+                            const RuntimeHelperTable& helpers, ExecStats* stats)
+    : trampoline(std::move(tramp)),
+      code_cache(std::move(cache)),
       backend(trampoline, helpers),
       tb_cache(code_cache, backend, stats) {}
 
-Machine::Machine(const MachineConfig& cfg)
+Result<std::unique_ptr<Machine::JitState>> Machine::JitState::Create(
+    const RuntimeHelperTable& helpers, ExecStats* stats) {
+    auto trampoline_res = Arm64Trampoline::Create();
+    if (!trampoline_res.IsOk()) {
+        return trampoline_res.GetStatus();
+    }
+    auto cache_res = CodeCache::Create();
+    if (!cache_res.IsOk()) {
+        return cache_res.GetStatus();
+    }
+    return std::unique_ptr<JitState>(new JitState(std::move(trampoline_res).Value(),
+                                                  std::move(cache_res).Value(), helpers, stats));
+}
+
+Machine::Machine(const MachineConfig& cfg, const IsaConfig& isa, AddressSpace bus)
     : cfg_(cfg),
       logger_(std::make_shared<spdlog::logger>(
           "prism-rv", std::make_shared<spdlog::sinks::stderr_color_sink_mt>())),
-      isa_(IsaConfig::Parse(cfg_.isa_str)),
-      bus_(kDramBase, ComputeDramBytes(cfg_.ram_mb)),
+      isa_(isa),
+      bus_(std::move(bus)),
       tlb_(),
       csrs_(isa_),
       helpers_(MakeDefaultRuntimeHelpers()),
@@ -155,55 +171,94 @@ Machine::Machine(const MachineConfig& cfg)
                FlushAllJit();
                cpu_.exec_budget = 0;
            }),
-      insns_per_tick_(std::max<uint64_t>(1ULL, cfg_.insns_per_tick)) {
-    if (cfg_.kernel_path.empty()) {
-        throw std::invalid_argument("MachineConfig::kernel_path must not be empty");
+      insns_per_tick_(std::max<uint64_t>(1ULL, cfg_.insns_per_tick)) {}
+
+Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
+    if (cfg.kernel_path.empty()) {
+        return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                             "MachineConfig::kernel_path must not be empty");
     }
 
-    logger_->set_pattern("%v");
-    ConfigureTracing();
+    auto dram_bytes_res = ComputeDramBytes(cfg.ram_mb);
+    if (!dram_bytes_res.IsOk()) {
+        return dram_bytes_res.GetStatus();
+    }
+
+    auto isa_res = IsaConfig::Parse(cfg.isa_str);
+    if (!isa_res.IsOk()) {
+        return isa_res.GetStatus();
+    }
+
+    auto bus_res = AddressSpace::Create(kDramBase, dram_bytes_res.Value());
+    if (!bus_res.IsOk()) {
+        return bus_res.GetStatus();
+    }
+
+    std::unique_ptr<Machine> machine(new Machine(cfg, isa_res.Value(), std::move(bus_res).Value()));
+
+    machine->logger_->set_pattern("%v");
+    machine->ConfigureTracing();
 
     // Wire QEMU `virt` MMIO topology.
-    bus_.RegisterMmio(Clint::kBaseAddr, Clint::kSize, &clint_);
-    bus_.RegisterMmio(Plic::kBaseAddr, Plic::kSize, &plic_);
-    bus_.RegisterMmio(Uart16550::kBaseAddr, Uart16550::kSize, &uart_);
-    bus_.RegisterMmio(VirtioBlk::kBaseAddr, VirtioBlk::kSize, &virtio_blk_);
+    const std::array<Status, 4> mmio_statuses = {
+        machine->bus_.RegisterMmio(Clint::kBaseAddr, Clint::kSize, &machine->clint_),
+        machine->bus_.RegisterMmio(Plic::kBaseAddr, Plic::kSize, &machine->plic_),
+        machine->bus_.RegisterMmio(Uart16550::kBaseAddr, Uart16550::kSize, &machine->uart_),
+        machine->bus_.RegisterMmio(VirtioBlk::kBaseAddr, VirtioBlk::kSize, &machine->virtio_blk_),
+    };
+    for (const Status& st : mmio_statuses) {
+        if (!st.IsOk()) {
+            return st;
+        }
+    }
 
-    if (cfg_.uart_tx_callback) {
-        uart_.SetTxCallback(cfg_.uart_tx_callback);
+    if (machine->cfg_.uart_tx_callback) {
+        machine->uart_.SetTxCallback(machine->cfg_.uart_tx_callback);
     } else {
-        uart_.SetTxCallback(&WriteStdoutByte);
+        machine->uart_.SetTxCallback(&WriteStdoutByte);
     }
 
-    if (!cfg_.disk_path.empty() && !virtio_blk_.AttachImage(cfg_.disk_path)) {
-        throw std::runtime_error(
-            fmt::format("Machine: failed to attach VirtIO disk image '{}'", cfg_.disk_path));
+    if (!machine->cfg_.disk_path.empty() &&
+        !machine->virtio_blk_.AttachImage(machine->cfg_.disk_path)) {
+        return Status::Errorf(ErrorCode::IO_ERROR,
+                              "Machine: failed to attach VirtIO disk image '{}'",
+                              machine->cfg_.disk_path);
     }
 
-    const LoadedElf loaded = LoadElf64(cfg_.kernel_path, bus_);
-    tohost_addr_ = loaded.tohost_addr;
+    auto loaded_res = LoadElf64(machine->cfg_.kernel_path, machine->bus_);
+    if (!loaded_res.IsOk()) {
+        return loaded_res.GetStatus();
+    }
+    const LoadedElf& loaded = loaded_res.Value();
+    machine->tohost_addr_ = loaded.tohost_addr;
 
-    if (cfg_.exec_mode == MachineConfig::ExecMode::JIT) {
-        jit_ = std::make_unique<JitState>(helpers_, &stats_);
-        cpu_.jump_cache_ptr = jit_->tb_cache.JumpCacheData();
+    if (machine->cfg_.exec_mode == MachineConfig::ExecMode::JIT) {
+        auto jit_res = JitState::Create(machine->helpers_, &machine->stats_);
+        if (!jit_res.IsOk()) {
+            return jit_res.GetStatus();
+        }
+        machine->jit_ = std::move(jit_res).Value();
+        machine->cpu_.jump_cache_ptr = machine->jit_->tb_cache.JumpCacheData();
     }
 
-    csrs_.SetMtimeSource([this]() { return clint_.Mtime(); });
+    machine->csrs_.SetMtimeSource([raw = machine.get()]() { return raw->clint_.Mtime(); });
 
-    env_.csrs = &csrs_;
-    env_.mmu = &mmu_;
-    env_.tlb = &tlb_;
-    env_.stats = &stats_;
-    env_.on_flush_vaddr_cache = [this]() { FlushVaddrJit(); };
+    machine->env_.csrs = &machine->csrs_;
+    machine->env_.mmu = &machine->mmu_;
+    machine->env_.tlb = &machine->tlb_;
+    machine->env_.stats = &machine->stats_;
+    machine->env_.on_flush_vaddr_cache = [raw = machine.get()]() { raw->FlushVaddrJit(); };
     // All guest DRAM writes and VirtIO DMA touching compiled code pages eagerly
     // invalidate JIT caches via `on_code_page_write_`, so `fence.i` serializes
     // the TB (`exec_budget = 0`) without flushing `CodeCache` on every `userret`.
 
-    cpu_.pc = loaded.entry_pc;
-    cpu_.priv = PrivMode::MACHINE;
-    cpu_.mhartid = 0;
-    cpu_.tlb_ptr = tlb_.Data();
-    cpu_.machine_ptr = &env_;
+    machine->cpu_.pc = loaded.entry_pc;
+    machine->cpu_.priv = PrivMode::MACHINE;
+    machine->cpu_.mhartid = 0;
+    machine->cpu_.tlb_ptr = machine->tlb_.Data();
+    machine->cpu_.machine_ptr = &machine->env_;
+
+    return machine;
 }
 
 Machine::~Machine() = default;
@@ -442,7 +497,7 @@ void Machine::RunIrInterpStep() {
     }
 }
 
-CompiledTb* Machine::ResolveTb(Addr pc) {
+Result<CompiledTb*> Machine::ResolveTb(Addr pc) {
     if (CompiledTb* hit = jit_->tb_cache.LookupVaddr(pc)) {
         return hit;
     }
@@ -450,13 +505,13 @@ CompiledTb* Machine::ResolveTb(Addr pc) {
     const uint64_t align_mask = isa_.Has(IsaExt::C) ? 1ULL : 3ULL;
     if ((pc & align_mask) != 0ULL) {
         RaiseImmediateTrap(TrapCause::Exception(ExceptionCode::INSTRUCTION_ADDRESS_MISALIGNED, pc));
-        return nullptr;
+        return static_cast<CompiledTb*>(nullptr);
     }
 
     const TranslateResult tr = mmu_.Translate(cpu_, csrs_, pc, AccessType::FETCH);
     if (!tr.ok) {
         RaiseImmediateTrap(tr.fault);
-        return nullptr;
+        return static_cast<CompiledTb*>(nullptr);
     }
 
     std::optional<Addr> straddle_paddr2;
@@ -464,24 +519,24 @@ CompiledTb* Machine::ResolveTb(Addr pc) {
         uint64_t lo16 = 0;
         if (!bus_.ReadPhys(tr.paddr, 2, lo16)) {
             RaiseImmediateTrap(TrapCause::Exception(ExceptionCode::INSTRUCTION_ACCESS_FAULT, pc));
-            return nullptr;
+            return static_cast<CompiledTb*>(nullptr);
         }
         if ((lo16 & 0x3ULL) == 0x3ULL) {
             const TranslateResult tr2 = mmu_.Translate(cpu_, csrs_, pc + 2ULL, AccessType::FETCH);
             if (!tr2.ok) {
                 RaiseImmediateTrap(tr2.fault);
-                return nullptr;
+                return static_cast<CompiledTb*>(nullptr);
             }
             if (!bus_.IsPhysMapped(tr2.paddr, 2)) {
                 RaiseImmediateTrap(
                     TrapCause::Exception(ExceptionCode::INSTRUCTION_ACCESS_FAULT, pc + 2ULL));
-                return nullptr;
+                return static_cast<CompiledTb*>(nullptr);
             }
             straddle_paddr2 = tr2.paddr;
         }
     } else if (!bus_.IsPhysMapped(tr.paddr, 2)) {
         RaiseImmediateTrap(TrapCause::Exception(ExceptionCode::INSTRUCTION_ACCESS_FAULT, pc));
-        return nullptr;
+        return static_cast<CompiledTb*>(nullptr);
     }
 
     const TbKey key{tr.paddr, cpu_.priv, BuildTbFlags(csrs_, pc)};
@@ -508,26 +563,37 @@ CompiledTb* Machine::ResolveTb(Addr pc) {
         mark_code_page(*straddle_paddr2);
     }
 
-    CompiledTb compiled = jit_->backend.Compile(block, jit_->code_cache);
+    auto compiled_res = jit_->backend.Compile(block, jit_->code_cache);
+    if (!compiled_res.IsOk()) {
+        return compiled_res.GetStatus();
+    }
+    CompiledTb compiled = compiled_res.Value();
     if (compiled.entry == nullptr) {
         FlushAllJit();
         mark_code_page(tr.paddr);
         if (straddle_paddr2.has_value()) {
             mark_code_page(*straddle_paddr2);
         }
-        compiled = jit_->backend.Compile(block, jit_->code_cache);
+        compiled_res = jit_->backend.Compile(block, jit_->code_cache);
+        if (!compiled_res.IsOk()) {
+            return compiled_res.GetStatus();
+        }
+        compiled = compiled_res.Value();
         if (compiled.entry == nullptr) {
-            throw std::runtime_error(
-                "Machine::resolve_tb: ARM64 CodeCache too small for single TB");
+            return Status::Error(ErrorCode::JIT_ERROR,
+                                 "Machine::ResolveTb: ARM64 CodeCache too small for single TB");
         }
     }
 
     ++stats_.tbs_compiled;
     if (cfg_.dump_asm) {
-        logger_->info("[asm] pc=0x{:x}\n{}", pc,
-                      Disassembler::DisassembleArm64(static_cast<const uint8_t*>(compiled.entry),
-                                                     compiled.code_size,
-                                                     reinterpret_cast<uint64_t>(compiled.entry)));
+        auto asm_res = Disassembler::DisassembleArm64(static_cast<const uint8_t*>(compiled.entry),
+                                                      compiled.code_size,
+                                                      reinterpret_cast<uint64_t>(compiled.entry));
+        if (!asm_res.IsOk()) {
+            return asm_res.GetStatus();
+        }
+        logger_->info("[asm] pc=0x{:x}\n{}", pc, asm_res.Value());
     }
 
     CompiledTb* const stored = jit_->tb_cache.Insert(key, pc, compiled);
@@ -541,7 +607,7 @@ CompiledTb* Machine::ResolveTb(Addr pc) {
     return stored;
 }
 
-void Machine::RunJitSlice(uint64_t slice_budget) {
+Status Machine::RunJitSlice(uint64_t slice_budget) {
     cpu_.exec_budget = slice_budget;
     CompiledTb* next_tb = nullptr;
 
@@ -550,8 +616,15 @@ void Machine::RunJitSlice(uint64_t slice_budget) {
             break;
         }
 
-        CompiledTb* const tb = (next_tb != nullptr) ? next_tb : ResolveTb(cpu_.pc);
+        CompiledTb* tb = next_tb;
         next_tb = nullptr;
+        if (tb == nullptr) {
+            auto tb_res = ResolveTb(cpu_.pc);
+            if (!tb_res.IsOk()) {
+                return tb_res.GetStatus();
+            }
+            tb = tb_res.Value();
+        }
         if (tb == nullptr) {
             break;
         }
@@ -563,7 +636,10 @@ void Machine::RunJitSlice(uint64_t slice_budget) {
 
         const uint64_t flush_gen = jit_->tb_cache.FlushCount();
         const uint64_t vflush_gen = jit_->tb_cache.VaddrFlushCount();
-        jit_->trampoline.Enter(cpu_, tb->entry);
+        const Status enter_st = jit_->trampoline.Enter(cpu_, tb->entry);
+        if (!enter_st.IsOk()) {
+            return enter_st;
+        }
 
         if (cpu_.trap_pending) {
             const TrapCause trap = cpu_.pending_trap;
@@ -595,7 +671,11 @@ void Machine::RunJitSlice(uint64_t slice_budget) {
                 }
             }
 
-            CompiledTb* const target_tb = ResolveTb(cpu_.next_pc);
+            auto target_res = ResolveTb(cpu_.next_pc);
+            if (!target_res.IsOk()) {
+                return target_res.GetStatus();
+            }
+            CompiledTb* const target_tb = target_res.Value();
             if (target_tb == nullptr) {
                 break;
             }
@@ -624,7 +704,10 @@ void Machine::RunJitSlice(uint64_t slice_budget) {
                     should_chain = (hot.hits >= 4U);
                 }
                 if (should_chain) {
-                    jit_->tb_cache.Chain(*owner_tb, owner_slot, *target_tb);
+                    const Status chain_st = jit_->tb_cache.Chain(*owner_tb, owner_slot, *target_tb);
+                    if (!chain_st.IsOk()) {
+                        return chain_st;
+                    }
                 }
             }
 
@@ -646,6 +729,8 @@ void Machine::RunJitSlice(uint64_t slice_budget) {
         // `BudgetExpired` (including serializing helpers that set `exec_budget = 0`).
         break;
     }
+
+    return Status::Ok();
 }
 
 bool Machine::SyncAfterSlice(uint64_t max_expected_delta, int& exit_code) {
@@ -697,7 +782,7 @@ void Machine::PrintStatsSummary() const {
                stats_.code_cache_flushes);
 }
 
-int Machine::Run() {
+Result<int> Machine::Run() {
     g_sigint_received = 0;
     RawTerminalGuard tty_guard(cfg_.enable_stdin);
     const auto t_start = std::chrono::steady_clock::now();
@@ -737,7 +822,10 @@ int Machine::Run() {
         }
 
         if (cfg_.exec_mode == MachineConfig::ExecMode::JIT) {
-            RunJitSlice(slice_budget);
+            const Status slice_st = RunJitSlice(slice_budget);
+            if (!slice_st.IsOk()) {
+                return slice_st;
+            }
             // One JIT slice may execute up to `slice_budget + max_tb_insns` instructions
             // before the target TB's entry `cbz x20` check fires.
             if (SyncAfterSlice(slice_budget + translator_.MaxTbInsns(), exit_code)) {

@@ -42,7 +42,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -92,50 +91,9 @@ static_assert(kJumpCachePtrOffset % 8 == 0 && kTlbHitsOffset % 8 == 0 &&
 static_assert(kIndirectCacheHitsOffset + 8 <= 4096,
               "CpuState offsets must fit ARM64 single-insn ldr/str");
 
-void CheckAsm(asmjit::Error err, const char* step) {
-    if (err != asmjit::kErrorOk) {
-        throw std::runtime_error(std::string("Arm64Backend: AsmJit error at ") + step + " (" +
-                                 asmjit::DebugUtils::errorAsString(err) + ")");
-    }
-}
-
-asmjit::arm::CondCode ToArmCc(CondCode cc) {
-    switch (cc) {
-        case CondCode::EQ:
-            return asmjit::arm::CondCode::kEQ;
-        case CondCode::NE:
-            return asmjit::arm::CondCode::kNE;
-        case CondCode::LT:
-            return asmjit::arm::CondCode::kLT;
-        case CondCode::LT_U:
-            return asmjit::arm::CondCode::kLO;
-        case CondCode::GE:
-            return asmjit::arm::CondCode::kGE;
-        case CondCode::GE_U:
-            return asmjit::arm::CondCode::kHS;
-    }
-    throw std::invalid_argument("Arm64Backend: invalid IR CondCode");
-}
-
-// Emits an arbitrary 64-bit constant into `rd` using `movz` + non-zero `movk`.
-void EmitMovU64(asmjit::a64::Assembler& a, const asmjit::a64::GpX& rd, uint64_t val) {
-    if (val == 0) {
-        CheckAsm(a.movz(rd, 0), "movz 0");
-        return;
-    }
-
-    bool first = true;
-    for (uint32_t shift = 0; shift < 64; shift += 16) {
-        const uint32_t chunk = static_cast<uint32_t>((val >> shift) & 0xFFFFULL);
-        if (chunk != 0) {
-            if (first) {
-                CheckAsm(a.movz(rd, chunk, shift), "movz chunk");
-                first = false;
-            } else {
-                CheckAsm(a.movk(rd, chunk, shift), "movk chunk");
-            }
-        }
-    }
+Status MakeAsmError(asmjit::Error err, const char* step) {
+    return Status::Errorf(ErrorCode::JIT_ERROR, "Arm64Backend: AsmJit error at {} ({})", step,
+                          asmjit::DebugUtils::errorAsString(err));
 }
 
 // Deferred out-of-line slow-path stub descriptor for `GuestLoad` / `GuestStore`.
@@ -152,6 +110,7 @@ struct EmitCtx {
     const RegAllocResult& regalloc;
     const RuntimeHelperTable& helpers;
     void* exit_epilogue_addr = nullptr;
+    Status error = Status::Ok();
 
     std::vector<asmjit::Label> inst_labels;
     asmjit::Label exit_budget_label;
@@ -187,16 +146,24 @@ struct EmitCtx {
         }
     }
 
-    void LoadSpill(const asmjit::a64::GpX& rd, int32_t offset) const {
-        CheckAsm(a.ldr(rd, asmjit::a64::ptr(asmjit::a64::sp, offset)), "ldr spill");
+    bool Ok() const noexcept { return error.IsOk(); }
+
+    void Check(asmjit::Error err, const char* step) {
+        if (err != asmjit::kErrorOk && error.IsOk()) {
+            error = MakeAsmError(err, step);
+        }
     }
 
-    void StoreSpill(const asmjit::a64::GpX& rs, int32_t offset) const {
-        CheckAsm(a.str(rs, asmjit::a64::ptr(asmjit::a64::sp, offset)), "str spill");
+    void LoadSpill(const asmjit::a64::GpX& rd, int32_t offset) {
+        Check(a.ldr(rd, asmjit::a64::ptr(asmjit::a64::sp, offset)), "ldr spill");
+    }
+
+    void StoreSpill(const asmjit::a64::GpX& rs, int32_t offset) {
+        Check(a.str(rs, asmjit::a64::ptr(asmjit::a64::sp, offset)), "str spill");
     }
 
     // Returns a register holding `t` (loading from `[sp, #offset]` into `scratch` if spilled).
-    asmjit::a64::GpX ReadTemp(IrTemp t, const asmjit::a64::GpX& scratch) const {
+    asmjit::a64::GpX ReadTemp(IrTemp t, const asmjit::a64::GpX& scratch) {
         const TempLocation& loc = regalloc.locations[t];
         if (loc.is_spilled) {
             LoadSpill(scratch, loc.spill_offset);
@@ -222,15 +189,57 @@ struct EmitCtx {
     }
 
     // Commits `computed_reg` into `t`'s register or stack spill slot.
-    void CommitDst(IrTemp t, const asmjit::a64::GpX& computed_reg) const {
+    void CommitDst(IrTemp t, const asmjit::a64::GpX& computed_reg) {
         const TempLocation& loc = regalloc.locations[t];
         if (loc.is_spilled) {
             StoreSpill(computed_reg, loc.spill_offset);
         } else if (computed_reg.id() != loc.reg) {
-            CheckAsm(a.mov(asmjit::a64::x(loc.reg), computed_reg), "mov dst");
+            Check(a.mov(asmjit::a64::x(loc.reg), computed_reg), "mov dst");
         }
     }
 };
+
+asmjit::arm::CondCode ToArmCc(EmitCtx& ctx, CondCode cc) {
+    switch (cc) {
+        case CondCode::EQ:
+            return asmjit::arm::CondCode::kEQ;
+        case CondCode::NE:
+            return asmjit::arm::CondCode::kNE;
+        case CondCode::LT:
+            return asmjit::arm::CondCode::kLT;
+        case CondCode::LT_U:
+            return asmjit::arm::CondCode::kLO;
+        case CondCode::GE:
+            return asmjit::arm::CondCode::kGE;
+        case CondCode::GE_U:
+            return asmjit::arm::CondCode::kHS;
+    }
+    if (ctx.error.IsOk()) {
+        ctx.error = Status::Error(ErrorCode::INVALID_ARGUMENT, "Arm64Backend: invalid IR CondCode");
+    }
+    return asmjit::arm::CondCode::kEQ;
+}
+
+// Emits an arbitrary 64-bit constant into `rd` using `movz` + non-zero `movk`.
+void EmitMovU64(EmitCtx& ctx, const asmjit::a64::GpX& rd, uint64_t val) {
+    if (val == 0) {
+        ctx.Check(ctx.a.movz(rd, 0), "movz 0");
+        return;
+    }
+
+    bool first = true;
+    for (uint32_t shift = 0; shift < 64; shift += 16) {
+        const uint32_t chunk = static_cast<uint32_t>((val >> shift) & 0xFFFFULL);
+        if (chunk != 0) {
+            if (first) {
+                ctx.Check(ctx.a.movz(rd, chunk, shift), "movz chunk");
+                first = false;
+            } else {
+                ctx.Check(ctx.a.movk(rd, chunk, shift), "movk chunk");
+            }
+        }
+    }
+}
 
 // Parallel-move-safe argument setup for C-ABI helpers (`x0 = x19`, `x1..x4 = args`).
 // Resolves arbitrary register permutations/cycles in `x1..x4` via `x16` before
@@ -276,8 +285,8 @@ void EmitMoveArgsToCAbi(EmitCtx& ctx, const IrTemp* args, uint8_t argc) {
                 }
             }
             if (!target_still_needed) {
-                CheckAsm(ctx.a.mov(asmjit::a64::x(target), asmjit::a64::x(cur_reg[i])),
-                         "mov c_arg");
+                ctx.Check(ctx.a.mov(asmjit::a64::x(target), asmjit::a64::x(cur_reg[i])),
+                          "mov c_arg");
                 done[i] = true;
                 progressed = true;
             }
@@ -291,8 +300,8 @@ void EmitMoveArgsToCAbi(EmitCtx& ctx, const IrTemp* args, uint8_t argc) {
             for (uint8_t i = 0; i < count; ++i) {
                 if (is_reg[i] && !done[i]) {
                     const uint8_t broken_reg = cur_reg[i];
-                    CheckAsm(ctx.a.mov(asmjit::a64::x16, asmjit::a64::x(broken_reg)),
-                             "mov cycle break");
+                    ctx.Check(ctx.a.mov(asmjit::a64::x16, asmjit::a64::x(broken_reg)),
+                              "mov cycle break");
                     for (uint8_t j = 0; j < count; ++j) {
                         if (is_reg[j] && !done[j] && cur_reg[j] == broken_reg) {
                             cur_reg[j] = 16U;
@@ -314,9 +323,9 @@ void EmitMoveArgsToCAbi(EmitCtx& ctx, const IrTemp* args, uint8_t argc) {
     // Phase 3: Zero unused argument slots and set `x0 = CpuState*` (`x19`) last
     // so `x0` cannot be clobbered before it is read as an argument source.
     for (uint8_t i = count; i < 4; ++i) {
-        CheckAsm(ctx.a.movz(asmjit::a64::x(1U + i), 0), "zero unused c_arg");
+        ctx.Check(ctx.a.movz(asmjit::a64::x(1U + i), 0), "zero unused c_arg");
     }
-    CheckAsm(ctx.a.mov(asmjit::a64::x0, asmjit::a64::x19), "mov x0, x19");
+    ctx.Check(ctx.a.mov(asmjit::a64::x0, asmjit::a64::x19), "mov x0, x19");
 }
 
 // Emits `cpu->instret += retired` and clamps `x20` (`exec_budget`) on subtraction.
@@ -325,27 +334,27 @@ void EmitRetireAndConsumeBudget(EmitCtx& ctx, uint16_t retired) {
         return;
     }
 
-    CheckAsm(ctx.a.ldr(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kInstretOffset)),
-             "ldr instret");
+    ctx.Check(ctx.a.ldr(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kInstretOffset)),
+              "ldr instret");
     if (retired <= 4095U) {
-        CheckAsm(ctx.a.add(asmjit::a64::x16, asmjit::a64::x16, retired), "add instret");
+        ctx.Check(ctx.a.add(asmjit::a64::x16, asmjit::a64::x16, retired), "add instret");
     } else {
-        EmitMovU64(ctx.a, asmjit::a64::x17, retired);
-        CheckAsm(ctx.a.add(asmjit::a64::x16, asmjit::a64::x16, asmjit::a64::x17),
-                 "add instret reg");
+        EmitMovU64(ctx, asmjit::a64::x17, retired);
+        ctx.Check(ctx.a.add(asmjit::a64::x16, asmjit::a64::x16, asmjit::a64::x17),
+                  "add instret reg");
     }
-    CheckAsm(ctx.a.str(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kInstretOffset)),
-             "str instret");
+    ctx.Check(ctx.a.str(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kInstretOffset)),
+              "str instret");
 
     if (retired <= 4095U) {
-        CheckAsm(ctx.a.subs(asmjit::a64::x20, asmjit::a64::x20, retired), "subs x20 budget");
+        ctx.Check(ctx.a.subs(asmjit::a64::x20, asmjit::a64::x20, retired), "subs x20 budget");
     } else {
-        EmitMovU64(ctx.a, asmjit::a64::x17, retired);
-        CheckAsm(ctx.a.subs(asmjit::a64::x20, asmjit::a64::x20, asmjit::a64::x17), "subs x20 reg");
+        EmitMovU64(ctx, asmjit::a64::x17, retired);
+        ctx.Check(ctx.a.subs(asmjit::a64::x20, asmjit::a64::x20, asmjit::a64::x17), "subs x20 reg");
     }
-    CheckAsm(ctx.a.csel(asmjit::a64::x20, asmjit::a64::xzr, asmjit::a64::x20,
-                        asmjit::arm::CondCode::kLO),
-             "clamp x20 budget");
+    ctx.Check(ctx.a.csel(asmjit::a64::x20, asmjit::a64::xzr, asmjit::a64::x20,
+                         asmjit::arm::CondCode::kLO),
+              "clamp x20 budget");
 }
 
 // Emits a C-ABI `blr` with `x20` (`exec_budget`) synced across `CpuState` and a
@@ -354,24 +363,24 @@ void EmitHelperBlrAndTrapCheck(EmitCtx& ctx, uint64_t fn_addr) {
     ctx.needs_trap_exit = true;
     if (fn_addr == 0) {
         // Guard missing runtime hooks cleanly without jumping to address 0.
-        CheckAsm(ctx.a.movz(asmjit::a64::w16, 1), "movz trap_pending");
-        CheckAsm(
+        ctx.Check(ctx.a.movz(asmjit::a64::w16, 1), "movz trap_pending");
+        ctx.Check(
             ctx.a.strb(asmjit::a64::w16, asmjit::a64::ptr(asmjit::a64::x19, kTrapPendingOffset)),
             "strb trap_pending");
-        CheckAsm(ctx.a.b(ctx.exit_trap_label), "b exit_trap");
+        ctx.Check(ctx.a.b(ctx.exit_trap_label), "b exit_trap");
         return;
     }
 
-    CheckAsm(ctx.a.str(asmjit::a64::x20, asmjit::a64::ptr(asmjit::a64::x19, kExecBudgetOffset)),
-             "flush x20 before helper");
-    EmitMovU64(ctx.a, asmjit::a64::x16, fn_addr);
-    CheckAsm(ctx.a.blr(asmjit::a64::x16), "blr helper");
-    CheckAsm(ctx.a.ldr(asmjit::a64::x20, asmjit::a64::ptr(asmjit::a64::x19, kExecBudgetOffset)),
-             "reload x20 after helper");
+    ctx.Check(ctx.a.str(asmjit::a64::x20, asmjit::a64::ptr(asmjit::a64::x19, kExecBudgetOffset)),
+              "flush x20 before helper");
+    EmitMovU64(ctx, asmjit::a64::x16, fn_addr);
+    ctx.Check(ctx.a.blr(asmjit::a64::x16), "blr helper");
+    ctx.Check(ctx.a.ldr(asmjit::a64::x20, asmjit::a64::ptr(asmjit::a64::x19, kExecBudgetOffset)),
+              "reload x20 after helper");
 
-    CheckAsm(ctx.a.ldrb(asmjit::a64::w16, asmjit::a64::ptr(asmjit::a64::x19, kTrapPendingOffset)),
-             "ldrb trap_pending");
-    CheckAsm(ctx.a.cbnz(asmjit::a64::w16, ctx.exit_trap_label), "cbnz exit_trap");
+    ctx.Check(ctx.a.ldrb(asmjit::a64::w16, asmjit::a64::ptr(asmjit::a64::x19, kTrapPendingOffset)),
+              "ldrb trap_pending");
+    ctx.Check(ctx.a.cbnz(asmjit::a64::w16, ctx.exit_trap_label), "cbnz exit_trap");
 }
 
 // Emits the ~8-instruction inline SoftTLB fast path and returns the register
@@ -392,41 +401,42 @@ asmjit::a64::GpX EmitSoftTlbFastPath(EmitCtx& ctx, const IrInst& inst, bool is_s
     // Stores redirect to slow path while an LR/SC reservation is active so
     // `invalidate_reservation_for_store` checks physical overlap accurately.
     if (is_store) {
-        CheckAsm(
+        ctx.Check(
             a.ldrb(asmjit::a64::w16, asmjit::a64::ptr(asmjit::a64::x19, kReservationValidOffset)),
             "ldrb reservation_valid");
-        CheckAsm(a.cbnz(asmjit::a64::w16, slow_label), "cbnz reservation_valid");
+        ctx.Check(a.cbnz(asmjit::a64::w16, slow_label), "cbnz reservation_valid");
     }
 
     // Review Focus #1: reject cross-page unaligned accesses to slow path.
     if (size > 1U) {
-        CheckAsm(a.and_(asmjit::a64::x16, vaddr_reg, uint64_t{kPageMask}), "and page_offset");
-        CheckAsm(a.cmp(asmjit::a64::x16, static_cast<uint64_t>(kPageSize - size)),
-                 "cmp cross_page");
-        CheckAsm(a.b_hi(slow_label), "b.hi slow_path");
+        ctx.Check(a.and_(asmjit::a64::x16, vaddr_reg, uint64_t{kPageMask}), "and page_offset");
+        ctx.Check(a.cmp(asmjit::a64::x16, static_cast<uint64_t>(kPageSize - size)),
+                  "cmp cross_page");
+        ctx.Check(a.b_hi(slow_label), "b.hi slow_path");
     }
 
     // Direct-mapped SoftTLB lookup: `entry = tlb_ptr + (((vaddr >> 12) & 1023) << 5)`.
-    CheckAsm(a.ldr(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kTlbPtrOffset)),
-             "ldr tlb_ptr");
-    CheckAsm(a.ubfx(asmjit::a64::x17, vaddr_reg, kPageShift, 10), "ubfx tlb_idx");
-    CheckAsm(a.add(asmjit::a64::x16, asmjit::a64::x16, asmjit::a64::x17, asmjit::arm::lsl(5)),
-             "add tlb_slot");
-    CheckAsm(a.ldr(asmjit::a64::x17,
-                   asmjit::a64::ptr(asmjit::a64::x16, is_store ? kWriteTagOffset : kReadTagOffset)),
-             "ldr tlb_tag");
-    CheckAsm(a.and_(asmjit::a64::x28, vaddr_reg, ~uint64_t{kPageMask}), "and page_vaddr");
-    CheckAsm(a.cmp(asmjit::a64::x17, asmjit::a64::x28), "cmp tlb_tag");
-    CheckAsm(a.b_ne(slow_label), "b.ne tlb_miss");
-    CheckAsm(a.ldr(asmjit::a64::x17, asmjit::a64::ptr(asmjit::a64::x16, kHostAddendOffset)),
-             "ldr host_addend");
+    ctx.Check(a.ldr(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kTlbPtrOffset)),
+              "ldr tlb_ptr");
+    ctx.Check(a.ubfx(asmjit::a64::x17, vaddr_reg, kPageShift, 10), "ubfx tlb_idx");
+    ctx.Check(a.add(asmjit::a64::x16, asmjit::a64::x16, asmjit::a64::x17, asmjit::arm::lsl(5)),
+              "add tlb_slot");
+    ctx.Check(
+        a.ldr(asmjit::a64::x17,
+              asmjit::a64::ptr(asmjit::a64::x16, is_store ? kWriteTagOffset : kReadTagOffset)),
+        "ldr tlb_tag");
+    ctx.Check(a.and_(asmjit::a64::x28, vaddr_reg, ~uint64_t{kPageMask}), "and page_vaddr");
+    ctx.Check(a.cmp(asmjit::a64::x17, asmjit::a64::x28), "cmp tlb_tag");
+    ctx.Check(a.b_ne(slow_label), "b.ne tlb_miss");
+    ctx.Check(a.ldr(asmjit::a64::x17, asmjit::a64::ptr(asmjit::a64::x16, kHostAddendOffset)),
+              "ldr host_addend");
 
     // Track inline SoftTLB hits in `CpuState::tlb_hits` (`x16` is free scratch).
-    CheckAsm(a.ldr(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kTlbHitsOffset)),
-             "ldr tlb_hits");
-    CheckAsm(a.add(asmjit::a64::x16, asmjit::a64::x16, 1), "add tlb_hits");
-    CheckAsm(a.str(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kTlbHitsOffset)),
-             "str tlb_hits");
+    ctx.Check(a.ldr(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kTlbHitsOffset)),
+              "ldr tlb_hits");
+    ctx.Check(a.add(asmjit::a64::x16, asmjit::a64::x16, 1), "add tlb_hits");
+    ctx.Check(a.str(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kTlbHitsOffset)),
+              "str tlb_hits");
 
     if (src1_loc.is_spilled) {
         // Restore unmasked `vaddr` into `x28` after using `x28` for `page_vaddr`.
@@ -448,67 +458,67 @@ void EmitSignedDivRem(EmitCtx& ctx, const IrInst& inst, bool is_rem, bool is_w) 
 
     if (is_w) {
         // Guard `b32 == 0`: `DivW -> -1`, `RemW -> sext32(a32)`.
-        CheckAsm(a.cbnz(a2.w(), not_zero), "cbnz w_div");
+        ctx.Check(a.cbnz(a2.w(), not_zero), "cbnz w_div");
         if (is_rem) {
-            CheckAsm(a.sxtw(d, a1.w()), "sxtw remw_zero");
+            ctx.Check(a.sxtw(d, a1.w()), "sxtw remw_zero");
         } else {
-            CheckAsm(a.movn(d, 0), "movn divw_zero");
+            ctx.Check(a.movn(d, 0), "movn divw_zero");
         }
-        CheckAsm(a.b(done), "b done");
+        ctx.Check(a.b(done), "b done");
 
-        CheckAsm(a.bind(not_zero), "bind not_zero");
+        ctx.Check(a.bind(not_zero), "bind not_zero");
         // Guard `a32 == INT32_MIN && b32 == -1`: `DivW -> sext32(INT32_MIN)`, `RemW -> 0`.
-        CheckAsm(a.movz(d.w(), 0x8000, 16), "movz INT32_MIN");
-        CheckAsm(a.cmp(a1.w(), d.w()), "cmp INT32_MIN");
-        CheckAsm(a.b_ne(compute), "b.ne compute");
-        CheckAsm(a.cmn(a2.w(), 1), "cmn -1");
-        CheckAsm(a.b_ne(compute), "b.ne compute");
+        ctx.Check(a.movz(d.w(), 0x8000, 16), "movz INT32_MIN");
+        ctx.Check(a.cmp(a1.w(), d.w()), "cmp INT32_MIN");
+        ctx.Check(a.b_ne(compute), "b.ne compute");
+        ctx.Check(a.cmn(a2.w(), 1), "cmn -1");
+        ctx.Check(a.b_ne(compute), "b.ne compute");
         if (is_rem) {
-            CheckAsm(a.movz(d, 0), "movz remw_ovf");
+            ctx.Check(a.movz(d, 0), "movz remw_ovf");
         } else {
-            CheckAsm(a.sxtw(d, d.w()), "sxtw divw_ovf");
+            ctx.Check(a.sxtw(d, d.w()), "sxtw divw_ovf");
         }
-        CheckAsm(a.b(done), "b done");
+        ctx.Check(a.b(done), "b done");
 
-        CheckAsm(a.bind(compute), "bind compute");
-        CheckAsm(a.sdiv(d.w(), a1.w(), a2.w()), "sdiv w");
+        ctx.Check(a.bind(compute), "bind compute");
+        ctx.Check(a.sdiv(d.w(), a1.w(), a2.w()), "sdiv w");
         if (is_rem) {
-            CheckAsm(a.msub(d.w(), d.w(), a2.w(), a1.w()), "msub w");
+            ctx.Check(a.msub(d.w(), d.w(), a2.w(), a1.w()), "msub w");
         }
-        CheckAsm(a.sxtw(d, d.w()), "sxtw w_result");
-        CheckAsm(a.bind(done), "bind done");
+        ctx.Check(a.sxtw(d, d.w()), "sxtw w_result");
+        ctx.Check(a.bind(done), "bind done");
     } else {
         // Guard `b64 == 0`: `Div -> -1`, `Rem -> a`.
-        CheckAsm(a.cbnz(a2, not_zero), "cbnz div64");
+        ctx.Check(a.cbnz(a2, not_zero), "cbnz div64");
         if (is_rem) {
             if (d.id() != a1.id()) {
-                CheckAsm(a.mov(d, a1), "mov rem_zero");
+                ctx.Check(a.mov(d, a1), "mov rem_zero");
             }
         } else {
-            CheckAsm(a.movn(d, 0), "movn div_zero");
+            ctx.Check(a.movn(d, 0), "movn div_zero");
         }
-        CheckAsm(a.b(done), "b done");
+        ctx.Check(a.b(done), "b done");
 
-        CheckAsm(a.bind(not_zero), "bind not_zero");
+        ctx.Check(a.bind(not_zero), "bind not_zero");
         // Guard `a64 == INT64_MIN && b64 == -1`: `Div -> INT64_MIN`, `Rem -> 0`.
-        CheckAsm(a.movz(d, 0x8000, 48), "movz INT64_MIN");
-        CheckAsm(a.cmp(a1, d), "cmp INT64_MIN");
-        CheckAsm(a.b_ne(compute), "b.ne compute");
-        CheckAsm(a.cmn(a2, 1), "cmn -1");
+        ctx.Check(a.movz(d, 0x8000, 48), "movz INT64_MIN");
+        ctx.Check(a.cmp(a1, d), "cmp INT64_MIN");
+        ctx.Check(a.b_ne(compute), "b.ne compute");
+        ctx.Check(a.cmn(a2, 1), "cmn -1");
         if (is_rem) {
-            CheckAsm(a.b_ne(compute), "b.ne compute");
-            CheckAsm(a.movz(d, 0), "movz rem_ovf");
-            CheckAsm(a.b(done), "b done");
+            ctx.Check(a.b_ne(compute), "b.ne compute");
+            ctx.Check(a.movz(d, 0), "movz rem_ovf");
+            ctx.Check(a.b(done), "b done");
         } else {
-            CheckAsm(a.b_eq(done), "b.eq div_ovf");
+            ctx.Check(a.b_eq(done), "b.eq div_ovf");
         }
 
-        CheckAsm(a.bind(compute), "bind compute");
-        CheckAsm(a.sdiv(d, a1, a2), "sdiv 64");
+        ctx.Check(a.bind(compute), "bind compute");
+        ctx.Check(a.sdiv(d, a1, a2), "sdiv 64");
         if (is_rem) {
-            CheckAsm(a.msub(d, d, a2, a1), "msub 64");
+            ctx.Check(a.msub(d, d, a2, a1), "msub 64");
         }
-        CheckAsm(a.bind(done), "bind done");
+        ctx.Check(a.bind(done), "bind done");
     }
 
     ctx.CommitDst(inst.dst, d);
@@ -524,38 +534,38 @@ void EmitUnsignedDivRem(EmitCtx& ctx, const IrInst& inst, bool is_rem, bool is_w
     const asmjit::Label done = a.newLabel();
 
     if (is_w) {
-        CheckAsm(a.cbnz(a2.w(), not_zero), "cbnz udivw");
+        ctx.Check(a.cbnz(a2.w(), not_zero), "cbnz udivw");
         if (is_rem) {
-            CheckAsm(a.sxtw(d, a1.w()), "sxtw remuw_zero");
+            ctx.Check(a.sxtw(d, a1.w()), "sxtw remuw_zero");
         } else {
-            CheckAsm(a.movn(d, 0), "movn divuw_zero");
+            ctx.Check(a.movn(d, 0), "movn divuw_zero");
         }
-        CheckAsm(a.b(done), "b done");
+        ctx.Check(a.b(done), "b done");
 
-        CheckAsm(a.bind(not_zero), "bind not_zero");
-        CheckAsm(a.udiv(d.w(), a1.w(), a2.w()), "udiv w");
+        ctx.Check(a.bind(not_zero), "bind not_zero");
+        ctx.Check(a.udiv(d.w(), a1.w(), a2.w()), "udiv w");
         if (is_rem) {
-            CheckAsm(a.msub(d.w(), d.w(), a2.w(), a1.w()), "msub uw");
+            ctx.Check(a.msub(d.w(), d.w(), a2.w(), a1.w()), "msub uw");
         }
-        CheckAsm(a.sxtw(d, d.w()), "sxtw uw_result");
-        CheckAsm(a.bind(done), "bind done");
+        ctx.Check(a.sxtw(d, d.w()), "sxtw uw_result");
+        ctx.Check(a.bind(done), "bind done");
     } else {
-        CheckAsm(a.cbnz(a2, not_zero), "cbnz udiv64");
+        ctx.Check(a.cbnz(a2, not_zero), "cbnz udiv64");
         if (is_rem) {
             if (d.id() != a1.id()) {
-                CheckAsm(a.mov(d, a1), "mov remu_zero");
+                ctx.Check(a.mov(d, a1), "mov remu_zero");
             }
         } else {
-            CheckAsm(a.movn(d, 0), "movn divu_zero");
+            ctx.Check(a.movn(d, 0), "movn divu_zero");
         }
-        CheckAsm(a.b(done), "b done");
+        ctx.Check(a.b(done), "b done");
 
-        CheckAsm(a.bind(not_zero), "bind not_zero");
-        CheckAsm(a.udiv(d, a1, a2), "udiv 64");
+        ctx.Check(a.bind(not_zero), "bind not_zero");
+        ctx.Check(a.udiv(d, a1, a2), "udiv 64");
         if (is_rem) {
-            CheckAsm(a.msub(d, d, a2, a1), "msub u64");
+            ctx.Check(a.msub(d, d, a2, a1), "msub u64");
         }
-        CheckAsm(a.bind(done), "bind done");
+        ctx.Check(a.bind(done), "bind done");
     }
 
     ctx.CommitDst(inst.dst, d);
@@ -564,12 +574,12 @@ void EmitUnsignedDivRem(EmitCtx& ctx, const IrInst& inst, bool is_rem, bool is_w
 void EmitInst(EmitCtx& ctx, size_t idx) {
     asmjit::a64::Assembler& a = ctx.a;
     const IrInst& inst = ctx.block.insts[idx];
-    CheckAsm(a.bind(ctx.inst_labels[idx]), "bind inst_label");
+    ctx.Check(a.bind(ctx.inst_labels[idx]), "bind inst_label");
 
     switch (inst.op) {
         case IrOp::CONST_I64: {
             const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x16);
-            EmitMovU64(a, d, inst.imm);
+            EmitMovU64(ctx, d, inst.imm);
             ctx.CommitDst(inst.dst, d);
             return;
         }
@@ -579,8 +589,8 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
             const TempLocation& src_loc = ctx.regalloc.locations[inst.src1];
             if (!dst_loc.is_spilled && !src_loc.is_spilled) {
                 if (dst_loc.reg != src_loc.reg) {
-                    CheckAsm(a.mov(asmjit::a64::x(dst_loc.reg), asmjit::a64::x(src_loc.reg)),
-                             "mov");
+                    ctx.Check(a.mov(asmjit::a64::x(dst_loc.reg), asmjit::a64::x(src_loc.reg)),
+                              "mov");
                 }
             } else if (!dst_loc.is_spilled && src_loc.is_spilled) {
                 ctx.LoadSpill(asmjit::a64::x(dst_loc.reg), src_loc.spill_offset);
@@ -596,11 +606,11 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
         case IrOp::READ_GPR: {
             const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x16);
             if (inst.subop == 0) {
-                CheckAsm(a.movz(d, 0), "movz read_x0");
+                ctx.Check(a.movz(d, 0), "movz read_x0");
             } else {
-                CheckAsm(a.ldr(d, asmjit::a64::ptr(asmjit::a64::x19,
-                                                   static_cast<int32_t>(inst.subop) * 8)),
-                         "ldr gpr");
+                ctx.Check(a.ldr(d, asmjit::a64::ptr(asmjit::a64::x19,
+                                                    static_cast<int32_t>(inst.subop) * 8)),
+                          "ldr gpr");
             }
             ctx.CommitDst(inst.dst, d);
             return;
@@ -611,7 +621,7 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
                 return;
             }
             const asmjit::a64::GpX s = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
-            CheckAsm(
+            ctx.Check(
                 a.str(s, asmjit::a64::ptr(asmjit::a64::x19, static_cast<int32_t>(inst.subop) * 8)),
                 "str gpr");
             return;
@@ -633,37 +643,37 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
             const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x28);
             switch (inst.op) {
                 case IrOp::ADD:
-                    CheckAsm(a.add(d, a1, a2), "add");
+                    ctx.Check(a.add(d, a1, a2), "add");
                     break;
                 case IrOp::SUB:
-                    CheckAsm(a.sub(d, a1, a2), "sub");
+                    ctx.Check(a.sub(d, a1, a2), "sub");
                     break;
                 case IrOp::MUL:
-                    CheckAsm(a.mul(d, a1, a2), "mul");
+                    ctx.Check(a.mul(d, a1, a2), "mul");
                     break;
                 case IrOp::MUL_H:
-                    CheckAsm(a.smulh(d, a1, a2), "smulh");
+                    ctx.Check(a.smulh(d, a1, a2), "smulh");
                     break;
                 case IrOp::MUL_HU:
-                    CheckAsm(a.umulh(d, a1, a2), "umulh");
+                    ctx.Check(a.umulh(d, a1, a2), "umulh");
                     break;
                 case IrOp::AND:
-                    CheckAsm(a.and_(d, a1, a2), "and");
+                    ctx.Check(a.and_(d, a1, a2), "and");
                     break;
                 case IrOp::OR:
-                    CheckAsm(a.orr(d, a1, a2), "orr");
+                    ctx.Check(a.orr(d, a1, a2), "orr");
                     break;
                 case IrOp::XOR:
-                    CheckAsm(a.eor(d, a1, a2), "eor");
+                    ctx.Check(a.eor(d, a1, a2), "eor");
                     break;
                 case IrOp::SHL:
-                    CheckAsm(a.lsl(d, a1, a2), "lsl");
+                    ctx.Check(a.lsl(d, a1, a2), "lsl");
                     break;
                 case IrOp::SHR_U:
-                    CheckAsm(a.lsr(d, a1, a2), "lsr");
+                    ctx.Check(a.lsr(d, a1, a2), "lsr");
                     break;
                 case IrOp::SHR_S:
-                    CheckAsm(a.asr(d, a1, a2), "asr");
+                    ctx.Check(a.asr(d, a1, a2), "asr");
                     break;
                 default:
                     break;
@@ -677,10 +687,10 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
             const asmjit::a64::GpX a1 = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
             const asmjit::a64::GpX a2 = ctx.ReadTemp(inst.src2, asmjit::a64::x17);
             const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x28);
-            CheckAsm(a.umulh(asmjit::a64::x28, a1, a2), "umulh mulhsu");
-            CheckAsm(a.asr(asmjit::a64::x16, a1, 63), "asr sign_mask");
-            CheckAsm(a.and_(asmjit::a64::x16, asmjit::a64::x16, a2), "and sign_corr");
-            CheckAsm(a.sub(d, asmjit::a64::x28, asmjit::a64::x16), "sub mulhsu");
+            ctx.Check(a.umulh(asmjit::a64::x28, a1, a2), "umulh mulhsu");
+            ctx.Check(a.asr(asmjit::a64::x16, a1, 63), "asr sign_mask");
+            ctx.Check(a.and_(asmjit::a64::x16, asmjit::a64::x16, a2), "and sign_corr");
+            ctx.Check(a.sub(d, asmjit::a64::x28, asmjit::a64::x16), "sub mulhsu");
             ctx.CommitDst(inst.dst, d);
             return;
         }
@@ -721,27 +731,27 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
             const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x28);
             switch (inst.op) {
                 case IrOp::ADD_W:
-                    CheckAsm(a.add(d.w(), a1.w(), a2.w()), "addw");
+                    ctx.Check(a.add(d.w(), a1.w(), a2.w()), "addw");
                     break;
                 case IrOp::SUB_W:
-                    CheckAsm(a.sub(d.w(), a1.w(), a2.w()), "subw");
+                    ctx.Check(a.sub(d.w(), a1.w(), a2.w()), "subw");
                     break;
                 case IrOp::MUL_W:
-                    CheckAsm(a.mul(d.w(), a1.w(), a2.w()), "mulw");
+                    ctx.Check(a.mul(d.w(), a1.w(), a2.w()), "mulw");
                     break;
                 case IrOp::SHL_W:
-                    CheckAsm(a.lsl(d.w(), a1.w(), a2.w()), "lslw");
+                    ctx.Check(a.lsl(d.w(), a1.w(), a2.w()), "lslw");
                     break;
                 case IrOp::SHR_UW:
-                    CheckAsm(a.lsr(d.w(), a1.w(), a2.w()), "lsrw");
+                    ctx.Check(a.lsr(d.w(), a1.w(), a2.w()), "lsrw");
                     break;
                 case IrOp::SHR_SW:
-                    CheckAsm(a.asr(d.w(), a1.w(), a2.w()), "asrw");
+                    ctx.Check(a.asr(d.w(), a1.w(), a2.w()), "asrw");
                     break;
                 default:
                     break;
             }
-            CheckAsm(a.sxtw(d, d.w()), "sxtw");
+            ctx.Check(a.sxtw(d, d.w()), "sxtw");
             ctx.CommitDst(inst.dst, d);
             return;
         }
@@ -749,7 +759,7 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
         case IrOp::SEXT32: {
             const asmjit::a64::GpX s = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
             const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x16);
-            CheckAsm(a.sxtw(d, s.w()), "sxtw");
+            ctx.Check(a.sxtw(d, s.w()), "sxtw");
             ctx.CommitDst(inst.dst, d);
             return;
         }
@@ -757,7 +767,7 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
         case IrOp::ZEXT32: {
             const asmjit::a64::GpX s = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
             const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x16);
-            CheckAsm(a.mov(d.w(), s.w()), "zext32");
+            ctx.Check(a.mov(d.w(), s.w()), "zext32");
             ctx.CommitDst(inst.dst, d);
             return;
         }
@@ -766,8 +776,8 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
             const asmjit::a64::GpX a1 = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
             const asmjit::a64::GpX a2 = ctx.ReadTemp(inst.src2, asmjit::a64::x17);
             const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x28);
-            CheckAsm(a.cmp(a1, a2), "cmp set_cond");
-            CheckAsm(a.cset(d, ToArmCc(static_cast<CondCode>(inst.subop))), "cset");
+            ctx.Check(a.cmp(a1, a2), "cmp set_cond");
+            ctx.Check(a.cset(d, ToArmCc(ctx, static_cast<CondCode>(inst.subop))), "cset");
             ctx.CommitDst(inst.dst, d);
             return;
         }
@@ -782,29 +792,29 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
             const asmjit::a64::Mem mem = asmjit::a64::ptr(vaddr_reg, asmjit::a64::x17);
             switch (static_cast<MemWidth>(inst.subop)) {
                 case MemWidth::I8:
-                    CheckAsm(a.ldrsb(d, mem), "ldrsb");
+                    ctx.Check(a.ldrsb(d, mem), "ldrsb");
                     break;
                 case MemWidth::U8:
-                    CheckAsm(a.ldrb(d.w(), mem), "ldrb");
+                    ctx.Check(a.ldrb(d.w(), mem), "ldrb");
                     break;
                 case MemWidth::I16:
-                    CheckAsm(a.ldrsh(d, mem), "ldrsh");
+                    ctx.Check(a.ldrsh(d, mem), "ldrsh");
                     break;
                 case MemWidth::U16:
-                    CheckAsm(a.ldrh(d.w(), mem), "ldrh");
+                    ctx.Check(a.ldrh(d.w(), mem), "ldrh");
                     break;
                 case MemWidth::I32:
-                    CheckAsm(a.ldrsw(d, mem), "ldrsw");
+                    ctx.Check(a.ldrsw(d, mem), "ldrsw");
                     break;
                 case MemWidth::U32:
-                    CheckAsm(a.ldr(d.w(), mem), "ldr w");
+                    ctx.Check(a.ldr(d.w(), mem), "ldr w");
                     break;
                 case MemWidth::U64:
-                    CheckAsm(a.ldr(d, mem), "ldr x");
+                    ctx.Check(a.ldr(d, mem), "ldr x");
                     break;
             }
             ctx.CommitDst(inst.dst, d);
-            CheckAsm(a.bind(resume_label), "bind load_resume");
+            ctx.Check(a.bind(resume_label), "bind load_resume");
             ctx.mem_slow_stubs.push_back(MemSlowStub{inst, slow_label, resume_label});
             return;
         }
@@ -820,21 +830,21 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
             switch (static_cast<MemWidth>(inst.subop)) {
                 case MemWidth::I8:
                 case MemWidth::U8:
-                    CheckAsm(a.strb(val_reg.w(), mem), "strb");
+                    ctx.Check(a.strb(val_reg.w(), mem), "strb");
                     break;
                 case MemWidth::I16:
                 case MemWidth::U16:
-                    CheckAsm(a.strh(val_reg.w(), mem), "strh");
+                    ctx.Check(a.strh(val_reg.w(), mem), "strh");
                     break;
                 case MemWidth::I32:
                 case MemWidth::U32:
-                    CheckAsm(a.str(val_reg.w(), mem), "str w");
+                    ctx.Check(a.str(val_reg.w(), mem), "str w");
                     break;
                 case MemWidth::U64:
-                    CheckAsm(a.str(val_reg, mem), "str x");
+                    ctx.Check(a.str(val_reg, mem), "str x");
                     break;
             }
-            CheckAsm(a.bind(resume_label), "bind store_resume");
+            ctx.Check(a.bind(resume_label), "bind store_resume");
             ctx.mem_slow_stubs.push_back(MemSlowStub{inst, slow_label, resume_label});
             return;
         }
@@ -842,10 +852,10 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
         case IrOp::BRANCH_COND: {
             const asmjit::a64::GpX a1 = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
             const asmjit::a64::GpX a2 = ctx.ReadTemp(inst.src2, asmjit::a64::x17);
-            CheckAsm(a.cmp(a1, a2), "cmp br_cond");
-            CheckAsm(a.b(ToArmCc(static_cast<CondCode>(inst.subop)),
-                         ctx.inst_labels[static_cast<size_t>(inst.imm)]),
-                     "b.cc");
+            ctx.Check(a.cmp(a1, a2), "cmp br_cond");
+            ctx.Check(a.b(ToArmCc(ctx, static_cast<CondCode>(inst.subop)),
+                          ctx.inst_labels[static_cast<size_t>(inst.imm)]),
+                      "b.cc");
             return;
         }
 
@@ -856,8 +866,8 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
             ctx.direct_exit_targets[slot] = inst.imm;
             // Single patchable 32-bit `B` instruction overwritten in place by
             // `patch_direct_jump` during Task 11 direct block chaining.
-            CheckAsm(a.bind(ctx.direct_patch_labels[slot]), "bind direct_patch");
-            CheckAsm(a.b(ctx.direct_stub_labels[slot]), "b direct_stub");
+            ctx.Check(a.bind(ctx.direct_patch_labels[slot]), "bind direct_patch");
+            ctx.Check(a.b(ctx.direct_stub_labels[slot]), "b direct_stub");
             return;
         }
 
@@ -865,47 +875,47 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
             ctx.needs_indirect_exit = true;
             const asmjit::a64::GpX target = ctx.ReadTemp(inst.src1, asmjit::a64::x0);
             if (target.id() != asmjit::a64::x0.id()) {
-                CheckAsm(a.mov(asmjit::a64::x0, target), "mov indirect target");
+                ctx.Check(a.mov(asmjit::a64::x0, target), "mov indirect target");
             }
-            CheckAsm(a.str(asmjit::a64::x0, asmjit::a64::ptr(asmjit::a64::x19, kPcOffset)),
-                     "str indirect pc");
-            CheckAsm(a.str(asmjit::a64::x0, asmjit::a64::ptr(asmjit::a64::x19, kNextPcOffset)),
-                     "str indirect next_pc");
+            ctx.Check(a.str(asmjit::a64::x0, asmjit::a64::ptr(asmjit::a64::x19, kPcOffset)),
+                      "str indirect pc");
+            ctx.Check(a.str(asmjit::a64::x0, asmjit::a64::ptr(asmjit::a64::x19, kNextPcOffset)),
+                      "str indirect next_pc");
 
             // Account retired instructions and check `exec_budget` (`x20`) BEFORE
             // probing `JumpCache` so budget exhaustion and serializing instructions
             // (`mret`/`sret`/`sfence.vma`/`fence.i`/`wfi`/CSR write setting
             // `exec_budget = 0`) always return directly to the C++ dispatcher.
             EmitRetireAndConsumeBudget(ctx, inst.insns_so_far);
-            CheckAsm(a.cbz(asmjit::a64::x20, ctx.exit_indirect_budget_label),
-                     "cbz indirect budget");
+            ctx.Check(a.cbz(asmjit::a64::x20, ctx.exit_indirect_budget_label),
+                      "cbz indirect budget");
 
             // Inline 2048-entry direct-mapped `JumpCache` probe:
             //   slot = jump_cache_ptr + (((next_pc >> 1) & 0x7FF) << 4)
             //   ldp {entry.vaddr, entry.tb_entry}, [slot]
-            CheckAsm(
+            ctx.Check(
                 a.ldr(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kJumpCachePtrOffset)),
                 "ldr jump_cache_ptr");
-            CheckAsm(a.cbz(asmjit::a64::x16, ctx.exit_indirect_miss_label), "cbz jump_cache_ptr");
-            CheckAsm(a.ubfx(asmjit::a64::x17, asmjit::a64::x0, 1, 11), "ubfx jump_cache_idx");
-            CheckAsm(
+            ctx.Check(a.cbz(asmjit::a64::x16, ctx.exit_indirect_miss_label), "cbz jump_cache_ptr");
+            ctx.Check(a.ubfx(asmjit::a64::x17, asmjit::a64::x0, 1, 11), "ubfx jump_cache_idx");
+            ctx.Check(
                 a.add(asmjit::a64::x16, asmjit::a64::x16, asmjit::a64::x17, asmjit::arm::lsl(4)),
                 "add jump_cache_slot");
-            CheckAsm(a.ldp(asmjit::a64::x17, asmjit::a64::x28, asmjit::a64::ptr(asmjit::a64::x16)),
-                     "ldp jump_cache_entry");
-            CheckAsm(a.cmp(asmjit::a64::x17, asmjit::a64::x0), "cmp jump_cache_vaddr");
-            CheckAsm(a.b_ne(ctx.exit_indirect_miss_label), "b.ne jump_cache_miss");
-            CheckAsm(a.cbz(asmjit::a64::x28, ctx.exit_indirect_miss_label), "cbz jump_cache_tb");
+            ctx.Check(a.ldp(asmjit::a64::x17, asmjit::a64::x28, asmjit::a64::ptr(asmjit::a64::x16)),
+                      "ldp jump_cache_entry");
+            ctx.Check(a.cmp(asmjit::a64::x17, asmjit::a64::x0), "cmp jump_cache_vaddr");
+            ctx.Check(a.b_ne(ctx.exit_indirect_miss_label), "b.ne jump_cache_miss");
+            ctx.Check(a.cbz(asmjit::a64::x28, ctx.exit_indirect_miss_label), "cbz jump_cache_tb");
 
             // JumpCache hit: increment inline counter and tail-jump directly to target TB.
-            CheckAsm(a.ldr(asmjit::a64::x17,
-                           asmjit::a64::ptr(asmjit::a64::x19, kIndirectCacheHitsOffset)),
-                     "ldr indirect_cache_hits");
-            CheckAsm(a.add(asmjit::a64::x17, asmjit::a64::x17, 1), "add indirect_cache_hits");
-            CheckAsm(a.str(asmjit::a64::x17,
-                           asmjit::a64::ptr(asmjit::a64::x19, kIndirectCacheHitsOffset)),
-                     "str indirect_cache_hits");
-            CheckAsm(a.br(asmjit::a64::x28), "br jump_cache_tb");
+            ctx.Check(a.ldr(asmjit::a64::x17,
+                            asmjit::a64::ptr(asmjit::a64::x19, kIndirectCacheHitsOffset)),
+                      "ldr indirect_cache_hits");
+            ctx.Check(a.add(asmjit::a64::x17, asmjit::a64::x17, 1), "add indirect_cache_hits");
+            ctx.Check(a.str(asmjit::a64::x17,
+                            asmjit::a64::ptr(asmjit::a64::x19, kIndirectCacheHitsOffset)),
+                      "str indirect_cache_hits");
+            ctx.Check(a.br(asmjit::a64::x28), "br jump_cache_tb");
             return;
         }
 
@@ -925,7 +935,7 @@ void EmitOutOfLineStubs(EmitCtx& ctx) {
 
     // 1. Out-of-line SoftTLB miss / cross-page slow-path stubs.
     for (const MemSlowStub& stub : ctx.mem_slow_stubs) {
-        CheckAsm(a.bind(stub.slow_label), "bind mem_slow");
+        ctx.Check(a.bind(stub.slow_label), "bind mem_slow");
         const IrInst& inst = stub.inst;
         const MemWidth width = static_cast<MemWidth>(inst.subop);
         const uint64_t packed_arg = PackMemArg(width, inst.insns_so_far);
@@ -933,20 +943,20 @@ void EmitOutOfLineStubs(EmitCtx& ctx) {
         if (inst.op == IrOp::GUEST_LOAD) {
             const IrTemp args[1] = {inst.src1};
             EmitMoveArgsToCAbi(ctx, args, 1);
-            EmitMovU64(a, asmjit::a64::x2, packed_arg);
-            EmitMovU64(a, asmjit::a64::x3, inst.guest_pc);
-            CheckAsm(a.movz(asmjit::a64::x4, 0), "movz load_slow a3");
+            EmitMovU64(ctx, asmjit::a64::x2, packed_arg);
+            EmitMovU64(ctx, asmjit::a64::x3, inst.guest_pc);
+            ctx.Check(a.movz(asmjit::a64::x4, 0), "movz load_slow a3");
             EmitHelperBlrAndTrapCheck(ctx, reinterpret_cast<uint64_t>(ctx.helpers.load_slow));
             ctx.CommitDst(inst.dst, asmjit::a64::x0);
         } else {
             const IrTemp args[2] = {inst.src1, inst.src2};
             EmitMoveArgsToCAbi(ctx, args, 2);
-            EmitMovU64(a, asmjit::a64::x3, packed_arg);
-            EmitMovU64(a, asmjit::a64::x4, inst.guest_pc);
+            EmitMovU64(ctx, asmjit::a64::x3, packed_arg);
+            EmitMovU64(ctx, asmjit::a64::x4, inst.guest_pc);
             EmitHelperBlrAndTrapCheck(ctx, reinterpret_cast<uint64_t>(ctx.helpers.store_slow));
         }
 
-        CheckAsm(a.b(stub.resume_label), "b mem_resume");
+        ctx.Check(a.b(stub.resume_label), "b mem_resume");
     }
 
     // 2. Unchained direct exit stubs (recording `exit_slot_addr` via PC-relative `adr`).
@@ -954,73 +964,73 @@ void EmitOutOfLineStubs(EmitCtx& ctx) {
         if (!ctx.direct_slot_used[slot]) {
             continue;
         }
-        CheckAsm(a.bind(ctx.direct_stub_labels[slot]), "bind direct_stub");
-        EmitMovU64(a, asmjit::a64::x16, ctx.direct_exit_targets[slot]);
-        CheckAsm(a.str(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kPcOffset)),
-                 "str direct pc");
-        CheckAsm(a.str(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kNextPcOffset)),
-                 "str direct next_pc");
-        CheckAsm(a.adr(asmjit::a64::x16, ctx.direct_patch_labels[slot]), "adr exit_slot");
-        CheckAsm(a.str(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kExitSlotAddrOffset)),
-                 "str exit_slot");
-        EmitMovU64(a, asmjit::a64::x16, static_cast<uint64_t>(JitExitReason::DIRECT_UNCHAINED));
-        CheckAsm(a.str(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kExitReasonOffset)),
-                 "str direct exit_reason");
-        CheckAsm(a.b(ctx.exit_epilogue_stub_label), "b exit_epilogue");
+        ctx.Check(a.bind(ctx.direct_stub_labels[slot]), "bind direct_stub");
+        EmitMovU64(ctx, asmjit::a64::x16, ctx.direct_exit_targets[slot]);
+        ctx.Check(a.str(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kPcOffset)),
+                  "str direct pc");
+        ctx.Check(a.str(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kNextPcOffset)),
+                  "str direct next_pc");
+        ctx.Check(a.adr(asmjit::a64::x16, ctx.direct_patch_labels[slot]), "adr exit_slot");
+        ctx.Check(a.str(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kExitSlotAddrOffset)),
+                  "str exit_slot");
+        EmitMovU64(ctx, asmjit::a64::x16, static_cast<uint64_t>(JitExitReason::DIRECT_UNCHAINED));
+        ctx.Check(a.str(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kExitReasonOffset)),
+                  "str direct exit_reason");
+        ctx.Check(a.b(ctx.exit_epilogue_stub_label), "b exit_epilogue");
     }
 
     // 3. Budget-expired entry exit stub (re-enters dispatcher at `block.start_pc`).
-    CheckAsm(a.bind(ctx.exit_budget_label), "bind exit_budget");
-    EmitMovU64(a, asmjit::a64::x16, ctx.block.start_pc);
-    CheckAsm(a.str(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kPcOffset)),
-             "str budget pc");
-    CheckAsm(a.str(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kNextPcOffset)),
-             "str budget next_pc");
-    CheckAsm(a.str(asmjit::a64::xzr, asmjit::a64::ptr(asmjit::a64::x19, kExitSlotAddrOffset)),
-             "str budget slot_addr");
-    EmitMovU64(a, asmjit::a64::x16, static_cast<uint64_t>(JitExitReason::BUDGET_EXPIRED));
-    CheckAsm(a.str(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kExitReasonOffset)),
-             "str budget exit_reason");
+    ctx.Check(a.bind(ctx.exit_budget_label), "bind exit_budget");
+    EmitMovU64(ctx, asmjit::a64::x16, ctx.block.start_pc);
+    ctx.Check(a.str(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kPcOffset)),
+              "str budget pc");
+    ctx.Check(a.str(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kNextPcOffset)),
+              "str budget next_pc");
+    ctx.Check(a.str(asmjit::a64::xzr, asmjit::a64::ptr(asmjit::a64::x19, kExitSlotAddrOffset)),
+              "str budget slot_addr");
+    EmitMovU64(ctx, asmjit::a64::x16, static_cast<uint64_t>(JitExitReason::BUDGET_EXPIRED));
+    ctx.Check(a.str(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kExitReasonOffset)),
+              "str budget exit_reason");
     if (ctx.needs_indirect_exit || ctx.needs_trap_exit) {
-        CheckAsm(a.b(ctx.exit_epilogue_stub_label), "b exit_epilogue");
+        ctx.Check(a.b(ctx.exit_epilogue_stub_label), "b exit_epilogue");
     }
 
     // 4. Out-of-line indirect exit stubs (budget/serialization expiry vs JumpCache miss).
     if (ctx.needs_indirect_exit) {
         const asmjit::Label indirect_exit_common = a.newLabel();
-        CheckAsm(a.bind(ctx.exit_indirect_budget_label), "bind exit_indirect_budget");
-        EmitMovU64(a, asmjit::a64::x16, static_cast<uint64_t>(JitExitReason::BUDGET_EXPIRED));
-        CheckAsm(a.b(indirect_exit_common), "b indirect_exit_common");
+        ctx.Check(a.bind(ctx.exit_indirect_budget_label), "bind exit_indirect_budget");
+        EmitMovU64(ctx, asmjit::a64::x16, static_cast<uint64_t>(JitExitReason::BUDGET_EXPIRED));
+        ctx.Check(a.b(indirect_exit_common), "b indirect_exit_common");
 
-        CheckAsm(a.bind(ctx.exit_indirect_miss_label), "bind exit_indirect_miss");
-        EmitMovU64(a, asmjit::a64::x16, static_cast<uint64_t>(JitExitReason::INDIRECT_MISS));
+        ctx.Check(a.bind(ctx.exit_indirect_miss_label), "bind exit_indirect_miss");
+        EmitMovU64(ctx, asmjit::a64::x16, static_cast<uint64_t>(JitExitReason::INDIRECT_MISS));
 
-        CheckAsm(a.bind(indirect_exit_common), "bind indirect_exit_common");
-        CheckAsm(a.str(asmjit::a64::xzr, asmjit::a64::ptr(asmjit::a64::x19, kExitSlotAddrOffset)),
-                 "str indirect slot_addr");
-        CheckAsm(a.str(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kExitReasonOffset)),
-                 "str indirect exit_reason");
-        CheckAsm(a.b(ctx.exit_epilogue_stub_label), "b exit_epilogue");
+        ctx.Check(a.bind(indirect_exit_common), "bind indirect_exit_common");
+        ctx.Check(a.str(asmjit::a64::xzr, asmjit::a64::ptr(asmjit::a64::x19, kExitSlotAddrOffset)),
+                  "str indirect slot_addr");
+        ctx.Check(a.str(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kExitReasonOffset)),
+                  "str indirect exit_reason");
+        ctx.Check(a.b(ctx.exit_epilogue_stub_label), "b exit_epilogue");
     }
 
     // 5. Synchronous mid-TB trap exit stub (`raise_trap` already updated `pc` & `instret`).
     if (ctx.needs_trap_exit) {
-        CheckAsm(a.bind(ctx.exit_trap_label), "bind exit_trap");
-        CheckAsm(a.str(asmjit::a64::xzr, asmjit::a64::ptr(asmjit::a64::x19, kExitSlotAddrOffset)),
-                 "str trap slot_addr");
-        CheckAsm(a.ldr(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kPcOffset)),
-                 "ldr trap pc");
-        CheckAsm(a.str(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kNextPcOffset)),
-                 "str trap next_pc");
-        EmitMovU64(a, asmjit::a64::x16, static_cast<uint64_t>(JitExitReason::TRAP));
-        CheckAsm(a.str(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kExitReasonOffset)),
-                 "str trap exit_reason");
+        ctx.Check(a.bind(ctx.exit_trap_label), "bind exit_trap");
+        ctx.Check(a.str(asmjit::a64::xzr, asmjit::a64::ptr(asmjit::a64::x19, kExitSlotAddrOffset)),
+                  "str trap slot_addr");
+        ctx.Check(a.ldr(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kPcOffset)),
+                  "ldr trap pc");
+        ctx.Check(a.str(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kNextPcOffset)),
+                  "str trap next_pc");
+        EmitMovU64(ctx, asmjit::a64::x16, static_cast<uint64_t>(JitExitReason::TRAP));
+        ctx.Check(a.str(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kExitReasonOffset)),
+                  "str trap exit_reason");
     }
 
     // 6. Shared tail jump to `Arm64Trampoline::exit_epilogue_addr()`.
-    CheckAsm(a.bind(ctx.exit_epilogue_stub_label), "bind exit_epilogue_stub");
-    EmitMovU64(a, asmjit::a64::x16, reinterpret_cast<uint64_t>(ctx.exit_epilogue_addr));
-    CheckAsm(a.br(asmjit::a64::x16), "br exit_epilogue");
+    ctx.Check(a.bind(ctx.exit_epilogue_stub_label), "bind exit_epilogue_stub");
+    EmitMovU64(ctx, asmjit::a64::x16, reinterpret_cast<uint64_t>(ctx.exit_epilogue_addr));
+    ctx.Check(a.br(asmjit::a64::x16), "br exit_epilogue");
 }
 
 }  // namespace
@@ -1028,52 +1038,73 @@ void EmitOutOfLineStubs(EmitCtx& ctx) {
 Arm64Backend::Arm64Backend(const Arm64Trampoline& trampoline, const RuntimeHelperTable& helpers)
     : trampoline_(trampoline), helpers_(helpers) {}
 
-CompiledTb Arm64Backend::Compile(const IrBlock& block, CodeCache& cache) {
+Result<CompiledTb> Arm64Backend::Compile(const IrBlock& block, CodeCache& cache) {
     std::string verify_err;
     if (!VerifyIr(block, &verify_err)) {
-        throw std::invalid_argument("Arm64Backend::compile: invalid IrBlock: " + verify_err);
+        return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                             "Arm64Backend::Compile: invalid IrBlock: " + verify_err);
     }
     if (trampoline_.ExitEpilogueAddr() == nullptr) {
-        throw std::runtime_error("Arm64Backend::compile: trampoline exit epilogue is null");
+        return Status::Error(ErrorCode::JIT_ERROR,
+                             "Arm64Backend::Compile: trampoline exit epilogue is null");
     }
 
     const RegAllocResult regalloc = AllocateRegisters(block, MakeArm64TargetRegInfo());
     if (regalloc.spill_bytes_needed > Arm64Trampoline::kSpillFrameBytes) {
-        throw std::runtime_error("Arm64Backend::compile: spill bytes (" +
-                                 std::to_string(regalloc.spill_bytes_needed) +
-                                 ") exceed Arm64Trampoline::kSpillFrameBytes");
+        return Status::Errorf(
+            ErrorCode::JIT_ERROR,
+            "Arm64Backend::Compile: spill bytes ({}) exceed Arm64Trampoline::kSpillFrameBytes",
+            regalloc.spill_bytes_needed);
     }
 
     asmjit::CodeHolder code;
-    CheckAsm(code.init(asmjit::Environment::host()), "CodeHolder::init");
+    if (const asmjit::Error init_err = code.init(asmjit::Environment::host());
+        init_err != asmjit::kErrorOk) {
+        return MakeAsmError(init_err, "CodeHolder::init");
+    }
     asmjit::a64::Assembler a(&code);
 
     EmitCtx ctx(a, block, regalloc, helpers_, trampoline_.ExitEpilogueAddr());
 
     // TB Entry Budget Check: if remaining `exec_budget` (`x20`) is 0, exit
     // immediately at `block.start_pc` before executing any instruction.
-    CheckAsm(a.cbz(asmjit::a64::x20, ctx.exit_budget_label), "cbz entry budget");
+    ctx.Check(a.cbz(asmjit::a64::x20, ctx.exit_budget_label), "cbz entry budget");
 
-    for (size_t i = 0; i < block.insts.size(); ++i) {
+    for (size_t i = 0; i < block.insts.size() && ctx.Ok(); ++i) {
         EmitInst(ctx, i);
     }
-    EmitOutOfLineStubs(ctx);
+    if (ctx.Ok()) {
+        EmitOutOfLineStubs(ctx);
+    }
+    if (!ctx.Ok()) {
+        return ctx.error;
+    }
 
-    CheckAsm(code.flatten(), "CodeHolder::flatten");
-    CheckAsm(code.resolveUnresolvedLinks(), "CodeHolder::resolveUnresolvedLinks");
+    ctx.Check(code.flatten(), "CodeHolder::flatten");
+    ctx.Check(code.resolveUnresolvedLinks(), "CodeHolder::resolveUnresolvedLinks");
+    if (!ctx.Ok()) {
+        return ctx.error;
+    }
 
     const size_t code_size = code.codeSize();
     if (code_size == 0) {
-        throw std::runtime_error("Arm64Backend::compile: empty generated machine code");
+        return Status::Error(ErrorCode::JIT_ERROR,
+                             "Arm64Backend::Compile: empty generated machine code");
     }
 
     // All internal branches and `adr` references are PC-relative; external targets
     // use explicit 64-bit `movz`/`movk` sequences, so relocating to 0 yields
     // position-independent code bytes ready for `CodeCache::emit`.
-    CheckAsm(code.relocateToBase(0), "CodeHolder::relocateToBase");
+    ctx.Check(code.relocateToBase(0), "CodeHolder::relocateToBase");
+    if (!ctx.Ok()) {
+        return ctx.error;
+    }
 
     std::vector<uint8_t> buf(code_size);
-    CheckAsm(code.copyFlattenedData(buf.data(), code_size), "CodeHolder::copyFlattenedData");
+    ctx.Check(code.copyFlattenedData(buf.data(), code_size), "CodeHolder::copyFlattenedData");
+    if (!ctx.Ok()) {
+        return ctx.error;
+    }
 
     uint8_t* const entry = cache.Emit(buf.data(), code_size, 16);
     if (entry == nullptr) {
@@ -1096,16 +1127,17 @@ CompiledTb Arm64Backend::Compile(const IrBlock& block, CodeCache& cache) {
     return tb;
 }
 
-void Arm64Backend::PatchDirectJump(CodeCache& cache, void* patch_addr, void* target_entry) {
+Status Arm64Backend::PatchDirectJump(CodeCache& cache, void* patch_addr, void* target_entry) {
     if (patch_addr == nullptr || target_entry == nullptr) {
-        throw std::invalid_argument("Arm64Backend::patch_direct_jump: addresses must not be null");
+        return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                             "Arm64Backend::PatchDirectJump: addresses must not be null");
     }
 
     const uintptr_t src = reinterpret_cast<uintptr_t>(patch_addr);
     const uintptr_t dst = reinterpret_cast<uintptr_t>(target_entry);
     if ((src % 4U) != 0U || (dst % 4U) != 0U) {
-        throw std::invalid_argument(
-            "Arm64Backend::patch_direct_jump: addresses must be 4-byte aligned");
+        return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                             "Arm64Backend::PatchDirectJump: addresses must be 4-byte aligned");
     }
 
     const int64_t delta =
@@ -1113,14 +1145,15 @@ void Arm64Backend::PatchDirectJump(CodeCache& cache, void* patch_addr, void* tar
     constexpr int64_t kMinBranchDisp = -(int64_t{1} << 27);
     constexpr int64_t kMaxBranchDisp = (int64_t{1} << 27) - 4;
     if (delta < kMinBranchDisp || delta > kMaxBranchDisp) {
-        throw std::out_of_range(
-            "Arm64Backend::patch_direct_jump: target exceeds +-128 MiB ARM64 B range");
+        return Status::Error(
+            ErrorCode::OUT_OF_RANGE,
+            "Arm64Backend::PatchDirectJump: target exceeds +-128 MiB ARM64 B range");
     }
 
     // ARM64 unconditional `B #imm26`: opcode `000101` at [31:26] + signed word offset.
     const uint32_t imm26 = static_cast<uint32_t>(delta >> 2) & 0x03FFFFFFU;
     const uint32_t insn = 0x14000000U | imm26;
-    cache.PatchU32(patch_addr, insn);
+    return cache.PatchU32(patch_addr, insn);
 }
 
 }  // namespace prism

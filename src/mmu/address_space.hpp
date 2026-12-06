@@ -30,6 +30,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "core/status.hpp"
 #include "devices/device.hpp"
 
 namespace prism {
@@ -45,10 +46,12 @@ struct MmioRegion {
 // code-page bitmap.
 class AddressSpace {
   public:
+    static Result<AddressSpace> Create(uint64_t dram_base, size_t dram_size);
+
     explicit AddressSpace(uint64_t dram_base, size_t dram_size);
 
     // Attaches a non-null MMIO `Device` covering `[base, base + size)`.
-    void RegisterMmio(uint64_t base, uint64_t size, Device* dev);
+    Status RegisterMmio(uint64_t base, uint64_t size, Device* dev);
 
     // Returns a host pointer into guest DRAM if `[paddr, paddr + len)` lies
     // completely within DRAM, or `nullptr` otherwise (never returns a pointer

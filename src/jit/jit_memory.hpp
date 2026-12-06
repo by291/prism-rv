@@ -18,6 +18,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "core/status.hpp"
+
 namespace prism {
 
 // Owns a page-aligned `MAP_JIT` executable memory region.
@@ -37,8 +39,10 @@ class JitMemory {
     };
 
     // Allocates a `MAP_JIT` region rounded up to host OS page size (`0` yields
-    // an empty null region). Throws `std::runtime_error` on allocation failure.
-    explicit JitMemory(size_t size_bytes);
+    // an empty null region). Returns an error `Status` on allocation failure.
+    static Result<JitMemory> Create(size_t size_bytes);
+
+    JitMemory() noexcept = default;
     ~JitMemory();
 
     JitMemory(const JitMemory&) = delete;
@@ -53,6 +57,8 @@ class JitMemory {
     static void InvalidateIcache(void* ptr, size_t len) noexcept;
 
   private:
+    JitMemory(uint8_t* base, size_t size) noexcept : base_(base), size_(size) {}
+
     uint8_t* base_ = nullptr;  // Base virtual address of the `MAP_JIT` mapping.
     size_t size_ = 0;          // Page-aligned byte size of the mapping.
 };

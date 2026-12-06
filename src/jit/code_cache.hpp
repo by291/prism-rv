@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "core/status.hpp"
 #include "jit/jit_memory.hpp"
 
 namespace prism {
@@ -27,10 +28,12 @@ class CodeCache {
   public:
     static constexpr size_t kDefaultCapacityBytes = 64ULL * 1024ULL * 1024ULL;
 
-    explicit CodeCache(size_t capacity_bytes = kDefaultCapacityBytes);
+    static Result<CodeCache> Create(size_t capacity_bytes = kDefaultCapacityBytes);
 
     CodeCache(const CodeCache&) = delete;
     CodeCache& operator=(const CodeCache&) = delete;
+    CodeCache(CodeCache&& other) noexcept;
+    CodeCache& operator=(CodeCache&& other) noexcept;
 
     // Appends `len` bytes of machine code aligned to `align` bytes. Returns the
     // start pointer inside the cache, or `nullptr` if capacity would be exceeded.
@@ -38,7 +41,7 @@ class CodeCache {
 
     // Atomically overwrites one 4-byte aligned instruction at `target_addr`
     // inside the active cache region under `W^X` and flushes I-cache.
-    void PatchU32(void* target_addr, uint32_t insn);
+    Status PatchU32(void* target_addr, uint32_t insn);
 
     // Rewinds the bump allocator cursor to 0 without unmapping backing memory.
     void Reset() noexcept { used_ = 0; }
@@ -52,6 +55,9 @@ class CodeCache {
     bool Contains(const void* addr) const noexcept;
 
   private:
+    CodeCache(JitMemory memory, size_t capacity_bytes) noexcept
+        : memory_(std::move(memory)), capacity_(capacity_bytes) {}
+
     JitMemory memory_;     // Underlying `MAP_JIT` executable buffer.
     size_t capacity_ = 0;  // Requested logical capacity in bytes (`<= memory_.size()`).
     size_t used_ = 0;      // Current bump offset in bytes.

@@ -187,6 +187,20 @@ TEST(IrTest, VerifierAcceptsValidBlocksAndRejectsInvalid) {
         b.EmitExitDirect(1, 0x80000008ULL, 1);
         EXPECT_FALSE(prism::VerifyIr(b.Block()));
     }
+    // Virtual temporary overflow records HasOverflow(), returns kInvalidTemp, and fails VerifyIr.
+    {
+        prism::IrBuilder b(0x80000000ULL);
+        for (uint32_t i = 0; i < prism::kInvalidTemp; ++i) {
+            EXPECT_EQ(b.AllocTemp(), static_cast<prism::IrTemp>(i));
+        }
+        EXPECT_FALSE(b.HasOverflow());
+        EXPECT_EQ(b.AllocTemp(), prism::kInvalidTemp);
+        EXPECT_TRUE(b.HasOverflow());
+        b.EmitExitDirect(0, 0x80000004ULL, 1);
+        std::string err;
+        EXPECT_FALSE(prism::VerifyIr(b.Block(), &err));
+        EXPECT_FALSE(err.empty());
+    }
 }
 
 TEST(IrTest, OptimizerConstantFoldsDceAndCoalescesGprs) {

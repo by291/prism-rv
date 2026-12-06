@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "core/status.hpp"
 #include "core/types.hpp"
 #include "ir/ir_block.hpp"
 #include "jit/code_cache.hpp"
@@ -48,11 +49,11 @@ class JitBackend {
     virtual ~JitBackend() = default;
 
     // Lowers `block` into executable host machine code inside `cache`.
-    virtual CompiledTb Compile(const IrBlock& block, CodeCache& cache) = 0;
+    virtual Result<CompiledTb> Compile(const IrBlock& block, CodeCache& cache) = 0;
 
     // Overwrites the direct exit slot at `patch_addr` in `cache` with an
     // unconditional direct jump to `target_entry`.
-    virtual void PatchDirectJump(CodeCache& cache, void* patch_addr, void* target_entry) = 0;
+    virtual Status PatchDirectJump(CodeCache& cache, void* patch_addr, void* target_entry) = 0;
 };
 
 }  // namespace prism

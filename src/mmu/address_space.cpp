@@ -5,9 +5,10 @@
 #include "mmu/address_space.hpp"
 
 #include <algorithm>
+#include <cassert>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
-#include <stdexcept>
 
 #include "core/types.hpp"
 
@@ -23,16 +24,32 @@ constexpr uint64_t WidthMask(uint8_t size) noexcept {
                        : ((uint64_t{1} << (static_cast<uint64_t>(size) * 8ULL)) - 1ULL);
 }
 
+constexpr bool IsValidDramRange(uint64_t dram_base, size_t dram_size) noexcept {
+    if (dram_size == 0) {
+        return true;
+    }
+    const uint64_t span_minus_one = static_cast<uint64_t>(dram_size) - 1ULL;
+    return dram_base <= std::numeric_limits<uint64_t>::max() - span_minus_one;
+}
+
 }  // namespace
 
-AddressSpace::AddressSpace(uint64_t dram_base, size_t dram_size)
-    : dram_base_(dram_base), dram_(dram_size, 0) {
-    if (dram_size > 0) {
-        const uint64_t span_minus_one = static_cast<uint64_t>(dram_size) - 1ULL;
-        if (dram_base > std::numeric_limits<uint64_t>::max() - span_minus_one) {
-            throw std::invalid_argument("AddressSpace DRAM range wraps past 64-bit physical space");
-        }
+Result<AddressSpace> AddressSpace::Create(uint64_t dram_base, size_t dram_size) {
+    if (!IsValidDramRange(dram_base, dram_size)) {
+        return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                             "AddressSpace DRAM range wraps past 64-bit physical space");
+    }
+    return AddressSpace(dram_base, dram_size);
+}
 
+AddressSpace::AddressSpace(uint64_t dram_base, size_t dram_size) : dram_base_(dram_base) {
+    if (!IsValidDramRange(dram_base, dram_size)) {
+        assert(false && "AddressSpace DRAM range wraps past 64-bit physical space");
+        std::abort();
+    }
+    if (dram_size > 0) {
+        dram_.assign(dram_size, 0);
+        const uint64_t span_minus_one = static_cast<uint64_t>(dram_size) - 1ULL;
         base_page_ = dram_base_ >> kPageShift;
         const uint64_t last_page = (dram_base_ + span_minus_one) >> kPageShift;
         num_pages_ = static_cast<size_t>(last_page - base_page_ + 1ULL);
@@ -40,15 +57,18 @@ AddressSpace::AddressSpace(uint64_t dram_base, size_t dram_size)
     }
 }
 
-void AddressSpace::RegisterMmio(uint64_t base, uint64_t size, Device* dev) {
+Status AddressSpace::RegisterMmio(uint64_t base, uint64_t size, Device* dev) {
     if (dev == nullptr || size == 0) {
-        throw std::invalid_argument("MMIO device must be non-null with non-zero size");
+        return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                             "MMIO device must be non-null with non-zero size");
     }
     if (base > std::numeric_limits<uint64_t>::max() - (size - 1ULL)) {
-        throw std::invalid_argument("MMIO region wraps past 64-bit physical space");
+        return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                             "MMIO region wraps past 64-bit physical space");
     }
 
     mmio_regions_.push_back(MmioRegion{base, size, dev});
+    return Status::Ok();
 }
 
 uint8_t* AddressSpace::DramHostPtr(uint64_t paddr, size_t len) const {

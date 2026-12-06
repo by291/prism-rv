@@ -13,7 +13,6 @@
 #include <cerrno>
 #include <cstring>
 #include <limits>
-#include <stdexcept>
 #include <string>
 
 namespace prism {
@@ -55,26 +54,26 @@ JitMemory::WriteScope::~WriteScope() noexcept {
     }
 }
 
-JitMemory::JitMemory(size_t size_bytes) {
+Result<JitMemory> JitMemory::Create(size_t size_bytes) {
     if (size_bytes == 0) {
-        return;
+        return JitMemory{};
     }
 
     const size_t page_size = HostPageSize();
     if (size_bytes > std::numeric_limits<size_t>::max() - (page_size - 1)) {
-        throw std::runtime_error("JitMemory: requested allocation size overflows page alignment");
+        return Status::Error(ErrorCode::OVERFLOW_ERROR,
+                             "JitMemory: requested allocation size overflows page alignment");
     }
     const size_t aligned_size = ((size_bytes + page_size - 1) / page_size) * page_size;
 
     void* const mem = ::mmap(nullptr, aligned_size, PROT_READ | PROT_WRITE | PROT_EXEC,
                              MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
     if (mem == MAP_FAILED) {
-        throw std::runtime_error(std::string("JitMemory: mmap(MAP_JIT) failed: ") +
-                                 std::strerror(errno));
+        return Status::Errorf(ErrorCode::IO_ERROR, "JitMemory: mmap(MAP_JIT) failed: {}",
+                              std::strerror(errno));
     }
 
-    base_ = static_cast<uint8_t*>(mem);
-    size_ = aligned_size;
+    return JitMemory(static_cast<uint8_t*>(mem), aligned_size);
 }
 
 JitMemory::~JitMemory() {

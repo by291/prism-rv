@@ -322,7 +322,7 @@ RuntimeHelperTable MakeTestHelpers() {
 }
 
 IsaConfig DefaultIsa() {
-    return IsaConfig::Parse("rv64imac_zicsr_zifencei_zicntr_sstc");
+    return IsaConfig::Parse("rv64imac_zicsr_zifencei_zicntr_sstc").Value();
 }
 
 // Translates a single instruction into a verified `IrBlock` (appending a
@@ -1192,7 +1192,7 @@ TEST(TranslatorExtTest, PrivilegedAndIllegalInstructions) {
     {
         log = HelperCallLog{};
         CpuState cpu{};
-        IsaConfig only_i = IsaConfig::Parse("rv64i");
+        IsaConfig only_i = IsaConfig::Parse("rv64i").Value();
         const uint32_t mul_word = EncodeR(0x01U, 11, 10, 0U, 12, 0x33U);
         const TransStatus status =
             TranslateAndRunSingle(mul_word, 0x80001060ULL, 4, cpu, helpers, hooks, nullptr, only_i);

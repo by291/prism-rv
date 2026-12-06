@@ -39,6 +39,7 @@
 #include "core/isa_config.hpp"
 #include "core/runtime_helpers.hpp"
 #include "core/stats.hpp"
+#include "core/status.hpp"
 #include "core/types.hpp"
 #include "devices/clint.hpp"
 #include "devices/plic.hpp"
@@ -86,7 +87,7 @@ class Machine {
   public:
     static constexpr uint64_t kDramBase = 0x8000'0000ULL;
 
-    explicit Machine(const MachineConfig& cfg);
+    static Result<std::unique_ptr<Machine>> Create(const MachineConfig& cfg);
     ~Machine();
 
     Machine(const Machine&) = delete;
@@ -94,7 +95,7 @@ class Machine {
 
     // Executes until HTIF `tohost` termination, `--max-insns`, interactive
     // `Ctrl-A x` / `SIGINT`, or an unrecoverable `WFI` halt. Returns process exit code.
-    int Run();
+    Result<int> Run();
 
     const ExecStats& Stats() const noexcept { return stats_; }
     double WallSeconds() const noexcept { return wall_seconds_; }
@@ -116,7 +117,8 @@ class Machine {
         static constexpr size_t kCrossPageHotSize = 1024;
         static constexpr size_t kCrossPageHotMask = kCrossPageHotSize - 1U;
 
-        JitState(const RuntimeHelperTable& helpers, ExecStats* stats);
+        static Result<std::unique_ptr<JitState>> Create(const RuntimeHelperTable& helpers,
+                                                        ExecStats* stats);
 
         Arm64Trampoline trampoline;
         CodeCache code_cache;
@@ -124,7 +126,13 @@ class Machine {
         TbCache tb_cache;
         std::unordered_map<void*, std::pair<CompiledTb*, uint8_t>> patch_slot_owners;
         std::array<CrossPageHotEntry, kCrossPageHotSize> cross_page_hot{};
+
+      private:
+        JitState(Arm64Trampoline tramp, CodeCache cache, const RuntimeHelperTable& helpers,
+                 ExecStats* stats);
     };
+
+    Machine(const MachineConfig& cfg, const IsaConfig& isa, AddressSpace bus);
 
     void ConfigureTracing();
     void FlushAllJit();
@@ -138,8 +146,8 @@ class Machine {
     bool HandleWfiIdle(bool tty_active);
 
     void RunIrInterpStep();
-    void RunJitSlice(uint64_t slice_budget);
-    CompiledTb* ResolveTb(Addr pc);
+    Status RunJitSlice(uint64_t slice_budget);
+    Result<CompiledTb*> ResolveTb(Addr pc);
     void RaiseImmediateTrap(const TrapCause& trap);
     void PrintStatsSummary() const;
 

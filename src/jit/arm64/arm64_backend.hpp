@@ -19,6 +19,7 @@
 // =============================================================================
 
 #include "core/runtime_helpers.hpp"
+#include "core/status.hpp"
 #include "ir/ir_block.hpp"
 #include "jit/arm64/trampoline.hpp"
 #include "jit/code_cache.hpp"
@@ -33,11 +34,11 @@ class Arm64Backend final : public JitBackend {
 
     // Compiles `block` into executable ARM64 machine code inside `cache`.
     // Returns `CompiledTb{}` with `entry == nullptr` if `cache` lacks capacity.
-    CompiledTb Compile(const IrBlock& block, CodeCache& cache) override;
+    Result<CompiledTb> Compile(const IrBlock& block, CodeCache& cache) override;
 
     // Overwrites the 32-bit `B` instruction at `patch_addr` inside `cache` with
     // an unconditional direct branch to `target_entry` (validating +-128 MiB).
-    void PatchDirectJump(CodeCache& cache, void* patch_addr, void* target_entry) override;
+    Status PatchDirectJump(CodeCache& cache, void* patch_addr, void* target_entry) override;
 
   private:
     const Arm64Trampoline& trampoline_;

@@ -45,8 +45,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "core/cpu_state.hpp"
@@ -70,18 +70,32 @@ static_assert(Arm64Trampoline::kSpillFrameBytes % 16U == 0U &&
                   Arm64Trampoline::kSpillFrameBytes <= 4095U,
               "kSpillFrameBytes must be 16-byte aligned and fit in ARM64 add/sub #imm12");
 
-void CheckAsm(asmjit::Error err, const char* step) {
-    if (err != asmjit::kErrorOk) {
-        throw std::runtime_error(std::string("Arm64Trampoline: AsmJit error at ") + step + " (" +
-                                 asmjit::DebugUtils::errorAsString(err) + ")");
-    }
+Status MakeAsmError(asmjit::Error err, const char* step) {
+    return Status::Errorf(ErrorCode::JIT_ERROR, "Arm64Trampoline: AsmJit error at {} ({})", step,
+                          asmjit::DebugUtils::errorAsString(err));
 }
 
 }  // namespace
 
-Arm64Trampoline::Arm64Trampoline() : memory_(kTrampolineAllocHintBytes) {
+Result<Arm64Trampoline> Arm64Trampoline::Create() {
+    auto mem_res = JitMemory::Create(kTrampolineAllocHintBytes);
+    if (!mem_res.IsOk()) {
+        return mem_res.GetStatus();
+    }
+    JitMemory memory = std::move(mem_res).Value();
+
+    Status asm_err = Status::Ok();
+    auto CheckAsm = [&asm_err](asmjit::Error err, const char* step) {
+        if (err != asmjit::kErrorOk && asm_err.IsOk()) {
+            asm_err = MakeAsmError(err, step);
+        }
+    };
+
     asmjit::CodeHolder code;
     CheckAsm(code.init(asmjit::Environment::host()), "CodeHolder::init");
+    if (!asm_err.IsOk()) {
+        return asm_err;
+    }
 
     asmjit::a64::Assembler a(&code);
     const asmjit::Label enter_label = a.newLabel();
@@ -148,27 +162,34 @@ Arm64Trampoline::Arm64Trampoline() : memory_(kTrampolineAllocHintBytes) {
 
     CheckAsm(code.flatten(), "CodeHolder::flatten");
     CheckAsm(code.resolveUnresolvedLinks(), "CodeHolder::resolveUnresolvedLinks");
-
-    code_size_ = code.codeSize();
-    if (code_size_ == 0 || code_size_ > memory_.Size()) {
-        throw std::runtime_error(
-            "Arm64Trampoline: generated stub exceeds dedicated JitMemory page");
+    if (!asm_err.IsOk()) {
+        return asm_err;
     }
 
-    CheckAsm(code.relocateToBase(reinterpret_cast<uint64_t>(memory_.Base())),
+    const size_t code_size = code.codeSize();
+    if (code_size == 0 || code_size > memory.Size()) {
+        return Status::Error(ErrorCode::JIT_ERROR,
+                             "Arm64Trampoline: generated stub exceeds dedicated JitMemory page");
+    }
+
+    CheckAsm(code.relocateToBase(reinterpret_cast<uint64_t>(memory.Base())),
              "CodeHolder::relocateToBase");
 
-    std::vector<uint8_t> buf(code_size_);
-    CheckAsm(code.copyFlattenedData(buf.data(), code_size_), "CodeHolder::copyFlattenedData");
+    std::vector<uint8_t> buf(code_size);
+    CheckAsm(code.copyFlattenedData(buf.data(), code_size), "CodeHolder::copyFlattenedData");
+    if (!asm_err.IsOk()) {
+        return asm_err;
+    }
 
     {
         JitMemory::WriteScope write_scope;
-        std::memcpy(memory_.Base(), buf.data(), code_size_);
+        std::memcpy(memory.Base(), buf.data(), code_size);
     }
-    JitMemory::InvalidateIcache(memory_.Base(), code_size_);
+    JitMemory::InvalidateIcache(memory.Base(), code_size);
 
-    enter_addr_ = memory_.Base() + code.labelOffsetFromBase(enter_label);
-    exit_addr_ = memory_.Base() + code.labelOffsetFromBase(exit_label);
+    void* const enter_addr = memory.Base() + code.labelOffsetFromBase(enter_label);
+    void* const exit_addr = memory.Base() + code.labelOffsetFromBase(exit_label);
+    return Arm64Trampoline(std::move(memory), enter_addr, exit_addr, code_size);
 }
 
 Arm64Trampoline::Arm64Trampoline(Arm64Trampoline&& other) noexcept
@@ -195,16 +216,19 @@ Arm64Trampoline& Arm64Trampoline::operator=(Arm64Trampoline&& other) noexcept {
     return *this;
 }
 
-void Arm64Trampoline::Enter(CpuState& cpu, void* tb_entry) const {
+Status Arm64Trampoline::Enter(CpuState& cpu, void* tb_entry) const {
     if (enter_addr_ == nullptr) {
-        throw std::runtime_error("Arm64Trampoline::enter: trampoline has been moved from");
+        return Status::Error(ErrorCode::JIT_ERROR,
+                             "Arm64Trampoline::Enter: trampoline has been moved from");
     }
     if (tb_entry == nullptr) {
-        throw std::invalid_argument("Arm64Trampoline::enter: tb_entry must not be null");
+        return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                             "Arm64Trampoline::Enter: tb_entry must not be null");
     }
     using EnterFn = void (*)(CpuState*, void*);
     const auto fn = reinterpret_cast<EnterFn>(enter_addr_);
     fn(&cpu, tb_entry);
+    return Status::Ok();
 }
 
 }  // namespace prism

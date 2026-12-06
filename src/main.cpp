@@ -3,10 +3,10 @@
 // =============================================================================
 
 #include <cstdint>
-#include <exception>
-#include <iostream>
+#include <cstdio>
 #include <string>
 
+#include <fmt/format.h>
 #include <CLI/CLI.hpp>
 
 #include "core/machine.hpp"
@@ -45,11 +45,16 @@ int main(int argc, char** argv) {
     cfg.exec_mode = (exec_mode == "ir-interp") ? prism::MachineConfig::ExecMode::IR_INTERP
                                                : prism::MachineConfig::ExecMode::JIT;
 
-    try {
-        prism::Machine machine(cfg);
-        return machine.Run();
-    } catch (const std::exception& ex) {
-        std::cerr << "prism-rv error: " << ex.what() << '\n';
+    auto machine_res = prism::Machine::Create(cfg);
+    if (!machine_res.IsOk()) {
+        fmt::print(stderr, "Error: {}\n", machine_res.GetStatus().Message());
         return 1;
     }
+
+    auto rc = machine_res.Value()->Run();
+    if (!rc.IsOk()) {
+        fmt::print(stderr, "Error: {}\n", rc.GetStatus().Message());
+        return 1;
+    }
+    return rc.Value();
 }

@@ -56,7 +56,7 @@ constexpr uint64_t MakeSv39Satp(uint64_t root_pt_paddr, uint16_t asid = 0) noexc
 }
 
 IsaConfig MakePhase1Isa() {
-    return IsaConfig::Parse("rv64imac_zicsr_zifencei_zicntr_sstc");
+    return IsaConfig::Parse("rv64imac_zicsr_zifencei_zicntr_sstc").Value();
 }
 
 void WriteU64Dram(AddressSpace& bus, uint64_t paddr, uint64_t val) {
@@ -393,7 +393,14 @@ TEST(MmuTlbTest, MmioRoutesToDeviceWithoutInstallingSoftTlbTag) {
 
     MockMmioDevice uart;
     constexpr uint64_t kUartBase = 0x1000'0000ULL;
-    bus.RegisterMmio(kUartBase, 0x100, &uart);
+    ASSERT_TRUE(bus.RegisterMmio(kUartBase, 0x100, &uart).IsOk());
+
+    const auto bad_dram = AddressSpace::Create(UINT64_MAX - 0xFFULL, 0x200ULL);
+    EXPECT_FALSE(bad_dram.IsOk());
+    EXPECT_EQ(bad_dram.GetStatus().Code(), prism::ErrorCode::INVALID_ARGUMENT);
+    EXPECT_FALSE(bus.RegisterMmio(kUartBase, 0, &uart).IsOk());
+    EXPECT_FALSE(bus.RegisterMmio(kUartBase, 0x100, nullptr).IsOk());
+    EXPECT_FALSE(bus.RegisterMmio(UINT64_MAX - 0xFFULL, 0x200ULL, &uart).IsOk());
 
     const uint64_t l2_pt = kDramBase + 0x1000;
     const uint64_t l1_pt = kDramBase + 0x2000;

@@ -7,7 +7,6 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
-#include <stdexcept>
 #include <vector>
 
 #include "core/cpu_state.hpp"
@@ -15,6 +14,7 @@
 #include "core/isa_config.hpp"
 #include "core/runtime_helpers.hpp"
 #include "core/stats.hpp"
+#include "core/status.hpp"
 #include "core/trap.hpp"
 #include "core/types.hpp"
 #include "frontend/translator.hpp"
@@ -153,7 +153,7 @@ void MapSv394k(AddressSpace& bus, uint64_t l2_pt, uint64_t l1_pt, uint64_t l0_pt
 // Self-contained JIT dispatcher harness built around `TbCache` for unit testing
 // direct block chaining, inline `JumpCache`, Sv39 unchaining, and SMC flushes.
 struct JitHarness {
-    IsaConfig isa = IsaConfig::Parse("rv64imac_zicsr_zifencei_zicntr_sstc");
+    IsaConfig isa = IsaConfig::Parse("rv64imac_zicsr_zifencei_zicntr_sstc").Value();
     AddressSpace bus{kDramBase, kDramSize};
     SoftTlb tlb{};
     CsrBank csrs{isa};
@@ -162,8 +162,8 @@ struct JitHarness {
     CpuState cpu{};
     RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
     Translator translator{isa, helpers};
-    Arm64Trampoline trampoline{};
-    CodeCache code_cache{4ULL * 1024ULL * 1024ULL};
+    Arm64Trampoline trampoline = Arm64Trampoline::Create().Value();
+    CodeCache code_cache = CodeCache::Create(4ULL * 1024ULL * 1024ULL).Value();
     Arm64Backend backend{trampoline, helpers};
     TbCache tb_cache{code_cache, backend, &stats};
     Mmu mmu{bus, tlb, [this](uint64_t /*paddr*/) {
@@ -218,14 +218,24 @@ struct JitHarness {
             tlb.InvalidateAllWriteTags();
         }
 
-        CompiledTb compiled = backend.Compile(block, code_cache);
+        auto compiled_res = backend.Compile(block, code_cache);
+        EXPECT_TRUE(compiled_res.IsOk()) << compiled_res.GetStatus().Message();
+        if (!compiled_res.IsOk()) {
+            return nullptr;
+        }
+        CompiledTb compiled = compiled_res.Value();
         if (compiled.entry == nullptr) {
             tb_cache.FlushAll();
             bus.ClearAllCodePages();
             if (tr.ok) {
                 bus.MarkCodePage(phys_pc);
             }
-            compiled = backend.Compile(block, code_cache);
+            compiled_res = backend.Compile(block, code_cache);
+            EXPECT_TRUE(compiled_res.IsOk()) << compiled_res.GetStatus().Message();
+            if (!compiled_res.IsOk()) {
+                return nullptr;
+            }
+            compiled = compiled_res.Value();
             EXPECT_NE(compiled.entry, nullptr);
         }
         ++stats.tbs_compiled;
@@ -241,7 +251,7 @@ struct JitHarness {
             ASSERT_NE(tb, nullptr);
 
             ++trampoline_entries;
-            trampoline.Enter(cpu, tb->entry);
+            ASSERT_TRUE(trampoline.Enter(cpu, tb->entry).IsOk());
             if (cpu.trap_pending) {
                 break;
             }
@@ -252,7 +262,7 @@ struct JitHarness {
                 ASSERT_NE(target_tb, nullptr);
                 for (uint8_t slot = 0; slot < 2; ++slot) {
                     if (tb->exit_patch_addrs[slot] == reinterpret_cast<void*>(cpu.exit_slot_addr)) {
-                        tb_cache.Chain(*tb, slot, *target_tb);
+                        ASSERT_TRUE(tb_cache.Chain(*tb, slot, *target_tb).IsOk());
                         break;
                     }
                 }
@@ -324,7 +334,7 @@ TEST(ChainingTest, DirectBlockChainingLoopAndBudgetPreemptionReviewFocus5) {
 
     h.cpu.exec_budget = 2'000ULL;
     const uint64_t entries_before = h.trampoline_entries;
-    h.trampoline.Enter(h.cpu, tb_a->entry);
+    ASSERT_TRUE(h.trampoline.Enter(h.cpu, tb_a->entry).IsOk());
     ++h.trampoline_entries;
 
     EXPECT_EQ(h.trampoline_entries - entries_before, 1U);
@@ -406,7 +416,7 @@ TEST(ChainingTest, InlineJumpCacheHitsAndSerializingBudgetCheck) {
     ASSERT_NE(callee_tb, nullptr);
 
     h.cpu.exec_budget = 2;  // `callee` executes 2 insns -> budget drops to 0 before exit!
-    h.trampoline.Enter(h.cpu, callee_tb->entry);
+    ASSERT_TRUE(h.trampoline.Enter(h.cpu, callee_tb->entry).IsOk());
     EXPECT_EQ(h.cpu.exec_budget, 0ULL);
     EXPECT_EQ(h.cpu.exit_reason, static_cast<uint64_t>(JitExitReason::BUDGET_EXPIRED));
     EXPECT_EQ(h.cpu.pc, kDramBase + 0x0CULL);
@@ -430,7 +440,7 @@ TEST(ChainingTest, InlineJumpCacheHitsAndSerializingBudgetCheck) {
     h.cpu.gpr[15] = 0;
     h.cpu.exec_budget = 100ULL;
     const uint64_t hits_before_fence = h.cpu.indirect_cache_hits;
-    h.trampoline.Enter(h.cpu, fence_tb->entry);
+    ASSERT_TRUE(h.trampoline.Enter(h.cpu, fence_tb->entry).IsOk());
 
     EXPECT_EQ(h.cpu.exec_budget, 0ULL);
     EXPECT_EQ(h.cpu.exit_reason, static_cast<uint64_t>(JitExitReason::BUDGET_EXPIRED));
@@ -454,7 +464,7 @@ TEST(ChainingTest, InlineJumpCacheHitsAndSerializingBudgetCheck) {
     h.cpu.pc = kDramBase + 0x300ULL;
     h.cpu.gpr[15] = 0;
     h.cpu.exec_budget = 100ULL;
-    h.trampoline.Enter(h.cpu, sfence_tb->entry);
+    ASSERT_TRUE(h.trampoline.Enter(h.cpu, sfence_tb->entry).IsOk());
     EXPECT_EQ(h.cpu.exec_budget, 0ULL);
     EXPECT_EQ(h.cpu.exit_reason, static_cast<uint64_t>(JitExitReason::BUDGET_EXPIRED));
     EXPECT_EQ(h.cpu.pc, kDramBase + 0x304ULL);
@@ -469,7 +479,7 @@ TEST(ChainingTest, InlineJumpCacheHitsAndSerializingBudgetCheck) {
     h.cpu.pc = kDramBase + 0x100ULL;
     h.cpu.gpr[1] = kDramBase + 0x0CULL;
     h.cpu.exec_budget = 50ULL;
-    h.trampoline.Enter(h.cpu, callee_tb->entry);
+    ASSERT_TRUE(h.trampoline.Enter(h.cpu, callee_tb->entry).IsOk());
     EXPECT_EQ(h.cpu.exit_reason, static_cast<uint64_t>(JitExitReason::INDIRECT_MISS));
     EXPECT_EQ(h.cpu.exec_budget, 48ULL);
     EXPECT_EQ(h.cpu.pc, kDramBase + 0x0CULL);
@@ -483,7 +493,7 @@ TEST(ChainingTest, InlineJumpCacheHitsAndSerializingBudgetCheck) {
     h.cpu.gpr[10] = 500ULL;
     const uint64_t instret_before_zero = h.cpu.instret;
     h.cpu.exec_budget = 0ULL;
-    h.trampoline.Enter(h.cpu, callee_tb->entry);
+    ASSERT_TRUE(h.trampoline.Enter(h.cpu, callee_tb->entry).IsOk());
     EXPECT_EQ(h.cpu.exec_budget, 0ULL);
     EXPECT_EQ(h.cpu.exit_reason, static_cast<uint64_t>(JitExitReason::BUDGET_EXPIRED));
     EXPECT_EQ(h.cpu.pc, kDramBase + 0x100ULL);
@@ -876,14 +886,16 @@ TEST(ChainingTest, ExitIndirectWithSpilledTargetProbesJumpCacheCleanly) {
     ASSERT_TRUE(ra.locations[spilled_target].is_spilled)
         << "Expected target temp to be spilled under 31-temp pressure";
 
-    const CompiledTb jump_tb = h.backend.Compile(ir, h.code_cache);
+    const auto jump_tb_res = h.backend.Compile(ir, h.code_cache);
+    ASSERT_TRUE(jump_tb_res.IsOk()) << jump_tb_res.GetStatus().Message();
+    const CompiledTb& jump_tb = jump_tb_res.Value();
     ASSERT_NE(jump_tb.entry, nullptr);
 
     h.cpu.pc = kDramBase;
     h.cpu.gpr[1] = kDramBase + 0x1000ULL;
     h.cpu.gpr[10] = 8;
     h.cpu.exec_budget = 100ULL;
-    h.trampoline.Enter(h.cpu, jump_tb.entry);
+    ASSERT_TRUE(h.trampoline.Enter(h.cpu, jump_tb.entry).IsOk());
 
     ASSERT_TRUE(h.cpu.trap_pending);
     EXPECT_EQ(h.cpu.gpr[10], 50ULL);
@@ -891,8 +903,12 @@ TEST(ChainingTest, ExitIndirectWithSpilledTargetProbesJumpCacheCleanly) {
 }
 
 TEST(ChainingTest, TbCacheEdgeCasesNullEntriesSlotBoundsAndExhaustionFlush) {
-    Arm64Trampoline trampoline;
-    CodeCache small_cache(4096);
+    auto trampoline_res = Arm64Trampoline::Create();
+    ASSERT_TRUE(trampoline_res.IsOk()) << trampoline_res.GetStatus().Message();
+    Arm64Trampoline trampoline = std::move(trampoline_res).Value();
+    auto small_cache_res = CodeCache::Create(4096);
+    ASSERT_TRUE(small_cache_res.IsOk()) << small_cache_res.GetStatus().Message();
+    CodeCache small_cache = std::move(small_cache_res).Value();
     RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
     Arm64Backend backend(trampoline, helpers);
     ExecStats stats{};
@@ -915,7 +931,9 @@ TEST(ChainingTest, TbCacheEdgeCasesNullEntriesSlotBoundsAndExhaustionFlush) {
     ir_builder.SetGuestInsnCount(1);
     ir_builder.EmitExitDirect(0, kDramBase + 4ULL, 1);
     const prism::IrBlock ir = ir_builder.TakeBlock();
-    CompiledTb tb = backend.Compile(ir, small_cache);
+    const auto tb_res = backend.Compile(ir, small_cache);
+    ASSERT_TRUE(tb_res.IsOk()) << tb_res.GetStatus().Message();
+    const CompiledTb& tb = tb_res.Value();
     ASSERT_NE(tb.entry, nullptr);
 
     CompiledTb* inserted = tb_cache.Insert(key, kDramBase, tb);
@@ -927,15 +945,17 @@ TEST(ChainingTest, TbCacheEdgeCasesNullEntriesSlotBoundsAndExhaustionFlush) {
     EXPECT_EQ(tb_cache.JumpCacheData()[(kDramBase >> 1) & (prism::kJumpCacheSize - 1)].tb_entry,
               tb.entry);
 
-    EXPECT_THROW(tb_cache.Chain(*inserted, 2, *inserted), std::out_of_range);
+    const prism::Status bad_slot = tb_cache.Chain(*inserted, 2, *inserted);
+    EXPECT_FALSE(bad_slot.IsOk());
+    EXPECT_EQ(bad_slot.Code(), prism::ErrorCode::OUT_OF_RANGE);
 
     // Slot 1 has `exit_patch_addrs[1] == nullptr`; chaining slot 1 must be a safe no-op.
-    tb_cache.Chain(*inserted, 1, *inserted);
+    ASSERT_TRUE(tb_cache.Chain(*inserted, 1, *inserted).IsOk());
     EXPECT_EQ(tb_cache.ChainCount(), 0ULL);
 
     // Chaining slot 0 twice to the same target must be idempotent.
-    tb_cache.Chain(*inserted, 0, *inserted);
-    tb_cache.Chain(*inserted, 0, *inserted);
+    ASSERT_TRUE(tb_cache.Chain(*inserted, 0, *inserted).IsOk());
+    ASSERT_TRUE(tb_cache.Chain(*inserted, 0, *inserted).IsOk());
     EXPECT_EQ(tb_cache.ChainCount(), 1ULL);
 
     // `flush_all` resets `CodeCache` and invalidates `JumpCache`, `vaddr_map`, `phys_map`.
@@ -954,7 +974,9 @@ TEST(ChainingTest, TbCacheEdgeCasesNullEntriesSlotBoundsAndExhaustionFlush) {
     // subsequent compilations succeed cleanly from offset 0.
     size_t compiled_count = 0;
     while (true) {
-        const CompiledTb next_tb = backend.Compile(ir, small_cache);
+        const auto next_tb_res = backend.Compile(ir, small_cache);
+        ASSERT_TRUE(next_tb_res.IsOk()) << next_tb_res.GetStatus().Message();
+        const CompiledTb& next_tb = next_tb_res.Value();
         if (next_tb.entry == nullptr) {
             break;
         }
@@ -966,8 +988,9 @@ TEST(ChainingTest, TbCacheEdgeCasesNullEntriesSlotBoundsAndExhaustionFlush) {
     tb_cache.FlushAll();
     EXPECT_EQ(small_cache.UsedBytes(), 0U);
     EXPECT_EQ(tb_cache.TbCount(), 0U);
-    const CompiledTb after_exhaust = backend.Compile(ir, small_cache);
-    EXPECT_NE(after_exhaust.entry, nullptr);
+    const auto after_exhaust_res = backend.Compile(ir, small_cache);
+    ASSERT_TRUE(after_exhaust_res.IsOk()) << after_exhaust_res.GetStatus().Message();
+    EXPECT_NE(after_exhaust_res.Value().entry, nullptr);
 }
 
 }  // namespace

@@ -2,19 +2,21 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <stdexcept>
 #include <type_traits>
 
 #include "core/cpu_state.hpp"
 #include "core/isa_config.hpp"
 #include "core/stats.hpp"
+#include "core/status.hpp"
 #include "core/trap.hpp"
 #include "core/types.hpp"
 
 namespace {
 
 TEST(IsaConfigTest, DefaultPhase1StringAndMisa) {
-    auto cfg = prism::IsaConfig::Parse("rv64imac_zicsr_zifencei_zicntr_sstc");
+    auto cfg_res = prism::IsaConfig::Parse("rv64imac_zicsr_zifencei_zicntr_sstc");
+    ASSERT_TRUE(cfg_res.IsOk()) << cfg_res.GetStatus().Message();
+    const prism::IsaConfig& cfg = cfg_res.Value();
     EXPECT_TRUE(cfg.Has(prism::IsaExt::I));
     EXPECT_TRUE(cfg.Has(prism::IsaExt::M));
     EXPECT_TRUE(cfg.Has(prism::IsaExt::A));
@@ -39,14 +41,18 @@ TEST(IsaConfigTest, DefaultPhase1StringAndMisa) {
 }
 
 TEST(IsaConfigTest, MinimalBaseGExtensionAndToggling) {
-    auto base = prism::IsaConfig::Parse("rv64i");
+    auto base_res = prism::IsaConfig::Parse("rv64i");
+    ASSERT_TRUE(base_res.IsOk()) << base_res.GetStatus().Message();
+    const prism::IsaConfig& base = base_res.Value();
     EXPECT_TRUE(base.Has(prism::IsaExt::I));
     EXPECT_FALSE(base.Has(prism::IsaExt::M));
     EXPECT_FALSE(base.Has(prism::IsaExt::C));
     EXPECT_FALSE(base.Has(prism::IsaExt::ZICSR));
     EXPECT_EQ(base.MisaValue() >> 62, 2ULL);
 
-    auto g_cfg = prism::IsaConfig::Parse("RV64GC_Zbb_V");
+    auto g_cfg_res = prism::IsaConfig::Parse("RV64GC_Zbb_V");
+    ASSERT_TRUE(g_cfg_res.IsOk()) << g_cfg_res.GetStatus().Message();
+    prism::IsaConfig g_cfg = g_cfg_res.Value();
     EXPECT_TRUE(g_cfg.Has(prism::IsaExt::I));
     EXPECT_TRUE(g_cfg.Has(prism::IsaExt::M));
     EXPECT_TRUE(g_cfg.Has(prism::IsaExt::A));
@@ -65,18 +71,43 @@ TEST(IsaConfigTest, MinimalBaseGExtensionAndToggling) {
     EXPECT_FALSE(g_cfg.Has(prism::IsaExt::M));
     EXPECT_EQ(g_cfg.MisaValue() & (1ULL << ('M' - 'A')), 0ULL);
 
-    auto canonical_v = prism::IsaConfig::Parse("rv64gcv_zbb");
+    auto canonical_v_res = prism::IsaConfig::Parse("rv64gcv_zbb");
+    ASSERT_TRUE(canonical_v_res.IsOk()) << canonical_v_res.GetStatus().Message();
+    const prism::IsaConfig& canonical_v = canonical_v_res.Value();
     EXPECT_TRUE(canonical_v.Has(prism::IsaExt::V));
     EXPECT_TRUE(canonical_v.Has(prism::IsaExt::ZBB));
 }
 
 TEST(IsaConfigTest, RejectsInvalidIsaStrings) {
-    EXPECT_THROW(prism::IsaConfig::Parse(""), std::invalid_argument);
-    EXPECT_THROW(prism::IsaConfig::Parse("rv32imac"), std::invalid_argument);
-    EXPECT_THROW(prism::IsaConfig::Parse("rv64"), std::invalid_argument);
-    EXPECT_THROW(prism::IsaConfig::Parse("rv64m"), std::invalid_argument);
-    EXPECT_THROW(prism::IsaConfig::Parse("rv64imac_"), std::invalid_argument);
-    EXPECT_THROW(prism::IsaConfig::Parse("rv64imac_zunknown"), std::invalid_argument);
+    for (const char* bad : {"", "rv32imac", "rv64", "rv64m", "rv64imac_", "rv64imac_zunknown"}) {
+        const auto res = prism::IsaConfig::Parse(bad);
+        EXPECT_FALSE(res.IsOk()) << "Expected failure for ISA string: " << bad;
+        EXPECT_EQ(res.GetStatus().Code(), prism::ErrorCode::INVALID_ARGUMENT);
+    }
+}
+
+TEST(StatusTest, OkErrorAndResultOperations) {
+    const prism::Status ok = prism::Status::Ok();
+    EXPECT_TRUE(ok.IsOk());
+    EXPECT_TRUE(static_cast<bool>(ok));
+    EXPECT_EQ(ok.Code(), prism::ErrorCode::OK);
+    EXPECT_TRUE(ok.Message().empty());
+
+    const prism::Status err = prism::Status::Errorf(prism::ErrorCode::IO_ERROR, "bad fd {}", 7);
+    EXPECT_FALSE(err.IsOk());
+    EXPECT_FALSE(static_cast<bool>(err));
+    EXPECT_EQ(err.Code(), prism::ErrorCode::IO_ERROR);
+    EXPECT_EQ(err.Message(), "bad fd 7");
+
+    prism::Result<int> r_ok(42);
+    EXPECT_TRUE(r_ok.IsOk());
+    EXPECT_TRUE(r_ok.GetStatus().IsOk());
+    EXPECT_EQ(r_ok.Value(), 42);
+
+    const prism::Result<int> r_err(err);
+    EXPECT_FALSE(r_err.IsOk());
+    EXPECT_EQ(r_err.GetStatus().Code(), prism::ErrorCode::IO_ERROR);
+    EXPECT_EQ(r_err.GetStatus().Message(), "bad fd 7");
 }
 
 TEST(CpuStateTest, StandardLayoutForJitOffsets) {

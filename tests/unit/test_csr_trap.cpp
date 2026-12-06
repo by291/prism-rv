@@ -27,7 +27,7 @@ using prism::TrapCause;
 
 // Canonical Phase 1 ISA configuration matching `xv6-riscv` + `riscv-tests`.
 IsaConfig MakePhase1Isa() {
-    return IsaConfig::Parse("rv64imac_zicsr_zifencei_zicntr_sstc");
+    return IsaConfig::Parse("rv64imac_zicsr_zifencei_zicntr_sstc").Value();
 }
 
 TEST(CsrTrapTest, MisaIsReadOnlyAndWritesAreSilentlyIgnored) {
@@ -164,7 +164,7 @@ TEST(CsrTrapTest, SstcTimerAndZicntrCounterenGating) {
     EXPECT_EQ(u_time.value, 1000ULL);
 
     // Without `Sstc`, `stimecmp` is illegal even in M-mode.
-    CsrBank no_sstc_csrs(IsaConfig::Parse("rv64imac_zicsr_zicntr"));
+    CsrBank no_sstc_csrs(IsaConfig::Parse("rv64imac_zicsr_zicntr").Value());
     cpu.priv = PrivMode::MACHINE;
     EXPECT_FALSE(no_sstc_csrs.Read(prism::csr::kStimecmp, cpu).ok);
 }
@@ -356,16 +356,30 @@ TEST(CsrTrapTest, NonDelegatedTrapMretAndPendingInterruptPriority) {
     EXPECT_EQ(cpu.priv, PrivMode::USER);
     EXPECT_EQ(csrs.Mstatus() & prism::csr::kMstatusMprv, 0ULL);
 
-    // Verify extensible custom CSR registration.
-    uint64_t custom_backing = 42;
-    csrs.RegisterCsr(CsrDescriptor{
-        0x8F0,
+    // Verify extensible custom CSR registration and out-of-range guard.
+    const prism::Status bad_csr = csrs.RegisterCsr(CsrDescriptor{
+        4096,
         PrivMode::SUPERVISOR,
         false,
         std::nullopt,
-        [&custom_backing](const CsrBank&, const CpuState&) { return custom_backing; },
-        [&custom_backing](CsrBank&, CpuState&, uint64_t val) { custom_backing = val; },
+        [](const CsrBank&, const CpuState&) { return 0ULL; },
+        {},
     });
+    EXPECT_FALSE(bad_csr.IsOk());
+    EXPECT_EQ(bad_csr.Code(), prism::ErrorCode::INVALID_ARGUMENT);
+
+    uint64_t custom_backing = 42;
+    ASSERT_TRUE(
+        csrs
+            .RegisterCsr(CsrDescriptor{
+                0x8F0,
+                PrivMode::SUPERVISOR,
+                false,
+                std::nullopt,
+                [&custom_backing](const CsrBank&, const CpuState&) { return custom_backing; },
+                [&custom_backing](CsrBank&, CpuState&, uint64_t val) { custom_backing = val; },
+            })
+            .IsOk());
     cpu.priv = PrivMode::SUPERVISOR;
     EXPECT_EQ(csrs.Read(0x8F0, cpu).value, 42ULL);
     ASSERT_TRUE(csrs.Write(0x8F0, cpu, 99ULL, context_changed));
@@ -414,7 +428,7 @@ TEST(CsrTrapTest, SieSipDelegationMaskingCountersAndIalignEpc) {
     ASSERT_TRUE(csrs.Write(prism::csr::kMepc, cpu, 0x80000003ULL, context_changed));
     EXPECT_EQ(csrs.Mepc(), 0x80000002ULL);
 
-    CsrBank no_c_csrs(IsaConfig::Parse("rv64ima_zicsr"));
+    CsrBank no_c_csrs(IsaConfig::Parse("rv64ima_zicsr").Value());
     ASSERT_TRUE(no_c_csrs.Write(prism::csr::kMepc, cpu, 0x80000003ULL, context_changed));
     EXPECT_EQ(no_c_csrs.Mepc(), 0x80000000ULL);
 }

@@ -5,11 +5,35 @@
 #include "jit/code_cache.hpp"
 
 #include <cstring>
-#include <stdexcept>
+#include <utility>
 
 namespace prism {
 
-CodeCache::CodeCache(size_t capacity_bytes) : memory_(capacity_bytes), capacity_(capacity_bytes) {}
+Result<CodeCache> CodeCache::Create(size_t capacity_bytes) {
+    auto mem_res = JitMemory::Create(capacity_bytes);
+    if (!mem_res.IsOk()) {
+        return mem_res.GetStatus();
+    }
+    return CodeCache(std::move(mem_res).Value(), capacity_bytes);
+}
+
+CodeCache::CodeCache(CodeCache&& other) noexcept
+    : memory_(std::move(other.memory_)), capacity_(other.capacity_), used_(other.used_) {
+    other.capacity_ = 0;
+    other.used_ = 0;
+}
+
+CodeCache& CodeCache::operator=(CodeCache&& other) noexcept {
+    if (this == &other) {
+        return *this;
+    }
+    memory_ = std::move(other.memory_);
+    capacity_ = other.capacity_;
+    used_ = other.used_;
+    other.capacity_ = 0;
+    other.used_ = 0;
+    return *this;
+}
 
 uint8_t* CodeCache::Emit(const uint8_t* bytes, size_t len, size_t align) {
     if (memory_.Base() == nullptr || (bytes == nullptr && len > 0)) {
@@ -42,25 +66,28 @@ uint8_t* CodeCache::Emit(const uint8_t* bytes, size_t len, size_t align) {
     return dst;
 }
 
-void CodeCache::PatchU32(void* target_addr, uint32_t insn) {
+Status CodeCache::PatchU32(void* target_addr, uint32_t insn) {
     if (target_addr == nullptr) {
-        throw std::invalid_argument("CodeCache::patch_u32: target_addr must not be null");
+        return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                             "CodeCache::PatchU32: target_addr must not be null");
     }
 
     const uintptr_t addr = reinterpret_cast<uintptr_t>(target_addr);
     if (addr % sizeof(uint32_t) != 0) {
-        throw std::invalid_argument("CodeCache::patch_u32: target_addr must be 4-byte aligned");
+        return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                             "CodeCache::PatchU32: target_addr must be 4-byte aligned");
     }
 
     const uintptr_t base_addr = reinterpret_cast<uintptr_t>(memory_.Base());
     if (memory_.Base() == nullptr || addr < base_addr) {
-        throw std::out_of_range("CodeCache::patch_u32: target_addr lies outside CodeCache");
+        return Status::Error(ErrorCode::OUT_OF_RANGE,
+                             "CodeCache::PatchU32: target_addr lies outside CodeCache");
     }
 
     const size_t offset = static_cast<size_t>(addr - base_addr);
     if (offset > used_ || sizeof(uint32_t) > used_ - offset) {
-        throw std::out_of_range(
-            "CodeCache::patch_u32: target_addr lies outside active emitted range");
+        return Status::Error(ErrorCode::OUT_OF_RANGE,
+                             "CodeCache::PatchU32: target_addr lies outside active emitted range");
     }
 
     {
@@ -68,6 +95,7 @@ void CodeCache::PatchU32(void* target_addr, uint32_t insn) {
         std::memcpy(target_addr, &insn, sizeof(insn));
     }
     JitMemory::InvalidateIcache(target_addr, sizeof(insn));
+    return Status::Ok();
 }
 
 bool CodeCache::Contains(const void* addr) const noexcept {

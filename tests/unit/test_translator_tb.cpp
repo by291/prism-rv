@@ -66,7 +66,7 @@ constexpr uint64_t MakeSv39Satp(uint64_t root_pt_paddr, uint16_t asid = 0) noexc
 }
 
 IsaConfig MakePhase1Isa() {
-    return IsaConfig::Parse("rv64imac_zicsr_zifencei_zicntr_sstc");
+    return IsaConfig::Parse("rv64imac_zicsr_zifencei_zicntr_sstc").Value();
 }
 
 // -----------------------------------------------------------------------------
@@ -792,7 +792,7 @@ TEST(TranslatorTbTest, SlowMemoryHelpersAndMmioPrecision) {
     TestHarness h;
     MockMmioDevice mmio;
     constexpr uint64_t kMmioBase = 0x1000'0000ULL;
-    h.bus.RegisterMmio(kMmioBase, 0x1000ULL, &mmio);
+    ASSERT_TRUE(h.bus.RegisterMmio(kMmioBase, 0x1000ULL, &mmio).IsOk());
 
     // Load from MMIO and store back via `GuestLoad`/`GuestStore` backed by slow helpers.
     CodeStreamWriter code(h.bus, kDramBase);

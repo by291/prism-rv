@@ -62,6 +62,7 @@ struct IrBlock {
     Addr start_pc = 0;              // Guest start PC of this Translation Block.
     uint32_t guest_insn_count = 0;  // Max guest instructions retired by this TB (budget unit).
     uint16_t temp_count = 0;        // Number of allocated `IrTemp` IDs (`0..temp_count-1`).
+    bool temp_overflow = false;     // Set when `IrBuilder` exhausted `kInvalidTemp`.
     std::vector<IrInst> insts;      // Linear instruction stream ending in an `Exit*` op.
 };
 

@@ -4,8 +4,8 @@
 
 #include "jit/tb_cache.hpp"
 
+#include <cassert>
 #include <cstring>
-#include <stdexcept>
 
 #include "core/stats.hpp"
 #include "jit/jit_memory.hpp"
@@ -137,19 +137,19 @@ CompiledTb* TbCache::Insert(const TbKey& key, uint64_t vaddr, const CompiledTb& 
     return stored;
 }
 
-void TbCache::Chain(CompiledTb& from_tb, uint8_t slot, const CompiledTb& to_tb) {
+Status TbCache::Chain(CompiledTb& from_tb, uint8_t slot, const CompiledTb& to_tb) {
     if (slot >= 2U) {
-        throw std::out_of_range("TbCache::chain: exit slot must be 0 or 1");
+        return Status::Error(ErrorCode::OUT_OF_RANGE, "TbCache::Chain: exit slot must be 0 or 1");
     }
 
     void* const patch_addr = from_tb.exit_patch_addrs[slot];
     if (patch_addr == nullptr || to_tb.entry == nullptr) {
-        return;
+        return Status::Ok();
     }
 
     const auto existing = active_patches_.find(patch_addr);
     if (existing != active_patches_.end() && existing->second.target_entry == to_tb.entry) {
-        return;
+        return Status::Ok();
     }
 
     // Capture the original unpatched `B direct_stub` word before overwriting so
@@ -164,7 +164,10 @@ void TbCache::Chain(CompiledTb& from_tb, uint8_t slot, const CompiledTb& to_tb) 
         have_orig = true;
     }
 
-    backend_.PatchDirectJump(code_cache_, patch_addr, to_tb.entry);
+    const Status patch_status = backend_.PatchDirectJump(code_cache_, patch_addr, to_tb.entry);
+    if (!patch_status.IsOk()) {
+        return patch_status;
+    }
 
     // Any cross-page target (or page-straddling 0x...FFE start PC on either side)
     // depends on the active Sv39 virtual-to-physical translation and must be
@@ -192,6 +195,7 @@ void TbCache::Chain(CompiledTb& from_tb, uint8_t slot, const CompiledTb& to_tb) 
     if (stats_ != nullptr) {
         ++stats_->direct_chain_hits;
     }
+    return Status::Ok();
 }
 
 void TbCache::FlushVaddrCache() {
@@ -217,7 +221,9 @@ void TbCache::FlushVaddrCache() {
                 continue;
             }
             if (IsActiveCodeU32(code_cache_, patch_addr)) {
-                code_cache_.PatchU32(patch_addr, it->second.orig_insn);
+                const Status unchain_st = code_cache_.PatchU32(patch_addr, it->second.orig_insn);
+                assert(unchain_st.IsOk());
+                (void)unchain_st;
             }
             active_patches_.erase(it);
         }

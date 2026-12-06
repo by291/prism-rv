@@ -9,10 +9,10 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
-#include <stdexcept>
 #include <vector>
 
 #include "core/cpu_state.hpp"
+#include "core/status.hpp"
 #include "core/types.hpp"
 #include "ir/ir_block.hpp"
 #include "jit/arm64/trampoline.hpp"
@@ -94,7 +94,8 @@ extern "C" uint64_t VerifyAbiAndAlignmentCb(prism::CpuState* cpu, uint64_t arg1)
 
 class MockJitBackend final : public prism::JitBackend {
   public:
-    prism::CompiledTb Compile(const prism::IrBlock& block, prism::CodeCache& cache) override {
+    prism::Result<prism::CompiledTb> Compile(const prism::IrBlock& block,
+                                             prism::CodeCache& cache) override {
         prism::CompiledTb tb{};
         const uint32_t nop_insn = 0xD503201FU;
         tb.entry = cache.Emit(reinterpret_cast<const uint8_t*>(&nop_insn), sizeof(nop_insn), 16);
@@ -104,17 +105,20 @@ class MockJitBackend final : public prism::JitBackend {
         return tb;
     }
 
-    void PatchDirectJump(prism::CodeCache& cache, void* patch_addr, void* target_entry) override {
+    prism::Status PatchDirectJump(prism::CodeCache& cache, void* patch_addr,
+                                  void* target_entry) override {
         (void)target_entry;
         const uint32_t nop_insn = 0xD503201FU;
-        cache.PatchU32(patch_addr, nop_insn);
+        return cache.PatchU32(patch_addr, nop_insn);
     }
 };
 
 TEST(JitRuntimeTest, JitMemoryAllocationNestedWriteScopeAndMoveSemantics) {
     // Zero-byte allocation produces an empty region cleanly.
     {
-        prism::JitMemory empty(0);
+        auto empty_res = prism::JitMemory::Create(0);
+        ASSERT_TRUE(empty_res.IsOk()) << empty_res.GetStatus().Message();
+        const prism::JitMemory& empty = empty_res.Value();
         EXPECT_EQ(empty.Base(), nullptr);
         EXPECT_EQ(empty.Size(), 0U);
     }
@@ -124,7 +128,9 @@ TEST(JitRuntimeTest, JitMemoryAllocationNestedWriteScopeAndMoveSemantics) {
     const size_t page_size = static_cast<size_t>(raw_page);
 
     // Small allocation rounds up to host OS page size (16 KiB on Apple Silicon).
-    prism::JitMemory mem(64);
+    auto mem_res = prism::JitMemory::Create(64);
+    ASSERT_TRUE(mem_res.IsOk()) << mem_res.GetStatus().Message();
+    prism::JitMemory mem = std::move(mem_res).Value();
     ASSERT_NE(mem.Base(), nullptr);
     EXPECT_GE(mem.Size(), 64U);
     EXPECT_EQ(mem.Size() % page_size, 0U);
@@ -163,7 +169,9 @@ TEST(JitRuntimeTest, JitMemoryAllocationNestedWriteScopeAndMoveSemantics) {
     EXPECT_EQ(moved.Base(), expected_base);
     EXPECT_EQ(moved.Size(), expected_size);
 
-    prism::JitMemory moved_into(1);
+    auto moved_into_res = prism::JitMemory::Create(1);
+    ASSERT_TRUE(moved_into_res.IsOk()) << moved_into_res.GetStatus().Message();
+    prism::JitMemory moved_into = std::move(moved_into_res).Value();
     moved_into = std::move(moved);
     EXPECT_EQ(moved.Base(), nullptr);
     EXPECT_EQ(moved.Size(), 0U);
@@ -172,7 +180,9 @@ TEST(JitRuntimeTest, JitMemoryAllocationNestedWriteScopeAndMoveSemantics) {
 }
 
 TEST(JitRuntimeTest, CodeCacheEmitAlignmentCapacityAndPatchGuards) {
-    prism::CodeCache cache(64);
+    auto cache_res = prism::CodeCache::Create(64);
+    ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
+    prism::CodeCache cache = std::move(cache_res).Value();
     EXPECT_EQ(cache.CapacityBytes(), 64U);
     EXPECT_EQ(cache.UsedBytes(), 0U);
     EXPECT_EQ(cache.RemainingBytes(), 64U);
@@ -196,18 +206,32 @@ TEST(JitRuntimeTest, CodeCacheEmitAlignmentCapacityAndPatchGuards) {
     EXPECT_EQ(cache.Emit(too_big.data(), too_big.size(), 16), nullptr);
     EXPECT_EQ(cache.UsedBytes(), 36U);
 
-    // `patch_u32` rejects null, misaligned, and out-of-range addresses.
-    EXPECT_THROW(cache.PatchU32(nullptr, 0xD503201FU), std::invalid_argument);
-    EXPECT_THROW(cache.PatchU32(p0 + 1, 0xD503201FU), std::invalid_argument);
-    EXPECT_THROW(cache.PatchU32(p1 + 4, 0xD503201FU), std::out_of_range);
+    // `PatchU32` rejects null, misaligned, and out-of-range addresses.
+    const prism::Status null_st = cache.PatchU32(nullptr, 0xD503201FU);
+    EXPECT_FALSE(null_st.IsOk());
+    EXPECT_EQ(null_st.Code(), prism::ErrorCode::INVALID_ARGUMENT);
+
+    const prism::Status unaligned_st = cache.PatchU32(p0 + 1, 0xD503201FU);
+    EXPECT_FALSE(unaligned_st.IsOk());
+    EXPECT_EQ(unaligned_st.Code(), prism::ErrorCode::INVALID_ARGUMENT);
+
+    const prism::Status beyond_used_st = cache.PatchU32(p1 + 4, 0xD503201FU);
+    EXPECT_FALSE(beyond_used_st.IsOk());
+    EXPECT_EQ(beyond_used_st.Code(), prism::ErrorCode::OUT_OF_RANGE);
 
     uint8_t outside_buf[8]{};
-    EXPECT_THROW(cache.PatchU32(outside_buf, 0xD503201FU), std::out_of_range);
+    const prism::Status outside_st = cache.PatchU32(outside_buf, 0xD503201FU);
+    EXPECT_FALSE(outside_st.IsOk());
+    EXPECT_EQ(outside_st.Code(), prism::ErrorCode::OUT_OF_RANGE);
 }
 
 TEST(JitRuntimeTest, TrampolineAbiAlignmentSpillSlotsAndCallback) {
-    prism::Arm64Trampoline trampoline;
-    prism::CodeCache cache(1024 * 1024);
+    auto trampoline_res = prism::Arm64Trampoline::Create();
+    ASSERT_TRUE(trampoline_res.IsOk()) << trampoline_res.GetStatus().Message();
+    prism::Arm64Trampoline trampoline = std::move(trampoline_res).Value();
+    auto cache_res = prism::CodeCache::Create(1024 * 1024);
+    ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
+    prism::CodeCache cache = std::move(cache_res).Value();
 
     g_abi_log = AbiCallbackLog{};
 
@@ -284,7 +308,11 @@ TEST(JitRuntimeTest, TrampolineAbiAlignmentSpillSlotsAndCallback) {
     uint8_t* entry = cache.Emit(bytes.data(), bytes.size(), 16);
     ASSERT_NE(entry, nullptr);
 
-    trampoline.Enter(cpu, entry);
+    const prism::Status bad_enter = trampoline.Enter(cpu, nullptr);
+    EXPECT_FALSE(bad_enter.IsOk());
+    EXPECT_EQ(bad_enter.Code(), prism::ErrorCode::INVALID_ARGUMENT);
+
+    ASSERT_TRUE(trampoline.Enter(cpu, entry).IsOk());
 
     EXPECT_EQ(g_abi_log.call_count, 1U);
     EXPECT_EQ(g_abi_log.seen_cpu, &cpu);
@@ -305,8 +333,12 @@ TEST(JitRuntimeTest, TrampolineAbiAlignmentSpillSlotsAndCallback) {
 }
 
 TEST(JitRuntimeTest, PatchU32UpdatesExecutedCodeWithICacheInvalidation) {
-    prism::Arm64Trampoline trampoline;
-    prism::CodeCache cache(1024 * 1024);
+    auto trampoline_res = prism::Arm64Trampoline::Create();
+    ASSERT_TRUE(trampoline_res.IsOk()) << trampoline_res.GetStatus().Message();
+    prism::Arm64Trampoline trampoline = std::move(trampoline_res).Value();
+    auto cache_res = prism::CodeCache::Create(1024 * 1024);
+    ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
+    prism::CodeCache cache = std::move(cache_res).Value();
 
     asmjit::CodeHolder code;
     ASSERT_EQ(code.init(asmjit::Environment::host()), asmjit::kErrorOk);
@@ -330,22 +362,26 @@ TEST(JitRuntimeTest, PatchU32UpdatesExecutedCodeWithICacheInvalidation) {
 
     prism::CpuState cpu{};
     cpu.exec_budget = 100ULL;
-    trampoline.Enter(cpu, entry);
+    ASSERT_TRUE(trampoline.Enter(cpu, entry).IsOk());
     EXPECT_EQ(cpu.gpr[1], 1ULL);
     EXPECT_EQ(cpu.exec_budget, 99ULL);
 
     // Patch `MOVZ x0, #1` -> `MOVZ x0, #2` (`0xD2800040`) in place under W^X + icache flush.
     constexpr uint32_t kMovzX0Imm2 = 0xD2800040U;
-    cache.PatchU32(entry + patch_offset, kMovzX0Imm2);
+    ASSERT_TRUE(cache.PatchU32(entry + patch_offset, kMovzX0Imm2).IsOk());
 
-    trampoline.Enter(cpu, entry);
+    ASSERT_TRUE(trampoline.Enter(cpu, entry).IsOk());
     EXPECT_EQ(cpu.gpr[1], 2ULL);
     EXPECT_EQ(cpu.exec_budget, 98ULL);
 }
 
 TEST(JitRuntimeTest, CodeCacheResetPreservesDedicatedTrampolineMemory) {
-    prism::Arm64Trampoline trampoline;
-    prism::CodeCache cache(1024 * 1024);
+    auto trampoline_res = prism::Arm64Trampoline::Create();
+    ASSERT_TRUE(trampoline_res.IsOk()) << trampoline_res.GetStatus().Message();
+    prism::Arm64Trampoline trampoline = std::move(trampoline_res).Value();
+    auto cache_res = prism::CodeCache::Create(1024 * 1024);
+    ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
+    prism::CodeCache cache = std::move(cache_res).Value();
 
     EXPECT_FALSE(cache.Contains(trampoline.ExitEpilogueAddr()));
 
@@ -367,7 +403,7 @@ TEST(JitRuntimeTest, CodeCacheResetPreservesDedicatedTrampolineMemory) {
     uint8_t* tb_a = emit_set_x1_and_exit(111, 3);
     ASSERT_NE(tb_a, nullptr);
     EXPECT_GT(cache.UsedBytes(), 0U);
-    trampoline.Enter(cpu, tb_a);
+    ASSERT_TRUE(trampoline.Enter(cpu, tb_a).IsOk());
     EXPECT_EQ(cpu.gpr[1], 111ULL);
     EXPECT_EQ(cpu.exec_budget, 27ULL);
 
@@ -378,20 +414,24 @@ TEST(JitRuntimeTest, CodeCacheResetPreservesDedicatedTrampolineMemory) {
     uint8_t* tb_b = emit_set_x1_and_exit(222, 5);
     ASSERT_NE(tb_b, nullptr);
     EXPECT_EQ(tb_b, tb_a);  // Cache bumped back to base offset 0.
-    trampoline.Enter(cpu, tb_b);
+    ASSERT_TRUE(trampoline.Enter(cpu, tb_b).IsOk());
     EXPECT_EQ(cpu.gpr[1], 222ULL);
     EXPECT_EQ(cpu.exec_budget, 22ULL);
 }
 
 TEST(JitRuntimeTest, CompiledTbAndJitBackendInterface) {
-    prism::CodeCache cache(4096);
+    auto cache_res = prism::CodeCache::Create(4096);
+    ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
+    prism::CodeCache cache = std::move(cache_res).Value();
     MockJitBackend backend;
 
     prism::IrBlock block{};
     block.start_pc = 0x80000000ULL;
     block.guest_insn_count = 4;
 
-    const prism::CompiledTb tb = backend.Compile(block, cache);
+    const auto tb_res = backend.Compile(block, cache);
+    ASSERT_TRUE(tb_res.IsOk()) << tb_res.GetStatus().Message();
+    const prism::CompiledTb& tb = tb_res.Value();
     EXPECT_NE(tb.entry, nullptr);
     EXPECT_EQ(tb.code_size, 4U);
     EXPECT_EQ(tb.start_pc, 0x80000000ULL);
@@ -399,12 +439,16 @@ TEST(JitRuntimeTest, CompiledTbAndJitBackendInterface) {
     EXPECT_EQ(tb.exit_patch_addrs[0], nullptr);
     EXPECT_EQ(tb.exit_patch_addrs[1], nullptr);
 
-    backend.PatchDirectJump(cache, tb.entry, tb.entry);
+    ASSERT_TRUE(backend.PatchDirectJump(cache, tb.entry, tb.entry).IsOk());
 }
 
 TEST(JitRuntimeTest, TrampolinePreservesAllCallerCalleeSavedRegisters) {
-    prism::Arm64Trampoline trampoline;
-    prism::CodeCache cache(1024 * 1024);
+    auto trampoline_res = prism::Arm64Trampoline::Create();
+    ASSERT_TRUE(trampoline_res.IsOk()) << trampoline_res.GetStatus().Message();
+    prism::Arm64Trampoline trampoline = std::move(trampoline_res).Value();
+    auto cache_res = prism::CodeCache::Create(1024 * 1024);
+    ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
+    prism::CodeCache cache = std::move(cache_res).Value();
 
     // Target TB snippet that intentionally overwrites every allocatable
     // callee-saved register (`x21`–`x27`) plus reserved `x28` and scratch/caller

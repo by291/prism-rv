@@ -33,6 +33,7 @@
 
 #include "core/cpu_state.hpp"
 #include "core/isa_config.hpp"
+#include "core/status.hpp"
 #include "core/types.hpp"
 
 namespace prism {
@@ -168,7 +169,7 @@ class CsrBank {
     explicit CsrBank(const IsaConfig& isa);
 
     // Registers (or replaces) a CSR descriptor for a 12-bit CSR address.
-    void RegisterCsr(CsrDescriptor desc);
+    Status RegisterCsr(CsrDescriptor desc);
 
     // Attempts a privilege- and extension-checked CSR read.
     CsrResult Read(uint16_t addr, const CpuState& cpu) const;
@@ -215,6 +216,7 @@ class CsrBank {
     uint64_t ReadMtime() const;
     bool SstcTimerActive() const noexcept;
 
+    void RegisterCsrUnchecked(CsrDescriptor desc);
     void RegisterUnprivilegedCsrs();
     void RegisterSupervisorCsrs();
     void RegisterMachineCsrs();
