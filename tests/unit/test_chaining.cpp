@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <vector>
 
 #include "core/cpu_state.hpp"
@@ -21,12 +22,10 @@
 #include "ir/ir_block.hpp"
 #include "ir/ir_builder.hpp"
 #include "ir/ir_verifier.hpp"
-#if defined(PRISM_HOST_ARM64)
-#include "jit/arm64/arm64_backend.hpp"
-#include "jit/arm64/trampoline.hpp"
-#endif
 #include "jit/code_cache.hpp"
 #include "jit/jit_backend.hpp"
+#include "jit/jit_target.hpp"
+#include "jit/jit_trampoline.hpp"
 #include "jit/reg_alloc.hpp"
 #include "jit/target_reg_info.hpp"
 #include "jit/tb_cache.hpp"
@@ -39,10 +38,6 @@ namespace {
 using prism::AccessType;
 using prism::Addr;
 using prism::AddressSpace;
-#if defined(PRISM_HOST_ARM64)
-using prism::Arm64Backend;
-using prism::Arm64Trampoline;
-#endif
 using prism::CachedTb;
 using prism::CodeCache;
 using prism::CompiledTb;
@@ -51,7 +46,10 @@ using prism::CsrBank;
 using prism::ExecStats;
 using prism::IrBlock;
 using prism::IsaConfig;
+using prism::JitBackend;
+using prism::JitBackendOptions;
 using prism::JitExitReason;
+using prism::JitTrampoline;
 using prism::JumpCacheEntry;
 using prism::Mmu;
 using prism::PrivMode;
@@ -59,6 +57,7 @@ using prism::RegIdx;
 using prism::RuntimeEnv;
 using prism::RuntimeHelperTable;
 using prism::SoftTlb;
+using prism::TargetRegInfo;
 using prism::TbCache;
 using prism::TbKey;
 using prism::Translator;
@@ -66,7 +65,15 @@ using prism::Translator;
 constexpr Addr kDramBase = 0x8000'0000ULL;
 constexpr size_t kDramSize = 256ULL * 1024ULL;
 
+#if defined(PRISM_HOST_ARM64) || defined(PRISM_HOST_X86_64)
+
+TargetRegInfo HostTargetRegInfo() {
 #if defined(PRISM_HOST_ARM64)
+  return prism::MakeArm64TargetRegInfo();
+#else
+  return prism::MakeX86_64TargetRegInfo();
+#endif
+}
 
 constexpr uint64_t kPteV = 1ULL << 0;
 constexpr uint64_t kPteR = 1ULL << 1;
@@ -178,9 +185,13 @@ struct JitHarness {
   CpuState cpu{};
   RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
   Translator translator{isa, helpers};
-  Arm64Trampoline trampoline = Arm64Trampoline::Create().Value();
+  const JitTrampoline& trampoline = *prism::GetSharedHostTrampoline().Value();
   CodeCache code_cache = CodeCache::Create(4ULL * 1024ULL * 1024ULL).Value();
-  Arm64Backend backend{trampoline, helpers, prism::Arm64BackendConfig{.enable_inline_stats = true}};
+  std::unique_ptr<JitBackend> backend_ptr =
+      prism::CreateHostJitBackend(trampoline, helpers,
+                                  JitBackendOptions{.enable_inline_stats = true})
+          .Value();
+  JitBackend& backend = *backend_ptr;
   TbCache tb_cache{code_cache, backend, &stats};
   Mmu mmu{bus, tlb, [this](uint64_t /*paddr*/) {
             tb_cache.FlushAll();
@@ -899,7 +910,7 @@ TEST(ChainingTest, ExitIndirectWithSpilledTargetProbesJumpCacheCleanly) {
   prism::IrBlock ir = b.TakeBlock();
   std::string err;
   ASSERT_TRUE(prism::VerifyIr(ir, &err)) << err;
-  const prism::RegAllocResult ra = prism::AllocateRegisters(ir, prism::MakeArm64TargetRegInfo());
+  const prism::RegAllocResult ra = prism::AllocateRegisters(ir, HostTargetRegInfo());
   ASSERT_TRUE(ra.locations[spilled_target].is_spilled)
       << "Expected target temp to be spilled under 31-temp pressure";
 
@@ -920,18 +931,20 @@ TEST(ChainingTest, ExitIndirectWithSpilledTargetProbesJumpCacheCleanly) {
 }
 
 TEST(ChainingTest, TbCacheEdgeCasesNullEntriesSlotBoundsAndExhaustionFlush) {
-  auto trampoline_res = Arm64Trampoline::Create();
+  auto trampoline_res = prism::GetSharedHostTrampoline();
   ASSERT_TRUE(trampoline_res.IsOk()) << trampoline_res.GetStatus().Message();
-  Arm64Trampoline trampoline = std::move(trampoline_res).Value();
+  const JitTrampoline& trampoline = *trampoline_res.Value();
   auto small_cache_res = CodeCache::Create(4096);
   ASSERT_TRUE(small_cache_res.IsOk()) << small_cache_res.GetStatus().Message();
   CodeCache small_cache = std::move(small_cache_res).Value();
   RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
-  Arm64Backend backend(trampoline, helpers);
+  auto backend_res = prism::CreateHostJitBackend(trampoline, helpers);
+  ASSERT_TRUE(backend_res.IsOk()) << backend_res.GetStatus().Message();
+  JitBackend& backend = *backend_res.Value();
   ExecStats stats{};
   TbCache tb_cache(small_cache, backend, &stats);
 
-  // Static layout invariants for ARM64 `JumpCache` probe (`ldp` + `lsl #4`).
+  // Static layout invariants for inline `JumpCache` probe (16-byte entries, 2048 slots).
   static_assert(sizeof(JumpCacheEntry) == 16);
   static_assert(alignof(JumpCacheEntry) == 16);
   static_assert(prism::kJumpCacheSize == 2048);
@@ -1702,7 +1715,7 @@ TEST(ChainingTest, PatchOwnerTombstonesLiveTbCountMultiVaAndClassifyChain) {
   }
 }
 
-#endif  // defined(PRISM_HOST_ARM64)
+#endif  // defined(PRISM_HOST_ARM64) || defined(PRISM_HOST_X86_64)
 
 TEST(ChainingTest, VariableLengthFiveByteUnalignedChainingAndUnchaining) {
   // Mock backend simulating an x86_64 backend emitting 5-byte `jmp rel32`
