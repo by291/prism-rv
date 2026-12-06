@@ -31,6 +31,7 @@
 //    spilling.
 // =============================================================================
 
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -53,10 +54,48 @@ struct RegAllocResult {
   uint32_t used_callee_saved_mask = 0;  // Bit `r` set iff callee-saved `PhysReg r` (< 32) used.
 };
 
-// Performs intra-TB linear-scan register allocation over `block` for `target`.
-// When `elided_temps` is non-null, any temp with `(*elided_temps)[t] != 0`
-// (for example, a `CONST_I64` folded into an ARM64 immediate operand) is
-// skipped and consumes neither a physical register nor a stack spill slot.
+// Reusable per-hart scratch buffers eliminating per-TB heap allocations in `AllocateRegisters`.
+struct RegAllocScratch {
+  struct LiveInterval {
+    IrTemp temp = kInvalidTemp;
+    size_t start = 0;
+    size_t end = 0;
+    bool crosses_call = false;
+  };
+
+  struct ActiveEntry {
+    size_t interval_idx = 0;
+    PhysReg reg = kNoPhysReg;
+    bool is_callee_pool = false;
+    size_t pool_slot = 0;
+    size_t end = 0;
+  };
+
+  struct IntervalAssignment {
+    bool is_spilled = false;
+    PhysReg reg = kNoPhysReg;
+    bool is_callee_pool = false;
+  };
+
+  std::vector<LiveInterval> per_temp;
+  std::vector<uint8_t> referenced;
+  std::vector<size_t> call_sites;
+  std::vector<LiveInterval> intervals;
+  std::vector<uint8_t> caller_in_use;
+  std::vector<uint8_t> callee_in_use;
+  std::vector<ActiveEntry> active;
+  std::vector<IntervalAssignment> assignments;
+  std::vector<size_t> slot_ends;
+};
+
+// Performs intra-TB linear-scan register allocation over `block` for `target`,
+// reusing caller-owned `scratch` and writing into `out_result` with zero per-TB
+// steady-state heap allocations.
+void AllocateRegisters(const IrBlock& block, const TargetRegInfo& target,
+                       const std::vector<uint8_t>* elided_temps, RegAllocScratch& scratch,
+                       RegAllocResult& out_result);
+
+// Convenience overload allocating temporary scratch and returning a fresh `RegAllocResult`.
 RegAllocResult AllocateRegisters(const IrBlock& block, const TargetRegInfo& target,
                                  const std::vector<uint8_t>* elided_temps = nullptr);
 

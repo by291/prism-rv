@@ -17,29 +17,9 @@ namespace prism {
 
 namespace {
 
-// Closed live range `[start, end]` for one referenced `IrTemp`.
-struct LiveInterval {
-  IrTemp temp = kInvalidTemp;
-  size_t start = std::numeric_limits<size_t>::max();
-  size_t end = 0;
-  bool crosses_call = false;
-};
-
-// Tracks which register pool owns an active interval's assigned `PhysReg`.
-struct ActiveEntry {
-  size_t interval_idx = 0;
-  PhysReg reg = kNoPhysReg;
-  bool is_callee_pool = false;
-  size_t pool_slot = 0;
-  size_t end = 0;
-};
-
-// Allocation outcome for one `LiveInterval` prior to spill-slot coloring.
-struct IntervalAssignment {
-  bool is_spilled = false;
-  PhysReg reg = kNoPhysReg;
-  bool is_callee_pool = false;
-};
+using LiveInterval = RegAllocScratch::LiveInterval;
+using ActiveEntry = RegAllocScratch::ActiveEntry;
+using IntervalAssignment = RegAllocScratch::IntervalAssignment;
 
 // Invokes `fn(temp)` for every source `IrTemp` operand read by `inst`.
 template <typename Fn>
@@ -109,17 +89,18 @@ void ForEachUse(const IrInst& inst, Fn&& fn) {
 
 // Computes closed `[first_touch, last_touch]` intervals and `crosses_call`
 // flags for all referenced non-elided temporaries, sorted by `(start, end, temp)`.
-std::vector<LiveInterval> BuildLiveIntervals(const IrBlock& block,
-                                             const std::vector<uint8_t>* elided_temps) {
-  if (block.temp_count == 0 || block.insts.empty()) {
-    return {};
+void BuildLiveIntervals(const IrBlock& block, const std::vector<uint8_t>* elided_temps,
+                        RegAllocScratch& s) {
+  s.intervals.clear();
+  if (block.temp_count == 0U || block.insts.empty()) {
+    return;
   }
 
-  std::vector<LiveInterval> per_temp(block.temp_count);
-  std::vector<uint8_t> referenced(block.temp_count, 0U);
-  std::vector<size_t> call_sites;
+  s.per_temp.resize(block.temp_count);
+  s.referenced.assign(block.temp_count, 0U);
+  s.call_sites.clear();
 
-  auto touch = [&](IrTemp temp, size_t idx) {
+  auto touch = [&](IrTemp temp, size_t idx) noexcept {
     if (temp == kInvalidTemp || temp >= block.temp_count) {
       return;
     }
@@ -128,11 +109,14 @@ std::vector<LiveInterval> BuildLiveIntervals(const IrBlock& block,
     if (elided_temps != nullptr && temp < elided_temps->size() && (*elided_temps)[temp] != 0U) {
       return;
     }
-    referenced[temp] = 1U;
-    LiveInterval& iv = per_temp[temp];
-    iv.temp = temp;
-    iv.start = std::min(iv.start, idx);
-    iv.end = std::max(iv.end, idx);
+    if (s.referenced[temp] == 0U) {
+      s.referenced[temp] = 1U;
+      s.per_temp[temp] = LiveInterval{temp, idx, idx, false};
+    } else {
+      LiveInterval& iv = s.per_temp[temp];
+      iv.start = std::min(iv.start, idx);
+      iv.end = std::max(iv.end, idx);
+    }
   };
 
   const size_t inst_count = block.insts.size();
@@ -143,50 +127,57 @@ std::vector<LiveInterval> BuildLiveIntervals(const IrBlock& block,
     // (SoftTLB misses call `helper_load_slow`/`helper_store_slow`), clobbering
     // all caller-saved host registers.
     if (IrOpCanTrap(inst.op)) {
-      call_sites.push_back(i);
+      s.call_sites.push_back(i);
     }
 
     ForEachUse(inst, [&](IrTemp src) { touch(src, i); });
     touch(inst.dst, i);
   }
 
-  std::vector<LiveInterval> intervals;
-  intervals.reserve(block.temp_count);
+  if (s.intervals.capacity() < block.temp_count) {
+    s.intervals.reserve(block.temp_count);
+  }
+
   for (IrTemp t = 0; t < block.temp_count; ++t) {
-    if (referenced[t] == 0U) {
+    if (s.referenced[t] == 0U) {
       continue;
     }
-    LiveInterval iv = per_temp[t];
+    LiveInterval iv = s.per_temp[t];
     // Strictly `start < c < end`: values defined AT `c` (written after call
     // returns) or consumed AT `c` and never read later (read before call) do
     // not need to survive across `c`.
-    if (iv.start < iv.end && !call_sites.empty()) {
-      const auto it = std::lower_bound(call_sites.begin(), call_sites.end(), iv.start + 1);
-      iv.crosses_call = (it != call_sites.end() && *it < iv.end);
+    if (iv.start < iv.end && !s.call_sites.empty()) {
+      const auto it = std::lower_bound(s.call_sites.begin(), s.call_sites.end(), iv.start + 1U);
+      iv.crosses_call = (it != s.call_sites.end() && *it < iv.end);
     }
-    intervals.push_back(iv);
+    s.intervals.push_back(iv);
   }
 
-  std::sort(intervals.begin(), intervals.end(), [](const LiveInterval& a, const LiveInterval& b) {
-    if (a.start != b.start) {
-      return a.start < b.start;
-    }
-    if (a.end != b.end) {
-      return a.end < b.end;
-    }
-    return a.temp < b.temp;
-  });
-
-  return intervals;
+  std::sort(s.intervals.begin(), s.intervals.end(),
+            [](const LiveInterval& a, const LiveInterval& b) {
+              if (a.start != b.start) {
+                return a.start < b.start;
+              }
+              if (a.end != b.end) {
+                return a.end < b.end;
+              }
+              return a.temp < b.temp;
+            });
 }
 
-// Encapsulates free-register tracking and Poletto & Sarkar active-list state.
+// Encapsulates free-register tracking and Poletto & Sarkar active-list state
+// backed by caller-owned `RegAllocScratch` vectors.
 class LinearScanState {
  public:
-  explicit LinearScanState(const TargetRegInfo& target)
+  LinearScanState(const TargetRegInfo& target, RegAllocScratch& scratch)
       : target_(target),
-        caller_in_use_(target.caller_saved.size(), 0U),
-        callee_in_use_(target.callee_saved.size(), 0U) {}
+        caller_in_use_(scratch.caller_in_use),
+        callee_in_use_(scratch.callee_in_use),
+        active_(scratch.active) {
+    caller_in_use_.assign(target.caller_saved.size(), 0U);
+    callee_in_use_.assign(target.callee_saved.size(), 0U);
+    active_.clear();
+  }
 
   void ExpireOldIntervals(size_t current_start) {
     // Intervals are closed `[start, end]`, so an active interval expires only
@@ -249,9 +240,9 @@ class LinearScanState {
     std::vector<uint8_t>& in_use = use_callee ? callee_in_use_ : caller_in_use_;
     for (size_t slot = 0; slot < pool.size(); ++slot) {
       const PhysReg reg = pool[slot];
-      if (in_use[slot] == 0U && reg != kNoPhysReg && !reg_in_use_[reg]) {
+      if (in_use[slot] == 0U && reg != kNoPhysReg && reg_in_use_[reg] == 0U) {
         in_use[slot] = 1U;
-        reg_in_use_[reg] = true;
+        reg_in_use_[reg] = 1U;
         out = IntervalAssignment{
             .is_spilled = false,
             .reg = reg,
@@ -276,7 +267,7 @@ class LinearScanState {
       in_use[entry.pool_slot] = 0U;
     }
     if (entry.reg != kNoPhysReg) {
-      reg_in_use_[entry.reg] = false;
+      reg_in_use_[entry.reg] = 0U;
     }
   }
 
@@ -314,10 +305,10 @@ class LinearScanState {
   }
 
   const TargetRegInfo& target_;
-  std::vector<uint8_t> caller_in_use_;
-  std::vector<uint8_t> callee_in_use_;
-  std::array<bool, 256> reg_in_use_{};
-  std::vector<ActiveEntry> active_;
+  std::vector<uint8_t>& caller_in_use_;
+  std::vector<uint8_t>& callee_in_use_;
+  std::array<uint8_t, 256> reg_in_use_{};
+  std::vector<ActiveEntry>& active_;
 };
 
 // Colors all spilled intervals (already sorted by `start` ascending) with stack
@@ -325,8 +316,8 @@ class LinearScanState {
 // overlapping ones (including retroactively evicted temps) never collide.
 uint32_t AssignSpillSlots(const std::vector<LiveInterval>& intervals,
                           const std::vector<IntervalAssignment>& assignments, uint32_t slot_bytes,
-                          std::vector<TempLocation>& locations) {
-  std::vector<size_t> slot_ends;
+                          std::vector<size_t>& slot_ends, std::vector<TempLocation>& locations) {
+  slot_ends.clear();
   for (size_t i = 0; i < intervals.size(); ++i) {
     if (!assignments[i].is_spilled) {
       continue;
@@ -362,46 +353,56 @@ uint32_t AssignSpillSlots(const std::vector<LiveInterval>& intervals,
 
 }  // namespace
 
-RegAllocResult AllocateRegisters(const IrBlock& block, const TargetRegInfo& target,
-                                 const std::vector<uint8_t>* elided_temps) {
-  RegAllocResult result{};
-  result.locations.assign(block.temp_count, TempLocation{});
+void AllocateRegisters(const IrBlock& block, const TargetRegInfo& target,
+                       const std::vector<uint8_t>* elided_temps, RegAllocScratch& scratch,
+                       RegAllocResult& out_result) {
+  out_result.locations.assign(block.temp_count, TempLocation{});
+  out_result.spill_bytes_needed = 0U;
+  out_result.used_callee_saved_mask = 0U;
 
-  const std::vector<LiveInterval> intervals = BuildLiveIntervals(block, elided_temps);
+  BuildLiveIntervals(block, elided_temps, scratch);
+  const std::vector<LiveInterval>& intervals = scratch.intervals;
   if (intervals.empty()) {
-    return result;
+    return;
   }
 
-  LinearScanState state(target);
-  std::vector<IntervalAssignment> assignments(intervals.size());
+  LinearScanState state(target, scratch);
+  scratch.assignments.assign(intervals.size(), IntervalAssignment{});
 
   for (size_t i = 0; i < intervals.size(); ++i) {
     const LiveInterval& iv = intervals[i];
     state.ExpireOldIntervals(iv.start);
-    if (!state.TryAllocateFree(iv.crosses_call, i, iv.end, assignments[i])) {
-      state.SpillOrEvict(iv, i, assignments);
+    if (!state.TryAllocateFree(iv.crosses_call, i, iv.end, scratch.assignments[i])) {
+      state.SpillOrEvict(iv, i, scratch.assignments);
     }
   }
 
   for (size_t i = 0; i < intervals.size(); ++i) {
-    const IntervalAssignment& assign = assignments[i];
+    const IntervalAssignment& assign = scratch.assignments[i];
     if (assign.is_spilled) {
       continue;
     }
     const LiveInterval& iv = intervals[i];
-    result.locations[iv.temp] = TempLocation{
+    out_result.locations[iv.temp] = TempLocation{
         .is_spilled = false,
         .reg = assign.reg,
         .spill_offset = 0,
     };
     if (assign.is_callee_pool && assign.reg < 32) {
-      result.used_callee_saved_mask |= (uint32_t{1} << assign.reg);
+      out_result.used_callee_saved_mask |= (uint32_t{1} << assign.reg);
     }
   }
 
   const uint32_t slot_bytes = target.spill_slot_bytes == 0 ? 8U : target.spill_slot_bytes;
-  result.spill_bytes_needed =
-      AssignSpillSlots(intervals, assignments, slot_bytes, result.locations);
+  out_result.spill_bytes_needed = AssignSpillSlots(intervals, scratch.assignments, slot_bytes,
+                                                   scratch.slot_ends, out_result.locations);
+}
+
+RegAllocResult AllocateRegisters(const IrBlock& block, const TargetRegInfo& target,
+                                 const std::vector<uint8_t>* elided_temps) {
+  RegAllocScratch scratch{};
+  RegAllocResult result{};
+  AllocateRegisters(block, target, elided_temps, scratch, result);
   return result;
 }
 

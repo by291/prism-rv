@@ -38,16 +38,16 @@ void HandleFetchFailure(CpuState& cpu, IrBuilder& builder, TransContext& ctx, ui
   }
 }
 
-IrBlock FinalizeBlock(IrBuilder& builder) {
+IrBlock FinalizeBlock(IrBuilder& builder, IrOptScratch& opt_scratch) {
   IrBlock block = builder.TakeBlock();
 #ifndef NDEBUG
   std::string pre_err;
-  assert(verify_ir(block, &pre_err) && "IR verification failed before optimization");
+  assert(VerifyIr(block, &pre_err) && "IR verification failed before optimization");
 #endif
-  OptimizeIr(block);
+  OptimizeIr(block, opt_scratch);
 #ifndef NDEBUG
   std::string post_err;
-  assert(verify_ir(block, &post_err) && "IR verification failed after optimization");
+  assert(VerifyIr(block, &post_err) && "IR verification failed after optimization");
 #endif
   return block;
 }
@@ -82,7 +82,7 @@ IrBlock Translator::TranslateBlock(CpuState& cpu, const CsrBank& csrs, Mmu& mmu,
     builder.SetCurrentGuestPc(start_pc, 0);
     (void)EmitTrapExit(ctx, static_cast<uint64_t>(ExceptionCode::INSTRUCTION_ADDRESS_MISALIGNED),
                        start_pc);
-    return FinalizeBlock(builder);
+    return FinalizeBlock(builder, opt_scratch_);
   }
 
   while (insns < limit) {
@@ -142,7 +142,7 @@ IrBlock Translator::TranslateBlock(CpuState& cpu, const CsrBank& csrs, Mmu& mmu,
     }
   }
 
-  return FinalizeBlock(builder);
+  return FinalizeBlock(builder, opt_scratch_);
 }
 
 }  // namespace prism

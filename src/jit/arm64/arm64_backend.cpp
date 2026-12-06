@@ -113,11 +113,14 @@ enum class FoldSlot : uint8_t {
 
 // Backend-internal immediate-folding and branch-target plan for one `IrBlock`.
 struct Arm64FoldingPlan {
-  std::vector<uint8_t> elided_temps;      // Non-zero iff `CONST_I64` needs no reg/materialization.
-  std::vector<uint8_t> is_const;          // Non-zero iff temp has a single `CONST_I64` def.
-  std::vector<uint64_t> const_val;        // Constant value for single-def `CONST_I64` temps.
-  std::vector<FoldSlot> fold_slot;        // Per-instruction immediate-folding choice.
-  std::vector<uint8_t> is_branch_target;  // Non-zero iff any `BRANCH_COND` targets this inst.
+  std::vector<uint8_t> elided_temps;       // Non-zero iff `CONST_I64` needs no reg/materialization.
+  std::vector<uint8_t> is_const;           // Non-zero iff temp has a single `CONST_I64` def.
+  std::vector<uint64_t> const_val;         // Constant value for single-def `CONST_I64` temps.
+  std::vector<FoldSlot> fold_slot;         // Per-instruction immediate-folding choice.
+  std::vector<uint8_t> is_branch_target;   // Non-zero iff any `BRANCH_COND` targets this inst.
+  std::vector<uint32_t> def_count;         // Reusable scratch: per-temp def counts.
+  std::vector<uint32_t> use_count;         // Reusable scratch: per-temp use counts.
+  std::vector<uint32_t> folded_use_count;  // Reusable scratch: per-temp folded use counts.
 };
 
 // Tracks whether ARM64 NZCV flags currently reflect the comparison of a prior
@@ -158,20 +161,21 @@ bool CanFoldCmp64(uint64_t val) noexcept {
 // Scans a verified `IrBlock` once to identify single-definition `CONST_I64`
 // temporaries eligible for ARM64 immediate folding, per-instruction fold slots,
 // and branch-target indices (for conservative `LiveNzcv` invalidation).
-Arm64FoldingPlan AnalyzeArm64Folding(const IrBlock& block) {
-  Arm64FoldingPlan plan{};
+void AnalyzeArm64Folding(const IrBlock& block, Arm64FoldingPlan& plan) {
   plan.elided_temps.assign(block.temp_count, 0U);
   plan.is_const.assign(block.temp_count, 0U);
-  plan.const_val.assign(block.temp_count, 0ULL);
+  plan.const_val.resize(block.temp_count);
   plan.fold_slot.assign(block.insts.size(), FoldSlot::NONE);
   plan.is_branch_target.assign(block.insts.size(), 0U);
 
-  if (block.temp_count == 0 || block.insts.empty()) {
-    return plan;
+  if (block.temp_count == 0U || block.insts.empty()) {
+    return;
   }
 
-  std::vector<uint32_t> def_count(block.temp_count, 0U);
-  std::vector<uint32_t> use_count(block.temp_count, 0U);
+  plan.def_count.assign(block.temp_count, 0U);
+  plan.use_count.assign(block.temp_count, 0U);
+  auto& def_count = plan.def_count;
+  auto& use_count = plan.use_count;
 
   auto record_use = [&](IrTemp t) {
     if (t != kInvalidTemp && t < block.temp_count) {
@@ -240,7 +244,8 @@ Arm64FoldingPlan AnalyzeArm64Folding(const IrBlock& block) {
 
   // Pass 2: pick at most one folded immediate operand per instruction and
   // track how many uses of each constant are satisfied via immediate folding.
-  std::vector<uint32_t> folded_use_count(block.temp_count, 0U);
+  plan.folded_use_count.assign(block.temp_count, 0U);
+  auto& folded_use_count = plan.folded_use_count;
   auto is_single_const = [&](IrTemp t) -> bool {
     return t != kInvalidTemp && t < block.temp_count && plan.is_const[t] != 0U;
   };
@@ -327,8 +332,6 @@ Arm64FoldingPlan AnalyzeArm64Folding(const IrBlock& block) {
       plan.elided_temps[t] = 1U;
     }
   }
-
-  return plan;
 }
 
 // Deferred out-of-line slow-path stub descriptor for `GuestLoad` / `GuestStore`.
@@ -350,7 +353,7 @@ struct EmitCtx {
   Status error = Status::Ok();
   LiveNzcv live_nzcv{};
 
-  std::vector<asmjit::Label> inst_labels;
+  std::vector<asmjit::Label>& inst_labels;
   asmjit::Label exit_budget_label;
   asmjit::Label exit_trap_label;
   asmjit::Label exit_indirect_budget_label;
@@ -362,11 +365,12 @@ struct EmitCtx {
   std::array<Addr, 2> direct_exit_targets{};
   bool needs_trap_exit = false;
   bool needs_indirect_exit = false;
-  std::vector<MemSlowStub> mem_slow_stubs;
+  std::vector<MemSlowStub>& mem_slow_stubs;
 
   EmitCtx(asmjit::a64::Assembler& assembler, const IrBlock& ir_block,
           const Arm64FoldingPlan& fold_plan, const RegAllocResult& ra,
-          const RuntimeHelperTable& helper_table, void* epilogue_addr, bool inline_stats)
+          const RuntimeHelperTable& helper_table, void* epilogue_addr, bool inline_stats,
+          std::vector<asmjit::Label>& labels_scratch, std::vector<MemSlowStub>& stubs_scratch)
       : a(assembler),
         block(ir_block),
         folding(fold_plan),
@@ -374,17 +378,24 @@ struct EmitCtx {
         helpers(helper_table),
         exit_epilogue_addr(epilogue_addr),
         enable_inline_stats(inline_stats),
+        inst_labels(labels_scratch),
         exit_budget_label(assembler.newLabel()),
         exit_trap_label(assembler.newLabel()),
         exit_indirect_budget_label(assembler.newLabel()),
         exit_indirect_miss_label(assembler.newLabel()),
         exit_epilogue_stub_label(assembler.newLabel()),
         direct_patch_labels{assembler.newLabel(), assembler.newLabel()},
-        direct_stub_labels{assembler.newLabel(), assembler.newLabel()} {
-    inst_labels.reserve(ir_block.insts.size());
+        direct_stub_labels{assembler.newLabel(), assembler.newLabel()},
+        mem_slow_stubs(stubs_scratch) {
+    // Allocate `asmjit::Label` entries ONLY for actual `BRANCH_COND` targets
+    // (typically 0 or 1 per TB), eliminating ~98% of per-instruction label work.
+    inst_labels.resize(ir_block.insts.size());
     for (size_t i = 0; i < ir_block.insts.size(); ++i) {
-      inst_labels.push_back(assembler.newLabel());
+      if (fold_plan.is_branch_target[i] != 0U) {
+        inst_labels[i] = assembler.newLabel();
+      }
     }
+    mem_slow_stubs.clear();
   }
 
   bool Ok() const noexcept { return error.IsOk(); }
@@ -968,11 +979,10 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
   asmjit::a64::Assembler& a = ctx.a;
   const IrInst& inst = ctx.block.insts[idx];
   const FoldSlot fold = ctx.folding.fold_slot[idx];
-  ctx.Check(a.bind(ctx.inst_labels[idx]), "bind inst_label");
-
   // Any incoming branch target merges control flow from another path whose
-  // NZCV flags may differ, so conservatively invalidate `live_nzcv`.
+  // NZCV flags may differ, so bind its label and invalidate `live_nzcv`.
   if (ctx.folding.is_branch_target[idx] != 0U) {
+    ctx.Check(a.bind(ctx.inst_labels[idx]), "bind inst_label");
     ctx.live_nzcv.Clear();
   }
 
@@ -1645,40 +1655,60 @@ void EmitOutOfLineStubs(EmitCtx& ctx) {
 
 }  // namespace
 
+struct Arm64Backend::CompileScratch {
+  TargetRegInfo target_reg_info = MakeArm64TargetRegInfo();
+  Arm64FoldingPlan folding;
+  RegAllocScratch regalloc_scratch;
+  RegAllocResult regalloc_result;
+  asmjit::CodeHolder code;
+  std::vector<asmjit::Label> inst_labels;
+  std::vector<MemSlowStub> mem_slow_stubs;
+  std::vector<uint8_t> emit_buf;
+};
+
 Arm64Backend::Arm64Backend(const Arm64Trampoline& trampoline, const RuntimeHelperTable& helpers,
                            Arm64BackendConfig cfg)
-    : trampoline_(trampoline), helpers_(helpers), cfg_(cfg) {}
+    : trampoline_(trampoline),
+      helpers_(helpers),
+      cfg_(cfg),
+      scratch_(std::make_unique<CompileScratch>()) {}
+
+Arm64Backend::~Arm64Backend() = default;
 
 Result<CompiledTb> Arm64Backend::Compile(const IrBlock& block, CodeCache& cache) {
-  std::string verify_err;
-  if (!VerifyIr(block, &verify_err)) {
-    return Status::Error(ErrorCode::INVALID_ARGUMENT,
-                         "Arm64Backend::Compile: invalid IrBlock: " + verify_err);
+  if (cfg_.verify_ir) {
+    std::string verify_err;
+    if (!VerifyIr(block, &verify_err)) {
+      return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                           "Arm64Backend::Compile: invalid IrBlock: " + verify_err);
+    }
   }
   if (trampoline_.ExitEpilogueAddr() == nullptr) {
     return Status::Error(ErrorCode::JIT_ERROR,
                          "Arm64Backend::Compile: trampoline exit epilogue is null");
   }
 
-  const Arm64FoldingPlan folding = AnalyzeArm64Folding(block);
-  const RegAllocResult regalloc =
-      AllocateRegisters(block, MakeArm64TargetRegInfo(), &folding.elided_temps);
-  if (regalloc.spill_bytes_needed > Arm64Trampoline::kSpillFrameBytes) {
+  CompileScratch& s = *scratch_;
+  AnalyzeArm64Folding(block, s.folding);
+  AllocateRegisters(block, s.target_reg_info, &s.folding.elided_temps, s.regalloc_scratch,
+                    s.regalloc_result);
+  if (s.regalloc_result.spill_bytes_needed > Arm64Trampoline::kSpillFrameBytes) {
     return Status::Errorf(
         ErrorCode::JIT_ERROR,
         "Arm64Backend::Compile: spill bytes ({}) exceed Arm64Trampoline::kSpillFrameBytes",
-        regalloc.spill_bytes_needed);
+        s.regalloc_result.spill_bytes_needed);
   }
 
-  asmjit::CodeHolder code;
-  if (const asmjit::Error init_err = code.init(asmjit::Environment::host());
+  // Soft-reset keeps AsmJit's internal zone slabs allocated across TB compiles.
+  s.code.reset(asmjit::ResetPolicy::kSoft);
+  if (const asmjit::Error init_err = s.code.init(asmjit::Environment::host());
       init_err != asmjit::kErrorOk) {
     return MakeAsmError(init_err, "CodeHolder::init");
   }
-  asmjit::a64::Assembler a(&code);
+  asmjit::a64::Assembler a(&s.code);
 
-  EmitCtx ctx(a, block, folding, regalloc, helpers_, trampoline_.ExitEpilogueAddr(),
-              cfg_.enable_inline_stats);
+  EmitCtx ctx(a, block, s.folding, s.regalloc_result, helpers_, trampoline_.ExitEpilogueAddr(),
+              cfg_.enable_inline_stats, s.inst_labels, s.mem_slow_stubs);
 
   // TB Entry Budget Check: if signed `exec_budget` (`x20`) is `<= 0`
   // (including negative overshoot from a chained predecessor TB), exit
@@ -1696,13 +1726,13 @@ Result<CompiledTb> Arm64Backend::Compile(const IrBlock& block, CodeCache& cache)
     return ctx.error;
   }
 
-  ctx.Check(code.flatten(), "CodeHolder::flatten");
-  ctx.Check(code.resolveUnresolvedLinks(), "CodeHolder::resolveUnresolvedLinks");
+  ctx.Check(s.code.flatten(), "CodeHolder::flatten");
+  ctx.Check(s.code.resolveUnresolvedLinks(), "CodeHolder::resolveUnresolvedLinks");
   if (!ctx.Ok()) {
     return ctx.error;
   }
 
-  const size_t code_size = code.codeSize();
+  const size_t code_size = s.code.codeSize();
   if (code_size == 0) {
     return Status::Error(ErrorCode::JIT_ERROR,
                          "Arm64Backend::Compile: empty generated machine code");
@@ -1710,19 +1740,20 @@ Result<CompiledTb> Arm64Backend::Compile(const IrBlock& block, CodeCache& cache)
 
   // All internal branches and `adr` references are PC-relative; external targets
   // use explicit 64-bit `movz`/`movk` sequences, so relocating to 0 yields
-  // position-independent code bytes ready for `CodeCache::emit`.
-  ctx.Check(code.relocateToBase(0), "CodeHolder::relocateToBase");
+  // position-independent code bytes ready for `CodeCache::Emit`.
+  ctx.Check(s.code.relocateToBase(0), "CodeHolder::relocateToBase");
   if (!ctx.Ok()) {
     return ctx.error;
   }
 
-  std::vector<uint8_t> buf(code_size);
-  ctx.Check(code.copyFlattenedData(buf.data(), code_size), "CodeHolder::copyFlattenedData");
+  s.emit_buf.resize(code_size);
+  ctx.Check(s.code.copyFlattenedData(s.emit_buf.data(), code_size),
+            "CodeHolder::copyFlattenedData");
   if (!ctx.Ok()) {
     return ctx.error;
   }
 
-  uint8_t* const entry = cache.Emit(buf.data(), code_size, 16);
+  uint8_t* const entry = cache.Emit(s.emit_buf.data(), code_size, 16);
   if (entry == nullptr) {
     return CompiledTb{};
   }
@@ -1735,7 +1766,7 @@ Result<CompiledTb> Arm64Backend::Compile(const IrBlock& block, CodeCache& cache)
   for (uint8_t slot = 0; slot < 2; ++slot) {
     if (ctx.direct_slot_used[slot]) {
       const size_t patch_off =
-          static_cast<size_t>(code.labelOffsetFromBase(ctx.direct_patch_labels[slot]));
+          static_cast<size_t>(s.code.labelOffsetFromBase(ctx.direct_patch_labels[slot]));
       tb.exit_patch_addrs[slot] = entry + patch_off;
       tb.exit_targets[slot] = ctx.direct_exit_targets[slot];
     }

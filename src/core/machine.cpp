@@ -599,6 +599,7 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
   const size_t code_cache_bytes = smp_mode ? kSmpCodeCacheBytes : CodeCache::kDefaultCapacityBytes;
   const Arm64BackendConfig backend_cfg{
       .enable_inline_stats = machine->cfg_.enable_inline_stats,
+      .verify_ir = false,
   };
 
   machine->harts_.reserve(cfg.num_harts);

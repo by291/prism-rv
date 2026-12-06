@@ -18,6 +18,8 @@
 //     `patch_direct_jump` for zero-dispatcher direct block chaining.
 // =============================================================================
 
+#include <memory>
+
 #include "core/runtime_helpers.hpp"
 #include "core/status.hpp"
 #include "ir/ir_block.hpp"
@@ -30,6 +32,7 @@ namespace prism {
 // Optional codegen toggles for `Arm64Backend`.
 struct Arm64BackendConfig {
   bool enable_inline_stats = false;  // Emit inline `tlb_hits++` / `indirect_cache_hits++`.
+  bool verify_ir = true;  // Run `VerifyIr` inside `Compile` (disabled in production JIT).
 };
 
 // Apple Silicon / Darwin AAPCS64 JIT compilation backend.
@@ -37,6 +40,7 @@ class Arm64Backend final : public JitBackend {
  public:
   Arm64Backend(const Arm64Trampoline& trampoline, const RuntimeHelperTable& helpers,
                Arm64BackendConfig cfg = {});
+  ~Arm64Backend() override;
 
   // Compiles `block` into executable ARM64 machine code inside `cache`.
   // Returns `CompiledTb{}` with `entry == nullptr` if `cache` lacks capacity.
@@ -47,9 +51,15 @@ class Arm64Backend final : public JitBackend {
   Status PatchDirectJump(CodeCache& cache, void* patch_addr, void* target_entry) override;
 
  private:
+  // Opaque per-hart reusable compilation scratch (`asmjit::CodeHolder`,
+  // folding plan, `RegAllocScratch`, and output buffer) keeping AsmJit headers
+  // private to `arm64_backend.cpp`.
+  struct CompileScratch;
+
   const Arm64Trampoline& trampoline_;
   RuntimeHelperTable helpers_;
   Arm64BackendConfig cfg_;
+  std::unique_ptr<CompileScratch> scratch_;
 };
 
 }  // namespace prism

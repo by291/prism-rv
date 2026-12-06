@@ -6,9 +6,9 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
-#include <optional>
 #include <vector>
 
 namespace prism {
@@ -16,27 +16,30 @@ namespace prism {
 namespace {
 
 // Counts how many times each `IrTemp` is assigned so copy/constant propagation
-// operates strictly on SSA (single-definition) temporaries.
-std::vector<uint32_t> CountTempDefs(const IrBlock& block) {
-  std::vector<uint32_t> defs(block.temp_count, 0);
+// operates strictly on SSA (single-definition) temporaries. Returns `true` iff
+// every defined temporary has `def_count <= 1` (pure SSA block).
+bool CountTempDefs(const IrBlock& block, std::vector<uint32_t>& defs) {
+  defs.assign(block.temp_count, 0U);
+  bool all_ssa = true;
   for (const IrInst& inst : block.insts) {
     if (inst.dst != kInvalidTemp && inst.dst < block.temp_count) {
-      ++defs[inst.dst];
+      if (++defs[inst.dst] > 1U) {
+        all_ssa = false;
+      }
     }
   }
-  return defs;
+  return all_ssa;
 }
 
 // Marks all instruction indices targeted by any `BranchCond` inside `block`.
-std::vector<uint8_t> FindBranchTargets(const IrBlock& block) {
+void FindBranchTargets(const IrBlock& block, std::vector<uint8_t>& targets) {
   const size_t n = block.insts.size();
-  std::vector<uint8_t> targets(n, 0U);
+  targets.assign(n, 0U);
   for (const IrInst& inst : block.insts) {
     if (inst.op == IrOp::BRANCH_COND && inst.imm < n) {
       targets[static_cast<size_t>(inst.imm)] = 1U;
     }
   }
-  return targets;
 }
 
 void MakeConstInst(IrInst& inst, uint64_t val) noexcept {
@@ -57,15 +60,18 @@ void MakeUnaryInst(IrInst& inst, IrOp op, IrTemp src) noexcept {
 
 // Attempts algebraic simplification on a single pure ALU / `SetCond` op.
 // Returns true if `inst` was rewritten to `ConstI64`, `Mov`, or `Sext32`.
-bool TryAlgebraicSimplify(IrInst& inst, const std::vector<std::optional<uint64_t>>& const_val,
-                          const std::vector<bool>& is_sext32,
-                          const std::vector<bool>& is_zext32) noexcept {
-  const std::optional<uint64_t> c1 =
-      inst.src1 < const_val.size() ? const_val[inst.src1] : std::nullopt;
-  const std::optional<uint64_t> c2 =
-      inst.src2 < const_val.size() ? const_val[inst.src2] : std::nullopt;
-  auto has_sext32 = [&](IrTemp t) noexcept { return t < is_sext32.size() && is_sext32[t]; };
-  auto has_zext32 = [&](IrTemp t) noexcept { return t < is_zext32.size() && is_zext32[t]; };
+bool TryAlgebraicSimplify(IrInst& inst, const IrOptScratch& s) noexcept {
+  const bool has_c1 = inst.src1 < s.is_const.size() && s.is_const[inst.src1] != 0U;
+  const bool has_c2 = inst.src2 < s.is_const.size() && s.is_const[inst.src2] != 0U;
+  const uint64_t c1 = has_c1 ? s.const_val[inst.src1] : 0ULL;
+  const uint64_t c2 = has_c2 ? s.const_val[inst.src2] : 0ULL;
+
+  auto has_sext32 = [&](IrTemp t) noexcept {
+    return t < s.is_sext32.size() && s.is_sext32[t] != 0U;
+  };
+  auto has_zext32 = [&](IrTemp t) noexcept {
+    return t < s.is_zext32.size() && s.is_zext32[t] != 0U;
+  };
   auto simplify_to_sext32 = [&](IrTemp src) noexcept {
     MakeUnaryInst(inst, has_sext32(src) ? IrOp::MOV : IrOp::SEXT32, src);
     return true;
@@ -73,18 +79,18 @@ bool TryAlgebraicSimplify(IrInst& inst, const std::vector<std::optional<uint64_t
 
   switch (inst.op) {
     case IrOp::ADD:
-      if (c2 == 0ULL) {
+      if (has_c2 && c2 == 0ULL) {
         MakeUnaryInst(inst, IrOp::MOV, inst.src1);
         return true;
       }
-      if (c1 == 0ULL) {
+      if (has_c1 && c1 == 0ULL) {
         MakeUnaryInst(inst, IrOp::MOV, inst.src2);
         return true;
       }
       return false;
 
     case IrOp::SUB:
-      if (c2 == 0ULL) {
+      if (has_c2 && c2 == 0ULL) {
         MakeUnaryInst(inst, IrOp::MOV, inst.src1);
         return true;
       }
@@ -95,56 +101,56 @@ bool TryAlgebraicSimplify(IrInst& inst, const std::vector<std::optional<uint64_t
       return false;
 
     case IrOp::MUL:
-      if (c1 == 0ULL || c2 == 0ULL) {
+      if ((has_c1 && c1 == 0ULL) || (has_c2 && c2 == 0ULL)) {
         MakeConstInst(inst, 0ULL);
         return true;
       }
-      if (c2 == 1ULL) {
+      if (has_c2 && c2 == 1ULL) {
         MakeUnaryInst(inst, IrOp::MOV, inst.src1);
         return true;
       }
-      if (c1 == 1ULL) {
+      if (has_c1 && c1 == 1ULL) {
         MakeUnaryInst(inst, IrOp::MOV, inst.src2);
         return true;
       }
       return false;
 
     case IrOp::AND:
-      if (c1 == 0ULL || c2 == 0ULL) {
+      if ((has_c1 && c1 == 0ULL) || (has_c2 && c2 == 0ULL)) {
         MakeConstInst(inst, 0ULL);
         return true;
       }
-      if (c2 == ~uint64_t{0} || inst.src1 == inst.src2) {
+      if ((has_c2 && c2 == ~uint64_t{0}) || inst.src1 == inst.src2) {
         MakeUnaryInst(inst, IrOp::MOV, inst.src1);
         return true;
       }
-      if (c1 == ~uint64_t{0}) {
+      if (has_c1 && c1 == ~uint64_t{0}) {
         MakeUnaryInst(inst, IrOp::MOV, inst.src2);
         return true;
       }
       return false;
 
     case IrOp::OR:
-      if (c1 == ~uint64_t{0} || c2 == ~uint64_t{0}) {
+      if ((has_c1 && c1 == ~uint64_t{0}) || (has_c2 && c2 == ~uint64_t{0})) {
         MakeConstInst(inst, ~uint64_t{0});
         return true;
       }
-      if (c2 == 0ULL || inst.src1 == inst.src2) {
+      if ((has_c2 && c2 == 0ULL) || inst.src1 == inst.src2) {
         MakeUnaryInst(inst, IrOp::MOV, inst.src1);
         return true;
       }
-      if (c1 == 0ULL) {
+      if (has_c1 && c1 == 0ULL) {
         MakeUnaryInst(inst, IrOp::MOV, inst.src2);
         return true;
       }
       return false;
 
     case IrOp::XOR:
-      if (c2 == 0ULL) {
+      if (has_c2 && c2 == 0ULL) {
         MakeUnaryInst(inst, IrOp::MOV, inst.src1);
         return true;
       }
-      if (c1 == 0ULL) {
+      if (has_c1 && c1 == 0ULL) {
         MakeUnaryInst(inst, IrOp::MOV, inst.src2);
         return true;
       }
@@ -157,7 +163,7 @@ bool TryAlgebraicSimplify(IrInst& inst, const std::vector<std::optional<uint64_t
     case IrOp::SHL:
     case IrOp::SHR_U:
     case IrOp::SHR_S:
-      if (c2.has_value() && (*c2 & 63ULL) == 0ULL) {
+      if (has_c2 && (c2 & 63ULL) == 0ULL) {
         MakeUnaryInst(inst, IrOp::MOV, inst.src1);
         return true;
       }
@@ -165,16 +171,16 @@ bool TryAlgebraicSimplify(IrInst& inst, const std::vector<std::optional<uint64_t
 
     case IrOp::ADD_W:
       // 32-bit identity must preserve sign extension from bit 31 into [63:32].
-      if (c2.has_value() && static_cast<uint32_t>(*c2) == 0U) {
+      if (has_c2 && static_cast<uint32_t>(c2) == 0U) {
         return simplify_to_sext32(inst.src1);
       }
-      if (c1.has_value() && static_cast<uint32_t>(*c1) == 0U) {
+      if (has_c1 && static_cast<uint32_t>(c1) == 0U) {
         return simplify_to_sext32(inst.src2);
       }
       return false;
 
     case IrOp::SUB_W:
-      if (c2.has_value() && static_cast<uint32_t>(*c2) == 0U) {
+      if (has_c2 && static_cast<uint32_t>(c2) == 0U) {
         return simplify_to_sext32(inst.src1);
       }
       if (inst.src1 == inst.src2) {
@@ -184,15 +190,15 @@ bool TryAlgebraicSimplify(IrInst& inst, const std::vector<std::optional<uint64_t
       return false;
 
     case IrOp::MUL_W:
-      if ((c1.has_value() && static_cast<uint32_t>(*c1) == 0U) ||
-          (c2.has_value() && static_cast<uint32_t>(*c2) == 0U)) {
+      if ((has_c1 && static_cast<uint32_t>(c1) == 0U) ||
+          (has_c2 && static_cast<uint32_t>(c2) == 0U)) {
         MakeConstInst(inst, 0ULL);
         return true;
       }
-      if (c2.has_value() && static_cast<uint32_t>(*c2) == 1U) {
+      if (has_c2 && static_cast<uint32_t>(c2) == 1U) {
         return simplify_to_sext32(inst.src1);
       }
-      if (c1.has_value() && static_cast<uint32_t>(*c1) == 1U) {
+      if (has_c1 && static_cast<uint32_t>(c1) == 1U) {
         return simplify_to_sext32(inst.src2);
       }
       return false;
@@ -200,7 +206,7 @@ bool TryAlgebraicSimplify(IrInst& inst, const std::vector<std::optional<uint64_t
     case IrOp::SHL_W:
     case IrOp::SHR_UW:
     case IrOp::SHR_SW:
-      if (c2.has_value() && (*c2 & 31ULL) == 0ULL) {
+      if (has_c2 && (c2 & 31ULL) == 0ULL) {
         return simplify_to_sext32(inst.src1);
       }
       return false;
@@ -234,56 +240,61 @@ bool TryAlgebraicSimplify(IrInst& inst, const std::vector<std::optional<uint64_t
 }
 
 // Pass 1/3: Copy propagation, constant folding, and algebraic simplification.
-void FoldAndSimplifyPass(IrBlock& block) {
-  const std::vector<uint32_t> def_count = CountTempDefs(block);
-  std::vector<IrTemp> copy_of(block.temp_count);
-  for (uint16_t t = 0; t < block.temp_count; ++t) {
-    copy_of[t] = t;
-  }
-  std::vector<std::optional<uint64_t>> const_val(block.temp_count, std::nullopt);
-  std::vector<bool> is_sext32(block.temp_count, false);
-  std::vector<bool> is_zext32(block.temp_count, false);
+// Returns `true` iff the block is pure SSA (`def_count[t] <= 1` for all `t`).
+bool FoldAndSimplifyPass(IrBlock& block, IrOptScratch& s) {
+  const bool all_ssa = CountTempDefs(block, s.def_count);
+  const size_t tc = block.temp_count;
 
-  auto rewrite_src = [&](IrTemp& temp) {
-    if (temp != kInvalidTemp && temp < block.temp_count && def_count[temp] == 1) {
-      temp = copy_of[temp];
+  s.copy_of.resize(tc);
+  for (uint16_t t = 0; t < tc; ++t) {
+    s.copy_of[t] = t;
+  }
+  s.const_val.resize(tc);
+  s.is_const.assign(tc, 0U);
+  s.is_sext32.assign(tc, 0U);
+  s.is_zext32.assign(tc, 0U);
+
+  auto rewrite_src = [&](IrTemp& temp) noexcept {
+    if (temp != kInvalidTemp && temp < tc && s.def_count[temp] == 1U) {
+      temp = s.copy_of[temp];
     }
   };
 
   for (IrInst& inst : block.insts) {
     rewrite_src(inst.src1);
     rewrite_src(inst.src2);
-    for (uint8_t i = 0; i < inst.helper_argc && i < 4; ++i) {
+    for (uint8_t i = 0; i < inst.helper_argc && i < 4U; ++i) {
       rewrite_src(inst.helper_args[i]);
     }
 
-    const bool is_ssa =
-        inst.dst != kInvalidTemp && inst.dst < block.temp_count && def_count[inst.dst] == 1;
+    const bool is_ssa = inst.dst != kInvalidTemp && inst.dst < tc && s.def_count[inst.dst] == 1U;
 
     if (inst.op == IrOp::CONST_I64 && is_ssa) {
-      const_val[inst.dst] = inst.imm;
-      is_sext32[inst.dst] = (inst.imm == Sext32(static_cast<uint32_t>(inst.imm)));
-      is_zext32[inst.dst] = (inst.imm <= 0xFFFFFFFFULL);
+      s.is_const[inst.dst] = 1U;
+      s.const_val[inst.dst] = inst.imm;
+      s.is_sext32[inst.dst] = (inst.imm == Sext32(static_cast<uint32_t>(inst.imm))) ? 1U : 0U;
+      s.is_zext32[inst.dst] = (inst.imm <= 0xFFFFFFFFULL) ? 1U : 0U;
       continue;
     }
 
     // Fold unary, binary ALU, or SetCond ops when all operands are constant or
     // simplify algebraically; repeat propagation if reduced to Mov/ConstI64.
     if (IrOpIsBinaryAlu(inst.op) || IrOpIsUnaryAlu(inst.op) || inst.op == IrOp::SET_COND) {
-      const std::optional<uint64_t> c1 =
-          (inst.src1 < block.temp_count) ? const_val[inst.src1] : std::nullopt;
-      const std::optional<uint64_t> c2 =
-          (inst.src2 < block.temp_count) ? const_val[inst.src2] : std::nullopt;
+      const bool has_c1 = inst.src1 < tc && s.is_const[inst.src1] != 0U;
+      const bool has_c2 = inst.src2 < tc && s.is_const[inst.src2] != 0U;
 
-      if (IrOpIsUnaryAlu(inst.op) && c1.has_value()) {
-        MakeConstInst(inst, EvalIrAlu(inst.op, *c1, 0));
-      } else if (IrOpIsBinaryAlu(inst.op) && c1.has_value() && c2.has_value()) {
-        MakeConstInst(inst, EvalIrAlu(inst.op, *c1, *c2));
-      } else if (inst.op == IrOp::SET_COND && c1.has_value() && c2.has_value()) {
-        const uint64_t res = EvalIrCond(static_cast<CondCode>(inst.subop), *c1, *c2) ? 1ULL : 0ULL;
+      if (IrOpIsUnaryAlu(inst.op) && has_c1) {
+        MakeConstInst(inst, EvalIrAlu(inst.op, s.const_val[inst.src1], 0ULL));
+      } else if (IrOpIsBinaryAlu(inst.op) && has_c1 && has_c2) {
+        MakeConstInst(inst, EvalIrAlu(inst.op, s.const_val[inst.src1], s.const_val[inst.src2]));
+      } else if (inst.op == IrOp::SET_COND && has_c1 && has_c2) {
+        const uint64_t res = EvalIrCond(static_cast<CondCode>(inst.subop), s.const_val[inst.src1],
+                                        s.const_val[inst.src2])
+                                 ? 1ULL
+                                 : 0ULL;
         MakeConstInst(inst, res);
       } else {
-        (void)TryAlgebraicSimplify(inst, const_val, is_sext32, is_zext32);
+        (void)TryAlgebraicSimplify(inst, s);
       }
     }
 
@@ -292,49 +303,56 @@ void FoldAndSimplifyPass(IrBlock& block) {
     }
 
     if (inst.op == IrOp::CONST_I64) {
-      const_val[inst.dst] = inst.imm;
-      is_sext32[inst.dst] = (inst.imm == Sext32(static_cast<uint32_t>(inst.imm)));
-      is_zext32[inst.dst] = (inst.imm <= 0xFFFFFFFFULL);
-    } else if (inst.op == IrOp::MOV && inst.src1 < block.temp_count && def_count[inst.src1] == 1) {
-      copy_of[inst.dst] = copy_of[inst.src1];
-      const_val[inst.dst] = const_val[inst.src1];
-      is_sext32[inst.dst] = is_sext32[inst.src1];
-      is_zext32[inst.dst] = is_zext32[inst.src1];
+      s.is_const[inst.dst] = 1U;
+      s.const_val[inst.dst] = inst.imm;
+      s.is_sext32[inst.dst] = (inst.imm == Sext32(static_cast<uint32_t>(inst.imm))) ? 1U : 0U;
+      s.is_zext32[inst.dst] = (inst.imm <= 0xFFFFFFFFULL) ? 1U : 0U;
+    } else if (inst.op == IrOp::MOV && inst.src1 < tc && s.def_count[inst.src1] == 1U) {
+      s.copy_of[inst.dst] = s.copy_of[inst.src1];
+      s.is_const[inst.dst] = s.is_const[inst.src1];
+      s.const_val[inst.dst] = s.const_val[inst.src1];
+      s.is_sext32[inst.dst] = s.is_sext32[inst.src1];
+      s.is_zext32[inst.dst] = s.is_zext32[inst.src1];
     } else if ((inst.op >= IrOp::ADD_W && inst.op <= IrOp::SHR_SW) || inst.op == IrOp::SEXT32) {
-      is_sext32[inst.dst] = true;
+      s.is_sext32[inst.dst] = 1U;
     } else if (inst.op == IrOp::ZEXT32) {
-      is_zext32[inst.dst] = true;
+      s.is_zext32[inst.dst] = 1U;
     }
   }
+
+  return all_ssa;
 }
 
 // Pass 2: Intra-TB guest GPR & FPR read/write caching with strict trap-precision
 // flush barriers before `GuestLoad`, `GuestStore`, `CallHelper`, `BranchCond`,
 // and block exits, plus cache invalidation after `CallHelper`.
-// Note: `gpr[0]` (`x0`) is hardwired zero, whereas `fpr[0]` (`f0`) is a normal
-// read-write floating-point register and MUST be cached/flushed like `f1..f31`.
-void CoalesceGprsAndInsertBarriers(IrBlock& block) {
+// Uses 32-bit bitmasks (`cached_*_mask`, `dirty_*_mask`) so barriers flush ONLY
+// dirty registers via `std::countr_zero` instead of scanning all 63 slots.
+void CoalesceGprsAndInsertBarriers(IrBlock& block, IrOptScratch& s, bool all_ssa) {
   const size_t n = block.insts.size();
-  const std::vector<uint8_t> is_branch_target = FindBranchTargets(block);
+  FindBranchTargets(block, s.branch_targets);
 
   std::array<IrTemp, kNumGprs> cached_gpr{};
-  cached_gpr.fill(kInvalidTemp);
-  std::array<uint8_t, kNumGprs> dirty_gpr{};
   std::array<Addr, kNumGprs> dirty_gpr_pc{};
   std::array<uint16_t, kNumGprs> dirty_gpr_insns{};
+  uint32_t cached_gpr_mask = 0U;
+  uint32_t dirty_gpr_mask = 0U;
 
   std::array<IrTemp, kNumFprs> cached_fpr{};
-  cached_fpr.fill(kInvalidTemp);
-  std::array<uint8_t, kNumFprs> dirty_fpr{};
   std::array<Addr, kNumFprs> dirty_fpr_pc{};
   std::array<uint16_t, kNumFprs> dirty_fpr_insns{};
+  uint32_t cached_fpr_mask = 0U;
+  uint32_t dirty_fpr_mask = 0U;
 
-  std::vector<IrInst> out;
-  out.reserve(n);
-  std::vector<size_t> old_to_new(n + 1, 0);
+  s.out_insts.clear();
+  if (s.out_insts.capacity() < n) {
+    s.out_insts.reserve(n);
+  }
+  s.old_to_new.resize(n + 1U);
 
   auto flush_gpr = [&](RegIdx reg) {
-    if (dirty_gpr[reg] == 0U) {
+    const uint32_t bit = uint32_t{1} << reg;
+    if ((dirty_gpr_mask & bit) == 0U) {
       return;
     }
     IrInst wr{};
@@ -343,12 +361,13 @@ void CoalesceGprsAndInsertBarriers(IrBlock& block) {
     wr.subop = reg;
     wr.guest_pc = dirty_gpr_pc[reg];
     wr.insns_so_far = dirty_gpr_insns[reg];
-    out.push_back(wr);
-    dirty_gpr[reg] = 0U;
+    s.out_insts.push_back(wr);
+    dirty_gpr_mask &= ~bit;
   };
 
   auto flush_fpr = [&](RegIdx reg) {
-    if (dirty_fpr[reg] == 0U) {
+    const uint32_t bit = uint32_t{1} << reg;
+    if ((dirty_fpr_mask & bit) == 0U) {
       return;
     }
     IrInst wr{};
@@ -357,100 +376,129 @@ void CoalesceGprsAndInsertBarriers(IrBlock& block) {
     wr.subop = reg;
     wr.guest_pc = dirty_fpr_pc[reg];
     wr.insns_so_far = dirty_fpr_insns[reg];
-    out.push_back(wr);
-    dirty_fpr[reg] = 0U;
+    s.out_insts.push_back(wr);
+    dirty_fpr_mask &= ~bit;
   };
 
   auto flush_dirty = [&]() {
-    for (RegIdx reg = 1; reg < kNumGprs; ++reg) {
+    uint32_t gmask = dirty_gpr_mask;
+    while (gmask != 0U) {
+      const RegIdx reg = static_cast<RegIdx>(std::countr_zero(gmask));
       flush_gpr(reg);
+      gmask &= (gmask - 1U);
     }
-    for (RegIdx reg = 0; reg < kNumFprs; ++reg) {
+
+    uint32_t fmask = dirty_fpr_mask;
+    while (fmask != 0U) {
+      const RegIdx reg = static_cast<RegIdx>(std::countr_zero(fmask));
       flush_fpr(reg);
+      fmask &= (fmask - 1U);
     }
   };
 
-  auto invalidate_cache = [&]() {
-    cached_gpr.fill(kInvalidTemp);
-    dirty_gpr.fill(0U);
-    cached_fpr.fill(kInvalidTemp);
-    dirty_fpr.fill(0U);
+  auto invalidate_cache = [&]() noexcept {
+    cached_gpr_mask = 0U;
+    dirty_gpr_mask = 0U;
+    cached_fpr_mask = 0U;
+    dirty_fpr_mask = 0U;
   };
 
-  // For hand-built non-SSA blocks, redefining an `IrTemp` overwrites the value
-  // held in any matching cached GPR/FPR slot. Flush dirty entries using the
-  // prior value and drop stale read-cache entries before emitting `inst`.
+  // Only needed for hand-built non-SSA blocks where an `IrTemp` is redefined;
+  // Translator-generated blocks are pure SSA (`all_ssa == true`) and skip this.
   auto flush_and_invalidate_temp = [&](IrTemp temp) {
     if (temp == kInvalidTemp) {
       return;
     }
-    for (RegIdx reg = 1; reg < kNumGprs; ++reg) {
+
+    uint32_t gmask = cached_gpr_mask;
+    while (gmask != 0U) {
+      const RegIdx reg = static_cast<RegIdx>(std::countr_zero(gmask));
       if (cached_gpr[reg] == temp) {
         flush_gpr(reg);
-        cached_gpr[reg] = kInvalidTemp;
+        cached_gpr_mask &= ~(uint32_t{1} << reg);
       }
+      gmask &= (gmask - 1U);
     }
-    for (RegIdx reg = 0; reg < kNumFprs; ++reg) {
+
+    uint32_t fmask = cached_fpr_mask;
+    while (fmask != 0U) {
+      const RegIdx reg = static_cast<RegIdx>(std::countr_zero(fmask));
       if (cached_fpr[reg] == temp) {
         flush_fpr(reg);
-        cached_fpr[reg] = kInvalidTemp;
+        cached_fpr_mask &= ~(uint32_t{1} << reg);
       }
+      fmask &= (fmask - 1U);
     }
   };
 
   for (size_t i = 0; i < n; ++i) {
     // At any branch-target label, flush fallthrough writes BEFORE the label and
     // reset the register caches so the taken control-flow path observes a clean slate.
-    if (is_branch_target[i] != 0U) {
+    if (s.branch_targets[i] != 0U) {
       flush_dirty();
       invalidate_cache();
     }
 
-    old_to_new[i] = out.size();
+    s.old_to_new[i] = s.out_insts.size();
     IrInst inst = block.insts[i];
-    flush_and_invalidate_temp(inst.dst);
+    if (!all_ssa && (cached_gpr_mask | cached_fpr_mask) != 0U) {
+      flush_and_invalidate_temp(inst.dst);
+    }
 
     switch (inst.op) {
       case IrOp::READ_GPR:
-        if (inst.subop == 0) {
+        if (inst.subop == 0U) {
           MakeConstInst(inst, 0ULL);
-          out.push_back(inst);
-        } else if (inst.subop < kNumGprs && cached_gpr[inst.subop] != kInvalidTemp) {
-          MakeUnaryInst(inst, IrOp::MOV, cached_gpr[inst.subop]);
-          out.push_back(inst);
-        } else {
-          out.push_back(inst);
-          if (inst.subop < kNumGprs) {
+          s.out_insts.push_back(inst);
+        } else if (inst.subop < kNumGprs) {
+          const uint32_t bit = uint32_t{1} << inst.subop;
+          if ((cached_gpr_mask & bit) != 0U) {
+            MakeUnaryInst(inst, IrOp::MOV, cached_gpr[inst.subop]);
+            s.out_insts.push_back(inst);
+          } else {
+            s.out_insts.push_back(inst);
             cached_gpr[inst.subop] = inst.dst;
-            dirty_gpr[inst.subop] = 0U;
+            cached_gpr_mask |= bit;
+            dirty_gpr_mask &= ~bit;
           }
+        } else {
+          s.out_insts.push_back(inst);
         }
         break;
 
       case IrOp::WRITE_GPR:
-        if (inst.subop == 0 || inst.subop >= kNumGprs) {
+        if (inst.subop == 0U || inst.subop >= kNumGprs) {
           break;
         }
-        // Writing back the exact temp already resident in `cpu.gpr[reg]` is a no-op.
-        if (dirty_gpr[inst.subop] == 0U && cached_gpr[inst.subop] == inst.src1) {
-          break;
+        {
+          const uint32_t bit = uint32_t{1} << inst.subop;
+          // Writing back the exact temp already resident in `cpu.gpr[reg]` is a no-op.
+          if ((cached_gpr_mask & bit) != 0U && (dirty_gpr_mask & bit) == 0U &&
+              cached_gpr[inst.subop] == inst.src1) {
+            break;
+          }
+          cached_gpr[inst.subop] = inst.src1;
+          cached_gpr_mask |= bit;
+          dirty_gpr_mask |= bit;
+          dirty_gpr_pc[inst.subop] = inst.guest_pc;
+          dirty_gpr_insns[inst.subop] = inst.insns_so_far;
         }
-        cached_gpr[inst.subop] = inst.src1;
-        dirty_gpr[inst.subop] = 1U;
-        dirty_gpr_pc[inst.subop] = inst.guest_pc;
-        dirty_gpr_insns[inst.subop] = inst.insns_so_far;
         break;
 
       case IrOp::READ_FPR:
-        if (inst.subop < kNumFprs && cached_fpr[inst.subop] != kInvalidTemp) {
-          MakeUnaryInst(inst, IrOp::MOV, cached_fpr[inst.subop]);
-          out.push_back(inst);
-        } else {
-          out.push_back(inst);
-          if (inst.subop < kNumFprs) {
+        if (inst.subop < kNumFprs) {
+          const uint32_t bit = uint32_t{1} << inst.subop;
+          if ((cached_fpr_mask & bit) != 0U) {
+            MakeUnaryInst(inst, IrOp::MOV, cached_fpr[inst.subop]);
+            s.out_insts.push_back(inst);
+          } else {
+            s.out_insts.push_back(inst);
             cached_fpr[inst.subop] = inst.dst;
-            dirty_fpr[inst.subop] = 0U;
+            cached_fpr_mask |= bit;
+            dirty_fpr_mask &= ~bit;
           }
+        } else {
+          s.out_insts.push_back(inst);
         }
         break;
 
@@ -458,14 +506,19 @@ void CoalesceGprsAndInsertBarriers(IrBlock& block) {
         if (inst.subop >= kNumFprs) {
           break;
         }
-        // Writing back the exact temp already resident in `cpu.fpr[reg]` is a no-op.
-        if (dirty_fpr[inst.subop] == 0U && cached_fpr[inst.subop] == inst.src1) {
-          break;
+        {
+          const uint32_t bit = uint32_t{1} << inst.subop;
+          // Writing back the exact temp already resident in `cpu.fpr[reg]` is a no-op.
+          if ((cached_fpr_mask & bit) != 0U && (dirty_fpr_mask & bit) == 0U &&
+              cached_fpr[inst.subop] == inst.src1) {
+            break;
+          }
+          cached_fpr[inst.subop] = inst.src1;
+          cached_fpr_mask |= bit;
+          dirty_fpr_mask |= bit;
+          dirty_fpr_pc[inst.subop] = inst.guest_pc;
+          dirty_fpr_insns[inst.subop] = inst.insns_so_far;
         }
-        cached_fpr[inst.subop] = inst.src1;
-        dirty_fpr[inst.subop] = 1U;
-        dirty_fpr_pc[inst.subop] = inst.guest_pc;
-        dirty_fpr_insns[inst.subop] = inst.insns_so_far;
         break;
 
       case IrOp::GUEST_LOAD:
@@ -473,13 +526,13 @@ void CoalesceGprsAndInsertBarriers(IrBlock& block) {
         // Flush all modified GPRs/FPRs before potentially trapping memory ops;
         // cached read values remain valid if no trap occurs.
         flush_dirty();
-        out.push_back(inst);
+        s.out_insts.push_back(inst);
         break;
 
       case IrOp::CALL_HELPER:
         // Helpers can both inspect and mutate arbitrary `CpuState::{gpr,fpr}` slots.
         flush_dirty();
-        out.push_back(inst);
+        s.out_insts.push_back(inst);
         invalidate_cache();
         break;
 
@@ -488,121 +541,129 @@ void CoalesceGprsAndInsertBarriers(IrBlock& block) {
       case IrOp::EXIT_INDIRECT:
         flush_dirty();
         invalidate_cache();
-        out.push_back(inst);
+        s.out_insts.push_back(inst);
         break;
 
       default:
-        out.push_back(inst);
+        s.out_insts.push_back(inst);
         break;
     }
   }
-  old_to_new[n] = out.size();
+  s.old_to_new[n] = s.out_insts.size();
 
-  for (IrInst& inst : out) {
+  for (IrInst& inst : s.out_insts) {
     if (inst.op == IrOp::BRANCH_COND && inst.imm <= n) {
-      inst.imm = old_to_new[static_cast<size_t>(inst.imm)];
+      inst.imm = s.old_to_new[static_cast<size_t>(inst.imm)];
     }
   }
 
-  block.insts = std::move(out);
+  block.insts.swap(s.out_insts);
 }
 
 // Pass 4: Backward dead code elimination (preserving all side-effecting ops)
 // followed by dense virtual temporary compaction.
-void EliminateDeadCodeAndCompactTemps(IrBlock& block) {
+void EliminateDeadCodeAndCompactTemps(IrBlock& block, IrOptScratch& s) {
   const size_t n = block.insts.size();
-  const std::vector<uint32_t> def_count = CountTempDefs(block);
-  std::vector<bool> keep(n, false);
-  std::vector<bool> live_temp(block.temp_count, false);
+  const size_t tc = block.temp_count;
+  (void)CountTempDefs(block, s.def_count);
 
-  auto mark_live = [&](IrTemp temp) {
-    if (temp != kInvalidTemp && temp < block.temp_count) {
-      live_temp[temp] = true;
+  s.keep.assign(n, 0U);
+  s.live_temp.assign(tc, 0U);
+
+  auto mark_live = [&](IrTemp temp) noexcept {
+    if (temp != kInvalidTemp && temp < tc) {
+      s.live_temp[temp] = 1U;
     }
   };
 
   for (size_t idx = n; idx-- > 0;) {
     const IrInst& inst = block.insts[idx];
     const bool dst_live =
-        (inst.dst != kInvalidTemp && inst.dst < block.temp_count && live_temp[inst.dst]);
+        (inst.dst != kInvalidTemp && inst.dst < tc && s.live_temp[inst.dst] != 0U);
     if (!IrOpHasSideEffects(inst.op) && !dst_live) {
       continue;
     }
 
-    keep[idx] = true;
-    if (inst.dst != kInvalidTemp && inst.dst < block.temp_count && def_count[inst.dst] == 1) {
-      live_temp[inst.dst] = false;
+    s.keep[idx] = 1U;
+    if (inst.dst != kInvalidTemp && inst.dst < tc && s.def_count[inst.dst] == 1U) {
+      s.live_temp[inst.dst] = 0U;
     }
 
     mark_live(inst.src1);
     mark_live(inst.src2);
-    for (uint8_t a = 0; a < inst.helper_argc && a < 4; ++a) {
+    for (uint8_t a = 0; a < inst.helper_argc && a < 4U; ++a) {
       mark_live(inst.helper_args[a]);
     }
   }
 
   // Compute old -> compacted instruction index mapping so `BranchCond` targets
   // land on the first surviving instruction at or after their original target.
-  std::vector<size_t> old_to_new(n + 1, 0);
-  size_t write_pos = 0;
+  s.old_to_new.resize(n + 1U);
+  size_t write_pos = 0U;
   for (size_t i = 0; i < n; ++i) {
-    old_to_new[i] = write_pos;
-    if (keep[i]) {
+    s.old_to_new[i] = write_pos;
+    if (s.keep[i] != 0U) {
       ++write_pos;
     }
   }
-  old_to_new[n] = write_pos;
+  s.old_to_new[n] = write_pos;
 
-  std::vector<IrInst> compacted;
-  compacted.reserve(write_pos);
+  s.out_insts.clear();
+  if (s.out_insts.capacity() < write_pos) {
+    s.out_insts.reserve(write_pos);
+  }
   for (size_t i = 0; i < n; ++i) {
-    if (!keep[i]) {
+    if (s.keep[i] == 0U) {
       continue;
     }
     IrInst inst = block.insts[i];
     if (inst.op == IrOp::BRANCH_COND && inst.imm <= n) {
-      inst.imm = old_to_new[static_cast<size_t>(inst.imm)];
+      inst.imm = s.old_to_new[static_cast<size_t>(inst.imm)];
     }
-    compacted.push_back(inst);
+    s.out_insts.push_back(inst);
   }
 
   // Compact surviving `IrTemp` IDs into dense `[0..next_temp - 1]`.
-  std::vector<IrTemp> temp_remap(block.temp_count, kInvalidTemp);
-  uint16_t next_temp = 0;
-  auto map_temp = [&](IrTemp& temp) {
-    if (temp != kInvalidTemp && temp < block.temp_count) {
-      if (temp_remap[temp] == kInvalidTemp) {
-        temp_remap[temp] = next_temp++;
+  s.temp_remap.assign(tc, kInvalidTemp);
+  uint16_t next_temp = 0U;
+  auto map_temp = [&](IrTemp& temp) noexcept {
+    if (temp != kInvalidTemp && temp < tc) {
+      if (s.temp_remap[temp] == kInvalidTemp) {
+        s.temp_remap[temp] = next_temp++;
       }
-      temp = temp_remap[temp];
+      temp = s.temp_remap[temp];
     }
   };
 
-  for (IrInst& inst : compacted) {
+  for (IrInst& inst : s.out_insts) {
     map_temp(inst.src1);
     map_temp(inst.src2);
-    for (uint8_t a = 0; a < inst.helper_argc && a < 4; ++a) {
+    for (uint8_t a = 0; a < inst.helper_argc && a < 4U; ++a) {
       map_temp(inst.helper_args[a]);
     }
     map_temp(inst.dst);
   }
 
-  block.insts = std::move(compacted);
+  block.insts.swap(s.out_insts);
   block.temp_count = next_temp;
 }
 
 }  // namespace
 
-void OptimizeIr(IrBlock& block) {
+void OptimizeIr(IrBlock& block, IrOptScratch& scratch) {
   if (block.insts.empty()) {
     return;
   }
 
-  FoldAndSimplifyPass(block);
-  CoalesceGprsAndInsertBarriers(block);
-  FoldAndSimplifyPass(block);
-  CoalesceGprsAndInsertBarriers(block);
-  EliminateDeadCodeAndCompactTemps(block);
+  const bool all_ssa = FoldAndSimplifyPass(block, scratch);
+  CoalesceGprsAndInsertBarriers(block, scratch, all_ssa);
+  (void)FoldAndSimplifyPass(block, scratch);
+  EliminateDeadCodeAndCompactTemps(block, scratch);
+}
+
+void OptimizeIr(IrBlock& block) {
+  IrOptScratch scratch{};
+  OptimizeIr(block, scratch);
 }
 
 }  // namespace prism

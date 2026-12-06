@@ -27,6 +27,7 @@
 #include "core/runtime_helpers.hpp"
 #include "core/types.hpp"
 #include "ir/ir_block.hpp"
+#include "ir/ir_optimizer.hpp"
 #include "mmu/mmu.hpp"
 
 namespace prism {
@@ -56,6 +57,7 @@ class Translator {
   IsaConfig isa_;
   RuntimeHelperTable helpers_;
   uint32_t max_tb_insns_;
+  IrOptScratch opt_scratch_;
 };
 
 }  // namespace prism
