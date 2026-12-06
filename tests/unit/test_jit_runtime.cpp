@@ -2,7 +2,6 @@
 // tests/unit/test_jit_runtime.cpp — Unit Tests for JIT Memory, CodeCache, & Trampoline
 // =============================================================================
 
-#include <asmjit/a64.h>
 #include <gtest/gtest.h>
 #include <unistd.h>
 
@@ -11,6 +10,10 @@
 #include <cstring>
 #include <vector>
 
+#if defined(PRISM_HOST_ARM64)
+#include <asmjit/a64.h>
+#endif
+
 #include "core/cpu_state.hpp"
 #include "core/runtime_helpers.hpp"
 #include "core/status.hpp"
@@ -18,8 +21,10 @@
 #include "ir/ir_block.hpp"
 #include "ir/ir_builder.hpp"
 #include "ir/ir_verifier.hpp"
+#if defined(PRISM_HOST_ARM64)
 #include "jit/arm64/arm64_backend.hpp"
 #include "jit/arm64/trampoline.hpp"
+#endif
 #include "jit/code_cache.hpp"
 #include "jit/jit_backend.hpp"
 #include "jit/jit_memory.hpp"
@@ -29,6 +34,8 @@
 #include "mmu/soft_tlb.hpp"
 
 namespace {
+
+#if defined(PRISM_HOST_ARM64)
 
 // Helper to emit a full 64-bit constant into `rd` via `movz`/`movk` using
 // `asmjit::a64::Assembler` (never `Compiler`).
@@ -100,6 +107,8 @@ extern "C" uint64_t VerifyAbiAndAlignmentCb(prism::CpuState* cpu, uint64_t arg1)
   return arg1 + 0x100ULL + (mix & 0ULL);
 }
 
+#endif  // defined(PRISM_HOST_ARM64)
+
 class MockJitBackend final : public prism::JitBackend {
  public:
   prism::HostArch Arch() const noexcept override { return prism::HostArch::ARM64; }
@@ -165,6 +174,7 @@ TEST(JitRuntimeTest, JitMemoryAllocationNestedWriteScopeAndMoveSemantics) {
 
   // Nested `WriteScope`: exiting inner scope must NOT re-enable write-protect
   // while outer scope is still active.
+#if defined(PRISM_HOST_ARM64)
   asmjit::CodeHolder code;
   ASSERT_EQ(code.init(asmjit::Environment::host()), asmjit::kErrorOk);
   asmjit::a64::Assembler a(&code);
@@ -187,6 +197,19 @@ TEST(JitRuntimeTest, JitMemoryAllocationNestedWriteScopeAndMoveSemantics) {
   using Fn = uint64_t (*)();
   Fn fn = reinterpret_cast<Fn>(mem.ExecBase());
   EXPECT_EQ(fn(), 42ULL);
+#else
+  const std::array<uint8_t, 8> pattern{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+  {
+    prism::JitMemory::WriteScope outer(mem);
+    {
+      prism::JitMemory::WriteScope inner(mem);
+      std::memcpy(mem.WritableBase(), pattern.data(), 4);
+    }
+    std::memcpy(mem.WritableBase() + 4, pattern.data() + 4, 4);
+  }
+  prism::JitMemory::InvalidateIcache(mem.ExecBase(), pattern.size());
+  EXPECT_EQ(std::memcmp(mem.ExecBase(), pattern.data(), pattern.size()), 0);
+#endif
 
   // Move constructor and move assignment transfer ownership cleanly.
   uint8_t* const expected_exec = mem.ExecBase();
@@ -262,6 +285,8 @@ TEST(JitRuntimeTest, CodeCacheEmitAlignmentCapacityAndPatchGuards) {
   ASSERT_TRUE(cache.ReadBytes(p0 + 1, read_back.data(), read_back.size()).IsOk());
   EXPECT_EQ(read_back, x86_jmp);
 }
+
+#if defined(PRISM_HOST_ARM64)
 
 TEST(JitRuntimeTest, TrampolineAbiAlignmentSpillSlotsAndCallback) {
   auto trampoline_res = prism::Arm64Trampoline::Create();
@@ -1164,5 +1189,7 @@ TEST(JitRuntimeTest, SharedHostTrampolineAndBackendFactoryCompileAndRun) {
   EXPECT_EQ(cpu.instret, 1ULL);
   EXPECT_EQ(cpu.exec_budget, 9);
 }
+
+#endif  // defined(PRISM_HOST_ARM64)
 
 }  // namespace

@@ -150,10 +150,16 @@ target_link_libraries(prism_runtime
 target_compile_options(prism_runtime PRIVATE -fno-strict-aliasing)
 
 # Select OS-specific W^X JIT memory implementation and host-architecture backend.
+set(PRISM_JIT_EXTRA_LIBS)
 if(APPLE)
   set(PRISM_JIT_MEMORY_SRC src/jit/jit_memory_macos.cpp)
 elseif(UNIX)
   set(PRISM_JIT_MEMORY_SRC src/jit/jit_memory_linux.cpp)
+  include(CheckSymbolExists)
+  check_symbol_exists(shm_open "sys/mman.h" PRISM_SHM_OPEN_IN_LIBC)
+  if(NOT PRISM_SHM_OPEN_IN_LIBC)
+    list(APPEND PRISM_JIT_EXTRA_LIBS rt)
+  endif()
 else()
   message(FATAL_ERROR "Unsupported host OS for prism_jit JitMemory implementation.")
 endif()
@@ -195,6 +201,7 @@ target_link_libraries(prism_jit
   PRIVATE
     prism_mmu
     prism_warnings
+    ${PRISM_JIT_EXTRA_LIBS}
 )
 
 # Capstone-backed RV64 & ARM64 disassembler and GDB Remote Serial Protocol stub.
@@ -301,16 +308,18 @@ target_link_libraries(prism_unit_tests PRIVATE
 
 gtest_discover_tests(prism_unit_tests)
 
-add_executable(prism_diff_tests
-  tests/diff/test_ir_vs_jit.cpp
-)
-target_link_libraries(prism_diff_tests PRIVATE
-  prism_debug
-  prism_frontend
-  prism_jit
-  prism_runtime
-  prism_warnings
-  GTest::gtest_main
-)
+if(_prism_host_arch MATCHES "^(arm64|aarch64)$")
+  add_executable(prism_diff_tests
+    tests/diff/test_ir_vs_jit.cpp
+  )
+  target_link_libraries(prism_diff_tests PRIVATE
+    prism_debug
+    prism_frontend
+    prism_jit
+    prism_runtime
+    prism_warnings
+    GTest::gtest_main
+  )
 
-gtest_discover_tests(prism_diff_tests)
+  gtest_discover_tests(prism_diff_tests)
+endif()

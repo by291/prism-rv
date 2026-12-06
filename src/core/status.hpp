@@ -30,6 +30,7 @@ enum class ErrorCode {
   IO_ERROR,          // Host OS, file, or memory-mapping I/O failure
   ELF_ERROR,         // Invalid or unsupported ELF64 binary
   JIT_ERROR,         // JIT assembler, trampoline, or code-cache failure
+  UNIMPLEMENTED,     // Feature or host backend not yet implemented
   INTERNAL_ERROR,    // Unexpected internal invariant violation
 };
 

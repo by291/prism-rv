@@ -14,6 +14,12 @@
 // zero-cost no-op.
 // =============================================================================
 
+// Expose `memfd_create` and `MFD_CLOEXEC` under strict `-std=c++20` (`CMAKE_CXX_EXTENSIONS OFF`)
+// across glibc, Clang/libc++, and musl before `<features.h>` is first included.
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include "jit/jit_memory.hpp"
 
 #include <fcntl.h>
@@ -65,10 +71,12 @@ int CreateAnonymousShmFd(int& out_errno) noexcept {
     std::snprintf(name, sizeof(name), "/prism-jit-%lld-%llu", static_cast<long long>(pid),
                   static_cast<unsigned long long>(seq));
 
-    const int fd = ::shm_open(name, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, S_IRUSR | S_IWUSR);
+    const int fd = ::shm_open(name, O_RDWR | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR);
     if (fd >= 0) {
-      // Unlink immediately so no `/dev/shm` entry leaks even on abnormal exit.
+      // Unlink immediately so no `/dev/shm` entry leaks even on abnormal exit,
+      // and apply `FD_CLOEXEC` via POSIX `fcntl` rather than non-POSIX `O_CLOEXEC`.
       (void)::shm_unlink(name);
+      (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
       return fd;
     }
 
@@ -85,7 +93,7 @@ int CreateAnonymousShmFd(int& out_errno) noexcept {
 
 // Dual-mapped Linux memory writes directly through `WritableBase()` (`RW`)
 // while executing from `ExecBase()` (`RX`), so no W^X toggle is required.
-JitMemory::WriteScope::WriteScope(JitMemory& /*mem*/) noexcept = default;
+JitMemory::WriteScope::WriteScope(JitMemory& /*mem*/) noexcept {}
 JitMemory::WriteScope::~WriteScope() noexcept = default;
 
 Result<JitMemory> JitMemory::Create(size_t size_bytes) {

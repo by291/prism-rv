@@ -21,8 +21,10 @@
 #include "ir/ir_block.hpp"
 #include "ir/ir_builder.hpp"
 #include "ir/ir_verifier.hpp"
+#if defined(PRISM_HOST_ARM64)
 #include "jit/arm64/arm64_backend.hpp"
 #include "jit/arm64/trampoline.hpp"
+#endif
 #include "jit/code_cache.hpp"
 #include "jit/jit_backend.hpp"
 #include "jit/reg_alloc.hpp"
@@ -37,8 +39,10 @@ namespace {
 using prism::AccessType;
 using prism::Addr;
 using prism::AddressSpace;
+#if defined(PRISM_HOST_ARM64)
 using prism::Arm64Backend;
 using prism::Arm64Trampoline;
+#endif
 using prism::CachedTb;
 using prism::CodeCache;
 using prism::CompiledTb;
@@ -61,6 +65,8 @@ using prism::Translator;
 
 constexpr Addr kDramBase = 0x8000'0000ULL;
 constexpr size_t kDramSize = 256ULL * 1024ULL;
+
+#if defined(PRISM_HOST_ARM64)
 
 constexpr uint64_t kPteV = 1ULL << 0;
 constexpr uint64_t kPteR = 1ULL << 1;
@@ -1695,6 +1701,8 @@ TEST(ChainingTest, PatchOwnerTombstonesLiveTbCountMultiVaAndClassifyChain) {
     EXPECT_EQ(h.tb_cache.LookupPatchOwner(&fake_slots.back()).first, nullptr);
   }
 }
+
+#endif  // defined(PRISM_HOST_ARM64)
 
 TEST(ChainingTest, VariableLengthFiveByteUnalignedChainingAndUnchaining) {
   // Mock backend simulating an x86_64 backend emitting 5-byte `jmp rel32`
