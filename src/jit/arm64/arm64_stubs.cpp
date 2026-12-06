@@ -245,9 +245,16 @@ void EmitHelperBlrAndTrapCheck(EmitCtx& ctx, uint64_t fn_addr) {
       ctx.a.str(asmjit::a64::x20, asmjit::a64::ptr(asmjit::a64::x19, kSliceStartBudgetOffset)),
       "sync slice_start_budget after helper");
 
+  // Exit immediately on any helper-raised trap BEFORE checking the non-trapping
+  // `x21` TLB-bank invariant, since trapping paths leave JIT directly without
+  // executing any further inline SoftTLB probes in this TB.
+  ctx.Check(ctx.a.ldrb(asmjit::a64::w16, asmjit::a64::ptr(asmjit::a64::x19, kTrapPendingOffset)),
+            "ldrb trap_pending");
+  ctx.Check(ctx.a.cbnz(asmjit::a64::w16, ctx.exit_trap_label), "cbnz exit_trap");
+
 #ifndef NDEBUG
-  // Enforce the `x21` (`tlb_ptr`) reload contract in debug/sanitizer builds:
-  // any helper that switches `cpu->tlb_ptr` (`HelperCsr`, `HelperMret`,
+  // Enforce the `x21` (`tlb_ptr`) reload contract in Debug builds: any
+  // non-trapping helper that switches `cpu->tlb_ptr` (`HelperCsr`, `HelperMret`,
   // `HelperSret`) MUST set `cpu->exec_budget = 0` so the TB exits before any
   // subsequent SoftTLB probe runs. Skip when `cpu->tlb_ptr == nullptr` (unit
   // tests using the trampoline's dummy empty TLB fallback).
@@ -262,10 +269,6 @@ void EmitHelperBlrAndTrapCheck(EmitCtx& ctx, uint64_t fn_addr) {
   ctx.Check(ctx.a.brk(0x544CU), "brk dbg stale x21 tlb_ptr");
   ctx.Check(ctx.a.bind(tlb_ptr_ok), "bind dbg tlb_ptr ok");
 #endif
-
-  ctx.Check(ctx.a.ldrb(asmjit::a64::w16, asmjit::a64::ptr(asmjit::a64::x19, kTrapPendingOffset)),
-            "ldrb trap_pending");
-  ctx.Check(ctx.a.cbnz(asmjit::a64::w16, ctx.exit_trap_label), "cbnz exit_trap");
 }
 
 SoftTlbFastRegs EmitSoftTlbFastPath(EmitCtx& ctx, const IrInst& inst, bool is_store,

@@ -364,6 +364,10 @@ struct ExecEnv {
 
   CompiledTb StepJitTb(uint64_t budget = 1000) {
     cpu.exec_budget = budget;
+    // Mirror `JitExecutionEngine::RunSlice` by synchronizing `cpu.tlb_ptr` to
+    // the active `(priv, satp, sstatus.SUM)` bank before entering the trampoline
+    // so `x21` starts aligned with `cpu.tlb_ptr` after direct test mutations.
+    mmu.SyncActiveTlb(cpu, csrs);
     IrBlock block = translator.TranslateBlock(cpu, csrs, mmu, cpu.pc);
     auto tb_res = backend.Compile(block, code_cache);
     EXPECT_TRUE(tb_res.IsOk()) << tb_res.GetStatus().Message();
