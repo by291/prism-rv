@@ -1,0 +1,114 @@
+#pragma once
+
+// =============================================================================
+// machine/virt_board.hpp — QEMU `virt` Hardware Platform & Boot Image Assembly
+// =============================================================================
+//
+// Owns the physical address space (`AddressSpace`) and all five QEMU `virt`
+// MMIO peripherals (`SifiveTest`, `Clint`, `Plic`, `Uart16550`, `VirtioBlk`),
+// registering every aperture strictly from `prism::virt_map`:
+//   - DRAM:        `virt_map::kDramBase` (`ram_mb` MiB)
+//   - SiFive Test: `virt_map::kSifiveTestBase` (`4 KiB`)
+//   - CLINT:       `virt_map::kClintBase` (`64 KiB`, `num_harts` contexts)
+//   - PLIC:        `virt_map::kPlicBase` (`6 MiB`, `95` IRQ sources, `2 * N` ctx)
+//   - UART0:       `virt_map::kUartBase` (`256 B`, PLIC IRQ 10)
+//   - VirtIO-blk0: `virt_map::kVirtioBlkBase` (`4 KiB`, PLIC IRQ 1)
+//
+// Also encapsulates bare-metal ELF64 vs. OpenSBI + Linux firmware/kernel/initrd
+// loading (including CLINT wall-clock activation at `virt_map::kTimebaseHz`)
+// and per-hart interrupt line routing (`SyncHartIrqLines`).
+// =============================================================================
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+
+#include "core/isa_config.hpp"
+#include "core/status.hpp"
+#include "core/types.hpp"
+#include "devices/clint.hpp"
+#include "devices/plic.hpp"
+#include "devices/sifive_test.hpp"
+#include "devices/uart16550.hpp"
+#include "devices/virt_map.hpp"
+#include "devices/virtio_blk.hpp"
+#include "mmu/address_space.hpp"
+
+namespace prism {
+
+class CsrBank;
+
+// Configuration parameters consumed by `VirtBoard::Create`.
+struct VirtBoardConfig {
+  size_t ram_mb = 128;
+  uint32_t num_harts = 1U;
+  IsaConfig isa;
+
+  std::string bios_path;
+  std::string kernel_path;
+  std::string initrd_path;
+  std::string cmdline;
+  std::string dtb_dump_path;
+  std::string disk_path;
+
+  std::function<void(uint8_t)> uart_tx_callback;
+  std::function<void(int)> on_poweroff;
+  std::function<void(uint64_t paddr)> on_dma_code_page_write;
+  std::function<void()> on_irq_wake;
+};
+
+// Resolved boot entry state produced by ELF64 or firmware+Linux image loading.
+struct VirtBootInfo {
+  Addr entry_pc = 0;
+  Addr dtb_addr = 0;
+  Addr fw_dynamic_info_addr = 0;
+  std::optional<Addr> tohost_addr;
+};
+
+// QEMU `virt`-compatible hardware platform owning physical memory and MMIO devices.
+class VirtBoard {
+ public:
+  // Builds a complete QEMU `virt` board, attaches optional VirtIO disk storage,
+  // and loads the configured ELF64 or OpenSBI + Linux boot images into DRAM.
+  static Result<std::unique_ptr<VirtBoard>> Create(const VirtBoardConfig& cfg);
+
+  VirtBoard(const VirtBoard&) = delete;
+  VirtBoard& operator=(const VirtBoard&) = delete;
+
+  // Synchronizes CLINT (`MTIP`/`MSIP`) and PLIC (`MEIP`/`SEIP`) hardware lines
+  // into `csrs` for `hart_id`.
+  void SyncHartIrqLines(uint32_t hart_id, CsrBank& csrs) const noexcept;
+
+  AddressSpace& Bus() noexcept { return bus_; }
+  const AddressSpace& Bus() const noexcept { return bus_; }
+
+  Clint& ClintDev() noexcept { return clint_; }
+  const Clint& ClintDev() const noexcept { return clint_; }
+
+  Plic& PlicDev() noexcept { return plic_; }
+  const Plic& PlicDev() const noexcept { return plic_; }
+
+  Uart16550& Uart() noexcept { return uart_; }
+  const Uart16550& Uart() const noexcept { return uart_; }
+
+  VirtioBlk& VirtioBlkDev() noexcept { return virtio_blk_; }
+  const VirtioBlk& VirtioBlkDev() const noexcept { return virtio_blk_; }
+
+  const VirtBootInfo& BootInfo() const noexcept { return boot_info_; }
+
+ private:
+  VirtBoard(AddressSpace bus, const VirtBoardConfig& cfg);
+
+  AddressSpace bus_;
+  Clint clint_;
+  Plic plic_;
+  SifiveTest sifive_test_;
+  Uart16550 uart_;
+  VirtioBlk virtio_blk_;
+  VirtBootInfo boot_info_{};
+};
+
+}  // namespace prism

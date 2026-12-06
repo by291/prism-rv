@@ -339,7 +339,6 @@ struct ExecEnv {
   CodeCache code_cache = CodeCache::Create(4ULL * 1024ULL * 1024ULL).Value();
   Arm64Backend backend{trampoline, helpers};
   int vaddr_flushes = 0;
-  int all_tb_flushes = 0;
 
   explicit ExecEnv(IsaConfig cfg_isa = MakePhase1Isa()) : isa(cfg_isa) {
     env.csrs = &csrs;
@@ -347,7 +346,6 @@ struct ExecEnv {
     env.tlb = &tlb;
     env.stats = &stats;
     env.on_flush_vaddr_cache = [this]() { ++vaddr_flushes; };
-    env.on_flush_all_tbs = [this]() { ++all_tb_flushes; };
     cpu.machine_ptr = &env;
     cpu.tlb_ptr = tlb.Data();
     cpu.priv = PrivMode::MACHINE;

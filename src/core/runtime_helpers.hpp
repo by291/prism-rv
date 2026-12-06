@@ -21,6 +21,7 @@
 //    remains strictly decoupled from `ir/`.
 // =============================================================================
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -49,10 +50,12 @@ struct RuntimeEnv {
   std::mutex* mmio_amo_mutex = nullptr;
   ExecStats* stats = nullptr;
   std::function<void()> on_flush_vaddr_cache;
-  std::function<void()> on_flush_all_tbs;
   std::function<void(PrivMode)> on_priv_change;
   std::function<void(uint64_t paddr)> on_code_page_write;
   std::function<void()> on_drain_smc;
+  // Shared stop flag checked after slow/MMIO stores (`SifiveTest` poweroff) so
+  // the initiating hart zeros its own `CpuState::exec_budget` without TLS globals.
+  const std::atomic<bool>* stop_requested = nullptr;
   bool wfi_requested = false;
 };
 

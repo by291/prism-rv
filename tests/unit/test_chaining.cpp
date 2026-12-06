@@ -189,10 +189,6 @@ struct JitHarness {
     env.tlb = &tlb;
     env.stats = &stats;
     env.on_flush_vaddr_cache = [this]() { tb_cache.FlushVaddrCache(); };
-    env.on_flush_all_tbs = [this]() {
-      tb_cache.FlushAll();
-      bus.ClearAllCodePages();
-    };
     cpu.machine_ptr = &env;
     cpu.tlb_ptr = tlb.Data();
     cpu.jump_cache_ptr = tb_cache.JumpCacheData();

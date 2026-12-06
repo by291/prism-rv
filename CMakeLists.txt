@@ -201,6 +201,7 @@ target_link_libraries(prism_loader
 add_library(prism_machine STATIC
   src/core/machine.cpp
   src/machine/host_console.cpp
+  src/machine/virt_board.cpp
 )
 target_link_libraries(prism_machine
   PUBLIC

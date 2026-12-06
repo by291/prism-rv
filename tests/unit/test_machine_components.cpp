@@ -7,11 +7,21 @@
 #include <unistd.h>
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
 
+#include "core/cpu_state.hpp"
+#include "core/csr.hpp"
+#include "core/isa_config.hpp"
+#include "core/runtime_helpers.hpp"
+#include "devices/virt_map.hpp"
+#include "ir/ir_op.hpp"
 #include "machine/host_console.hpp"
+#include "machine/virt_board.hpp"
+#include "mmu/mmu.hpp"
+#include "mmu/soft_tlb.hpp"
 
 namespace {
 
@@ -104,6 +114,61 @@ TEST(MachineComponentsTest, HostConsolePollWithExtraFdAndEofHandling) {
   guard.fds[1] = -1;
   EXPECT_FALSE(console.PollStdin(/*timeout_ms=*/50, [&](uint8_t) {}));
   EXPECT_FALSE(console.CanPollStdin());
+}
+
+TEST(MachineComponentsTest, VirtBoardRegistersVirtMapDevicesAndSyncsIrqLines) {
+  std::atomic<bool> stop_flag{false};
+  int exit_code = -1;
+  std::string uart_out;
+
+  prism::VirtBoardConfig cfg{};
+  cfg.ram_mb = 4;
+  cfg.num_harts = 2U;
+  cfg.isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+  cfg.uart_tx_callback = [&](uint8_t b) { uart_out.push_back(static_cast<char>(b)); };
+  cfg.on_poweroff = [&](int code) {
+    exit_code = code;
+    stop_flag.store(true, std::memory_order_release);
+  };
+
+  auto board_res = prism::VirtBoard::Create(cfg);
+  ASSERT_TRUE(board_res.IsOk()) << board_res.GetStatus().Message();
+  prism::VirtBoard& board = *board_res.Value();
+
+  EXPECT_EQ(board.Bus().DramBase(), prism::virt_map::kDramBase);
+  EXPECT_EQ(board.Bus().DramSize(), 4ULL * 1024ULL * 1024ULL);
+
+  // UART TX via physical bus routes to the configured callback.
+  ASSERT_TRUE(board.Bus().WritePhys(prism::virt_map::kUartBase, 1U, 'Z'));
+  EXPECT_EQ(uart_out, "Z");
+
+  // CLINT `msip[1]` and PLIC S-mode IRQ propagate through `SyncHartIrqLines`.
+  prism::CsrBank csrs(cfg.isa);
+  ASSERT_TRUE(board.Bus().WritePhys(prism::virt_map::kClintBase + 4ULL, 4U, 1ULL));
+  board.SyncHartIrqLines(1U, csrs);
+  EXPECT_NE(csrs.EffectiveMip() & prism::csr::kIrqMsip, 0ULL);
+
+  // `HelperStoreSlow` writing `SifiveTest` zeros `cpu.exec_budget` via `RuntimeEnv::stop_requested`
+  // (without any global thread-local variables).
+  prism::SoftTlb tlb;
+  prism::Mmu mmu(board.Bus(), tlb);
+  prism::CpuState cpu{};
+  prism::RuntimeEnv env{};
+  env.csrs = &csrs;
+  env.mmu = &mmu;
+  env.tlb = &tlb;
+  env.bus = &board.Bus();
+  env.stop_requested = &stop_flag;
+  cpu.machine_ptr = &env;
+  cpu.priv = prism::PrivMode::MACHINE;
+  cpu.exec_budget = 100;
+
+  (void)prism::HelperStoreSlow(&cpu, prism::virt_map::kSifiveTestBase,
+                               prism::virt_map::kSifiveFinisherPass,
+                               prism::PackMemArg(prism::MemWidth::U32, 1U), 0x8000'0000ULL);
+  EXPECT_TRUE(stop_flag.load(std::memory_order_acquire));
+  EXPECT_EQ(exit_code, 0);
+  EXPECT_EQ(cpu.exec_budget, 0);
 }
 
 }  // namespace

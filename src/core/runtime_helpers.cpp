@@ -72,6 +72,19 @@ void InvalidateReservationIfOverlapping(CpuState& cpu, uint64_t paddr, uint64_t 
   }
 }
 
+// Completes synchronous device side effects triggered by an MMIO/slow store on
+// the initiating hart's thread: drains any self-targeted SMC invalidation
+// (e.g. VirtIO DMA overwriting a compiled code page) and zeros `exec_budget`
+// if `SifiveTest` raised `stop_requested`.
+void SyncAfterSlowStore(CpuState& cpu, RuntimeEnv& env) {
+  if (env.on_drain_smc) {
+    env.on_drain_smc();
+  }
+  if (env.stop_requested != nullptr && env.stop_requested->load(std::memory_order_acquire)) {
+    cpu.exec_budget = 0;
+  }
+}
+
 template <typename UInt, typename SInt>
 bool EvalAmoOp(AmoOp op, UInt old_val, UInt src_val, UInt& out_val) noexcept {
   const SInt old_s = static_cast<SInt>(old_val);
@@ -253,6 +266,8 @@ uint64_t HelperStoreSlow(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, u
       InvalidateReservationIfOverlapping(*cpu, phys_info.paddr2, phys_info.len2);
     }
   }
+
+  SyncAfterSlowStore(*cpu, *env);
   return 0;
 }
 
@@ -436,7 +451,12 @@ uint64_t HelperAmo(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
                      insns);
   }
 
+  if (mmio_lock.owns_lock()) {
+    mmio_lock.unlock();
+  }
+
   InvalidateReservationIfOverlapping(*cpu, tr.paddr, size);
+  SyncAfterSlowStore(*cpu, *env);
   return ret_val;
 }
 
@@ -581,6 +601,7 @@ uint64_t HelperSc(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t
                      insns);
   }
 
+  SyncAfterSlowStore(*cpu, *env);
   return 0ULL;
 }
 
@@ -712,13 +733,11 @@ uint64_t HelperFenceI(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint
   }
 
   // Ensure prior remote instruction stores are globally visible before
-  // re-translating any instruction block on this hart.
+  // re-translating any instruction block on this hart, then drain any queued
+  // cross-hart SMC invalidations and serialize the TB slice.
   std::atomic_thread_fence(std::memory_order_seq_cst);
   if (env->on_drain_smc) {
     env->on_drain_smc();
-  }
-  if (env->on_flush_all_tbs) {
-    env->on_flush_all_tbs();
   }
   cpu->exec_budget = 0;
   return 0;

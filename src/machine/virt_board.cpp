@@ -1,0 +1,146 @@
+// =============================================================================
+// machine/virt_board.cpp — QEMU `virt` Board Assembly & Boot Image Loading
+// =============================================================================
+
+#include "machine/virt_board.hpp"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <utility>
+
+#include "core/csr.hpp"
+#include "loader/boot_loader.hpp"
+#include "loader/elf_loader.hpp"
+#include "machine/host_console.hpp"
+
+namespace prism {
+namespace {
+
+Result<size_t> ComputeDramBytes(size_t ram_mb) {
+  if (ram_mb == 0U) {
+    return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                         "MachineConfig::ram_mb must be greater than 0");
+  }
+
+  constexpr size_t kBytesPerMb = 1024ULL * 1024ULL;
+  if (ram_mb > std::numeric_limits<size_t>::max() / kBytesPerMb) {
+    return Status::Error(ErrorCode::OVERFLOW_ERROR,
+                         "MachineConfig::ram_mb overflows host address space");
+  }
+
+  return ram_mb * kBytesPerMb;
+}
+
+}  // namespace
+
+VirtBoard::VirtBoard(AddressSpace bus, const VirtBoardConfig& cfg)
+    : bus_(std::move(bus)),
+      clint_(cfg.num_harts),
+      plic_(cfg.num_harts, {}, virt_map::kPlicNumSources),
+      sifive_test_(cfg.on_poweroff),
+      uart_(plic_, virt_map::kUartIrq),
+      virtio_blk_(bus_, plic_, virt_map::kVirtioBlkIrq, cfg.on_dma_code_page_write) {}
+
+Result<std::unique_ptr<VirtBoard>> VirtBoard::Create(const VirtBoardConfig& cfg) {
+  if (cfg.num_harts == 0U || cfg.num_harts > virt_map::kMaxHarts) {
+    return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
+                          "VirtBoard: num_harts must be in range 1..{} (got {})",
+                          virt_map::kMaxHarts, cfg.num_harts);
+  }
+
+  auto dram_bytes_res = ComputeDramBytes(cfg.ram_mb);
+  if (!dram_bytes_res.IsOk()) {
+    return dram_bytes_res.GetStatus();
+  }
+
+  auto bus_res = AddressSpace::Create(virt_map::kDramBase, dram_bytes_res.Value());
+  if (!bus_res.IsOk()) {
+    return bus_res.GetStatus();
+  }
+
+  std::unique_ptr<VirtBoard> board(new VirtBoard(std::move(bus_res).Value(), cfg));
+
+  // Wire multi-hart WFI wakeup callbacks on CLINT IPIs and PLIC IRQs when requested.
+  if (cfg.on_irq_wake) {
+    board->clint_.SetIpiWakeCallback([cb = cfg.on_irq_wake](uint32_t /*target_hart*/) { cb(); });
+    board->plic_.SetIrqWakeCallback(cfg.on_irq_wake);
+  }
+
+  // Register every QEMU `virt` MMIO peripheral strictly from `virt_map`.
+  const std::array<Status, 5> mmio_statuses = {
+      board->bus_.RegisterMmio(virt_map::kSifiveTestBase, virt_map::kSifiveTestSize,
+                               &board->sifive_test_),
+      board->bus_.RegisterMmio(virt_map::kClintBase, virt_map::kClintSize, &board->clint_),
+      board->bus_.RegisterMmio(virt_map::kPlicBase, virt_map::kPlicSize, &board->plic_),
+      board->bus_.RegisterMmio(virt_map::kUartBase, virt_map::kUartSize, &board->uart_),
+      board->bus_.RegisterMmio(virt_map::kVirtioBlkBase, virt_map::kVirtioBlkSize,
+                               &board->virtio_blk_),
+  };
+  for (const Status& st : mmio_statuses) {
+    if (!st.IsOk()) {
+      return st;
+    }
+  }
+
+  if (cfg.uart_tx_callback) {
+    board->uart_.SetTxCallback(cfg.uart_tx_callback);
+  } else {
+    board->uart_.SetTxCallback(&HostConsole::WriteStdoutByte);
+  }
+
+  if (!cfg.disk_path.empty() && !board->virtio_blk_.AttachImage(cfg.disk_path)) {
+    return Status::Errorf(ErrorCode::IO_ERROR, "Machine: failed to attach VirtIO disk image '{}'",
+                          cfg.disk_path);
+  }
+
+  // Load guest boot images when a kernel path is provided (standalone unit tests
+  // may construct a blank board with `kernel_path.empty()`).
+  if (!cfg.kernel_path.empty()) {
+    if (cfg.bios_path.empty()) {
+      auto loaded_res = LoadElf64(cfg.kernel_path, board->bus_);
+      if (!loaded_res.IsOk()) {
+        return loaded_res.GetStatus();
+      }
+      const LoadedElf& loaded = loaded_res.Value();
+      board->boot_info_.entry_pc = loaded.entry_pc;
+      board->boot_info_.tohost_addr = loaded.tohost_addr;
+    } else {
+      BootLoadRequest boot_req{};
+      boot_req.bios_path = cfg.bios_path;
+      boot_req.kernel_path = cfg.kernel_path;
+      boot_req.initrd_path = cfg.initrd_path;
+      boot_req.cmdline = cfg.cmdline.empty() ? "console=ttyS0 earlycon=sbi" : cfg.cmdline;
+      boot_req.dtb_dump_path = cfg.dtb_dump_path;
+      boot_req.num_harts = cfg.num_harts;
+      boot_req.isa = cfg.isa;
+      boot_req.has_virtio_blk = board->virtio_blk_.HasImage();
+
+      auto boot_res = LoadFirmwareBootImages(boot_req, board->bus_);
+      if (!boot_res.IsOk()) {
+        return boot_res.GetStatus();
+      }
+      board->boot_info_.entry_pc = boot_res.Value().entry_pc;
+      board->boot_info_.dtb_addr = boot_res.Value().dtb_addr;
+      board->boot_info_.fw_dynamic_info_addr = boot_res.Value().fw_dynamic_info_addr;
+
+      // Drive CLINT `mtime` from the real host monotonic clock at 10 MHz to match
+      // DTB `timebase-frequency`, preventing timer-interrupt storms and spurious
+      // RCU stalls in Linux under fast JIT execution.
+      board->clint_.EnableWallClock(virt_map::kTimebaseHz);
+    }
+  }
+
+  return board;
+}
+
+void VirtBoard::SyncHartIrqLines(uint32_t hart_id, CsrBank& csrs) const noexcept {
+  csrs.SetIrqBits(csr::kIrqMtip, clint_.MtipPending(hart_id));
+  csrs.SetIrqBits(csr::kIrqMsip, clint_.MsipPending(hart_id));
+  csrs.SetIrqBits(csr::kIrqMeip, plic_.MeipPending(hart_id));
+  csrs.SetIrqBits(csr::kIrqSeip, plic_.SeipPending(hart_id));
+}
+
+}  // namespace prism

@@ -250,7 +250,7 @@ struct TestHarness {
   Translator translator{isa, helpers};
 
   int vaddr_cache_flushes = 0;
-  int all_tb_flushes = 0;
+  int smc_drains = 0;
 
   TestHarness() {
     env.csrs = &csrs;
@@ -258,7 +258,7 @@ struct TestHarness {
     env.tlb = &tlb;
     env.stats = &stats;
     env.on_flush_vaddr_cache = [this]() { ++vaddr_cache_flushes; };
-    env.on_flush_all_tbs = [this]() { ++all_tb_flushes; };
+    env.on_drain_smc = [this]() { ++smc_drains; };
     cpu.machine_ptr = &env;
     cpu.tlb_ptr = tlb.Data();
     cpu.priv = PrivMode::MACHINE;
@@ -707,10 +707,10 @@ TEST(TranslatorTbTest, ZicsrAndPrivilegedHelpersEndToEnd) {
   EXPECT_EQ(h.vaddr_cache_flushes, flushes_before_sfence + 1);
   EXPECT_EQ(h.cpu.exec_budget, 0ULL);
 
-  // Step 7: fence.i -> invokes on_flush_all_tbs, zeros exec_budget.
+  // Step 7: fence.i -> invokes on_drain_smc, zeros exec_budget.
   h.cpu.exec_budget = 100;
   h.StepOneTb();
-  EXPECT_EQ(h.all_tb_flushes, 1);
+  EXPECT_EQ(h.smc_drains, 1);
   EXPECT_EQ(h.cpu.exec_budget, 0ULL);
 
   // Step 8: wfi -> sets wfi_requested, zeros exec_budget.
