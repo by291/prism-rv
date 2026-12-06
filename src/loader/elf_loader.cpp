@@ -32,6 +32,7 @@ Result<LoadedElf> LoadElf64(const std::string& path, AddressSpace& bus) {
                           path, reader.get_machine());
   }
 
+  Addr max_paddr = 0;
   for (const auto& seg : reader.segments) {
     if (seg == nullptr || seg->get_type() != ELFIO::PT_LOAD) {
       continue;
@@ -81,10 +82,16 @@ Result<LoadedElf> LoadElf64(const std::string& path, AddressSpace& bus) {
     if (memsz > filesz) {
       std::memset(dst + filesz, 0, static_cast<size_t>(memsz - filesz));
     }
+
+    const Addr seg_end = paddr + memsz;
+    if (seg_end > max_paddr) {
+      max_paddr = seg_end;
+    }
   }
 
   LoadedElf loaded{};
   loaded.entry_pc = static_cast<Addr>(reader.get_entry());
+  loaded.max_paddr = max_paddr;
 
   // Scan static symbol tables (`SHT_SYMTAB`) for HTIF `tohost` symbol.
   for (const auto& sec : reader.sections) {

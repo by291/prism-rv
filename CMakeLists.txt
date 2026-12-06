@@ -176,6 +176,7 @@ target_link_libraries(prism_debug
 
 # RV64 ELF64 / raw firmware binary loader and zero-dependency FDT v17 builder.
 add_library(prism_loader STATIC
+  src/loader/boot_loader.cpp
   src/loader/elf_loader.cpp
   src/loader/fdt_builder.cpp
 )

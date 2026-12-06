@@ -9,6 +9,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -17,7 +18,9 @@
 
 #include "core/isa_config.hpp"
 #include "core/status.hpp"
+#include "loader/boot_loader.hpp"
 #include "loader/fdt_builder.hpp"
+#include "mmu/address_space.hpp"
 
 namespace {
 
@@ -190,6 +193,102 @@ TEST(FdtBootTest, BuildVirtFdtSingleAndMultiHartValidatesWithDtc) {
     ASSERT_FALSE(res.IsOk());
     EXPECT_EQ(res.GetStatus().Code(), ErrorCode::INVALID_ARGUMENT);
   }
+}
+
+TEST(FdtBootTest, LoadFirmwareBootImagesPlacesBiosKernelInitrdDtbAndFwDynamicInfo) {
+  const auto tmp_dir = std::filesystem::temp_directory_path();
+  const std::string suffix = std::to_string(::getpid());
+  const auto bios_path = tmp_dir / ("prism_bios_" + suffix + ".bin");
+  const auto kernel_path = tmp_dir / ("prism_kernel_" + suffix + ".bin");
+  const auto initrd_path = tmp_dir / ("prism_initrd_" + suffix + ".cpio");
+  const auto dtb_dump_path = tmp_dir / ("prism_dump_" + suffix + ".dtb");
+
+  struct CleanupGuard {
+    std::vector<std::filesystem::path> paths;
+    ~CleanupGuard() {
+      std::error_code ec;
+      for (const auto& p : paths) {
+        std::filesystem::remove(p, ec);
+      }
+    }
+  } cleanup{{bios_path, kernel_path, initrd_path, dtb_dump_path}};
+
+  const std::vector<uint8_t> bios_bytes(1024U, 0xAAU);
+  const std::vector<uint8_t> kernel_bytes(4096U, 0x55U);
+  const std::vector<uint8_t> initrd_bytes{0x1FU, 0x8BU, 0x08U, 0x00U, 0xDEU, 0xADU, 0xBEU, 0xEFU};
+
+  auto write_bin = [](const std::filesystem::path& p, const std::vector<uint8_t>& data) {
+    std::ofstream out(p, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(out.is_open());
+    out.write(reinterpret_cast<const char*>(data.data()),
+              static_cast<std::streamsize>(data.size()));
+    ASSERT_TRUE(out.good());
+  };
+  write_bin(bios_path, bios_bytes);
+  write_bin(kernel_path, kernel_bytes);
+  write_bin(initrd_path, initrd_bytes);
+
+  constexpr uint64_t kDramBase = 0x8000'0000ULL;
+  constexpr size_t kDramSize = 16ULL * 1024ULL * 1024ULL;
+  prism::AddressSpace bus(kDramBase, kDramSize);
+
+  prism::BootLoadRequest req{};
+  req.bios_path = bios_path.string();
+  req.kernel_path = kernel_path.string();
+  req.initrd_path = initrd_path.string();
+  req.cmdline = "console=ttyS0 earlycon=sbi";
+  req.dtb_dump_path = dtb_dump_path.string();
+  req.num_harts = 3U;
+  req.isa = IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+  req.has_virtio_blk = true;
+
+  auto res = prism::LoadFirmwareBootImages(req, bus);
+  ASSERT_TRUE(res.IsOk()) << res.GetStatus().Message();
+  const prism::BootLoadResult& boot = res.Value();
+
+  EXPECT_EQ(boot.entry_pc, kDramBase);
+  EXPECT_EQ(boot.kernel_entry_pc, kDramBase + prism::kLinuxKernelOffset);
+  EXPECT_EQ(boot.dtb_addr & ((2ULL * 1024ULL * 1024ULL) - 1ULL), 0ULL);  // 2 MiB aligned
+  EXPECT_GT(boot.fw_dynamic_info_addr, boot.dtb_addr);
+  ASSERT_TRUE(boot.initrd_range.has_value());
+  EXPECT_EQ(boot.initrd_range->second - boot.initrd_range->first, initrd_bytes.size());
+  EXPECT_LE(boot.initrd_range->second, boot.dtb_addr);
+
+  // Verify BIOS, kernel, initrd, DTB magic, and 48-byte FwDynamicInfo in DRAM.
+  const uint8_t* bios_dram = bus.DramHostPtr(kDramBase, bios_bytes.size());
+  ASSERT_NE(bios_dram, nullptr);
+  EXPECT_EQ(std::memcmp(bios_dram, bios_bytes.data(), bios_bytes.size()), 0);
+
+  const uint8_t* kernel_dram = bus.DramHostPtr(boot.kernel_entry_pc, kernel_bytes.size());
+  ASSERT_NE(kernel_dram, nullptr);
+  EXPECT_EQ(std::memcmp(kernel_dram, kernel_bytes.data(), kernel_bytes.size()), 0);
+
+  const uint8_t* initrd_dram = bus.DramHostPtr(boot.initrd_range->first, initrd_bytes.size());
+  ASSERT_NE(initrd_dram, nullptr);
+  EXPECT_EQ(std::memcmp(initrd_dram, initrd_bytes.data(), initrd_bytes.size()), 0);
+
+  const uint8_t* dtb_dram = bus.DramHostPtr(boot.dtb_addr, 4U);
+  ASSERT_NE(dtb_dram, nullptr);
+  const std::vector<uint8_t> dtb_hdr(dtb_dram, dtb_dram + 4U);
+  EXPECT_EQ(ReadBe32(dtb_hdr, 0U), FdtBuilder::kFdtMagic);
+  EXPECT_TRUE(std::filesystem::exists(dtb_dump_path));
+
+  prism::FwDynamicInfo info{};
+  const uint8_t* info_dram = bus.DramHostPtr(boot.fw_dynamic_info_addr, sizeof(info));
+  ASSERT_NE(info_dram, nullptr);
+  std::memcpy(&info, info_dram, sizeof(info));
+  EXPECT_EQ(info.magic, prism::kFwDynamicMagic);
+  EXPECT_EQ(info.version, prism::kFwDynamicVersion);
+  EXPECT_EQ(info.next_addr, boot.kernel_entry_pc);
+  EXPECT_EQ(info.next_mode, prism::kFwDynamicNextModeS);
+  EXPECT_EQ(info.options, 0ULL);
+  EXPECT_EQ(info.boot_hart, prism::kFwDynamicBootHartAny);
+
+  // Tiny DRAM (`2 MiB`) cannot fit BIOS + kernel at `+2 MiB` -> `INVALID_ARGUMENT`.
+  prism::AddressSpace tiny_bus(kDramBase, 2ULL * 1024ULL * 1024ULL);
+  auto tiny_res = prism::LoadFirmwareBootImages(req, tiny_bus);
+  ASSERT_FALSE(tiny_res.IsOk());
+  EXPECT_EQ(tiny_res.GetStatus().Code(), ErrorCode::INVALID_ARGUMENT);
 }
 
 }  // namespace
