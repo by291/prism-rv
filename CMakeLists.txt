@@ -197,26 +197,26 @@ target_link_libraries(prism_loader
     prism_warnings
 )
 
-# Full-system QEMU `virt` machine orchestration, JIT/IR loop, and interrupts.
+# Full-system QEMU `virt` machine orchestration, JIT/IR engines, and SMP runtime.
 add_library(prism_machine STATIC
-  src/core/machine.cpp
   src/machine/execution_engine.cpp
   src/machine/gdb_adapter.cpp
   src/machine/host_console.cpp
+  src/machine/machine.cpp
   src/machine/smp_coordinator.cpp
   src/machine/virt_board.cpp
 )
 target_link_libraries(prism_machine
   PUBLIC
     prism_core
-    prism_devices
-    prism_frontend
-    prism_jit
-    prism_mmu
   PRIVATE
     prism_debug
+    prism_devices
+    prism_frontend
     prism_ir
+    prism_jit
     prism_loader
+    prism_mmu
     prism_runtime
     prism_warnings
 )
@@ -257,7 +257,13 @@ add_executable(prism_unit_tests
 )
 target_link_libraries(prism_unit_tests PRIVATE
   prism_machine
+  prism_debug
+  prism_devices
+  prism_frontend
+  prism_ir
+  prism_jit
   prism_loader
+  prism_mmu
   prism_runtime
   prism_warnings
   elfio::elfio

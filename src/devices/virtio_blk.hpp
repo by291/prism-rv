@@ -21,10 +21,10 @@
 // ARCHITECTURAL INVARIANTS:
 // 1. DMA writes into guest DRAM (sector reads `VIRTIO_BLK_T_IN`, status byte
 //    writes, and used-ring updates) scan every touched 4 KiB page via
-//    `bus_.is_code_page(page)` and invoke `on_code_page_write_(page)` so JIT
+//    `bus_.IsCodePage(page)` and invoke `on_code_page_write_(page)` so JIT
 //    translation blocks remain coherent when `exec()` loads code from disk.
-// 2. Supports both file-backed (`attach_image`) and in-memory
-//    (`attach_memory_image`) raw 512-byte-sectored disk images.
+// 2. Supports both file-backed (`AttachImage`) and in-memory
+//    (`AttachMemoryImage`) raw 512-byte-sectored disk images.
 // =============================================================================
 
 #include <array>

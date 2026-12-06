@@ -15,11 +15,13 @@
 
 #include <elfio/elfio.hpp>
 
+#include "core/cpu_state.hpp"
 #include "core/csr.hpp"
-#include "core/machine.hpp"
 #include "core/status.hpp"
 #include "core/types.hpp"
+#include "devices/uart16550.hpp"
 #include "loader/elf_loader.hpp"
+#include "machine/machine.hpp"
 #include "mmu/address_space.hpp"
 
 namespace {

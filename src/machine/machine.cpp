@@ -1,0 +1,614 @@
+// =============================================================================
+// machine/machine.cpp — Full-System Multi-Hart RISC-V Machine Orchestrator
+// =============================================================================
+
+#include "machine/machine.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <utility>
+
+#include <fmt/format.h>
+#include <spdlog/logger.h>
+#include <spdlog/sinks/stdout_color_sinks.h>
+
+#include "core/csr.hpp"
+#include "core/trap.hpp"
+#include "debug/gdb_stub.hpp"
+#include "debug/gdb_target.hpp"
+#include "machine/execution_engine.hpp"
+#include "machine/gdb_adapter.hpp"
+#include "machine/hart_context.hpp"
+#include "machine/host_console.hpp"
+#include "machine/smp_coordinator.hpp"
+#include "machine/virt_board.hpp"
+
+namespace prism {
+namespace {
+
+constexpr uint64_t kDefaultSliceBudget = 4096ULL;
+constexpr uint64_t kHtifSliceBudget = 256ULL;
+constexpr uint64_t kStdinPollInsnInterval = 65536ULL;
+constexpr uint64_t kGdbPollInsnInterval = 65536ULL;
+
+}  // namespace
+
+Machine::Machine(const MachineConfig& cfg, const IsaConfig& isa)
+    : cfg_(cfg),
+      logger_(std::make_shared<spdlog::logger>(
+          "prism-rv", std::make_shared<spdlog::sinks::stderr_color_sink_mt>())),
+      isa_(isa),
+      helpers_(MakeDefaultRuntimeHelpers()),
+      console_(std::make_unique<HostConsole>(cfg.enable_stdin)),
+      insns_per_tick_(std::max<uint64_t>(1ULL, cfg.insns_per_tick)) {}
+
+Machine::~Machine() = default;
+
+Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
+  // 1. Validate CLI / embedding configuration before allocating any hardware.
+  if (cfg.kernel_path.empty()) {
+    return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                         "MachineConfig::kernel_path must not be empty");
+  }
+
+  if (cfg.num_harts == 0U || cfg.num_harts > kMaxHarts) {
+    return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
+                          "MachineConfig::num_harts must be in range 1..{} (got {})", kMaxHarts,
+                          cfg.num_harts);
+  }
+
+  if (cfg.num_harts > 1U && !cfg.gdb_listen.empty()) {
+    return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                         "Machine: --gdb is currently only supported with --smp 1");
+  }
+
+  if (cfg.bios_path.empty() && !cfg.initrd_path.empty()) {
+    return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                         "Machine: --initrd requires --bios (OpenSBI firmware)");
+  }
+
+  if (cfg.bios_path.empty() && !cfg.dtb_dump_path.empty()) {
+    return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                         "Machine: --dtb-dump requires --bios (OpenSBI firmware)");
+  }
+
+  auto isa_res = IsaConfig::Parse(cfg.isa_str);
+  if (!isa_res.IsOk()) {
+    return isa_res.GetStatus();
+  }
+
+  // Reject reserved but unimplemented extensions (`V`, `Zbb`) before booting so
+  // the guest never receives false hardware capabilities in `misa` or the DTB.
+  if (isa_res.Value().UnimplementedMask() != 0ULL) {
+    return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
+                          "Machine: unimplemented RV64 ISA extension(s) requested: {}",
+                          isa_res.Value().FormatUnimplemented());
+  }
+
+  std::unique_ptr<Machine> machine(new Machine(cfg, isa_res.Value()));
+  machine->logger_->set_pattern("%v");
+  machine->ConfigureTracing();
+
+  // 2. Assemble the QEMU `virt` board (DRAM, MMIO devices, disk, and boot images).
+  VirtBoardConfig board_cfg{};
+  board_cfg.ram_mb = cfg.ram_mb;
+  board_cfg.num_harts = cfg.num_harts;
+  board_cfg.isa = machine->isa_;
+  board_cfg.bios_path = cfg.bios_path;
+  board_cfg.kernel_path = cfg.kernel_path;
+  board_cfg.initrd_path = cfg.initrd_path;
+  board_cfg.cmdline = cfg.cmdline;
+  board_cfg.dtb_dump_path = cfg.dtb_dump_path;
+  board_cfg.disk_path = cfg.disk_path;
+  board_cfg.uart_tx_callback = cfg.uart_tx_callback;
+  board_cfg.on_poweroff = [raw = machine.get()](int exit_code) {
+    if (raw->smp_ != nullptr) {
+      raw->smp_->RequestStop(exit_code);
+    }
+  };
+  board_cfg.on_dma_code_page_write = [raw = machine.get()](uint64_t paddr) {
+    if (raw->smp_ != nullptr) {
+      // VirtIO DMA broadcasts with `origin_hart_id = -1`; the initiating hart
+      // drains its own SMC queue immediately on return from `HelperStoreSlow`.
+      raw->smp_->BroadcastCodePageWrite(paddr, /*origin_hart_id=*/-1);
+    }
+  };
+  if (cfg.num_harts > 1U) {
+    board_cfg.on_irq_wake = [raw = machine.get()]() {
+      if (raw->smp_ != nullptr) {
+        raw->smp_->NotifyWakeAll();
+      }
+    };
+  }
+
+  auto board_res = VirtBoard::Create(board_cfg);
+  if (!board_res.IsOk()) {
+    return board_res.GetStatus();
+  }
+  machine->board_ = std::move(board_res).Value();
+
+  // 3. Create the SMP coordinator managing cross-hart SMC, WFI, and stop state.
+  machine->smp_ = std::make_unique<SmpCoordinator>(*machine->board_, machine->isa_, machine->harts_,
+                                                   *machine->console_, machine->logger_);
+
+  // 4. Construct per-hart contexts, pluggable execution engines, and runtime hooks.
+  const bool smp_mode = (cfg.num_harts > 1U);
+  const VirtBootInfo& boot = machine->board_->BootInfo();
+
+  ExecutionOptions exec_opts{};
+  exec_opts.dump_ir = cfg.dump_ir;
+  exec_opts.dump_asm = cfg.dump_asm;
+  exec_opts.trace_tb = machine->trace_tb_;
+  exec_opts.trace_trap = machine->trace_trap_;
+  exec_opts.enable_inline_stats = cfg.enable_inline_stats;
+  exec_opts.code_cache_bytes = smp_mode ? kSmpCodeCacheBytes : 0U;
+  exec_opts.logger = machine->logger_;
+
+  ExecutionCallbacks exec_cbs{};
+  exec_cbs.should_stop = [raw = machine.get()]() { return raw->smp_->ShouldStop(); };
+  exec_cbs.drain_pending_smc = [raw = machine.get()](HartContext& h) {
+    raw->smp_->DrainPendingSmc(h);
+  };
+  exec_cbs.mark_code_page = [raw = machine.get()](HartContext& h, Addr paddr) {
+    raw->smp_->MarkHartCodePage(h, paddr);
+  };
+  exec_cbs.clear_all_code_pages = [raw = machine.get()](HartContext& h) {
+    raw->board_->Bus().ClearAllCodePages(h.hart_id);
+  };
+
+  machine->harts_.reserve(cfg.num_harts);
+  for (uint32_t h = 0; h < cfg.num_harts; ++h) {
+    auto code_page_cb = [raw = machine.get(), h](uint64_t paddr) {
+      raw->smp_->BroadcastCodePageWrite(paddr, static_cast<int32_t>(h));
+    };
+
+    auto hart = std::make_unique<HartContext>(h, machine->isa_, machine->helpers_,
+                                              machine->board_->Bus(), code_page_cb, smp_mode);
+
+    if (cfg.exec_mode == MachineConfig::ExecMode::JIT) {
+      auto eng_res = CreateJitExecutionEngine(*hart, machine->isa_, machine->board_->Bus(),
+                                              machine->helpers_, exec_opts, exec_cbs);
+      if (!eng_res.IsOk()) {
+        return eng_res.GetStatus();
+      }
+      hart->engine = std::move(eng_res).Value();
+    } else {
+      hart->engine = CreateIrInterpExecutionEngine(exec_opts);
+    }
+
+    hart->csrs.SetMtimeSource([raw = machine.get()]() { return raw->board_->ClintDev().Mtime(); });
+
+    hart->env.csrs = &hart->csrs;
+    hart->env.mmu = &hart->mmu;
+    hart->env.tlb = &hart->tlb;
+    hart->env.bus = &machine->board_->Bus();
+    hart->env.mmio_amo_mutex = &machine->mmio_amo_mutex_;
+    hart->env.stats = &hart->stats;
+    hart->env.stop_requested = machine->smp_->StopRequestedFlag();
+    hart->env.on_flush_vaddr_cache = [raw = machine.get(), h]() {
+      HartContext& target = *raw->harts_[h];
+      target.engine->FlushVaddr(target);
+    };
+    hart->env.on_priv_change = [raw = machine.get(), h](PrivMode priv) {
+      HartContext& target = *raw->harts_[h];
+      target.engine->SyncPriv(target, priv);
+    };
+    hart->env.on_code_page_write = code_page_cb;
+    hart->env.on_drain_smc = [raw = machine.get(), h]() {
+      raw->smp_->DrainPendingSmc(*raw->harts_[h]);
+    };
+
+    // Standard RISC-V boot ABI: `a0 = hartid`, `a1 = dtb_paddr`, `a2 = fw_dynamic_info`.
+    hart->cpu.pc = boot.entry_pc;
+    hart->cpu.priv = PrivMode::MACHINE;
+    hart->cpu.mhartid = h;
+    hart->cpu.gpr[10] = h;
+    hart->cpu.gpr[11] = boot.dtb_addr;
+    hart->cpu.gpr[12] = boot.fw_dynamic_info_addr;
+    hart->cpu.tlb_ptr = hart->tlb.Data();
+    hart->cpu.machine_ptr = &hart->env;
+
+    machine->harts_.push_back(std::move(hart));
+  }
+
+  // 5. Optionally bind the single-hart GDB RSP server to Hart 0.
+  if (!cfg.gdb_listen.empty()) {
+    machine->gdb_adapter_ = std::make_unique<MachineGdbAdapter>(
+        *machine->harts_[0], machine->isa_,
+        [raw = machine.get()]() { raw->smp_->FlushAllHartJit(*raw->harts_[0]); });
+
+    auto stub_res = GdbStub::Create(cfg.gdb_listen, *machine->gdb_adapter_, machine->logger_);
+    if (!stub_res.IsOk()) {
+      return stub_res.GetStatus();
+    }
+    machine->gdb_stub_ = std::move(stub_res).Value();
+  }
+
+  return machine;
+}
+
+uint16_t Machine::GdbBoundPort() const noexcept {
+  return gdb_stub_ ? gdb_stub_->BoundPort() : 0U;
+}
+
+Uart16550& Machine::Uart() noexcept {
+  return board_->Uart();
+}
+
+const CpuState& Machine::Cpu(uint32_t hart_id) const noexcept {
+  return harts_[hart_id]->cpu;
+}
+
+const CsrBank& Machine::Csrs(uint32_t hart_id) const noexcept {
+  return harts_[hart_id]->csrs;
+}
+
+const AddressSpace& Machine::Bus() const noexcept {
+  return board_->Bus();
+}
+
+AddressSpace& Machine::Bus() noexcept {
+  return board_->Bus();
+}
+
+void Machine::ConfigureTracing() {
+  if (cfg_.trace_channels.empty()) {
+    return;
+  }
+
+  std::stringstream ss(cfg_.trace_channels);
+  std::string token;
+  while (std::getline(ss, token, ',')) {
+    if (token == "all") {
+      trace_tb_ = true;
+      trace_trap_ = true;
+      trace_irq_ = true;
+    } else if (token == "tb") {
+      trace_tb_ = true;
+    } else if (token == "trap") {
+      trace_trap_ = true;
+    } else if (token == "irq") {
+      trace_irq_ = true;
+    }
+  }
+}
+
+void Machine::AdvanceClintFromRetired(HartContext& hart, uint64_t max_expected_delta) {
+  uint64_t delta = 0;
+  if (hart.cpu.instret >= hart.last_instret &&
+      (hart.cpu.instret - hart.last_instret) <= max_expected_delta) {
+    delta = hart.cpu.instret - hart.last_instret;
+  } else {
+    // Guest wrote `minstret` explicitly during the previous slice; count the
+    // instruction itself without letting CLINT jump or underflow.
+    delta = 1ULL;
+  }
+
+  hart.last_instret = hart.cpu.instret;
+  smp_->AddRetiredInsns(hart, delta);
+
+  // Scale ticks by `num_harts` so aggregate `mtime` progression stays steady
+  // across SMP core counts while still advancing whenever any single hart runs.
+  const uint64_t effective_insns_per_tick = insns_per_tick_ * static_cast<uint64_t>(harts_.size());
+  const uint64_t total = hart.tick_remainder + delta;
+  const uint64_t ticks = total / effective_insns_per_tick;
+  hart.tick_remainder = total % effective_insns_per_tick;
+  if (ticks > 0ULL) {
+    board_->ClintDev().AdvanceTicks(ticks);
+  }
+}
+
+bool Machine::DeliverPendingIrq(HartContext& hart) {
+  const auto irq = CheckPendingInterrupt(hart.cpu, hart.csrs);
+  if (!irq.has_value()) {
+    return false;
+  }
+
+  hart.env.wfi_requested = false;
+  if (trace_irq_) {
+    logger_->info("[irq] hart={} deliver code={} priv={} pc=0x{:x}", hart.hart_id, irq->code,
+                  PrivModeName(hart.cpu.priv), hart.cpu.pc);
+  }
+
+  DeliverTrapToHart(hart, *irq, /*trace_trap=*/false, logger_.get());
+  return true;
+}
+
+bool Machine::StepOneInstruction(HartContext& hart, int& exit_code) {
+  const auto* bps = gdb_adapter_ ? &gdb_adapter_->AllBreakpoints() : nullptr;
+  hart.engine->StepOne(hart, bps);
+  return SyncAfterSlice(hart, 1ULL, exit_code);
+}
+
+bool Machine::SyncAfterSlice(HartContext& hart, uint64_t max_expected_delta, int& exit_code) {
+  hart.stats.tlb_hits = hart.cpu.tlb_hits;
+  hart.stats.indirect_cache_hits = hart.cpu.indirect_cache_hits;
+  AdvanceClintFromRetired(hart, max_expected_delta);
+
+  if (smp_->StopRequested()) {
+    exit_code = smp_->FinalExitCode();
+    return true;
+  }
+
+  const auto& tohost_addr = board_->BootInfo().tohost_addr;
+  if (cfg_.enable_htif && tohost_addr.has_value()) {
+    if (uint8_t* ptr = board_->Bus().DramHostPtr(*tohost_addr, sizeof(uint64_t))) {
+      uint64_t tohost = 0;
+      if ((reinterpret_cast<uintptr_t>(ptr) & 7ULL) == 0ULL) {
+        tohost = std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(ptr))
+                     .load(std::memory_order_acquire);
+      } else {
+        std::memcpy(&tohost, ptr, sizeof(tohost));
+      }
+
+      if (tohost != 0ULL) {
+        int code = 0;
+        if (tohost != 1ULL) {
+          const int raw_code = static_cast<int>(tohost >> 1);
+          code = (raw_code != 0) ? raw_code : 1;
+        }
+        smp_->RequestStop(code);
+        exit_code = smp_->FinalExitCode();
+        return true;
+      }
+    }
+  }
+
+  if (cfg_.max_insns > 0ULL && smp_->TotalGuestInsns() >= cfg_.max_insns) {
+    smp_->RequestStop(0);
+    exit_code = smp_->FinalExitCode();
+    return true;
+  }
+
+  return false;
+}
+
+void Machine::PrintStatsSummary() const {
+  const double mips = (wall_seconds_ > 0.0)
+                          ? (static_cast<double>(stats_.guest_insns) / (wall_seconds_ * 1.0e6))
+                          : 0.0;
+  fmt::print(stderr,
+             "\n--- prism-rv stats ---\n"
+             "guest_insns={}\n"
+             "wall_sec={:.6f}\n"
+             "mips={:.2f}\n"
+             "tbs_compiled={}\n"
+             "tlb_hits={}\n"
+             "tlb_misses={}\n"
+             "direct_chain_hits={}\n"
+             "indirect_cache_hits={}\n"
+             "code_cache_flushes={}\n"
+             "page_invalidations={}\n",
+             stats_.guest_insns, wall_seconds_, mips, stats_.tbs_compiled, stats_.tlb_hits,
+             stats_.tlb_misses, stats_.direct_chain_hits, stats_.indirect_cache_hits,
+             stats_.code_cache_flushes, stats_.page_invalidations);
+}
+
+Status Machine::RunHartLoop(HartContext& hart, bool is_primary) {
+  int exit_code = 0;
+  const uint64_t base_slice_budget =
+      (cfg_.enable_htif && board_->BootInfo().tohost_addr.has_value()) ? kHtifSliceBudget
+                                                                       : kDefaultSliceBudget;
+
+  bool gdb_stopped = (is_primary && gdb_stub_ != nullptr && cfg_.gdb_wait);
+  GdbStopReason gdb_stop_reason = GdbStopReason::TRAP;
+  if (is_primary) {
+    next_gdb_poll_insns_ = hart.stats.guest_insns + kGdbPollInsnInterval;
+  }
+
+  const auto* active_bps =
+      (is_primary && gdb_adapter_ != nullptr) ? &gdb_adapter_->AllBreakpoints() : nullptr;
+  auto uart_rx_sink = [this](uint8_t b) { board_->Uart().PushRxByte(b); };
+
+  for (;;) {
+    if (console_->SigintReceived()) {
+      smp_->RequestStop(0);
+      break;
+    }
+
+    if (smp_->StopRequested()) {
+      break;
+    }
+
+    smp_->DrainPendingSmc(hart);
+
+    // Primary-hart GDB session servicing (Ctrl-C polling, step, continue, kill).
+    if (is_primary && gdb_stub_ != nullptr) {
+      if (gdb_wfi_interrupted_) {
+        gdb_wfi_interrupted_ = false;
+        gdb_stopped = true;
+        gdb_stop_reason = GdbStopReason::INTERRUPT;
+      } else if (!gdb_stopped && hart.stats.guest_insns >= next_gdb_poll_insns_) {
+        next_gdb_poll_insns_ = hart.stats.guest_insns + kGdbPollInsnInterval;
+        if (gdb_stub_->PollRunning()) {
+          gdb_stopped = true;
+          gdb_stop_reason = GdbStopReason::INTERRUPT;
+          hart.env.wfi_requested = false;
+        }
+      }
+
+      if (gdb_stopped) {
+        const GdbAction action = gdb_stub_->ServeUntilResume(
+            gdb_stop_reason, exit_code, [this]() { return console_->SigintReceived(); });
+        if (action == GdbAction::KILL) {
+          smp_->RequestStop(0);
+          break;
+        }
+        if (action == GdbAction::DETACH) {
+          gdb_stopped = false;
+          next_gdb_poll_insns_ = hart.stats.guest_insns + kGdbPollInsnInterval;
+          continue;
+        }
+        if (action == GdbAction::STEP) {
+          board_->SyncHartIrqLines(hart.hart_id, hart.csrs);
+          if (DeliverPendingIrq(hart)) {
+            gdb_stop_reason = GdbStopReason::TRAP;
+            continue;
+          }
+          hart.env.wfi_requested = false;
+          if (StepOneInstruction(hart, exit_code)) {
+            gdb_stub_->NotifyExit(exit_code);
+            break;
+          }
+          gdb_stop_reason = GdbStopReason::TRAP;
+          continue;
+        }
+        if (action == GdbAction::CONTINUE) {
+          // When resuming directly on an active breakpoint without prior removal,
+          // step over instruction #0 once before re-entering full-speed execution.
+          if (active_bps != nullptr && active_bps->contains(hart.cpu.pc)) {
+            hart.env.wfi_requested = false;
+            if (StepOneInstruction(hart, exit_code)) {
+              gdb_stub_->NotifyExit(exit_code);
+              break;
+            }
+          }
+          gdb_stopped = false;
+          next_gdb_poll_insns_ = hart.stats.guest_insns + kGdbPollInsnInterval;
+        }
+      }
+    }
+
+    // Also poll stdin when Hart 0 wakes briefly from `WFI` while sibling harts
+    // remain active so UART RX input and `Ctrl-A x` are never starved.
+    if (is_primary && console_->CanPollStdin() &&
+        (hart.env.wfi_requested || hart.stats.guest_insns >= next_stdin_poll_insns_)) {
+      if (hart.stats.guest_insns >= next_stdin_poll_insns_) {
+        next_stdin_poll_insns_ = hart.stats.guest_insns + kStdinPollInsnInterval;
+      }
+      if (console_->PollStdin(/*timeout_ms=*/0, uart_rx_sink)) {
+        smp_->RequestStop(0);
+        break;
+      }
+    }
+
+    board_->SyncHartIrqLines(hart.hart_id, hart.csrs);
+    (void)DeliverPendingIrq(hart);
+
+    if (is_primary && gdb_stub_ != nullptr && active_bps != nullptr &&
+        active_bps->contains(hart.cpu.pc)) {
+      gdb_stopped = true;
+      gdb_stop_reason = gdb_adapter_->BreakpointStopReason(hart.cpu.pc);
+      continue;
+    }
+
+    if (hart.env.wfi_requested) {
+      const WfiOutcome wfi = smp_->HandleWfiIdle(hart, is_primary ? gdb_stub_.get() : nullptr);
+      if (wfi.gdb_interrupted) {
+        gdb_wfi_interrupted_ = true;
+      }
+      if (!wfi.keep_running) {
+        if (harts_.size() == 1U) {
+          smp_->RequestStop(0);
+        }
+        break;
+      }
+      continue;
+    }
+
+    uint64_t slice_budget = base_slice_budget;
+    if (cfg_.max_insns > 0ULL) {
+      const uint64_t retired = smp_->TotalGuestInsns();
+      if (retired >= cfg_.max_insns) {
+        smp_->RequestStop(0);
+        break;
+      }
+      slice_budget = std::min(slice_budget, cfg_.max_insns - retired);
+    }
+
+    auto slice_res = hart.engine->RunSlice(hart, slice_budget, active_bps);
+    if (!slice_res.IsOk()) {
+      smp_->RequestStop(1);
+      return slice_res.GetStatus();
+    }
+
+    if (SyncAfterSlice(hart, slice_res.Value().max_expected_insns, exit_code)) {
+      if (is_primary && gdb_stub_ != nullptr) {
+        gdb_stub_->NotifyExit(exit_code);
+      }
+      break;
+    }
+
+    if (is_primary && slice_res.Value().hit_breakpoint) {
+      gdb_stopped = true;
+      gdb_stop_reason = gdb_adapter_->BreakpointStopReason(hart.cpu.pc);
+    }
+  }
+
+  return Status::Ok();
+}
+
+Result<int> Machine::Run() {
+  smp_->ResetRunState();
+  next_stdin_poll_insns_ = 0;
+  gdb_wfi_interrupted_ = false;
+
+  // Activate raw TTY mode (if interactive) and `SIGINT` capture for this run.
+  auto console_session = console_->BeginSession();
+  const auto t_start = std::chrono::steady_clock::now();
+
+  Status primary_st = Status::Ok();
+  if (harts_.size() == 1U) {
+    primary_st = RunHartLoop(*harts_[0], /*is_primary=*/true);
+  } else {
+    std::vector<std::thread> workers;
+    workers.reserve(harts_.size() - 1U);
+    for (size_t h = 1; h < harts_.size(); ++h) {
+      workers.emplace_back([this, h]() {
+        const Status st = RunHartLoop(*harts_[h], /*is_primary=*/false);
+        if (!st.IsOk()) {
+          smp_->RecordWorkerError(st);
+        }
+      });
+    }
+
+    primary_st = RunHartLoop(*harts_[0], /*is_primary=*/true);
+
+    // Ensure all worker threads observe termination and wake from WFI cleanly.
+    smp_->RequestStop(smp_->FinalExitCode());
+    for (std::thread& worker : workers) {
+      if (worker.joinable()) {
+        worker.join();
+      }
+    }
+  }
+
+  const auto t_end = std::chrono::steady_clock::now();
+  wall_seconds_ = std::chrono::duration<double>(t_end - t_start).count();
+
+  // Aggregate execution statistics across all harts.
+  stats_ = ExecStats{};
+  for (const auto& hart : harts_) {
+    stats_.guest_insns += hart->stats.guest_insns;
+    stats_.tbs_compiled += hart->stats.tbs_compiled;
+    stats_.tlb_hits += hart->stats.tlb_hits;
+    stats_.tlb_misses += hart->stats.tlb_misses;
+    stats_.direct_chain_hits += hart->stats.direct_chain_hits;
+    stats_.indirect_cache_hits += hart->stats.indirect_cache_hits;
+    stats_.code_cache_flushes += hart->stats.code_cache_flushes;
+    stats_.page_invalidations += hart->stats.page_invalidations;
+  }
+
+  if (cfg_.print_stats) {
+    PrintStatsSummary();
+  }
+
+  if (!primary_st.IsOk()) {
+    return primary_st;
+  }
+  if (smp_->HasWorkerError()) {
+    return smp_->WorkerError();
+  }
+
+  return smp_->FinalExitCode();
+}
+
+}  // namespace prism

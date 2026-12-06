@@ -2,21 +2,21 @@
 // core/runtime_helpers.cpp — Unified 4-Arg C-ABI Runtime Helper Implementations
 // =============================================================================
 //
-// Implements all 12 `extern "C"` runtime helpers shared identically between the
-// reference `IrInterpreter` and compiled ARM64 JIT slow paths / `CallHelper`
-// invocations:
-//   - Slow-path memory load/store (`helper_load_slow`, `helper_store_slow`)
-//     delegating to `Mmu::{load,store}`, counting SoftTLB misses, and clearing
-//     any conflicting LR/SC physical reservation on guest stores.
-//   - Zicsr read-modify-write (`helper_csr`) enforcing RISC-V read/write
+// Implements the core integer, CSR, atomic, and privileged `extern "C"` runtime
+// helpers shared identically between the reference `IrInterpreter` and compiled
+// ARM64 JIT slow paths / `CALL_HELPER` invocations:
+//   - Slow-path memory load/store (`HelperLoadSlow`, `HelperStoreSlow`)
+//     delegating to `Mmu::{Load,Store}`, counting SoftTLB misses, clearing any
+//     conflicting LR/SC physical reservation, and draining device side effects.
+//   - Zicsr read-modify-write (`HelperCsr`) enforcing RISC-V read/write
 //     side-effect suppression (`rd == x0` / `rs1 == x0`), exact mid-TB
-//     `instret`/`minstret` accounting, and context/IRQ exit barriers.
-//   - RV64A atomics (`helper_lr`, `helper_sc`, `helper_amo`) enforcing natural
+//     `instret`/`minstret` accounting, and descriptor-driven `ApplyCsrWriteEffects`.
+//   - RV64A atomics (`HelperLr`, `HelperSc`, `HelperAmo`) enforcing natural
 //     alignment, physical reservation tracking, and Sv39 write permissions.
-//   - Synchronous traps and privileged/synchronizing instructions (`helper_trap`,
-//     `helper_mret`, `helper_sret`, `helper_sfence_vma`, `helper_fence_i`,
-//     `helper_wfi`), setting `cpu->trap_pending` uniformly on all faults and
-//     zeroing `cpu->exec_budget` on privilege/context/synchronization exits.
+//   - Synchronous traps and privileged/synchronizing instructions (`HelperTrap`,
+//     `HelperMret`, `HelperSret`, `HelperSfenceVma`, `HelperFenceI`, `HelperWfi`),
+//     setting `cpu->trap_pending` uniformly on all faults and zeroing
+//     `cpu->exec_budget` on privilege/context/synchronization exits.
 // =============================================================================
 
 #include "core/runtime_helpers.hpp"

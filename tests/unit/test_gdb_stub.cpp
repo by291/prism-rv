@@ -24,12 +24,13 @@
 #include <gtest/gtest.h>
 #include <elfio/elfio.hpp>
 
+#include "core/cpu_state.hpp"
 #include "core/csr.hpp"
 #include "core/isa_config.hpp"
-#include "core/machine.hpp"
 #include "debug/gdb_rsp.hpp"
 #include "debug/gdb_stub.hpp"
 #include "debug/gdb_target.hpp"
+#include "machine/machine.hpp"
 
 namespace {
 

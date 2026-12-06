@@ -9,7 +9,7 @@
 #include <fmt/format.h>
 #include <CLI/CLI.hpp>
 
-#include "core/machine.hpp"
+#include "machine/machine.hpp"
 
 int main(int argc, char** argv) {
   CLI::App app{"prism-rv — RISC-V RV64 full-system QEMU-inspired JIT emulator", "prism-rv"};
@@ -39,7 +39,7 @@ int main(int argc, char** argv) {
       ->check(CLI::PositiveNumber);
   app.add_option("--smp", cfg.num_harts, "Number of RISC-V harts (1..8, default: 1)")
       ->default_val(1U)
-      ->check(CLI::Range(1U, prism::Clint::kMaxHarts));
+      ->check(CLI::Range(1U, prism::Machine::kMaxHarts));
   app.add_option("--isa", cfg.isa_str, "RV64 ISA string")->default_val("rv64gc_zicntr_sstc");
   app.add_option("--exec", exec_mode, "Execution mode: jit or ir-interp")
       ->default_val("jit")

@@ -18,12 +18,13 @@
 
 #include <elfio/elfio.hpp>
 
+#include "core/cpu_state.hpp"
 #include "core/isa_config.hpp"
-#include "core/machine.hpp"
 #include "core/status.hpp"
 #include "devices/sifive_test.hpp"
 #include "loader/boot_loader.hpp"
 #include "loader/fdt_builder.hpp"
+#include "machine/machine.hpp"
 #include "mmu/address_space.hpp"
 
 namespace {

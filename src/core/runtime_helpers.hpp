@@ -6,8 +6,8 @@
 //
 // Defines the shared C-ABI runtime helper table (`RuntimeHelperTable`) and the
 // bit-packed argument codecs shared between the frontend IR translators
-// (`src/frontend/trans_*.cpp`), the ARM64 SoftTLB slow paths (Task 10), and
-// the runtime helper implementations (`src/core/runtime_helpers.cpp`, Task 7).
+// (`src/frontend/trans_*.cpp`), the ARM64 SoftTLB slow paths, and the runtime
+// helper implementations (`src/core/runtime_helpers.cpp`, `src/core/fp_helpers.cpp`).
 //
 // ARCHITECTURAL & ABI INVARIANTS:
 // 1. Every runtime helper invoked via `IrOp::CallHelper` or an inline JIT
@@ -310,7 +310,7 @@ constexpr uint32_t UnpackSfenceRaw(uint64_t packed) noexcept {
 // -----------------------------------------------------------------------------
 // C-ABI Runtime Helper Dispatch Table
 // -----------------------------------------------------------------------------
-// Populated once by `make_default_runtime_helpers()` (or with mock stubs in
+// Populated once by `MakeDefaultRuntimeHelpers()` (or with mock stubs in
 // unit tests) and consumed by translators and the ARM64 JIT backend:
 //   - `trap`:       `(cpu, cause_or_ecall, tval, pc, insns_so_far) -> 0`
 //   - `mret`/`sret`: `(cpu, pc, insns_so_far, raw, 0) -> next_pc`

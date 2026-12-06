@@ -33,7 +33,7 @@
 //    across both virtual pages; both translations and physical bounds are
 //    verified before committing `Store` bytes so a second-page fault never
 //    leaves partial writes and reports `tval == second_page_vaddr`.
-// 4. Guest RAM pages marked via `bus.is_code_page(paddr)` NEVER receive a
+// 4. Guest RAM pages marked via `bus.IsCodePage(paddr)` NEVER receive a
 //    SoftTLB `write_tag`; stores into them invoke `on_code_page_write(page)`.
 // =============================================================================
 

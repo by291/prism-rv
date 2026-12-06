@@ -24,7 +24,7 @@
 // 5. Each `CsrDescriptor` owns its canonical name, dynamic access gate, and
 //    post-write invalidation side effects (`csr_effect::*`), acting as the
 //    single source of truth for `HelperCsr`, `GdbAdapter::WriteReg`, and
-//    `Machine::InitGdbCsrList`.
+//    `MachineGdbAdapter::InitCsrList`.
 // =============================================================================
 
 #include <array>
