@@ -10,11 +10,22 @@
 namespace prism {
 namespace {
 
-// `sstatus` exposes the S-mode subset of `mstatus` (`SIE`, `SPIE`, `SPP`,
-// `SUM`, `MXR`, and read-only `UXL`).
-constexpr uint64_t kSstatusWriteMask =
+// Base `sstatus` view over `mstatus` (`SIE`, `SPIE`, `SPP`, `SUM`, `MXR`,
+// and read-only `UXL`). When `IsaExt::F` is enabled, `sstatus` additionally
+// exposes writable `FS` ([14:13]) and read-only derived `SD` (bit 63).
+constexpr uint64_t kSstatusBaseWriteMask =
     csr::kMstatusSie | csr::kMstatusSpie | csr::kMstatusSpp | csr::kMstatusSum | csr::kMstatusMxr;
-constexpr uint64_t kSstatusReadMask = kSstatusWriteMask | csr::kMstatusUxlMask;
+constexpr uint64_t kSstatusBaseReadMask = kSstatusBaseWriteMask | csr::kMstatusUxlMask;
+
+// Computes the read-only summary dirty bit (`mstatus.SD` / `sstatus.SD`, bit 63),
+// which reflects `mstatus.FS == Dirty` whenever floating-point is implemented.
+constexpr uint64_t ComputeMstatusSd(uint64_t mstatus, const IsaConfig& isa) noexcept {
+    if (isa.Has(IsaExt::F) && (mstatus & csr::kMstatusFsMask) == csr::kMstatusFsDirty) {
+        return csr::kMstatusSd;
+    }
+
+    return 0ULL;
+}
 
 // Delegatable exceptions in `medeleg`: synchronous exceptions 0..9, 12, 13, 15.
 // Bit 11 (`EnvironmentCallFromM`) and reserved bits 10, 14 are hardwired 0.
@@ -68,6 +79,9 @@ uint64_t WriteMstatusValue(uint64_t current, uint64_t written, const IsaConfig& 
                          csr::kMstatusSum | csr::kMstatusMxr | csr::kMstatusTvm | csr::kMstatusTw |
                          csr::kMstatusTsr;
     }
+    if (isa.Has(IsaExt::F)) {
+        writable_mask |= csr::kMstatusFsMask;
+    }
 
     // Legalize `MPP` (bits [12:11]): encoding 2 is reserved and must not stick.
     const uint64_t old_mpp = (current & csr::kMstatusMppMask) >> csr::kMstatusMppShift;
@@ -88,7 +102,9 @@ uint64_t WriteMstatusValue(uint64_t current, uint64_t written, const IsaConfig& 
         fixed_xlen |= uint64_t{2} << csr::kMstatusSxlShift;
     }
 
-    return (written & writable_mask) | (new_mpp << csr::kMstatusMppShift) | fixed_xlen;
+    const uint64_t next =
+        (written & writable_mask) | (new_mpp << csr::kMstatusMppShift) | fixed_xlen;
+    return next | ComputeMstatusSd(next, isa);
 }
 
 }  // namespace
@@ -148,6 +164,12 @@ const CsrDescriptor* CsrBank::FindDescriptor(uint16_t addr) const noexcept {
 }
 
 bool CsrBank::IsDynamicAccessAllowed(uint16_t addr, const CpuState& cpu) const noexcept {
+    // Floating-point CSRs (`fflags`, `frm`, `fcsr`) trap with illegal instruction
+    // on both reads and writes whenever `mstatus.FS == Off` (RISC-V Priv Spec §3.1.6.6).
+    if (addr == csr::kFflags || addr == csr::kFrm || addr == csr::kFcsr) {
+        return (mstatus_ & csr::kMstatusFsMask) != csr::kMstatusFsOff;
+    }
+
     // `satp` access in S-mode traps with illegal instruction when `mstatus.TVM == 1`.
     if (addr == csr::kSatp) {
         if (cpu.priv == PrivMode::SUPERVISOR && (mstatus_ & csr::kMstatusTvm) != 0) {
@@ -254,10 +276,84 @@ uint64_t CsrBank::EffectiveMip() const {
 }
 
 uint64_t CsrBank::Sstatus() const noexcept {
-    return mstatus_ & kSstatusReadMask;
+    const uint64_t read_mask =
+        kSstatusBaseReadMask |
+        (isa_.Has(IsaExt::F) ? (csr::kSstatusFsMask | csr::kSstatusSd) : 0ULL);
+    return mstatus_ & read_mask;
+}
+
+bool CsrBank::MarkFsDirty() noexcept {
+    if (!isa_.Has(IsaExt::F) || (mstatus_ & csr::kMstatusFsMask) == csr::kMstatusFsDirty) {
+        return false;
+    }
+
+    mstatus_ = (mstatus_ & ~csr::kMstatusFsMask) | csr::kMstatusFsDirty | csr::kMstatusSd;
+    return true;
+}
+
+uint8_t CsrBank::FsState() const noexcept {
+    if (!isa_.Has(IsaExt::F)) {
+        return 0U;
+    }
+
+    const uint64_t fs = mstatus_ & csr::kMstatusFsMask;
+    if (fs == csr::kMstatusFsOff) {
+        return 0U;
+    }
+    if (fs == csr::kMstatusFsDirty) {
+        return 2U;
+    }
+    return 1U;
 }
 
 void CsrBank::RegisterUnprivilegedCsrs() {
+    // Unprivileged floating-point CSRs backed by `CpuState::fcsr` (`frm[7:5] | fflags[4:0]`).
+    // Any actual write marks `mstatus.FS = Dirty` (pure reads leave `FS` unchanged).
+    RegisterCsrUnchecked(CsrDescriptor{
+        csr::kFflags,
+        PrivMode::USER,
+        false,
+        IsaExt::F,
+        [](const CsrBank&, const CpuState& cpu) {
+            return static_cast<uint64_t>(cpu.fcsr) & csr::kFflagsMask;
+        },
+        [](CsrBank& bank, CpuState& cpu, uint64_t val) {
+            cpu.fcsr = (cpu.fcsr & ~static_cast<uint32_t>(csr::kFflagsMask)) |
+                       static_cast<uint32_t>(val & csr::kFflagsMask);
+            (void)bank.MarkFsDirty();
+        },
+    });
+
+    RegisterCsrUnchecked(CsrDescriptor{
+        csr::kFrm,
+        PrivMode::USER,
+        false,
+        IsaExt::F,
+        [](const CsrBank&, const CpuState& cpu) {
+            return (static_cast<uint64_t>(cpu.fcsr) >> csr::kFrmShift) & csr::kFrmMask;
+        },
+        [](CsrBank& bank, CpuState& cpu, uint64_t val) {
+            const uint32_t cleared =
+                cpu.fcsr & ~(static_cast<uint32_t>(csr::kFrmMask) << csr::kFrmShift);
+            cpu.fcsr = cleared | static_cast<uint32_t>((val & csr::kFrmMask) << csr::kFrmShift);
+            (void)bank.MarkFsDirty();
+        },
+    });
+
+    RegisterCsrUnchecked(CsrDescriptor{
+        csr::kFcsr,
+        PrivMode::USER,
+        false,
+        IsaExt::F,
+        [](const CsrBank&, const CpuState& cpu) {
+            return static_cast<uint64_t>(cpu.fcsr) & csr::kFcsrMask;
+        },
+        [](CsrBank& bank, CpuState& cpu, uint64_t val) {
+            cpu.fcsr = static_cast<uint32_t>(val & csr::kFcsrMask);
+            (void)bank.MarkFsDirty();
+        },
+    });
+
     RegisterCsrUnchecked(CsrDescriptor{
         csr::kCycle,
         PrivMode::USER,
@@ -295,7 +391,11 @@ void CsrBank::RegisterSupervisorCsrs() {
         std::nullopt,
         [](const CsrBank& bank, const CpuState&) { return bank.Sstatus(); },
         [](CsrBank& bank, CpuState&, uint64_t val) {
-            bank.mstatus_ = (bank.mstatus_ & ~kSstatusWriteMask) | (val & kSstatusWriteMask);
+            const uint64_t write_mask =
+                kSstatusBaseWriteMask | (bank.isa_.Has(IsaExt::F) ? csr::kSstatusFsMask : 0ULL);
+            const uint64_t updated =
+                (bank.mstatus_ & ~(write_mask | csr::kMstatusSd)) | (val & write_mask);
+            bank.mstatus_ = updated | ComputeMstatusSd(updated, bank.isa_);
         },
     });
 

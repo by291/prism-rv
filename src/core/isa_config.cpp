@@ -154,6 +154,12 @@ Result<IsaConfig> IsaConfig::Parse(std::string_view isa_str) {
         }
     }
 
+    // Per RISC-V Unprivileged Spec §12.1, double-precision `D` depends on `F`.
+    if (cfg.Has(IsaExt::D) && !cfg.Has(IsaExt::F)) {
+        return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
+                              "RV64 ISA extension 'd' requires single-precision 'f': {}", isa_str);
+    }
+
     return cfg;
 }
 

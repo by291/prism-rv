@@ -10,8 +10,10 @@
 #include "core/cpu_state.hpp"
 #include "core/csr.hpp"
 #include "core/isa_config.hpp"
+#include "core/runtime_helpers.hpp"
 #include "core/trap.hpp"
 #include "core/types.hpp"
+#include "mmu/soft_tlb.hpp"
 
 namespace {
 
@@ -431,6 +433,167 @@ TEST(CsrTrapTest, SieSipDelegationMaskingCountersAndIalignEpc) {
     CsrBank no_c_csrs(IsaConfig::Parse("rv64ima_zicsr").Value());
     ASSERT_TRUE(no_c_csrs.Write(prism::csr::kMepc, cpu, 0x80000003ULL, context_changed));
     EXPECT_EQ(no_c_csrs.Mepc(), 0x80000000ULL);
+}
+
+TEST(CsrTrapTest, FpCsrsAndMstatusFsDisabledWithoutF) {
+    CsrBank csrs(MakePhase1Isa());
+    CpuState cpu{};
+    cpu.priv = PrivMode::MACHINE;
+    bool context_changed = false;
+
+    // Without `IsaExt::F`, `mstatus.FS` and `SD` remain hardwired 0 on M/S writes.
+    ASSERT_TRUE(csrs.Write(prism::csr::kMstatus, cpu,
+                           prism::csr::kMstatusFsDirty | prism::csr::kMstatusSd, context_changed));
+    EXPECT_EQ(csrs.Mstatus() & prism::csr::kMstatusFsMask, 0ULL);
+    EXPECT_EQ(csrs.Mstatus() & prism::csr::kMstatusSd, 0ULL);
+    EXPECT_EQ(csrs.FsState(), 0U);
+    EXPECT_FALSE(csrs.MarkFsDirty());
+
+    cpu.priv = PrivMode::SUPERVISOR;
+    ASSERT_TRUE(csrs.Write(prism::csr::kSstatus, cpu,
+                           prism::csr::kSstatusFsMask | prism::csr::kSstatusSd, context_changed));
+    EXPECT_EQ(csrs.Sstatus() & (prism::csr::kSstatusFsMask | prism::csr::kSstatusSd), 0ULL);
+
+    // FP CSRs (`fflags`, `frm`, `fcsr`) must trap when `IsaExt::F` is disabled.
+    cpu.priv = PrivMode::MACHINE;
+    for (const uint16_t addr : {prism::csr::kFflags, prism::csr::kFrm, prism::csr::kFcsr}) {
+        EXPECT_FALSE(csrs.Read(addr, cpu).ok);
+        EXPECT_FALSE(csrs.Write(addr, cpu, 0ULL, context_changed));
+    }
+}
+
+TEST(CsrTrapTest, FpCsrsAndMstatusFsLifecycleWithF) {
+    const IsaConfig isa = IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+    CsrBank csrs(isa);
+    CpuState cpu{};
+    bool context_changed = false;
+
+    // Reset `mstatus.FS == Off` and `SD == 0`; FP CSRs trap in all privilege modes.
+    EXPECT_EQ(csrs.Mstatus() & prism::csr::kMstatusFsMask, prism::csr::kMstatusFsOff);
+    EXPECT_EQ(csrs.Mstatus() & prism::csr::kMstatusSd, 0ULL);
+    EXPECT_EQ(csrs.FsState(), 0U);
+    for (const PrivMode priv : {PrivMode::USER, PrivMode::SUPERVISOR, PrivMode::MACHINE}) {
+        cpu.priv = priv;
+        for (const uint16_t addr : {prism::csr::kFflags, prism::csr::kFrm, prism::csr::kFcsr}) {
+            EXPECT_FALSE(csrs.Read(addr, cpu).ok);
+            EXPECT_FALSE(csrs.Write(addr, cpu, 0ULL, context_changed));
+        }
+    }
+
+    // Enable `mstatus.FS = Initial` via S-mode `sstatus`; `SD` stays 0 and FP CSR reads succeed
+    // without dirtying `FS`.
+    cpu.priv = PrivMode::SUPERVISOR;
+    ASSERT_TRUE(csrs.Write(prism::csr::kSstatus, cpu,
+                           prism::csr::kMstatusFsInitial | prism::csr::kSstatusSd,
+                           context_changed));
+    EXPECT_TRUE(context_changed);
+    EXPECT_EQ(csrs.Sstatus() & prism::csr::kSstatusFsMask, prism::csr::kMstatusFsInitial);
+    EXPECT_EQ(csrs.Sstatus() & prism::csr::kSstatusSd, 0ULL);
+    EXPECT_EQ(csrs.FsState(), 1U);
+
+    cpu.priv = PrivMode::USER;
+    EXPECT_TRUE(csrs.Read(prism::csr::kFcsr, cpu).ok);
+    EXPECT_EQ(csrs.Read(prism::csr::kFcsr, cpu).value, 0ULL);
+    EXPECT_EQ(csrs.FsState(), 1U);
+
+    // Writing `fflags` updates low 5 bits and transitions `FS -> Dirty` with `SD = 1`.
+    ASSERT_TRUE(csrs.Write(prism::csr::kFflags, cpu, 0xFFULL, context_changed));
+    EXPECT_EQ(cpu.fcsr, 0x1FU);
+    EXPECT_EQ(csrs.Read(prism::csr::kFflags, cpu).value, 0x1FULL);
+    EXPECT_EQ(csrs.Mstatus() & prism::csr::kMstatusFsMask, prism::csr::kMstatusFsDirty);
+    EXPECT_NE(csrs.Mstatus() & prism::csr::kMstatusSd, 0ULL);
+    EXPECT_NE(csrs.Sstatus() & prism::csr::kSstatusSd, 0ULL);
+    EXPECT_EQ(csrs.FsState(), 2U);
+
+    // Reset `FS = Clean` in M-mode (`SD` clears to 0), then write `frm` and verify `Dirty` + `SD`.
+    cpu.priv = PrivMode::MACHINE;
+    ASSERT_TRUE(
+        csrs.Write(prism::csr::kMstatus, cpu, prism::csr::kMstatusFsClean, context_changed));
+    EXPECT_EQ(csrs.Mstatus() & prism::csr::kMstatusSd, 0ULL);
+    EXPECT_EQ(csrs.FsState(), 1U);
+
+    cpu.priv = PrivMode::USER;
+    ASSERT_TRUE(csrs.Write(prism::csr::kFrm, cpu, 0x04ULL, context_changed));
+    EXPECT_EQ(csrs.Read(prism::csr::kFrm, cpu).value, 0x04ULL);
+    EXPECT_EQ(csrs.Read(prism::csr::kFcsr, cpu).value, 0x9FULL);
+    EXPECT_EQ(csrs.FsState(), 2U);
+    EXPECT_NE(csrs.Mstatus() & prism::csr::kMstatusSd, 0ULL);
+
+    // `fcsr` write masks to low 8 bits; `MarkFsDirty()` is idempotent when already `Dirty`.
+    ASSERT_TRUE(csrs.Write(prism::csr::kFcsr, cpu, 0x1234ULL, context_changed));
+    EXPECT_EQ(cpu.fcsr, 0x34U);
+    EXPECT_EQ(csrs.Read(prism::csr::kFflags, cpu).value, 0x14ULL);
+    EXPECT_EQ(csrs.Read(prism::csr::kFrm, cpu).value, 0x01ULL);
+    EXPECT_FALSE(csrs.MarkFsDirty());
+
+    cpu.priv = PrivMode::MACHINE;
+    ASSERT_TRUE(
+        csrs.Write(prism::csr::kMstatus, cpu, prism::csr::kMstatusFsClean, context_changed));
+    EXPECT_TRUE(csrs.MarkFsDirty());
+    EXPECT_EQ(csrs.FsState(), 2U);
+    EXPECT_NE(csrs.Mstatus() & prism::csr::kMstatusSd, 0ULL);
+}
+
+TEST(CsrTrapTest, HelperCsrFlushesVaddrOnFsAndFrmInvalidTransitionsWithoutFlushingTlb) {
+    const IsaConfig isa = IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+    CsrBank csrs(isa);
+    prism::SoftTlb tlb;
+    CpuState cpu{};
+    cpu.priv = PrivMode::MACHINE;
+
+    uint32_t vaddr_flushes = 0;
+    prism::RuntimeEnv env{};
+    env.csrs = &csrs;
+    env.tlb = &tlb;
+    env.on_flush_vaddr_cache = [&]() { ++vaddr_flushes; };
+    cpu.machine_ptr = &env;
+
+    // Install a probe SoftTLB entry so we can verify `FS`/`frm` writes never flush `SoftTlb`.
+    uint8_t dummy_page[4096]{};
+    constexpr uint64_t kProbeVaddr = 0x8000'1000ULL;
+    tlb.InstallRead(kProbeVaddr, dummy_page);
+    ASSERT_EQ(tlb.EntryFor(kProbeVaddr).read_tag, kProbeVaddr);
+
+    // 1. Writing `mstatus.FS` (`Off -> Clean`) flushes vaddr cache and zeroes budget, NOT SoftTlb.
+    cpu.exec_budget = 100;
+    (void)prism::HelperCsr(&cpu, prism::PackCsrArg(prism::CsrOp::WRITE, prism::csr::kMstatus, 1, 2),
+                           prism::csr::kMstatusFsClean, 0x8000'0000ULL, 0U);
+    EXPECT_FALSE(cpu.trap_pending);
+    EXPECT_EQ(vaddr_flushes, 1U);
+    EXPECT_EQ(cpu.exec_budget, 0);
+    EXPECT_EQ(tlb.EntryFor(kProbeVaddr).read_tag, kProbeVaddr);
+
+    // 2. Writing `frm = 1` from `FS == Clean` transitions `FS -> Dirty` -> flushes vaddr cache.
+    cpu.exec_budget = 100;
+    (void)prism::HelperCsr(&cpu, prism::PackCsrArg(prism::CsrOp::WRITE, prism::csr::kFrm, 1, 2),
+                           1ULL, 0x8000'0004ULL, 0U);
+    EXPECT_EQ(vaddr_flushes, 2U);
+    EXPECT_EQ(cpu.exec_budget, 0);
+    EXPECT_EQ(tlb.EntryFor(kProbeVaddr).read_tag, kProbeVaddr);
+
+    // 3. Writing valid `frm = 2` while already `FS == Dirty` keeps `frm_invalid == false` -> no
+    // flush.
+    cpu.exec_budget = 100;
+    (void)prism::HelperCsr(&cpu, prism::PackCsrArg(prism::CsrOp::WRITE, prism::csr::kFrm, 1, 2),
+                           2ULL, 0x8000'0008ULL, 0U);
+    EXPECT_EQ(vaddr_flushes, 2U);
+    EXPECT_EQ(cpu.exec_budget, 100);
+
+    // 4. Writing reserved `frm = 5` flips `frm_invalid` `false -> true` -> flushes vaddr cache.
+    cpu.exec_budget = 100;
+    (void)prism::HelperCsr(&cpu, prism::PackCsrArg(prism::CsrOp::WRITE, prism::csr::kFrm, 1, 2),
+                           5ULL, 0x8000'000CULL, 0U);
+    EXPECT_EQ(vaddr_flushes, 3U);
+    EXPECT_EQ(cpu.exec_budget, 0);
+    EXPECT_EQ(tlb.EntryFor(kProbeVaddr).read_tag, kProbeVaddr);
+
+    // 5. Restoring `frm = 0` via `fcsr` flips `frm_invalid` `true -> false` -> flushes vaddr cache.
+    cpu.exec_budget = 100;
+    (void)prism::HelperCsr(&cpu, prism::PackCsrArg(prism::CsrOp::WRITE, prism::csr::kFcsr, 1, 2),
+                           0ULL, 0x8000'0010ULL, 0U);
+    EXPECT_EQ(vaddr_flushes, 4U);
+    EXPECT_EQ(cpu.exec_budget, 0);
+    EXPECT_EQ(tlb.EntryFor(kProbeVaddr).read_tag, kProbeVaddr);
 }
 
 }  // namespace

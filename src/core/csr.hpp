@@ -43,6 +43,16 @@ class CsrBank;
 // Well-known Phase 1 RISC-V CSR addresses and architectural field bitmasks.
 namespace csr {
 
+// Unprivileged floating-point CSRs (gated by `IsaExt::F` and `mstatus.FS != Off`).
+inline constexpr uint16_t kFflags = 0x001;
+inline constexpr uint16_t kFrm = 0x002;
+inline constexpr uint16_t kFcsr = 0x003;
+
+inline constexpr uint64_t kFflagsMask = 0x1FULL;  // Bits [4:0]: NV, DZ, OF, UF, NX
+inline constexpr uint64_t kFrmShift = 5;          // Bits [7:5]: dynamic rounding mode
+inline constexpr uint64_t kFrmMask = 0x7ULL;
+inline constexpr uint64_t kFcsrMask = 0xFFULL;    // Bits [7:0]: `(frm << 5) | fflags`
+
 // Unprivileged (`Zicntr`) read-only counters (`addr[11:10] == 0b11`).
 inline constexpr uint16_t kCycle = 0xC00;
 inline constexpr uint16_t kTime = 0xC01;
@@ -108,6 +118,12 @@ inline constexpr uint64_t kMstatusMpie = uint64_t{1} << 7;
 inline constexpr uint64_t kMstatusSpp = uint64_t{1} << 8;
 inline constexpr uint64_t kMstatusMppShift = 11;
 inline constexpr uint64_t kMstatusMppMask = uint64_t{3} << kMstatusMppShift;
+inline constexpr uint64_t kMstatusFsShift = 13;
+inline constexpr uint64_t kMstatusFsMask = uint64_t{3} << kMstatusFsShift;
+inline constexpr uint64_t kMstatusFsOff = uint64_t{0} << kMstatusFsShift;
+inline constexpr uint64_t kMstatusFsInitial = uint64_t{1} << kMstatusFsShift;
+inline constexpr uint64_t kMstatusFsClean = uint64_t{2} << kMstatusFsShift;
+inline constexpr uint64_t kMstatusFsDirty = uint64_t{3} << kMstatusFsShift;
 inline constexpr uint64_t kMstatusMprv = uint64_t{1} << 17;
 inline constexpr uint64_t kMstatusSum = uint64_t{1} << 18;
 inline constexpr uint64_t kMstatusMxr = uint64_t{1} << 19;
@@ -118,12 +134,15 @@ inline constexpr uint64_t kMstatusUxlShift = 32;
 inline constexpr uint64_t kMstatusUxlMask = uint64_t{3} << kMstatusUxlShift;
 inline constexpr uint64_t kMstatusSxlShift = 34;
 inline constexpr uint64_t kMstatusSxlMask = uint64_t{3} << kMstatusSxlShift;
+inline constexpr uint64_t kMstatusSd = uint64_t{1} << 63;
 
 inline constexpr uint64_t kSstatusSie = kMstatusSie;
 inline constexpr uint64_t kSstatusSpie = kMstatusSpie;
 inline constexpr uint64_t kSstatusSpp = kMstatusSpp;
+inline constexpr uint64_t kSstatusFsMask = kMstatusFsMask;
 inline constexpr uint64_t kSstatusSum = kMstatusSum;
 inline constexpr uint64_t kSstatusMxr = kMstatusMxr;
+inline constexpr uint64_t kSstatusSd = kMstatusSd;
 
 // Subset of `mstatus`/`sstatus` bits affecting address translation or memory
 // access permissions (`SUM`, `MXR`, `MPRV`, `MPP`); toggling only `MIE`/`SIE`
@@ -210,6 +229,16 @@ class CsrBank {
     uint64_t Mepc() const noexcept { return mepc_; }
     uint64_t Sepc() const noexcept { return sepc_; }
     const IsaConfig& Isa() const noexcept { return isa_; }
+
+    // Transitions `mstatus.FS` to `Dirty` (`0b11`) and asserts `mstatus.SD` (bit 63)
+    // when `IsaExt::F` is enabled and `FS` is not already `Dirty`. Returns `true` iff
+    // `FS` actually changed so callers can flush vaddr TB caches without flushing TLB.
+    bool MarkFsDirty() noexcept;
+
+    // Compact 3-state encoding of `mstatus.FS` for `TbKey::flags` specialization:
+    // `0 = Off` (all FP ops trap), `1 = Initial/Clean` (first FP mutation dirties FS),
+    // `2 = Dirty` (steady state with zero per-insn FS overhead).
+    uint8_t FsState() const noexcept;
 
   private:
     friend void TakeTrap(CpuState& cpu, CsrBank& csrs, const TrapCause& trap);

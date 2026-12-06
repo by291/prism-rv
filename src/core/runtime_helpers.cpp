@@ -254,6 +254,7 @@ uint64_t HelperCsr(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
 
     bool context_changed = false;
     const uint64_t old_mstatus = env->csrs->Mstatus();
+    const bool old_frm_invalid = (((cpu->fcsr >> csr::kFrmShift) & csr::kFrmMask) >= 5ULL);
     if (should_write) {
         uint64_t new_val = src_val;
         if (op == CsrOp::SET) {
@@ -283,6 +284,10 @@ uint64_t HelperCsr(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
             const uint64_t changed_bits = old_mstatus ^ new_mstatus;
             if ((changed_bits & csr::kMstatusTranslationMask) != 0ULL) {
                 FlushTranslationAndExitSlice(cpu, env, /*flush_tlb=*/true);
+            } else if ((changed_bits & csr::kMstatusFsMask) != 0ULL) {
+                // `TbKey::flags` specializes compiled TBs by `mstatus.FS` (`Off`/`Clean`/`Dirty`);
+                // flush vaddr/JumpCache bindings without touching `SoftTlb`.
+                FlushTranslationAndExitSlice(cpu, env, /*flush_tlb=*/false);
             } else if ((((~old_mstatus) & new_mstatus & (csr::kMstatusMie | csr::kMstatusSie)) !=
                         0ULL) ||
                        ((changed_bits & (csr::kMstatusTvm | csr::kMstatusTw | csr::kMstatusTsr)) !=
@@ -290,6 +295,14 @@ uint64_t HelperCsr(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
                 // Newly enabled interrupts (`MIE`/`SIE` 0->1) or trap-control
                 // bit updates only need a dispatcher re-check, never a TLB flush.
                 cpu->exec_budget = 0;
+            }
+        } else if (addr == csr::kFflags || addr == csr::kFrm || addr == csr::kFcsr) {
+            // Writing FP CSRs may transition `mstatus.FS` to `Dirty` or flip `frm_invalid`
+            // (`frm >= 5`), both encoded in `TbKey::flags`; flush vaddr/JumpCache only.
+            const uint64_t fs_changed = (old_mstatus ^ env->csrs->Mstatus()) & csr::kMstatusFsMask;
+            const bool new_frm_invalid = (((cpu->fcsr >> csr::kFrmShift) & csr::kFrmMask) >= 5ULL);
+            if (fs_changed != 0ULL || old_frm_invalid != new_frm_invalid) {
+                FlushTranslationAndExitSlice(cpu, env, /*flush_tlb=*/false);
             }
         } else if (context_changed) {
             const bool tlb_affected = (addr == csr::kSatp);

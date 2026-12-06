@@ -79,11 +79,22 @@ TEST(IsaConfigTest, MinimalBaseGExtensionAndToggling) {
 }
 
 TEST(IsaConfigTest, RejectsInvalidIsaStrings) {
-    for (const char* bad : {"", "rv32imac", "rv64", "rv64m", "rv64imac_", "rv64imac_zunknown"}) {
+    for (const char* bad : {"", "rv32imac", "rv64", "rv64m", "rv64imac_", "rv64imac_zunknown",
+                            "rv64id", "rv64imad"}) {
         const auto res = prism::IsaConfig::Parse(bad);
         EXPECT_FALSE(res.IsOk()) << "Expected failure for ISA string: " << bad;
         EXPECT_EQ(res.GetStatus().Code(), prism::ErrorCode::INVALID_ARGUMENT);
     }
+
+    // `rv64gc_zicntr_sstc` expands `G` to `IMAFD + Zicsr + Zifencei` alongside `C`, `Zicntr`,
+    // `Sstc`.
+    const auto gc_res = prism::IsaConfig::Parse("rv64gc_zicntr_sstc");
+    ASSERT_TRUE(gc_res.IsOk()) << gc_res.GetStatus().Message();
+    EXPECT_TRUE(gc_res.Value().Has(prism::IsaExt::F));
+    EXPECT_TRUE(gc_res.Value().Has(prism::IsaExt::D));
+    EXPECT_TRUE(gc_res.Value().Has(prism::IsaExt::C));
+    EXPECT_TRUE(gc_res.Value().Has(prism::IsaExt::ZICNTR));
+    EXPECT_TRUE(gc_res.Value().Has(prism::IsaExt::SSTC));
 }
 
 TEST(StatusTest, OkErrorAndResultOperations) {
@@ -133,9 +144,14 @@ TEST(CpuStateTest, StandardLayoutForJitOffsets) {
     EXPECT_EQ(offsetof(prism::CpuState, next_pc) % 8, 0U);
     EXPECT_EQ(offsetof(prism::CpuState, tlb_hits) % 8, 0U);
     EXPECT_EQ(offsetof(prism::CpuState, indirect_cache_hits) % 8, 0U);
+    EXPECT_EQ(offsetof(prism::CpuState, fpr) % 8, 0U);
+    EXPECT_EQ(offsetof(prism::CpuState, fcsr) % 4, 0U);
     EXPECT_LT(sizeof(prism::CpuState), 4096U);
 
     prism::CpuState cpu{};
+    EXPECT_EQ(cpu.fcsr, 0U);
+    EXPECT_EQ(cpu.fpr[0], 0ULL);
+    EXPECT_EQ(cpu.fpr[prism::kNumFprs - 1], 0ULL);
     EXPECT_EQ(cpu.priv, prism::PrivMode::MACHINE);
     EXPECT_FALSE(cpu.trap_pending);
     EXPECT_FALSE(cpu.reservation_valid);

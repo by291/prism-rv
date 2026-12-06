@@ -63,6 +63,9 @@ struct CpuState {
 
     uint64_t tlb_hits = 0;              // Inline ARM64 SoftTLB fast-path hit counter
     uint64_t indirect_cache_hits = 0;   // Inline ARM64 `JumpCache` fast-path hit counter
+
+    uint64_t fpr[kNumFprs]{};           // RISC-V FP registers f0..f31 (F values NaN-boxed)
+    uint32_t fcsr = 0;                  // FP control/status: `frm[7:5] | fflags[4:0]`
 };
 
 static_assert(std::is_standard_layout_v<CpuState>,
@@ -71,5 +74,9 @@ static_assert(std::is_trivially_copyable_v<CpuState>,
               "CpuState must remain trivially copyable POD");
 static_assert(offsetof(CpuState, gpr) == 0,
               "CpuState::gpr must reside at offset 0 for ARM64 [x19, #reg*8]");
+static_assert(offsetof(CpuState, fpr) % 8 == 0 && offsetof(CpuState, fcsr) % 4 == 0,
+              "CpuState::fpr and fcsr must remain naturally aligned for JIT addressing");
+static_assert(sizeof(CpuState) <= 4096,
+              "CpuState must fit within 4 KiB for single-instruction ARM64 [x19, #off]");
 
 }  // namespace prism

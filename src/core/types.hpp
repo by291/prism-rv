@@ -25,7 +25,8 @@ using Addr = uint64_t;
 // Architectural RISC-V general-purpose register index (x0..x31).
 using RegIdx = uint8_t;
 
-inline constexpr std::size_t kNumGprs = 32;
+inline constexpr std::size_t kNumGprs = 32;  // Integer registers x0..x31 (`x0` hardwired 0)
+inline constexpr std::size_t kNumFprs = 32;  // Floating-point registers f0..f31 (all R/W)
 
 // Standard RISC-V Sv39 / Sv48 base page geometry (4 KiB pages).
 inline constexpr uint64_t kPageShift = 12;
