@@ -295,7 +295,6 @@ bool GdbStub::TryAcceptClient() {
   client_fd_ = fd;
   no_ack_mode_ = false;
   fresh_connect_ = true;
-  interrupt_pending_ = false;
   parser_.Reset();
   last_sent_frame_.clear();
 
@@ -312,7 +311,6 @@ void GdbStub::CloseClient(bool clear_breakpoints) {
   }
   no_ack_mode_ = false;
   fresh_connect_ = false;
-  interrupt_pending_ = false;
   parser_.Reset();
   last_sent_frame_.clear();
 
@@ -406,6 +404,18 @@ std::string GdbStub::FormatStopReply(GdbStopReason reason, int exit_code) const 
   return "T05thread:01;";
 }
 
+bool GdbStub::DrainRunningEvents() {
+  while (const auto ev = parser_.PopEvent()) {
+    if (ev->kind == gdb::RspEventKind::INTERRUPT) {
+      return true;
+    }
+    if (ev->kind == gdb::RspEventKind::NACK && !last_sent_frame_.empty()) {
+      (void)SendAll(last_sent_frame_);
+    }
+  }
+  return false;
+}
+
 bool GdbStub::PollRunning() {
   if (client_fd_ < 0) {
     // Accept a late-connecting client (`--gdb-nowait` or after detach) and halt
@@ -413,8 +423,9 @@ bool GdbStub::PollRunning() {
     return TryAcceptClient();
   }
 
-  if (interrupt_pending_) {
-    interrupt_pending_ = false;
+  // Drain events already buffered in `parser_` (e.g., pipelined `$c#63\x03`
+  // read in a single `recv()`) before consulting kernel socket readiness.
+  if (DrainRunningEvents()) {
     return true;
   }
 
@@ -429,16 +440,7 @@ bool GdbStub::PollRunning() {
     return false;
   }
 
-  while (const auto ev = parser_.PopEvent()) {
-    if (ev->kind == gdb::RspEventKind::INTERRUPT) {
-      return true;
-    }
-    if (ev->kind == gdb::RspEventKind::NACK && !last_sent_frame_.empty()) {
-      (void)SendAll(last_sent_frame_);
-    }
-  }
-
-  return false;
+  return DrainRunningEvents();
 }
 
 void GdbStub::NotifyExit(int exit_code) {

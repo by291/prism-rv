@@ -493,6 +493,55 @@ TEST(GdbStubTest, TcpLoopbackHandlesNoAckCtrlCAndReconnect) {
   ::close(c2);
 }
 
+TEST(GdbStubTest, PipelinedContinueAndCtrlCAndAckModeBadChecksumNack) {
+  const auto isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+  MockGdbTarget target(isa);
+  auto stub_res = prism::GdbStub::Create("127.0.0.1:0", target);
+  ASSERT_TRUE(stub_res.IsOk()) << stub_res.GetStatus().Message();
+  auto stub = std::move(stub_res).Value();
+
+  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_GE(fd, 0);
+  struct sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(stub->BoundPort());
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  ASSERT_EQ(::connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)), 0);
+
+  // 1. In default ACK mode, a bad checksum (`$?#00`) must receive `-`, then valid
+  //    `$?#3f` receives `+` followed by `$T05thread:01;#...`, and pipelined `$c#63\x03`
+  //    in the exact same buffer must still trigger `PollRunning() == true`.
+  const std::string wire = "$?#00" + EncodePacket("?") + EncodePacket("c") + std::string("\x03", 1);
+  ASSERT_EQ(::send(fd, wire.data(), wire.size(), 0), static_cast<ssize_t>(wire.size()));
+
+  const prism::GdbAction act =
+      stub->ServeUntilResume(prism::GdbStopReason::TRAP, 0, []() { return false; });
+  EXPECT_EQ(act, prism::GdbAction::CONTINUE);
+
+  // Read stub responses and verify `-` NACK preceded `+` ACK and stop reply.
+  std::string recv_buf;
+  struct pollfd pfd{};
+  pfd.fd = fd;
+  pfd.events = POLLIN;
+  while (::poll(&pfd, 1, 50) > 0) {
+    char tmp[256];
+    const ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+    if (n <= 0) {
+      break;
+    }
+    recv_buf.append(tmp, static_cast<size_t>(n));
+  }
+  ASSERT_GE(recv_buf.size(), 2U);
+  EXPECT_EQ(recv_buf[0], '-');
+  EXPECT_EQ(recv_buf[1], '+');
+  EXPECT_NE(recv_buf.find("$T05thread:01;#"), std::string::npos);
+
+  // 2. Without sending any further bytes on the socket, `PollRunning()` must detect
+  //    the already-buffered `0x03` from the pipelined `$c#63\x03` read!
+  EXPECT_TRUE(stub->PollRunning());
+  ::close(fd);
+}
+
 // -----------------------------------------------------------------------------
 // In-Process Machine + GdbStub Loopback Tests (JIT & IR_INTERP)
 // -----------------------------------------------------------------------------
@@ -819,5 +868,189 @@ TEST_P(GdbMachineTest, CtrlCInterruptsWfiAndSpinLoopAndKillExits) {
 INSTANTIATE_TEST_SUITE_P(BothBackends, GdbMachineTest,
                          ::testing::Values(prism::MachineConfig::ExecMode::JIT,
                                            prism::MachineConfig::ExecMode::IR_INTERP));
+
+TEST(GdbMachineReviewFixesTest, WarmedJumpCacheEvictedOnIndirectTargetBreakpoint) {
+  constexpr uint64_t kEntry = 0x8000'0000ULL;
+  // Loop that repeatedly invokes indirect callee at `+24` (`0x8000_0018`) to warm `JumpCache`:
+  //   +0:  auipc x12, 0
+  //   +4:  addi  x12, x12, 24        (x12 = 0x8000_0018)
+  //   +8:  addi  x10, x10, 1         (loop head)
+  //   +12: jalr  x1, 0(x12)          (indirect call -> warms JumpCache[+24])
+  //   +16: jal   x0, -8              (loop forever -> +8)
+  //   +20: addi  x0, x0, 0           (pad)
+  //   +24: addi  x13, x13, 1         (indirect callee: BP will be inserted HERE after warmup!)
+  //   +28: jalr  x0, 0(x1)           (return -> +16)
+  const std::vector<uint32_t> insns{
+      EncU(0, 12, 0x17U),        EncI(24, 12, 0, 12, 0x13U), EncI(1, 10, 0, 10, 0x13U),
+      EncI(0, 12, 0, 1, 0x67U),  EncJ(-8, 0, 0x6FU),         EncI(0, 0, 0, 0, 0x13U),
+      EncI(1, 13, 0, 13, 0x13U), EncI(0, 1, 0, 0, 0x67U),
+  };
+  const std::string elf_path = WriteTempRv64Elf("warm_jumpcache_bp", kEntry, insns);
+
+  prism::MachineConfig cfg;
+  cfg.kernel_path = elf_path;
+  cfg.ram_mb = 8;
+  cfg.exec_mode = prism::MachineConfig::ExecMode::JIT;
+  cfg.enable_stdin = false;
+  cfg.gdb_listen = "127.0.0.1:0";
+  cfg.gdb_wait = true;
+
+  auto machine = prism::Machine::Create(cfg).Value();
+  const uint16_t port = machine->GdbBoundPort();
+
+  prism::Result<int> run_res = 1;
+  std::thread runner([&]() { run_res = machine->Run(); });
+
+  TestRspClient client(port);
+  ASSERT_TRUE(client.Connected());
+
+  std::string reply;
+  ASSERT_TRUE(client.Exchange("QStartNoAckMode", reply));
+  ASSERT_TRUE(client.SendPacket("c"));
+  ::usleep(20000);  // Warm JumpCache on `+24` over thousands of iterations.
+  ASSERT_TRUE(client.SendRaw("\x03"));
+  ASSERT_TRUE(client.RecvPacket(reply));
+  EXPECT_EQ(reply, "S02");
+
+  // Insert `Z0` at indirect target `+24` (`0x8000_0018`) and continue under JIT.
+  ASSERT_TRUE(client.Exchange("Z0,80000018,4", reply));
+  EXPECT_EQ(reply, "OK");
+  ASSERT_TRUE(client.Exchange("c", reply));
+  EXPECT_EQ(reply, "T05swbreak:;thread:01;");
+  ASSERT_TRUE(client.Exchange("p20", reply));
+  EXPECT_EQ(reply, EncodeRegLe64(kEntry + 24ULL));
+
+  ASSERT_TRUE(client.SendPacket("k"));
+  runner.join();
+  std::filesystem::remove(elf_path);
+  ASSERT_TRUE(run_res.IsOk());
+}
+
+TEST(GdbMachineReviewFixesTest, NowaitLateAttachWakesWfiWithoutUnsolicitedStop) {
+  constexpr uint64_t kEntry = 0x8000'0000ULL;
+  const std::vector<uint32_t> insns{
+      0x10500073U,         // wfi
+      EncJ(-4, 0, 0x6FU),  // j -4
+  };
+  const std::string elf_path = WriteTempRv64Elf("nowait_wfi", kEntry, insns);
+
+  prism::MachineConfig cfg;
+  cfg.kernel_path = elf_path;
+  cfg.ram_mb = 8;
+  cfg.exec_mode = prism::MachineConfig::ExecMode::JIT;
+  cfg.enable_stdin = false;
+  cfg.gdb_listen = "127.0.0.1:0";
+  cfg.gdb_wait = false;  // `--gdb-nowait`: enter WFI immediately before client attaches.
+
+  auto machine = prism::Machine::Create(cfg).Value();
+  const uint16_t port = machine->GdbBoundPort();
+
+  prism::Result<int> run_res = 1;
+  std::thread runner([&]() { run_res = machine->Run(); });
+
+  ::usleep(20000);  // Let guest settle inside `HandleWfiIdle()`.
+
+  TestRspClient client(port);
+  ASSERT_TRUE(client.Connected());
+
+  // Freshly attached client must NOT receive an unsolicited stop packet before `?`.
+  std::string unsolicited;
+  EXPECT_FALSE(client.RecvPacket(unsolicited, /*timeout_ms=*/60));
+
+  std::string reply;
+  ASSERT_TRUE(client.Exchange("QStartNoAckMode", reply));
+  EXPECT_EQ(reply, "OK");
+  ASSERT_TRUE(client.Exchange("?", reply));
+  EXPECT_EQ(reply, "S02");
+
+  ASSERT_TRUE(client.SendPacket("k"));
+  runner.join();
+  std::filesystem::remove(elf_path);
+  ASSERT_TRUE(run_res.IsOk());
+}
+
+TEST(GdbMachineReviewFixesTest, GdbWriteFrmInvalidFlushesVaddrCacheAndTrapsDynamicFp) {
+  constexpr uint64_t kEntry = 0x8000'0000ULL;
+  // Program in M-mode:
+  //   +0:  auipc x5, 0
+  //   +4:  addi  x5, x5, 40           (x5 = +40 = trap handler)
+  //   +8:  csrrw x0, mtvec, x5        (0x305)
+  //   +12: lui   x6, 6                (0x6000 = mstatus.FS Dirty)
+  //   +16: csrrs x0, mstatus, x6      (0x300)
+  //   +20: fadd.d f0, f0, f0, dyn     (loop head: dynamic `rm = 7` -> 0x02007053)
+  //   +24: addi  x10, x10, 1
+  //   +28: jal   x0, -8               (loop back to +20)
+  //   +32: addi  x0, x0, 0
+  //   +36: addi  x0, x0, 0
+  //   +40: addi  x11, x0, 99          (trap handler: reached iff `fadd.d` trapped!)
+  //   +44: lui   x5, 0x100            (SifiveTest 0x100000)
+  //   +48: lui   x6, 5
+  //   +52: addi  x6, x6, 0x555
+  //   +56: sw    x6, 0(x5)            (clean poweroff exit code 0)
+  const std::vector<uint32_t> insns{
+      EncU(0, 5, 0x17U),
+      EncI(40, 5, 0, 5, 0x13U),
+      EncI(0x305, 5, 1, 0, 0x73U),
+      EncU(6U, 6, 0x37U),
+      EncI(0x300, 6, 2, 0, 0x73U),
+      0x02007053U,  // fadd.d f0, f0, f0, dyn (rm=7)
+      EncI(1, 10, 0, 10, 0x13U),
+      EncJ(-8, 0, 0x6FU),
+      EncI(0, 0, 0, 0, 0x13U),
+      EncI(0, 0, 0, 0, 0x13U),
+      EncI(99, 0, 0, 11, 0x13U),
+      EncU(0x100U, 5, 0x37U),
+      EncU(5U, 6, 0x37U),
+      EncI(0x555, 6, 0, 6, 0x13U),
+      EncS(0, 6, 5, 2, 0x23U),
+  };
+  const std::string elf_path = WriteTempRv64Elf("gdb_frm_flush", kEntry, insns);
+
+  prism::MachineConfig cfg;
+  cfg.kernel_path = elf_path;
+  cfg.ram_mb = 8;
+  cfg.exec_mode = prism::MachineConfig::ExecMode::JIT;
+  cfg.enable_stdin = false;
+  cfg.gdb_listen = "127.0.0.1:0";
+  cfg.gdb_wait = true;
+  cfg.max_insns = 50'000'000ULL;  // Bounds test runtime if stale TB fails to trap.
+
+  auto machine = prism::Machine::Create(cfg).Value();
+  const uint16_t port = machine->GdbBoundPort();
+
+  prism::Result<int> run_res = 1;
+  std::thread runner([&]() { run_res = machine->Run(); });
+
+  TestRspClient client(port);
+  ASSERT_TRUE(client.Connected());
+
+  std::string reply;
+  ASSERT_TRUE(client.Exchange("QStartNoAckMode", reply));
+
+  // Run the `fadd.d` loop under valid `frm = 0` so the TB at `+20` is compiled
+  // and cached in `TbCache::vaddr_slots_` with `frm_invalid == 0`.
+  ASSERT_TRUE(client.SendPacket("c"));
+  ::usleep(20000);
+  ASSERT_TRUE(client.SendRaw("\x03"));
+  ASSERT_TRUE(client.RecvPacket(reply));
+  EXPECT_EQ(reply, "S02");
+
+  // Write reserved `frm = 5` via GDB `P` (`frm` CSR `0x002` -> regnum `65 + 2 = 67 = 0x43`).
+  // Without `FlushVaddrJit()`, the stale `frm_invalid == 0` TB would keep spinning forever!
+  ASSERT_TRUE(client.Exchange("P43=" + EncodeRegLe64(5ULL), reply));
+  EXPECT_EQ(reply, "OK");
+
+  // Detach -> `fadd.d` MUST immediately trap `ILLEGAL_INSTRUCTION` to `+40`,
+  // setting `x11 = 99` and powering off cleanly via `SifiveTest`.
+  ASSERT_TRUE(client.Exchange("D", reply));
+  EXPECT_EQ(reply, "OK");
+
+  runner.join();
+  std::filesystem::remove(elf_path);
+
+  ASSERT_TRUE(run_res.IsOk());
+  EXPECT_EQ(run_res.Value(), 0);
+  EXPECT_EQ(machine->Cpu().gpr[11], 99ULL);
+}
 
 }  // namespace

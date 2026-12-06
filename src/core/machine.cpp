@@ -286,12 +286,22 @@ class Machine::GdbAdapter final : public GdbTarget {
         return false;
       }
       const uint16_t addr = static_cast<uint16_t>(regnum - kGdbRegCsrBase);
+      const uint8_t old_fs_state = machine_.csrs_.FsState();
+      const bool old_frm_invalid =
+          (((machine_.cpu_.fcsr >> csr::kFrmShift) & csr::kFrmMask) >= 5ULL);
       bool context_changed = false;
       if (!machine_.csrs_.DebugWrite(addr, machine_.cpu_, LoadLe64(data), context_changed)) {
         return false;
       }
+      const uint8_t new_fs_state = machine_.csrs_.FsState();
+      const bool new_frm_invalid =
+          (((machine_.cpu_.fcsr >> csr::kFrmShift) & csr::kFrmMask) >= 5ULL);
       if (context_changed) {
         machine_.tlb_.FlushAll();
+        machine_.FlushVaddrJit();
+      } else if (new_fs_state != old_fs_state || new_frm_invalid != old_frm_invalid) {
+        // `TbKey::flags` specializes on `FsState()` and `frm_invalid`, so FP CSR
+        // mutations (`fflags`/`frm`/`fcsr`) must invalidate vaddr TB bindings.
         machine_.FlushVaddrJit();
       }
       return true;
@@ -737,6 +747,14 @@ bool Machine::HandleWfiIdle(bool tty_active) {
   if (isa_.Has(IsaExt::SSTC) && (csrs_.Menvcfg() & csr::kMenvcfgStce) != 0ULL &&
       (csrs_.Mie() & csr::kIrqStip) != 0ULL && csrs_.Stimecmp() > now) {
     next_timer = std::min(next_timer, csrs_.Stimecmp());
+  }
+
+  if (gdb_stub_ != nullptr && gdb_stub_->PollRunning()) {
+    // Handle any already-buffered `Ctrl-C` (`0x03`) or pending client accept
+    // before sleeping inside `poll()`.
+    gdb_wfi_interrupted_ = true;
+    env_.wfi_requested = false;
+    return true;
   }
 
   const bool can_poll_stdin = cfg_.enable_stdin && !stdin_eof_;

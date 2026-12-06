@@ -86,6 +86,7 @@ class GdbStub {
   bool TryAcceptClient();
   void CloseClient(bool clear_breakpoints);
   bool ReadClientNonBlocking();
+  bool DrainRunningEvents();
   bool SendAll(std::string_view data);
   bool SendPacket(std::string_view payload);
   std::string FormatStopReply(GdbStopReason reason, int exit_code) const;
@@ -113,7 +114,6 @@ class GdbStub {
 
   bool no_ack_mode_ = false;
   bool fresh_connect_ = false;
-  bool interrupt_pending_ = false;
 
   gdb::RspParser parser_;
   std::string last_sent_frame_;
