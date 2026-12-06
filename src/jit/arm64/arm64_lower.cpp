@@ -357,6 +357,14 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
   const IrInst& inst = ctx.block.insts[idx];
   const FoldSlot fold = ctx.folding.fold_slot[idx];
 
+  // Pure instructions whose destination temp is never read (`IsUnused()`) emit
+  // zero machine instructions. Side-effecting ops (`GUEST_LOAD`, `CALL_HELPER`)
+  // still execute and discard their result via `CommitDst` no-op.
+  if (inst.dst != kInvalidTemp && inst.op != IrOp::GUEST_LOAD && inst.op != IrOp::CALL_HELPER &&
+      ctx.regalloc.locations[inst.dst].IsUnused()) {
+    return;
+  }
+
   switch (inst.op) {
     case IrOp::CONST_I64: {
       // Constants whose uses are all folded into immediate operands are

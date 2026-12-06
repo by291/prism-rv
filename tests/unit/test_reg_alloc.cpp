@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <limits>
 #include <set>
@@ -29,35 +30,65 @@ bool ContainsReg(const std::vector<prism::PhysReg>& pool, prism::PhysReg reg) {
   return std::find(pool.begin(), pool.end(), reg) != pool.end();
 }
 
+bool IsShiftOp(prism::IrOp op) {
+  return op == prism::IrOp::SHL || op == prism::IrOp::SHR_U || op == prism::IrOp::SHR_S ||
+         op == prism::IrOp::SHL_W || op == prism::IrOp::SHR_UW || op == prism::IrOp::SHR_SW;
+}
+
+uint64_t PhysRegBit(prism::PhysReg reg) {
+  return (reg < 64U) ? (uint64_t{1} << reg) : 0ULL;
+}
+
 // General allocation-invariant checker: recomputes exact [first_touch, last_touch]
-// intervals and call-crossing flags independently from `block`, then asserts:
+// intervals, read counts, hot call crossings, per-op clobber masks, and cold
+// memory-slow live caller-saved masks independently from `block`, then asserts:
 //   1. `locations.size() == block.temp_count` and `spill_bytes_needed % 16 == 0`.
-//   2. Every referenced temp has a legal pool register or valid aligned spill slot;
-//      unreferenced temps consume neither registers nor spill slots.
-//   3. Any temp crossing `CallHelper`/`GuestLoad`/`GuestStore` (`start < c < end`)
-//      is NEVER placed in a `caller_saved` register.
-//   4. At every instruction index `idx`, all simultaneously live temps have
-//      pairwise distinct physical registers (if unspilled) and pairwise distinct
-//      spill offsets (if spilled).
+//   2. Unreferenced, elided, or never-read dead-destination temps remain
+//      `TempLocation::IsUnused()` (no physical register, no spill slot).
+//   3. Any live temp strictly crossing a hot call site (`start < c < end`) is
+//      NEVER placed in a `caller_saved` register, and any temp strictly crossing
+//      an op's `clobber_mask` site is NEVER placed in a clobbered register.
+//   4. Under half-open `[start, end)` lifetimes, all physical registers live on
+//      `[start, end)` at every instruction `idx` are pairwise distinct, every
+//      `early_clobber_dst` op's `dst` differs from all its unspilled sources,
+//      and all spilled temps live on closed `[start, end]` are pairwise distinct.
+//   5. When `preserve_caller_saved_in_mem_slow_stub` is enabled, every
+//      `GUEST_LOAD`/`GUEST_STORE` site reports the exact live caller-saved mask
+//      and 16-byte-aligned `max_mem_slow_save_bytes`.
 void VerifyAllocationInvariants(const prism::IrBlock& block, const prism::TargetRegInfo& target,
-                                const prism::RegAllocResult& res) {
+                                const prism::RegAllocResult& res,
+                                const std::vector<uint8_t>* elided_temps = nullptr) {
   ASSERT_EQ(res.locations.size(), block.temp_count);
   EXPECT_EQ(res.spill_bytes_needed % 16U, 0U);
+  EXPECT_EQ(res.max_mem_slow_save_bytes % 16U, 0U);
 
   const uint32_t slot_bytes = target.spill_slot_bytes == 0 ? 8U : target.spill_slot_bytes;
   const size_t n = block.insts.size();
 
+  auto is_elided = [&](prism::IrTemp t) -> bool {
+    return elided_temps != nullptr && t < elided_temps->size() && (*elided_temps)[t] != 0U;
+  };
+
   struct ExpectedInterval {
     bool referenced = false;
+    uint32_t read_count = 0;
     size_t start = std::numeric_limits<size_t>::max();
     size_t end = 0;
     bool crosses_call = false;
+    uint64_t forbidden_mask = 0ULL;
   };
+  struct ExpectedClobber {
+    size_t idx = 0;
+    uint64_t mask = 0ULL;
+  };
+
   std::vector<ExpectedInterval> intervals(block.temp_count);
   std::vector<size_t> call_sites;
+  std::vector<size_t> mem_slow_sites;
+  std::vector<ExpectedClobber> clobber_sites;
 
   auto touch = [&](prism::IrTemp t, size_t idx) {
-    if (t == prism::kInvalidTemp || t >= block.temp_count) {
+    if (t == prism::kInvalidTemp || t >= block.temp_count || is_elided(t)) {
       return;
     }
     ExpectedInterval& iv = intervals[t];
@@ -68,12 +99,31 @@ void VerifyAllocationInvariants(const prism::IrBlock& block, const prism::Target
 
   for (size_t i = 0; i < n; ++i) {
     const prism::IrInst& inst = block.insts[i];
-    if (prism::IrOpCanTrap(inst.op)) {
+    const prism::OpRegConstraint& constraint = target.op_constraints[static_cast<size_t>(inst.op)];
+
+    if (inst.op == prism::IrOp::CALL_HELPER) {
       call_sites.push_back(i);
+    } else if (inst.op == prism::IrOp::GUEST_LOAD || inst.op == prism::IrOp::GUEST_STORE) {
+      if (target.preserve_caller_saved_in_mem_slow_stub) {
+        mem_slow_sites.push_back(i);
+      } else {
+        call_sites.push_back(i);
+      }
+    }
+
+    const bool skip_shift_clobber =
+        IsShiftOp(inst.op) && inst.src2 != prism::kInvalidTemp && is_elided(inst.src2);
+    if (constraint.clobber_mask != 0ULL && !skip_shift_clobber) {
+      clobber_sites.push_back(ExpectedClobber{i, constraint.clobber_mask});
     }
 
     // Record source uses per opcode via the centralized `ForEachIrUse` helper.
-    prism::ForEachIrUse(inst, [&](prism::IrTemp src) { touch(src, i); });
+    prism::ForEachIrUse(inst, [&](prism::IrTemp src) {
+      if (src != prism::kInvalidTemp && src < block.temp_count && !is_elided(src)) {
+        ++intervals[src].read_count;
+        touch(src, i);
+      }
+    });
 
     // Record destination definition.
     if (inst.dst != prism::kInvalidTemp) {
@@ -84,10 +134,11 @@ void VerifyAllocationInvariants(const prism::IrBlock& block, const prism::Target
   for (prism::IrTemp t = 0; t < block.temp_count; ++t) {
     ExpectedInterval& iv = intervals[t];
     const prism::TempLocation& loc = res.locations[t];
-    if (!iv.referenced) {
-      EXPECT_FALSE(loc.is_spilled) << "unreferenced temp t" << t << " should not spill";
-      EXPECT_EQ(loc.reg, prism::kNoPhysReg)
-          << "unreferenced temp t" << t << " should not hold a physical register";
+    const bool is_live = iv.referenced && iv.read_count > 0U;
+
+    if (!is_live) {
+      EXPECT_TRUE(loc.IsUnused()) << "unused/dead/elided temp t" << t
+                                  << " should remain IsUnused()";
       continue;
     }
 
@@ -95,6 +146,12 @@ void VerifyAllocationInvariants(const prism::IrBlock& block, const prism::Target
       if (iv.start < c && c < iv.end) {
         iv.crosses_call = true;
         break;
+      }
+    }
+
+    for (const ExpectedClobber& clobber : clobber_sites) {
+      if (iv.start < clobber.idx && clobber.idx < iv.end) {
+        iv.forbidden_mask |= clobber.mask;
       }
     }
 
@@ -108,6 +165,9 @@ void VerifyAllocationInvariants(const prism::IrBlock& block, const prism::Target
       const bool in_callee = ContainsReg(target.callee_saved, loc.reg);
       EXPECT_TRUE(in_caller || in_callee)
           << "temp t" << t << " assigned unknown PhysReg " << static_cast<int>(loc.reg);
+      EXPECT_EQ(iv.forbidden_mask & PhysRegBit(loc.reg), 0ULL)
+          << "temp t" << t << " assigned clobbered reg " << static_cast<int>(loc.reg);
+
       if (iv.crosses_call) {
         EXPECT_TRUE(in_callee) << "call-crossing temp t" << t << " got non-callee-saved reg "
                                << static_cast<int>(loc.reg);
@@ -118,25 +178,88 @@ void VerifyAllocationInvariants(const prism::IrBlock& block, const prism::Target
   }
 
   // Check zero register/spill conflicts at every instruction index `idx`.
+  // Physical registers use half-open `[start, end)` semantics (a dying source
+  // at `idx == end` may be reused by `dst` at `idx == start`, unless
+  // `early_clobber_dst` forbids aliasing). Spill slots remain closed `[start, end]`.
   for (size_t idx = 0; idx < n; ++idx) {
     std::set<prism::PhysReg> active_regs;
     std::set<int32_t> active_spills;
+
     for (prism::IrTemp t = 0; t < block.temp_count; ++t) {
       const ExpectedInterval& iv = intervals[t];
-      if (!iv.referenced || idx < iv.start || idx > iv.end) {
+      if (!iv.referenced || iv.read_count == 0U) {
+        continue;
+      }
+
+      const prism::TempLocation& loc = res.locations[t];
+      if (loc.is_spilled) {
+        if (idx >= iv.start && idx <= iv.end) {
+          EXPECT_TRUE(active_spills.insert(loc.spill_offset).second)
+              << "spill slot conflict at inst " << idx << " (temp t" << t
+              << ", offset=" << loc.spill_offset << ")";
+        }
+      } else {
+        const bool reg_live_here =
+            (iv.start == iv.end) ? (idx == iv.start) : (idx >= iv.start && idx < iv.end);
+        if (reg_live_here) {
+          EXPECT_TRUE(active_regs.insert(loc.reg).second)
+              << "physical register conflict at inst " << idx << " (temp t" << t
+              << ", reg=" << static_cast<int>(loc.reg) << ")";
+        }
+      }
+    }
+
+    // Verify `early_clobber_dst` prevents `dst` from reusing any unspilled source's reg.
+    const prism::IrInst& inst = block.insts[idx];
+    const prism::OpRegConstraint& constraint = target.op_constraints[static_cast<size_t>(inst.op)];
+    if (constraint.early_clobber_dst && inst.dst != prism::kInvalidTemp &&
+        inst.dst < block.temp_count && !res.locations[inst.dst].IsUnused() &&
+        !res.locations[inst.dst].is_spilled) {
+      const prism::PhysReg dst_reg = res.locations[inst.dst].reg;
+      prism::ForEachIrUse(inst, [&](prism::IrTemp src) {
+        if (src != prism::kInvalidTemp && src < block.temp_count &&
+            !res.locations[src].IsUnused() && !res.locations[src].is_spilled) {
+          EXPECT_NE(dst_reg, res.locations[src].reg)
+              << "early_clobber_dst violated at inst " << idx << " between dst t" << inst.dst
+              << " and src t" << src;
+        }
+      });
+    }
+  }
+
+  // Verify cold memory-slow caller-saved bitmasks and save-area byte size.
+  if (!target.preserve_caller_saved_in_mem_slow_stub || mem_slow_sites.empty()) {
+    EXPECT_TRUE(res.mem_slow_live_caller_masks.empty());
+    EXPECT_EQ(res.max_mem_slow_save_bytes, 0U);
+  } else {
+    std::vector<uint64_t> expected_masks(n, 0ULL);
+    for (prism::IrTemp t = 0; t < block.temp_count; ++t) {
+      const ExpectedInterval& iv = intervals[t];
+      if (!iv.referenced || iv.read_count == 0U) {
         continue;
       }
       const prism::TempLocation& loc = res.locations[t];
-      if (loc.is_spilled) {
-        EXPECT_TRUE(active_spills.insert(loc.spill_offset).second)
-            << "spill slot conflict at inst " << idx << " (temp t" << t
-            << ", offset=" << loc.spill_offset << ")";
-      } else {
-        EXPECT_TRUE(active_regs.insert(loc.reg).second)
-            << "physical register conflict at inst " << idx << " (temp t" << t
-            << ", reg=" << static_cast<int>(loc.reg) << ")";
+      if (loc.is_spilled || !ContainsReg(target.caller_saved, loc.reg)) {
+        continue;
+      }
+      for (size_t mem_idx : mem_slow_sites) {
+        if (iv.start < mem_idx && mem_idx < iv.end) {
+          expected_masks[mem_idx] |= PhysRegBit(loc.reg);
+        }
       }
     }
+
+    uint32_t max_regs = 0U;
+    for (size_t i = 0; i < n; ++i) {
+      const uint64_t actual =
+          (i < res.mem_slow_live_caller_masks.size()) ? res.mem_slow_live_caller_masks[i] : 0ULL;
+      EXPECT_EQ(actual, expected_masks[i]) << "mem_slow_live_caller_masks mismatch at inst " << i;
+      max_regs = std::max(max_regs, static_cast<uint32_t>(std::popcount(expected_masks[i])));
+    }
+
+    const uint32_t expected_save_bytes =
+        (max_regs == 0U) ? 0U : ((max_regs * slot_bytes + 15U) & ~15U);
+    EXPECT_EQ(res.max_mem_slow_save_bytes, expected_save_bytes);
   }
 }
 
@@ -182,9 +305,10 @@ TEST(RegAllocTest, EmptyBlockAndUnusedTemps) {
     const prism::RegAllocResult res = prism::AllocateRegisters(b.Block(), target);
     VerifyAllocationInvariants(b.Block(), target, res);
     EXPECT_EQ(res.spill_bytes_needed, 0U);
-    EXPECT_NE(res.locations[t_dead_const].reg, prism::kNoPhysReg);
-    EXPECT_NE(res.locations[t_dead_load].reg, prism::kNoPhysReg);
-    EXPECT_EQ(res.locations[t_unreferenced].reg, prism::kNoPhysReg);
+    EXPECT_TRUE(res.locations[t_dead_const].IsUnused());
+    EXPECT_TRUE(res.locations[t_dead_load].IsUnused());
+    EXPECT_TRUE(res.locations[t_unreferenced].IsUnused());
+    EXPECT_FALSE(res.locations[t_addr].IsUnused());
   }
 }
 
@@ -611,11 +735,11 @@ TEST(RegAllocTest, ElidedTempsConsumeNoRegistersOrSpillSlots) {
   }
 
   const prism::RegAllocResult res = prism::AllocateRegisters(b.Block(), four_reg_target, &elided);
+  VerifyAllocationInvariants(b.Block(), four_reg_target, res, &elided);
   ASSERT_EQ(res.locations.size(), b.Block().temp_count);
   EXPECT_EQ(res.spill_bytes_needed, 0U);
   for (prism::IrTemp c : const_temps) {
-    EXPECT_FALSE(res.locations[c].is_spilled) << "elided temp t" << c;
-    EXPECT_EQ(res.locations[c].reg, prism::kNoPhysReg) << "elided temp t" << c;
+    EXPECT_TRUE(res.locations[c].IsUnused()) << "elided temp t" << c;
   }
 }
 
@@ -639,6 +763,224 @@ TEST(RegAllocTest, ReadWriteFprLiveIntervalsAndCallCrossing) {
   VerifyAllocationInvariants(b.Block(), target, res);
   EXPECT_FALSE(res.locations[f0_val].is_spilled);
   EXPECT_TRUE(ContainsReg(target.callee_saved, res.locations[f0_val].reg));
+}
+
+TEST(RegAllocTest, DeadDestinationsDoNotConsumeRegistersOrEvictLiveTemps) {
+  // With only 2 registers available, keeping 2 live temps across 5 dead
+  // `GUEST_LOAD` / `ADD` destinations must NOT evict or spill the live temps,
+  // and every dead destination must remain `IsUnused()`.
+  const prism::TargetRegInfo two_reg_target{
+      .caller_saved = {0, 1},
+      .callee_saved = {},
+      .spill_slot_bytes = 8,
+      .preserve_caller_saved_in_mem_slow_stub = true,
+  };
+
+  prism::IrBuilder b(0x80000000ULL);
+  const prism::IrTemp t_live0 = b.EmitReadGpr(10);
+  const prism::IrTemp t_live1 = b.EmitReadGpr(11);
+
+  const prism::IrTemp t_dead_add = b.EmitAlu(prism::IrOp::ADD, t_live0, t_live1);
+  const prism::IrTemp t_dead_load = b.EmitGuestLoad(prism::MemWidth::U64, t_live0);
+  const prism::IrTemp t_dead_sub = b.EmitAlu(prism::IrOp::SUB, t_live1, t_live0);
+
+  b.EmitWriteGpr(12, t_live0);
+  b.EmitWriteGpr(13, t_live1);
+  b.EmitExitDirect(0, 0x80000010ULL, 5);
+
+  std::string err;
+  ASSERT_TRUE(prism::VerifyIr(b.Block(), &err)) << err;
+
+  const prism::RegAllocResult res = prism::AllocateRegisters(b.Block(), two_reg_target);
+  VerifyAllocationInvariants(b.Block(), two_reg_target, res);
+
+  EXPECT_EQ(res.spill_bytes_needed, 0U);
+  EXPECT_FALSE(res.locations[t_live0].is_spilled);
+  EXPECT_FALSE(res.locations[t_live1].is_spilled);
+  EXPECT_TRUE(res.locations[t_dead_add].IsUnused());
+  EXPECT_TRUE(res.locations[t_dead_load].IsUnused());
+  EXPECT_TRUE(res.locations[t_dead_sub].IsUnused());
+}
+
+TEST(RegAllocTest, HalfOpenIntervalsReuseDyingSourceUnlessEarlyClobber) {
+  // Part 1: On a single-register target `{5}`, a chain of unary ops where each
+  // source dies at the next instruction (`t0 -> t1 -> t2`) must reuse PhysReg 5
+  // with zero spills under half-open `[start, end)` expiration.
+  const prism::TargetRegInfo one_reg_target{
+      .caller_saved = {5},
+      .callee_saved = {},
+      .spill_slot_bytes = 8,
+  };
+
+  {
+    prism::IrBuilder b(0x80000000ULL);
+    const prism::IrTemp t0 = b.EmitReadGpr(10);
+    const prism::IrTemp t1 = b.EmitAlu(prism::IrOp::SEXT32, t0);
+    const prism::IrTemp t2 = b.EmitAlu(prism::IrOp::SEXT32, t1);
+    b.EmitWriteGpr(11, t2);
+    b.EmitExitDirect(0, 0x80000010ULL, 3);
+
+    std::string err;
+    ASSERT_TRUE(prism::VerifyIr(b.Block(), &err)) << err;
+
+    const prism::RegAllocResult res = prism::AllocateRegisters(b.Block(), one_reg_target);
+    VerifyAllocationInvariants(b.Block(), one_reg_target, res);
+
+    EXPECT_EQ(res.spill_bytes_needed, 0U);
+    EXPECT_EQ(res.locations[t0].reg, 5);
+    EXPECT_EQ(res.locations[t1].reg, 5);
+    EXPECT_EQ(res.locations[t2].reg, 5);
+  }
+
+  // Part 2: For ARM64 `DIV` (`early_clobber_dst = true`), `dst` MUST NOT
+  // alias either dying `src1` or dying `src2`, even when both sources die at
+  // the `DIV` instruction itself.
+  {
+    prism::TargetRegInfo arm64_div_target = prism::MakeArm64TargetRegInfo();
+    arm64_div_target.caller_saved = {0, 1, 2};
+    arm64_div_target.callee_saved = {};
+
+    prism::IrBuilder b(0x80000000ULL);
+    const prism::IrTemp t_lhs = b.EmitReadGpr(10);
+    const prism::IrTemp t_rhs = b.EmitReadGpr(11);
+    const prism::IrTemp t_quo = b.EmitAlu(prism::IrOp::DIV, t_lhs, t_rhs);
+    b.EmitWriteGpr(12, t_quo);
+    b.EmitExitDirect(0, 0x80000004ULL, 1);
+
+    std::string err;
+    ASSERT_TRUE(prism::VerifyIr(b.Block(), &err)) << err;
+
+    const prism::RegAllocResult res = prism::AllocateRegisters(b.Block(), arm64_div_target);
+    VerifyAllocationInvariants(b.Block(), arm64_div_target, res);
+
+    EXPECT_EQ(res.spill_bytes_needed, 0U);
+    EXPECT_NE(res.locations[t_quo].reg, res.locations[t_lhs].reg);
+    EXPECT_NE(res.locations[t_quo].reg, res.locations[t_rhs].reg);
+  }
+}
+
+TEST(RegAllocTest, X86_64TargetConstraintsTwoAddressCoalescingClobbersAndColdMemSlowMasks) {
+  const prism::TargetRegInfo x64 = prism::MakeX86_64TargetRegInfo();
+  constexpr prism::PhysReg kRax = 0;
+  constexpr prism::PhysReg kRcx = 1;
+  constexpr prism::PhysReg kRdx = 2;
+
+  EXPECT_TRUE(x64.preserve_caller_saved_in_mem_slow_stub);
+  EXPECT_EQ(x64.caller_saved.size(), 7U);
+  EXPECT_EQ(x64.callee_saved.size(), 2U);
+
+  // Reserved SysV x86_64 registers (RSP=4, RBP=5, R10/R11 scratch, R12..R14
+  // fixed VM state) must never appear in either allocatable pool.
+  for (prism::PhysReg reserved : {4, 5, 10, 11, 12, 13, 14}) {
+    EXPECT_FALSE(ContainsReg(x64.caller_saved, reserved)) << "reg " << int(reserved);
+    EXPECT_FALSE(ContainsReg(x64.callee_saved, reserved)) << "reg " << int(reserved);
+  }
+
+  // Case 1: 2-address `tie_dst_to_src1` coalescing — when `src1` dies at `ADD`,
+  // `dst` should coalesce into `src1`'s physical register.
+  {
+    prism::IrBuilder b(0x80000000ULL);
+    const prism::IrTemp t_a = b.EmitReadGpr(10);
+    const prism::IrTemp t_b = b.EmitReadGpr(11);
+    const prism::IrTemp t_sum = b.EmitAlu(prism::IrOp::ADD, t_a, t_b);
+    b.EmitWriteGpr(12, t_sum);
+    b.EmitWriteGpr(13, t_b);  // Keep `t_b` live so only `t_a` dies at `ADD`.
+    b.EmitExitDirect(0, 0x80000004ULL, 1);
+
+    const prism::RegAllocResult res = prism::AllocateRegisters(b.Block(), x64);
+    VerifyAllocationInvariants(b.Block(), x64, res);
+    EXPECT_EQ(res.spill_bytes_needed, 0U);
+    EXPECT_EQ(res.locations[t_sum].reg, res.locations[t_a].reg);
+  }
+
+  // Case 2: `DIV` clobbers `RAX|RDX`, and variable `SHL` clobbers `RCX`.
+  // Any live value crossing `DIV` must avoid `RAX` and `RDX`, and any live
+  // value crossing a variable `SHL` must avoid `RCX`; conversely, when `SHL`'s
+  // `src2` is elided (immediate shift), `RCX` is NOT clobbered.
+  {
+    prism::IrBuilder b(0x80000000ULL);
+    const prism::IrTemp t_keep_div = b.EmitReadGpr(10);
+    const prism::IrTemp t_keep_shl = b.EmitReadGpr(11);
+    const prism::IrTemp t_lhs = b.EmitReadGpr(12);
+    const prism::IrTemp t_rhs = b.EmitReadGpr(13);
+    const prism::IrTemp t_quo = b.EmitAlu(prism::IrOp::DIV, t_lhs, t_rhs);
+    const prism::IrTemp t_shamt = b.EmitReadGpr(14);
+    const prism::IrTemp t_shifted = b.EmitAlu(prism::IrOp::SHL, t_quo, t_shamt);
+    b.EmitWriteGpr(15, t_shifted);
+    b.EmitWriteGpr(16, t_keep_div);
+    b.EmitWriteGpr(17, t_keep_shl);
+    b.EmitExitDirect(0, 0x80000008ULL, 2);
+
+    const prism::RegAllocResult res = prism::AllocateRegisters(b.Block(), x64);
+    VerifyAllocationInvariants(b.Block(), x64, res);
+    EXPECT_EQ(res.spill_bytes_needed, 0U);
+    EXPECT_NE(res.locations[t_keep_div].reg, kRax);
+    EXPECT_NE(res.locations[t_keep_div].reg, kRdx);
+    EXPECT_NE(res.locations[t_keep_shl].reg, kRcx);
+
+    // Elided immediate shift: on a 2-register `{RCX, RAX}` pool, `t_cross`
+    // strictly spans an immediate `SHL` while `t_imm_val` occupies the other
+    // register. If `SHL` clobbered `RCX`, `t_cross` could not use `RCX` and
+    // would be forced to spill; with `src2` elided, `RCX` is NOT clobbered and
+    // zero spills occur.
+    prism::TargetRegInfo two_reg_x64 = x64;
+    two_reg_x64.caller_saved = {kRcx, kRax};
+    two_reg_x64.callee_saved = {};
+
+    prism::IrBuilder b_imm(0x80000000ULL);
+    const prism::IrTemp t_cross = b_imm.EmitReadGpr(9);
+    const prism::IrTemp t_imm_val = b_imm.EmitReadGpr(10);
+    const prism::IrTemp t_imm_amt = b_imm.EmitConst(3);
+    const prism::IrTemp t_imm_res = b_imm.EmitAlu(prism::IrOp::SHL, t_imm_val, t_imm_amt);
+    b_imm.EmitWriteGpr(11, t_imm_res);
+    b_imm.EmitWriteGpr(12, t_cross);
+    b_imm.EmitExitDirect(0, 0x80000004ULL, 1);
+
+    std::vector<uint8_t> elided(b_imm.Block().temp_count, 0U);
+    elided[t_imm_amt] = 1U;
+    const prism::RegAllocResult res_imm =
+        prism::AllocateRegisters(b_imm.Block(), two_reg_x64, &elided);
+    VerifyAllocationInvariants(b_imm.Block(), two_reg_x64, res_imm, &elided);
+    EXPECT_EQ(res_imm.spill_bytes_needed, 0U);
+    EXPECT_EQ(res_imm.locations[t_cross].reg, kRcx);
+    EXPECT_EQ(res_imm.locations[t_imm_val].reg, kRax);
+    EXPECT_EQ(res_imm.locations[t_imm_res].reg, kRax);
+  }
+
+  // Case 3: Cold-path `GUEST_LOAD`/`GUEST_STORE` separation on x86_64.
+  // Keeping 5 temps live across `GUEST_LOAD` and `GUEST_STORE` (more than the
+  // 2 callee-saved registers `{RBX, R15}`) must still achieve ZERO spills by
+  // keeping them in `caller_saved` registers and recording exact per-site
+  // `mem_slow_live_caller_masks` and `max_mem_slow_save_bytes`.
+  {
+    prism::IrBuilder b(0x80000000ULL);
+    std::vector<prism::IrTemp> live;
+    for (int i = 0; i < 5; ++i) {
+      live.push_back(b.EmitReadGpr(static_cast<prism::RegIdx>(10 + i)));
+    }
+
+    const size_t load_idx = b.NextInstIndex();
+    const prism::IrTemp t_loaded = b.EmitGuestLoad(prism::MemWidth::U64, live[0]);
+    const size_t store_idx = b.NextInstIndex();
+    b.EmitGuestStore(prism::MemWidth::U64, live[1], t_loaded);
+
+    for (int i = 0; i < 5; ++i) {
+      b.EmitWriteGpr(static_cast<prism::RegIdx>(20 + i), live[static_cast<size_t>(i)]);
+    }
+    b.EmitExitDirect(0, 0x80000010ULL, 2);
+
+    std::string err;
+    ASSERT_TRUE(prism::VerifyIr(b.Block(), &err)) << err;
+
+    const prism::RegAllocResult res = prism::AllocateRegisters(b.Block(), x64);
+    VerifyAllocationInvariants(b.Block(), x64, res);
+
+    EXPECT_EQ(res.spill_bytes_needed, 0U);
+    ASSERT_EQ(res.mem_slow_live_caller_masks.size(), b.Block().insts.size());
+    EXPECT_EQ(std::popcount(res.mem_slow_live_caller_masks[load_idx]), 5);
+    EXPECT_EQ(std::popcount(res.mem_slow_live_caller_masks[store_idx]), 5);
+    EXPECT_EQ(res.max_mem_slow_save_bytes, 48U);  // 5 * 8 = 40 -> 16B aligned = 48.
+  }
 }
 
 }  // namespace

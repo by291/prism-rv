@@ -5,30 +5,35 @@
 // =============================================================================
 //
 // Computes intra-TB liveness intervals and assigns physical registers or stack
-// spill offsets to every virtual `IrTemp` in an `IrBlock` using Poletto &
-// Sarkar linear-scan allocation parameterized by `TargetRegInfo`.
+// spill offsets to every live `IrTemp` in an `IrBlock` using Poletto & Sarkar
+// linear-scan allocation parameterized by `TargetRegInfo`:
 //
-// LIVENESS & CALL-SITE INVARIANTS:
-// 1. Live intervals are closed `[first_touch, last_touch]` instruction-index
-//    ranges over the flat forward-only `IrBlock` (covering both definitions and
-//    reads, including `CallHelper::helper_args[0..helper_argc-1]`). Treating
-//    intervals as closed guarantees that an instruction's destination register
-//    never aliases a dying source operand, preventing early-write clobbers
-//    during multi-instruction backend lowering (e.g., `Div`, `Rem`, `MulHSU`).
-// 2. `IrOp::CallHelper`, `IrOp::GuestLoad`, and `IrOp::GuestStore` are call
-//    sites because SoftTLB misses call `helper_load_slow` / `helper_store_slow`
-//    and clobber all `caller_saved` registers.
-// 3. A temporary `t` crosses a call site iff there exists a call site `c`
-//    strictly inside its live interval (`first_touch < c && c < last_touch`):
-//      - Temps only produced AT `c` (`first_touch == c`) are written after the
-//        call returns and do NOT cross `c`.
-//      - Temps only consumed AT `c` (`last_touch == c`) are read before the
-//        call and do NOT need to survive `c`.
-// 4. Call-crossing temporaries MUST be allocated strictly from
-//    `target.callee_saved` (or spilled when `callee_saved` is exhausted —
-//    never assigned a `caller_saved` register). Non-crossing temporaries prefer
-//    `target.caller_saved` first and fall back to `target.callee_saved` before
-//    spilling.
+// LIVENESS, CONSTRAINT, & CALL-SITE INVARIANTS:
+// 1. Dead-destination omission: a temporary defined (`inst.dst`) with zero
+//    reads (`read_count == 0`) is left `TempLocation::IsUnused()` so it never
+//    consumes a register or evicts a live value. Side-effecting ops (`GUEST_LOAD`,
+//    `CALL_HELPER`) still execute and discard unused destinations.
+// 2. Half-open intervals `[start, end)` for register allocation: an active
+//    interval from an earlier instruction (`entry.start < current.start`) whose
+//    last use is at `current.start` (`entry.end <= current.start`) expires
+//    before `inst.dst` is allocated, enabling `x86_64` two-address coalescing
+//    (`tie_dst_to_src1`) and tighter ARM64 register reuse. Instructions marked
+//    `early_clobber_dst` forbid `dst` from aliasing any dying source register.
+//    Spill-slot coloring conservatively retains strict `slot_ends[s] < start`.
+// 3. Per-op clobbers & hints: any interval strictly crossing an instruction `c`
+//    with `clobber_mask != 0` (`start < c < end`) is forbidden from holding any
+//    clobbered physical register (immediate shifts with elided `src2` skip the
+//    shift-count clobber). `fixed_dst`, `tie_dst_to_src1`, and `fixed_src*`
+//    steer free-register selection before falling back to pool order.
+// 4. Hot vs Cold Call Sites:
+//      - `IrOp::CALL_HELPER` is always a hot C-ABI call site: crossing temps
+//        MUST be placed in `target.callee_saved` (or spilled).
+//      - When `target.preserve_caller_saved_in_mem_slow_stub == false`,
+//        `GUEST_LOAD`/`GUEST_STORE` are also treated as hot call sites.
+//      - When `target.preserve_caller_saved_in_mem_slow_stub == true`, temps
+//        crossing `GUEST_LOAD`/`GUEST_STORE` may stay in `caller_saved` on the
+//        inline SoftTLB fast path, and `mem_slow_live_caller_masks[idx]` records
+//        the exact caller-saved bitmask saved/restored in the cold slow stub.
 // =============================================================================
 
 #include <cstddef>
@@ -45,12 +50,25 @@ struct TempLocation {
   bool is_spilled = false;   // True iff `IrTemp` resides in the stack spill area.
   PhysReg reg = kNoPhysReg;  // Assigned host `PhysReg` when `!is_spilled`.
   int32_t spill_offset = 0;  // Byte offset inside the stack spill frame when `is_spilled`.
+
+  // True iff this temp was unreferenced, elided, or a dead never-read definition.
+  bool IsUnused() const noexcept { return !is_spilled && reg == kNoPhysReg; }
 };
 
-// Complete register and stack-spill allocation plan for one `IrBlock`.
+// Complete register, spill-slot, and cold-path caller-save plan for one `IrBlock`.
 struct RegAllocResult {
   std::vector<TempLocation> locations;  // Indexed by `IrTemp` (`0..block.temp_count-1`).
-  uint32_t spill_bytes_needed = 0;      // Total spill frame bytes, 16-byte aligned.
+  uint32_t spill_bytes_needed = 0;      // Total spill area bytes, 16-byte aligned.
+
+  // Indexed by instruction index `0..block.insts.size()-1` when
+  // `target.preserve_caller_saved_in_mem_slow_stub == true` (empty otherwise).
+  // Bit `r` is set iff caller-saved `PhysReg r` holds a live value strictly
+  // crossing `GUEST_LOAD`/`GUEST_STORE` at that instruction index.
+  std::vector<uint64_t> mem_slow_live_caller_masks;
+
+  // Maximum bytes needed in the cold `MemSlowStub` caller-save area across all
+  // memory instructions in the block, 16-byte aligned.
+  uint32_t max_mem_slow_save_bytes = 0;
 };
 
 // Reusable per-hart scratch buffers eliminating per-TB heap allocations in `AllocateRegisters`.
@@ -60,6 +78,13 @@ struct RegAllocScratch {
     size_t start = 0;
     size_t end = 0;
     bool crosses_call = false;
+    uint64_t forbidden_reg_mask = 0;
+    PhysReg preferred_reg = kNoPhysReg;
+  };
+
+  struct ClobberSite {
+    size_t idx = 0;
+    uint64_t mask = 0;
   };
 
   struct ActiveEntry {
@@ -67,6 +92,7 @@ struct RegAllocScratch {
     PhysReg reg = kNoPhysReg;
     bool is_callee_pool = false;
     size_t pool_slot = 0;
+    size_t start = 0;
     size_t end = 0;
   };
 
@@ -78,7 +104,12 @@ struct RegAllocScratch {
 
   std::vector<LiveInterval> per_temp;
   std::vector<uint8_t> referenced;
+  std::vector<uint32_t> read_counts;
+  std::vector<PhysReg> temp_pref_hint;
+  std::vector<size_t> temp_to_interval;
   std::vector<size_t> call_sites;
+  std::vector<size_t> mem_slow_sites;
+  std::vector<ClobberSite> clobber_sites;
   std::vector<LiveInterval> intervals;
   std::vector<uint8_t> caller_in_use;
   std::vector<uint8_t> callee_in_use;

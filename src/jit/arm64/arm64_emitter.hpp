@@ -221,25 +221,28 @@ struct EmitCtx {
     return asmjit::a64::x(loc.reg);
   }
 
-  // Chooses a working destination register for `t` (`scratch` when spilled).
+  // Chooses a working destination register for `t` (`scratch` when spilled or unused/dead).
   asmjit::a64::GpX DstReg(IrTemp t, const asmjit::a64::GpX& scratch) const {
     const TempLocation& loc = regalloc.locations[t];
-    return loc.is_spilled ? scratch : asmjit::a64::x(loc.reg);
+    return (loc.is_spilled || loc.IsUnused()) ? scratch : asmjit::a64::x(loc.reg);
   }
 
   // Chooses a destination register guaranteed not to alias `avoid1` or `avoid2`.
   asmjit::a64::GpX NonAliasingDst(IrTemp t, const asmjit::a64::GpX& avoid1,
                                   const asmjit::a64::GpX& avoid2) const {
     const TempLocation& loc = regalloc.locations[t];
-    if (!loc.is_spilled && loc.reg != avoid1.id() && loc.reg != avoid2.id()) {
+    if (!loc.is_spilled && !loc.IsUnused() && loc.reg != avoid1.id() && loc.reg != avoid2.id()) {
       return asmjit::a64::x(loc.reg);
     }
     return asmjit::a64::x28;
   }
 
-  // Commits `computed_reg` into `t`'s register or stack spill slot.
+  // Commits `computed_reg` into `t`'s register or stack spill slot (no-op for dead `IsUnused()`).
   void CommitDst(IrTemp t, const asmjit::a64::GpX& computed_reg) {
     const TempLocation& loc = regalloc.locations[t];
+    if (loc.IsUnused()) {
+      return;
+    }
     if (loc.is_spilled) {
       StoreSpill(computed_reg, loc.spill_offset);
     } else if (computed_reg.id() != loc.reg) {
