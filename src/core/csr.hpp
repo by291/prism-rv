@@ -216,14 +216,14 @@ struct CsrDescriptor {
   PrivMode min_priv = PrivMode::MACHINE;              // Minimum privilege required to access.
   bool read_only = false;                             // True for `addr[11:10] == 0b11` CSRs.
   std::optional<IsaExt> required_ext = std::nullopt;  // Optional gating ISA extension.
-  std::function<uint64_t(const CsrBank&, const CpuState&)> read;  // Read callback.
-  std::function<void(CsrBank&, CpuState&, uint64_t)> write;       // Simple write callback.
+  std::function<uint64_t(const CsrBank&, const CpuState&)> read{};  // Read callback.
+  std::function<void(CsrBank&, CpuState&, uint64_t)> write{};       // Simple write callback.
   const char* name = "";  // Canonical null-terminated CSR name.
-  std::function<bool(const CsrBank&, const CpuState&)> can_access;  // Optional dynamic gate.
+  std::function<bool(const CsrBank&, const CpuState&)> can_access{};  // Optional dynamic gate.
   uint8_t write_effects = csr_effect::kNone;  // Static `csr_effect::*` flags for `write`.
   // Optional write callback returning dynamic `csr_effect::*` bits based on
   // which architectural fields actually mutated (e.g. `mstatus`, `sstatus`, FP CSRs).
-  std::function<uint8_t(CsrBank&, CpuState&, uint64_t)> write_with_effects;
+  std::function<uint8_t(CsrBank&, CpuState&, uint64_t)> write_with_effects{};
 };
 
 // Architectural CSR storage and privilege-checked dispatch registry for one hart.

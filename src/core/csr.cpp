@@ -20,7 +20,7 @@ constexpr uint64_t kSstatusBaseReadMask = kSstatusBaseWriteMask | csr::kMstatusU
 
 // Computes the read-only summary dirty bit (`mstatus.SD` / `sstatus.SD`, bit 63),
 // which reflects `mstatus.FS == Dirty` whenever floating-point is implemented.
-constexpr uint64_t ComputeMstatusSd(uint64_t mstatus, const IsaConfig& isa) noexcept {
+uint64_t ComputeMstatusSd(uint64_t mstatus, const IsaConfig& isa) noexcept {
   if (isa.Has(IsaExt::F) && (mstatus & csr::kMstatusFsMask) == csr::kMstatusFsDirty) {
     return csr::kMstatusSd;
   }
