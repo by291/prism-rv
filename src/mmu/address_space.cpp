@@ -139,6 +139,27 @@ bool AddressSpace::ReadPhys(uint64_t paddr, uint8_t size, uint64_t& out) {
   return false;
 }
 
+bool AddressSpace::PeekPhys(uint64_t paddr, uint8_t size, uint64_t& out) {
+  if (!IsValidBusWidth(size)) {
+    return false;
+  }
+
+  if (const uint8_t* dram_ptr = DramHostPtr(paddr, size)) {
+    uint64_t value = 0;
+    std::memcpy(&value, dram_ptr, size);
+    out = value;
+    return true;
+  }
+
+  if (const MmioRegion* region = FindMmioRegion(paddr, size)) {
+    const uint64_t offset = paddr - region->base;
+    out = region->dev->Peek(offset, size) & WidthMask(size);
+    return true;
+  }
+
+  return false;
+}
+
 bool AddressSpace::WritePhys(uint64_t paddr, uint8_t size, uint64_t val) {
   if (!IsValidBusWidth(size)) {
     return false;

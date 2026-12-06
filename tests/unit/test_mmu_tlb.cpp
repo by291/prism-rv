@@ -18,6 +18,8 @@
 #include "core/trap.hpp"
 #include "core/types.hpp"
 #include "devices/device.hpp"
+#include "devices/plic.hpp"
+#include "devices/uart16550.hpp"
 #include "mmu/address_space.hpp"
 #include "mmu/mmu.hpp"
 #include "mmu/soft_tlb.hpp"
@@ -933,6 +935,47 @@ TEST(MmuTlbTest, FourBankSoftTlbPreservesEntriesAcrossPrivAndSumAndShootsDownWri
   EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_s).read_tag, prism::kInvalidTlbTag);
   EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR_SUM, va_u).read_tag, prism::kInvalidTlbTag);
   EXPECT_EQ(tlb.EntryFor(prism::TlbBank::MACHINE, m_pa).read_tag, m_pa);
+}
+
+TEST(MmuTlbTest, DebugReadMmioUsesSideEffectFreePeek) {
+  AddressSpace bus(kDramBase, kDramSize);
+  SoftTlb tlb;
+  Mmu mmu(bus, tlb, {});
+  CsrBank csrs(MakePhase1Isa());
+  CpuState cpu{};
+  cpu.priv = PrivMode::MACHINE;
+
+  prism::Plic plic(/*num_harts=*/1U);
+  prism::Uart16550 uart(plic, prism::Uart16550::kDefaultIrq);
+
+  ASSERT_TRUE(bus.RegisterMmio(prism::Plic::kBaseAddr, prism::Plic::kSize, &plic).IsOk());
+  ASSERT_TRUE(bus.RegisterMmio(prism::Uart16550::kBaseAddr, prism::Uart16550::kSize, &uart).IsOk());
+
+  // Enable UART RX interrupt on PLIC S-mode context 1 and inject an incoming byte.
+  plic.Write(static_cast<uint64_t>(prism::Uart16550::kDefaultIrq) * 4ULL, 4, 1ULL);
+  plic.Write(prism::Plic::kEnableBase + 1ULL * prism::Plic::kEnableStride, 4,
+             1ULL << prism::Uart16550::kDefaultIrq);
+  plic.Write(prism::Plic::kContextBase + 1ULL * prism::Plic::kContextStride, 4, 0ULL);
+  uart.Write(prism::Uart16550::kRegIerDlm, 1, prism::Uart16550::kIerRxEnable);
+  uart.PushRxByte('Z');
+  ASSERT_TRUE(plic.SeipPending(0U));
+
+  // `Mmu::DebugRead` on UART RBR and PLIC claim must observe live values without side effects.
+  uint8_t uart_byte = 0;
+  ASSERT_TRUE(mmu.DebugRead(
+      cpu, csrs, prism::Uart16550::kBaseAddr + prism::Uart16550::kRegRbrThrDll, 1U, &uart_byte));
+  EXPECT_EQ(uart_byte, static_cast<uint8_t>('Z'));
+
+  const uint64_t claim_paddr = prism::Plic::kBaseAddr + prism::Plic::kContextBase +
+                               1ULL * prism::Plic::kContextStride + 4ULL;
+  uint32_t claim_val = 0;
+  ASSERT_TRUE(mmu.DebugRead(cpu, csrs, claim_paddr, sizeof(claim_val),
+                            reinterpret_cast<uint8_t*>(&claim_val)));
+  EXPECT_EQ(claim_val, prism::Uart16550::kDefaultIrq);
+
+  // Neither the UART RX FIFO nor the PLIC pending IRQ should have been consumed.
+  EXPECT_TRUE(plic.SeipPending(0U));
+  EXPECT_EQ(uart.Read(prism::Uart16550::kRegRbrThrDll, 1), static_cast<uint64_t>('Z'));
 }
 
 }  // namespace

@@ -579,7 +579,7 @@ bool Mmu::DebugRead(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, si
       while (sub < chunk) {
         const uint8_t width = MaxBusChunk(chunk - sub);
         uint64_t val = 0;
-        if (!bus_.ReadPhys(*paddr + sub, width, val)) {
+        if (!bus_.PeekPhys(*paddr + sub, width, val)) {
           return false;
         }
         std::memcpy(dst + done + sub, &val, width);

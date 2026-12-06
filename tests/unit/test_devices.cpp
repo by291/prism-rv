@@ -852,4 +852,63 @@ TEST(DevicesTest, ClintWallClockModeTracksMonotonicTimebaseAndIgnoresManualAdvan
   EXPECT_GE(clint.Read(Clint::kMtimeOffset, 8), t2);
 }
 
+TEST(DevicesTest, Uart16550PeekDoesNotPopRxFifoOrClearThre) {
+  Plic plic;
+  Uart16550 uart(plic, Uart16550::kDefaultIrq);
+
+  // Configure PLIC for UART IRQ 10 on S-mode context 1 so we can observe live IRQ state.
+  plic.Write(static_cast<uint64_t>(Uart16550::kDefaultIrq) * 4ULL, 4, 1ULL);
+  plic.Write(Plic::kEnableBase + 1ULL * Plic::kEnableStride, 4, 1ULL << Uart16550::kDefaultIrq);
+  plic.Write(Plic::kContextBase + 1ULL * Plic::kContextStride, 4, 0ULL);
+
+  // 1. Peeking `RBR` must return the head byte without popping `rx_fifo_` or dropping RX IRQ.
+  uart.Write(Uart16550::kRegIerDlm, 1, Uart16550::kIerRxEnable);
+  uart.PushRxByte('A');
+  EXPECT_TRUE(plic.SeipPending(0U));
+
+  EXPECT_EQ(uart.Peek(Uart16550::kRegRbrThrDll, 1), static_cast<uint64_t>('A'));
+  EXPECT_EQ(uart.Peek(Uart16550::kRegRbrThrDll, 1), static_cast<uint64_t>('A'));
+  EXPECT_EQ(uart.Peek(Uart16550::kRegLsr, 1) & Uart16550::kLsrDataReady, Uart16550::kLsrDataReady);
+  EXPECT_TRUE(plic.SeipPending(0U));
+
+  // A real `Read` still receives `'A'` and drains the RX FIFO.
+  EXPECT_EQ(uart.Read(Uart16550::kRegRbrThrDll, 1), static_cast<uint64_t>('A'));
+  EXPECT_EQ(uart.Read(Uart16550::kRegLsr, 1) & Uart16550::kLsrDataReady, 0ULL);
+  EXPECT_FALSE(plic.SeipPending(0U));
+
+  // 2. Peeking `IIR` when `THRE` is pending must report `0x02` without clearing `thre_ip_`.
+  uart.Write(Uart16550::kRegIerDlm, 1, Uart16550::kIerTxEnable);
+  EXPECT_TRUE(plic.SeipPending(0U));
+
+  EXPECT_EQ(uart.Peek(Uart16550::kRegIirFcr, 1) & 0x0FULL, 0x02ULL);
+  EXPECT_EQ(uart.Peek(Uart16550::kRegIirFcr, 1) & 0x0FULL, 0x02ULL);
+  EXPECT_TRUE(plic.SeipPending(0U));
+
+  // A real `Read` of `IIR` clears `thre_ip_` and deasserts the PLIC IRQ line.
+  EXPECT_EQ(uart.Read(Uart16550::kRegIirFcr, 1) & 0x0FULL, 0x02ULL);
+  EXPECT_EQ(uart.Read(Uart16550::kRegIirFcr, 1) & 0x0FULL, 0x01ULL);
+  EXPECT_FALSE(plic.SeipPending(0U));
+}
+
+TEST(DevicesTest, PlicPeekClaimDoesNotMutatePendingOrClaimed) {
+  Plic plic(/*num_harts=*/1U);
+  constexpr uint32_t kIrq = 10U;
+  constexpr uint64_t kClaimOffset = Plic::kContextBase + 1ULL * Plic::kContextStride + 4ULL;
+
+  plic.Write(static_cast<uint64_t>(kIrq) * 4ULL, 4, 2ULL);
+  plic.Write(Plic::kEnableBase + 1ULL * Plic::kEnableStride, 4, 1ULL << kIrq);
+  plic.Write(Plic::kContextBase + 1ULL * Plic::kContextStride, 4, 0ULL);
+  plic.SetIrq(kIrq, true);
+  EXPECT_TRUE(plic.SeipPending(0U));
+
+  // Repeated `Peek` calls on the claim register must return `kIrq` without claiming it.
+  EXPECT_EQ(plic.Peek(kClaimOffset, 4), static_cast<uint64_t>(kIrq));
+  EXPECT_EQ(plic.Peek(kClaimOffset, 4), static_cast<uint64_t>(kIrq));
+  EXPECT_TRUE(plic.SeipPending(0U));
+
+  // A subsequent real `Read` still claims `kIrq` and lowers `SEIP`.
+  EXPECT_EQ(plic.Read(kClaimOffset, 4), static_cast<uint64_t>(kIrq));
+  EXPECT_FALSE(plic.SeipPending(0U));
+}
+
 }  // namespace

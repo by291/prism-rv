@@ -25,6 +25,12 @@ class Device {
   // Reads `size` bytes (`1`, `2`, `4`, or `8`) at byte `offset` within the device.
   virtual uint64_t Read(uint64_t offset, uint8_t size) = 0;
 
+  // Performs a side-effect-free debugger read of `size` bytes at byte `offset`.
+  // Devices whose normal `Read` pops FIFOs, clears latched IRQ status, or claims
+  // interrupts must override `Peek` so debugger inspection never perturbs guest
+  // state; pure read devices inherit the default delegation to `Read`.
+  virtual uint64_t Peek(uint64_t offset, uint8_t size) { return Read(offset, size); }
+
   // Writes the low `size` bytes (`1`, `2`, `4`, or `8`) of `value` at byte `offset`.
   virtual void Write(uint64_t offset, uint8_t size, uint64_t value) = 0;
 };

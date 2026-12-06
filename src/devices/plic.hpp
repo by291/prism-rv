@@ -83,9 +83,11 @@ class Plic final : public Device {
   }
 
   uint64_t Read(uint64_t offset, uint8_t size) override;
+  uint64_t Peek(uint64_t offset, uint8_t size) override;
   void Write(uint64_t offset, uint8_t size, uint64_t value) override;
 
  private:
+  uint64_t ReadImpl(uint64_t offset, uint8_t size, bool side_effects);
   uint32_t HighestPendingIrqLocked(uint32_t ctx) const noexcept;
   uint32_t ClaimIrqLocked(uint32_t ctx) noexcept;
   bool CompleteIrqLocked(uint32_t ctx, uint32_t irq) noexcept;

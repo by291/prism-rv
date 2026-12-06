@@ -35,6 +35,14 @@ void Uart16550::UpdateIrqLocked() {
 }
 
 uint64_t Uart16550::Read(uint64_t offset, uint8_t size) {
+  return ReadImpl(offset, size, /*side_effects=*/true);
+}
+
+uint64_t Uart16550::Peek(uint64_t offset, uint8_t size) {
+  return ReadImpl(offset, size, /*side_effects=*/false);
+}
+
+uint64_t Uart16550::ReadImpl(uint64_t offset, uint8_t size, bool side_effects) {
   if (!IsValidAccessSize(size) || offset >= 8ULL) {
     return 0ULL;
   }
@@ -49,9 +57,12 @@ uint64_t Uart16550::Read(uint64_t offset, uint8_t size) {
       if (rx_fifo_.empty()) {
         return 0ULL;
       }
+
       const uint8_t byte = rx_fifo_.front();
-      rx_fifo_.pop_front();
-      UpdateIrqLocked();
+      if (side_effects) {
+        rx_fifo_.pop_front();
+        UpdateIrqLocked();
+      }
       return static_cast<uint64_t>(byte);
     }
 
@@ -65,9 +76,11 @@ uint64_t Uart16550::Read(uint64_t offset, uint8_t size) {
         return static_cast<uint64_t>(fifo_bits | 0x04U);
       }
       if (TxIrqPending()) {
-        // Reading `IIR` clears `thre_ip_` only when THRE is the reported interrupt.
-        thre_ip_ = false;
-        UpdateIrqLocked();
+        // Reading `IIR` clears `thre_ip_` only for real guest reads when THRE is reported.
+        if (side_effects) {
+          thre_ip_ = false;
+          UpdateIrqLocked();
+        }
         return static_cast<uint64_t>(fifo_bits | 0x02U);
       }
       return static_cast<uint64_t>(fifo_bits | 0x01U);

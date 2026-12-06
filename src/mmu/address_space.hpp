@@ -72,6 +72,11 @@ class AddressSpace {
   // `size` is unsupported.
   bool ReadPhys(uint64_t paddr, uint8_t size, uint64_t& out);
 
+  // Side-effect-free physical read for debuggers: behaves identically to
+  // `ReadPhys` on DRAM, and dispatches `Device::Peek` on MMIO regions so
+  // inspecting UART/PLIC addresses never mutates device state.
+  bool PeekPhys(uint64_t paddr, uint8_t size, uint64_t& out);
+
   // Writes the low `size` (`1`, `2`, `4`, or `8`) little-endian bytes of `val`
   // to physical address `paddr`. Returns `false` if unmapped or `size` is
   // unsupported.

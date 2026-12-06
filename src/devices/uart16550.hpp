@@ -81,9 +81,11 @@ class Uart16550 final : public Device {
   void PushRxByte(uint8_t byte);
 
   uint64_t Read(uint64_t offset, uint8_t size) override;
+  uint64_t Peek(uint64_t offset, uint8_t size) override;
   void Write(uint64_t offset, uint8_t size, uint64_t value) override;
 
  private:
+  uint64_t ReadImpl(uint64_t offset, uint8_t size, bool side_effects);
   bool DlabEnabled() const noexcept { return (lcr_ & kLcrDlab) != 0U; }
   bool RxIrqPending() const noexcept { return (ier_ & kIerRxEnable) != 0U && !rx_fifo_.empty(); }
   bool TxIrqPending() const noexcept { return (ier_ & kIerTxEnable) != 0U && thre_ip_; }

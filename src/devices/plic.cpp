@@ -140,6 +140,14 @@ bool Plic::UpdateContextOutputsLocked() noexcept {
 }
 
 uint64_t Plic::Read(uint64_t offset, uint8_t size) {
+  return ReadImpl(offset, size, /*side_effects=*/true);
+}
+
+uint64_t Plic::Peek(uint64_t offset, uint8_t size) {
+  return ReadImpl(offset, size, /*side_effects=*/false);
+}
+
+uint64_t Plic::ReadImpl(uint64_t offset, uint8_t size, bool side_effects) {
   if (size != 4U || (offset & 3ULL) != 0ULL || offset >= kSize) {
     return 0ULL;
   }
@@ -177,7 +185,9 @@ uint64_t Plic::Read(uint64_t offset, uint8_t size) {
       return static_cast<uint64_t>(thresholds_[ctx]);
     }
     if (ctx_off == 0x4ULL) {
-      return static_cast<uint64_t>(ClaimIrqLocked(ctx));
+      // Debugger peeks observe the highest pending IRQ without clearing pending or claiming it.
+      const uint32_t irq = side_effects ? ClaimIrqLocked(ctx) : HighestPendingIrqLocked(ctx);
+      return static_cast<uint64_t>(irq);
     }
   }
 
