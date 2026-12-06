@@ -196,16 +196,28 @@ Status X86_64Backend::PatchDirectJump(CodeCache& cache, void* patch_addr, void* 
 
   // x86_64 `jmp rel32` (`0xE9 <disp32>`) is 5 bytes wide and computes the jump
   // target relative to the next instruction (`patch_addr + 5`); no alignment
-  // requirement applies to x86_64 instruction addresses.
+  // requirement applies to x86_64 instruction addresses. Validate unsigned
+  // distance before converting to `int32_t` to avoid 64-bit signed wraparound.
   constexpr size_t kJmpRel32Size = 5U;
   const uintptr_t next_rip = reinterpret_cast<uintptr_t>(patch_addr) + kJmpRel32Size;
   const uintptr_t dst = reinterpret_cast<uintptr_t>(target_entry);
-  const int64_t delta = (dst >= next_rip) ? static_cast<int64_t>(dst - next_rip)
-                                          : -static_cast<int64_t>(next_rip - dst);
-
-  if (delta < std::numeric_limits<int32_t>::min() || delta > std::numeric_limits<int32_t>::max()) {
-    return Status::Error(ErrorCode::OUT_OF_RANGE,
-                         "X86_64Backend::PatchDirectJump: target exceeds +-2 GiB x86_64 rel32");
+  int32_t rel32 = 0;
+  if (dst >= next_rip) {
+    const uint64_t diff = static_cast<uint64_t>(dst - next_rip);
+    if (diff > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+      return Status::Error(ErrorCode::OUT_OF_RANGE,
+                           "X86_64Backend::PatchDirectJump: target exceeds +-2 GiB x86_64 rel32");
+    }
+    rel32 = static_cast<int32_t>(diff);
+  } else {
+    const uint64_t diff = static_cast<uint64_t>(next_rip - dst);
+    constexpr uint64_t kMaxNegDiff =
+        static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) + 1ULL;
+    if (diff > kMaxNegDiff) {
+      return Status::Error(ErrorCode::OUT_OF_RANGE,
+                           "X86_64Backend::PatchDirectJump: target exceeds +-2 GiB x86_64 rel32");
+    }
+    rel32 = static_cast<int32_t>(0ULL - diff);
   }
 
   // Capture the original unpatched 5-byte `0xE9 rel32` encoding before
@@ -223,7 +235,6 @@ Status X86_64Backend::PatchDirectJump(CodeCache& cache, void* patch_addr, void* 
   // Assemble little-endian `{0xE9, disp32_le}` and patch atomically via `CodeCache`.
   std::array<uint8_t, kJmpRel32Size> jmp_bytes{};
   jmp_bytes[0] = 0xE9U;
-  const int32_t rel32 = static_cast<int32_t>(delta);
   std::memcpy(&jmp_bytes[1], &rel32, sizeof(rel32));
 
   const Status patch_st = cache.PatchBytes(patch_addr, jmp_bytes.data(), kJmpRel32Size);

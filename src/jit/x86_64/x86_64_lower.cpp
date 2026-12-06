@@ -897,7 +897,8 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
 
   // Elided `CONST_I64` definitions and pure dead-destination instructions emit
   // zero machine instructions, leaving live EFLAGS completely untouched.
-  if (inst.op == IrOp::CONST_I64 && ctx.folding.elided_temps[inst.dst] != 0U) {
+  if (inst.op == IrOp::CONST_I64 && inst.dst < ctx.folding.elided_temps.size() &&
+      ctx.folding.elided_temps[inst.dst] != 0U) {
     return;
   }
   if (inst.dst != kInvalidTemp && inst.op != IrOp::GUEST_LOAD && inst.op != IrOp::CALL_HELPER &&
