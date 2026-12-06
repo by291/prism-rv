@@ -83,11 +83,12 @@ constexpr int64_t CjJumpOffset(uint16_t hw) noexcept {
 }
 
 constexpr DecodedInst MakeRvc(RvOpcode op, RegIdx rd, RegIdx rs1, RegIdx rs2, int64_t imm,
-                              uint16_t raw, InstGroup group = InstGroup::RVI) noexcept {
+                              uint16_t raw, InstGroup group = InstGroup::RVI,
+                              IsaExt ext = IsaExt::I) noexcept {
     DecodedInst inst{};
     inst.op = op;
     inst.group = group;
-    inst.ext = IsaExt::I;
+    inst.ext = ext;
     inst.len = 2;
     inst.rd = rd;
     inst.rs1 = rs1;
@@ -111,16 +112,22 @@ std::optional<DecodedInst> DecodeQ0(uint16_t hw, uint16_t funct3) noexcept {
             return MakeRvc(RvOpcode::ADDI, Rd2Prime(hw), kRegSp, 0, static_cast<int64_t>(nzuimm),
                            hw);
         }
+        case 0b001U:  // C.FLD rd', offset(rs1') (RV64DC; gated by `IsaExt::D`)
+            return MakeRvc(RvOpcode::FLD, Rd2Prime(hw), Rs1Prime(hw), 0, ClCsDwordUimm(hw), hw,
+                           InstGroup::RVD, IsaExt::D);
         case 0b010U:  // C.LW rd', offset(rs1')
             return MakeRvc(RvOpcode::LW, Rd2Prime(hw), Rs1Prime(hw), 0, ClCsWordUimm(hw), hw);
         case 0b011U:  // C.LD rd', offset(rs1') (RV64C)
             return MakeRvc(RvOpcode::LD, Rd2Prime(hw), Rs1Prime(hw), 0, ClCsDwordUimm(hw), hw);
+        case 0b101U:  // C.FSD rs2', offset(rs1') (RV64DC; gated by `IsaExt::D`)
+            return MakeRvc(RvOpcode::FSD, 0, Rs1Prime(hw), Rd2Prime(hw), ClCsDwordUimm(hw), hw,
+                           InstGroup::RVD, IsaExt::D);
         case 0b110U:  // C.SW rs2', offset(rs1')
             return MakeRvc(RvOpcode::SW, 0, Rs1Prime(hw), Rd2Prime(hw), ClCsWordUimm(hw), hw);
         case 0b111U:  // C.SD rs2', offset(rs1') (RV64C)
             return MakeRvc(RvOpcode::SD, 0, Rs1Prime(hw), Rd2Prime(hw), ClCsDwordUimm(hw), hw);
         default:
-            // funct3=001 (C.FLD), 100 (Reserved), 101 (C.FSD) are illegal in RV64IMAC.
+            // funct3=100 is reserved in RV64C Q0.
             return std::nullopt;
     }
 }
@@ -220,6 +227,14 @@ std::optional<DecodedInst> DecodeQ2(uint16_t hw, uint16_t funct3) noexcept {
     switch (funct3) {
         case 0b000U:  // C.SLLI (RV64C allows full 6-bit shamt; rd==0 or shamt==0 are legal HINTs)
             return MakeRvc(RvOpcode::SLLI, rd, rd, 0, CShamt6(hw), hw);
+        case 0b001U: {
+            // C.FLDSP (RV64DC): `uimm[5] = hw[12]`, `uimm[4:3] = hw[6:5]`, `uimm[8:6] = hw[4:2]`.
+            // Unlike `C.LDSP`, `rd == 0` (`f0`) is a valid FP destination register.
+            const uint64_t uimm = (BitSlice(hw, 5U, 2U) << 3) | (BitSlice(hw, 12U, 1U) << 5) |
+                                  (BitSlice(hw, 2U, 3U) << 6);
+            return MakeRvc(RvOpcode::FLD, rd, kRegSp, 0, static_cast<int64_t>(uimm), hw,
+                           InstGroup::RVD, IsaExt::D);
+        }
         case 0b010U: {
             // C.LWSP: `uimm[5] = hw[12]`, `uimm[4:2] = hw[6:4]`, `uimm[7:6] = hw[3:2]`.
             // Encodings with `rd == x0` are reserved.
@@ -266,6 +281,12 @@ std::optional<DecodedInst> DecodeQ2(uint16_t hw, uint16_t funct3) noexcept {
             // C.ADD rd, rs2 (rd == x0 is a legal HINT).
             return MakeRvc(RvOpcode::ADD, rd, rd, rs2, 0, hw);
         }
+        case 0b101U: {
+            // C.FSDSP (RV64DC): `uimm[5:3] = hw[12:10]`, `uimm[8:6] = hw[9:7]`.
+            const uint64_t uimm = (BitSlice(hw, 10U, 3U) << 3) | (BitSlice(hw, 7U, 3U) << 6);
+            return MakeRvc(RvOpcode::FSD, 0, kRegSp, rs2, static_cast<int64_t>(uimm), hw,
+                           InstGroup::RVD, IsaExt::D);
+        }
         case 0b110U: {
             // C.SWSP: `uimm[5:2] = hw[12:9]`, `uimm[7:6] = hw[8:7]`.
             const uint64_t uimm = (BitSlice(hw, 9U, 4U) << 2) | (BitSlice(hw, 7U, 2U) << 6);
@@ -277,7 +298,6 @@ std::optional<DecodedInst> DecodeQ2(uint16_t hw, uint16_t funct3) noexcept {
             return MakeRvc(RvOpcode::SD, 0, kRegSp, rs2, static_cast<int64_t>(uimm), hw);
         }
         default:
-            // funct3=001 (C.FLDSP) and 101 (C.FSDSP) are illegal in RV64IMAC.
             return std::nullopt;
     }
 }

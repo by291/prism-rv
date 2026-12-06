@@ -30,6 +30,8 @@ enum class InstGroup : uint8_t {
     RVI = 0,
     RVM,
     RVA,
+    RVF,
+    RVD,
     ZICSR,
     PRIV,
 };
@@ -134,6 +136,70 @@ enum class RvOpcode : uint16_t {
     AMOMINU_D,
     AMOMAXU_D,
 
+    FLW,  // RV64F single-precision floating-point extension (30 ops).
+    FSW,
+    FMADD_S,
+    FMSUB_S,
+    FNMSUB_S,
+    FNMADD_S,
+    FADD_S,
+    FSUB_S,
+    FMUL_S,
+    FDIV_S,
+    FSQRT_S,
+    FSGNJ_S,
+    FSGNJN_S,
+    FSGNJX_S,
+    FMIN_S,
+    FMAX_S,
+    FCVT_W_S,
+    FCVT_WU_S,
+    FCVT_L_S,
+    FCVT_LU_S,
+    FMV_X_W,
+    FCLASS_S,
+    FEQ_S,
+    FLT_S,
+    FLE_S,
+    FCVT_S_W,
+    FCVT_S_WU,
+    FCVT_S_L,
+    FCVT_S_LU,
+    FMV_W_X,
+
+    FLD,  // RV64D double-precision floating-point extension (32 ops).
+    FSD,
+    FMADD_D,
+    FMSUB_D,
+    FNMSUB_D,
+    FNMADD_D,
+    FADD_D,
+    FSUB_D,
+    FMUL_D,
+    FDIV_D,
+    FSQRT_D,
+    FSGNJ_D,
+    FSGNJN_D,
+    FSGNJX_D,
+    FMIN_D,
+    FMAX_D,
+    FCVT_S_D,
+    FCVT_D_S,
+    FCVT_W_D,
+    FCVT_WU_D,
+    FCVT_L_D,
+    FCVT_LU_D,
+    FMV_X_D,
+    FCLASS_D,
+    FEQ_D,
+    FLT_D,
+    FLE_D,
+    FCVT_D_W,
+    FCVT_D_WU,
+    FCVT_D_L,
+    FCVT_D_LU,
+    FMV_D_X,
+
     CSRRW,  // Zicsr CSR read/modify/write instructions.
     CSRRS,
     CSRRC,
@@ -174,6 +240,8 @@ struct DecodedInst {
     RegIdx rd = 0;
     RegIdx rs1 = 0;
     RegIdx rs2 = 0;
+    RegIdx rs3 = 0;  // Third FP source register for R4-type FMA (`word[31:27]`).
+    uint8_t rm = 0;  // 3-bit FP rounding mode (`word[14:12]`).
     bool aq = false;
     bool rl = false;
     bool is_compressed = false;
@@ -204,6 +272,10 @@ constexpr std::string_view InstGroupName(InstGroup group) noexcept {
             return "rvm";
         case InstGroup::RVA:
             return "rva";
+        case InstGroup::RVF:
+            return "rvf";
+        case InstGroup::RVD:
+            return "rvd";
         case InstGroup::ZICSR:
             return "zicsr";
         case InstGroup::PRIV:
@@ -390,6 +462,130 @@ constexpr std::string_view RvOpcodeName(RvOpcode op) noexcept {
             return "amominu.d";
         case RvOpcode::AMOMAXU_D:
             return "amomaxu.d";
+        case RvOpcode::FLW:
+            return "flw";
+        case RvOpcode::FSW:
+            return "fsw";
+        case RvOpcode::FMADD_S:
+            return "fmadd.s";
+        case RvOpcode::FMSUB_S:
+            return "fmsub.s";
+        case RvOpcode::FNMSUB_S:
+            return "fnmsub.s";
+        case RvOpcode::FNMADD_S:
+            return "fnmadd.s";
+        case RvOpcode::FADD_S:
+            return "fadd.s";
+        case RvOpcode::FSUB_S:
+            return "fsub.s";
+        case RvOpcode::FMUL_S:
+            return "fmul.s";
+        case RvOpcode::FDIV_S:
+            return "fdiv.s";
+        case RvOpcode::FSQRT_S:
+            return "fsqrt.s";
+        case RvOpcode::FSGNJ_S:
+            return "fsgnj.s";
+        case RvOpcode::FSGNJN_S:
+            return "fsgnjn.s";
+        case RvOpcode::FSGNJX_S:
+            return "fsgnjx.s";
+        case RvOpcode::FMIN_S:
+            return "fmin.s";
+        case RvOpcode::FMAX_S:
+            return "fmax.s";
+        case RvOpcode::FCVT_W_S:
+            return "fcvt.w.s";
+        case RvOpcode::FCVT_WU_S:
+            return "fcvt.wu.s";
+        case RvOpcode::FCVT_L_S:
+            return "fcvt.l.s";
+        case RvOpcode::FCVT_LU_S:
+            return "fcvt.lu.s";
+        case RvOpcode::FMV_X_W:
+            return "fmv.x.w";
+        case RvOpcode::FCLASS_S:
+            return "fclass.s";
+        case RvOpcode::FEQ_S:
+            return "feq.s";
+        case RvOpcode::FLT_S:
+            return "flt.s";
+        case RvOpcode::FLE_S:
+            return "fle.s";
+        case RvOpcode::FCVT_S_W:
+            return "fcvt.s.w";
+        case RvOpcode::FCVT_S_WU:
+            return "fcvt.s.wu";
+        case RvOpcode::FCVT_S_L:
+            return "fcvt.s.l";
+        case RvOpcode::FCVT_S_LU:
+            return "fcvt.s.lu";
+        case RvOpcode::FMV_W_X:
+            return "fmv.w.x";
+        case RvOpcode::FLD:
+            return "fld";
+        case RvOpcode::FSD:
+            return "fsd";
+        case RvOpcode::FMADD_D:
+            return "fmadd.d";
+        case RvOpcode::FMSUB_D:
+            return "fmsub.d";
+        case RvOpcode::FNMSUB_D:
+            return "fnmsub.d";
+        case RvOpcode::FNMADD_D:
+            return "fnmadd.d";
+        case RvOpcode::FADD_D:
+            return "fadd.d";
+        case RvOpcode::FSUB_D:
+            return "fsub.d";
+        case RvOpcode::FMUL_D:
+            return "fmul.d";
+        case RvOpcode::FDIV_D:
+            return "fdiv.d";
+        case RvOpcode::FSQRT_D:
+            return "fsqrt.d";
+        case RvOpcode::FSGNJ_D:
+            return "fsgnj.d";
+        case RvOpcode::FSGNJN_D:
+            return "fsgnjn.d";
+        case RvOpcode::FSGNJX_D:
+            return "fsgnjx.d";
+        case RvOpcode::FMIN_D:
+            return "fmin.d";
+        case RvOpcode::FMAX_D:
+            return "fmax.d";
+        case RvOpcode::FCVT_S_D:
+            return "fcvt.s.d";
+        case RvOpcode::FCVT_D_S:
+            return "fcvt.d.s";
+        case RvOpcode::FCVT_W_D:
+            return "fcvt.w.d";
+        case RvOpcode::FCVT_WU_D:
+            return "fcvt.wu.d";
+        case RvOpcode::FCVT_L_D:
+            return "fcvt.l.d";
+        case RvOpcode::FCVT_LU_D:
+            return "fcvt.lu.d";
+        case RvOpcode::FMV_X_D:
+            return "fmv.x.d";
+        case RvOpcode::FCLASS_D:
+            return "fclass.d";
+        case RvOpcode::FEQ_D:
+            return "feq.d";
+        case RvOpcode::FLT_D:
+            return "flt.d";
+        case RvOpcode::FLE_D:
+            return "fle.d";
+        case RvOpcode::FCVT_D_W:
+            return "fcvt.d.w";
+        case RvOpcode::FCVT_D_WU:
+            return "fcvt.d.wu";
+        case RvOpcode::FCVT_D_L:
+            return "fcvt.d.l";
+        case RvOpcode::FCVT_D_LU:
+            return "fcvt.d.lu";
+        case RvOpcode::FMV_D_X:
+            return "fmv.d.x";
         case RvOpcode::CSRRW:
             return "csrrw";
         case RvOpcode::CSRRS:

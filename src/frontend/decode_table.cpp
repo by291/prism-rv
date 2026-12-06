@@ -12,10 +12,12 @@
 namespace prism {
 namespace {
 
-constexpr std::array<std::span<const DecodeEntry>, 5> kExtensionTables = {{
+constexpr std::array<std::span<const DecodeEntry>, 7> kExtensionTables = {{
     kRviTable,
     kRvmTable,
     kRvaTable,
+    kRvfTable,
+    kRvdTable,
     kZicsrTable,
     kPrivTable,
 }};
@@ -30,6 +32,14 @@ constexpr RegIdx ExtractRs1(uint32_t word) noexcept {
 
 constexpr RegIdx ExtractRs2(uint32_t word) noexcept {
     return static_cast<RegIdx>((word >> 20) & 0x1FU);
+}
+
+constexpr RegIdx ExtractRs3(uint32_t word) noexcept {
+    return static_cast<RegIdx>((word >> 27) & 0x1FU);
+}
+
+constexpr uint8_t ExtractRm(uint32_t word) noexcept {
+    return static_cast<uint8_t>((word >> 12) & 0x7U);
 }
 
 constexpr int64_t ExtractSImm(uint32_t word) noexcept {
@@ -123,6 +133,19 @@ DecodedInst DecodeMatchedEntry(uint32_t word, const DecodeEntry& entry) noexcept
         case InstFormat::RS1_RS2:
             inst.rs1 = ExtractRs1(word);
             inst.rs2 = ExtractRs2(word);
+            break;
+        case InstFormat::R_RM:
+            inst.rd = ExtractRd(word);
+            inst.rs1 = ExtractRs1(word);
+            inst.rs2 = ExtractRs2(word);
+            inst.rm = ExtractRm(word);
+            break;
+        case InstFormat::R4:
+            inst.rd = ExtractRd(word);
+            inst.rs1 = ExtractRs1(word);
+            inst.rs2 = ExtractRs2(word);
+            inst.rs3 = ExtractRs3(word);
+            inst.rm = ExtractRm(word);
             break;
         case InstFormat::NONE:
             break;

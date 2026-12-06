@@ -91,6 +91,10 @@ inline TransStatus TranslateInstruction(TransContext& ctx, const DecodedInst& in
             return TranslateRvm(ctx, inst);
         case InstGroup::RVA:
             return TranslateRva(ctx, inst);
+        case InstGroup::RVF:
+        case InstGroup::RVD:
+            return EmitTrapExit(ctx, static_cast<uint64_t>(ExceptionCode::ILLEGAL_INSTRUCTION),
+                                inst.raw);
         case InstGroup::ZICSR:
             return TranslateZicsr(ctx, inst);
         case InstGroup::PRIV:

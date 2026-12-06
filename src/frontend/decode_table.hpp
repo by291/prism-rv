@@ -38,6 +38,8 @@ enum class InstFormat : uint8_t {
     CSR,       // rd, rs1 (or 5-bit zimm), unsigned 12-bit CSR addr in imm
     FENCE,     // unsigned 12-bit `{fm, pred, succ}` in imm
     RS1_RS2,   // rs1, rs2 (`SFENCE.VMA`, where `rd == 0` is enforced by mask)
+    R_RM,      // rd, rs1, rs2, 3-bit rounding mode `rm` (`word[14:12]`)
+    R4,        // rd, rs1, rs2, rs3 (`word[31:27]`), 3-bit `rm` (`word[14:12]`)
     NONE,      // no register or immediate operands (ECALL, EBREAK, MRET, SRET, WFI, FENCE.I)
 };
 
@@ -174,6 +176,119 @@ inline constexpr std::array<DecodeEntry, 22> kRvaTable = {{
     {0xF800707FU, 0xA000302FU, RvOpcode::AMOMAX_D, InstGroup::RVA, IsaExt::A, InstFormat::AMO},
     {0xF800707FU, 0xC000302FU, RvOpcode::AMOMINU_D, InstGroup::RVA, IsaExt::A, InstFormat::AMO},
     {0xF800707FU, 0xE000302FU, RvOpcode::AMOMAXU_D, InstGroup::RVA, IsaExt::A, InstFormat::AMO},
+}};
+
+// -----------------------------------------------------------------------------
+// RV64F Single-Precision Floating-Point Extension Table (30 instructions)
+// -----------------------------------------------------------------------------
+// Fixed `rs2` fields (`FSQRT.S`, `FCVT.*`, `FMV.*`, `FCLASS.S`) and fixed
+// `funct3` selectors (`FSGNJ*`, `FMIN`/`FMAX`, `FEQ`/`FLT`/`FLE`) are masked
+// directly here so reserved encodings decode cleanly as `RvOpcode::ILLEGAL`.
+inline constexpr std::array<DecodeEntry, 30> kRvfTable = {{
+    // Single-precision loads & stores (`LOAD-FP` 0x07, `STORE-FP` 0x27).
+    {0x0000707FU, 0x00002007U, RvOpcode::FLW, InstGroup::RVF, IsaExt::F, InstFormat::I},
+    {0x0000707FU, 0x00002027U, RvOpcode::FSW, InstGroup::RVF, IsaExt::F, InstFormat::S},
+
+    // R4-type single-precision fused multiply-add (`fmt = 0b00` in bits [26:25]).
+    {0x0600007FU, 0x00000043U, RvOpcode::FMADD_S, InstGroup::RVF, IsaExt::F, InstFormat::R4},
+    {0x0600007FU, 0x00000047U, RvOpcode::FMSUB_S, InstGroup::RVF, IsaExt::F, InstFormat::R4},
+    {0x0600007FU, 0x0000004BU, RvOpcode::FNMSUB_S, InstGroup::RVF, IsaExt::F, InstFormat::R4},
+    {0x0600007FU, 0x0000004FU, RvOpcode::FNMADD_S, InstGroup::RVF, IsaExt::F, InstFormat::R4},
+
+    // Arithmetic & square root (`OP-FP` 0x53; `rm` in bits [14:12]).
+    {0xFE00007FU, 0x00000053U, RvOpcode::FADD_S, InstGroup::RVF, IsaExt::F, InstFormat::R_RM},
+    {0xFE00007FU, 0x08000053U, RvOpcode::FSUB_S, InstGroup::RVF, IsaExt::F, InstFormat::R_RM},
+    {0xFE00007FU, 0x10000053U, RvOpcode::FMUL_S, InstGroup::RVF, IsaExt::F, InstFormat::R_RM},
+    {0xFE00007FU, 0x18000053U, RvOpcode::FDIV_S, InstGroup::RVF, IsaExt::F, InstFormat::R_RM},
+    {0xFFF0007FU, 0x58000053U, RvOpcode::FSQRT_S, InstGroup::RVF, IsaExt::F, InstFormat::R_RM},
+
+    // Sign injection (`funct7 = 0x10`) & min/max (`funct7 = 0x14`).
+    {0xFE00707FU, 0x20000053U, RvOpcode::FSGNJ_S, InstGroup::RVF, IsaExt::F, InstFormat::R},
+    {0xFE00707FU, 0x20001053U, RvOpcode::FSGNJN_S, InstGroup::RVF, IsaExt::F, InstFormat::R},
+    {0xFE00707FU, 0x20002053U, RvOpcode::FSGNJX_S, InstGroup::RVF, IsaExt::F, InstFormat::R},
+    {0xFE00707FU, 0x28000053U, RvOpcode::FMIN_S, InstGroup::RVF, IsaExt::F, InstFormat::R},
+    {0xFE00707FU, 0x28001053U, RvOpcode::FMAX_S, InstGroup::RVF, IsaExt::F, InstFormat::R},
+
+    // Float -> integer conversions (`funct7 = 0x60`, fixed `rs2 = 0..3`).
+    {0xFFF0007FU, 0xC0000053U, RvOpcode::FCVT_W_S, InstGroup::RVF, IsaExt::F, InstFormat::R_RM},
+    {0xFFF0007FU, 0xC0100053U, RvOpcode::FCVT_WU_S, InstGroup::RVF, IsaExt::F, InstFormat::R_RM},
+    {0xFFF0007FU, 0xC0200053U, RvOpcode::FCVT_L_S, InstGroup::RVF, IsaExt::F, InstFormat::R_RM},
+    {0xFFF0007FU, 0xC0300053U, RvOpcode::FCVT_LU_S, InstGroup::RVF, IsaExt::F, InstFormat::R_RM},
+
+    // Bit-move to integer (`FMV.X.W`) & classify (`FCLASS.S`, `funct7 = 0x70`, `rs2 = 0`).
+    {0xFFF0707FU, 0xE0000053U, RvOpcode::FMV_X_W, InstGroup::RVF, IsaExt::F, InstFormat::R},
+    {0xFFF0707FU, 0xE0001053U, RvOpcode::FCLASS_S, InstGroup::RVF, IsaExt::F, InstFormat::R},
+
+    // Comparisons (`funct7 = 0x50`, `funct3 = 2/1/0`).
+    {0xFE00707FU, 0xA0002053U, RvOpcode::FEQ_S, InstGroup::RVF, IsaExt::F, InstFormat::R},
+    {0xFE00707FU, 0xA0001053U, RvOpcode::FLT_S, InstGroup::RVF, IsaExt::F, InstFormat::R},
+    {0xFE00707FU, 0xA0000053U, RvOpcode::FLE_S, InstGroup::RVF, IsaExt::F, InstFormat::R},
+
+    // Integer -> float conversions (`funct7 = 0x68`, fixed `rs2 = 0..3`).
+    {0xFFF0007FU, 0xD0000053U, RvOpcode::FCVT_S_W, InstGroup::RVF, IsaExt::F, InstFormat::R_RM},
+    {0xFFF0007FU, 0xD0100053U, RvOpcode::FCVT_S_WU, InstGroup::RVF, IsaExt::F, InstFormat::R_RM},
+    {0xFFF0007FU, 0xD0200053U, RvOpcode::FCVT_S_L, InstGroup::RVF, IsaExt::F, InstFormat::R_RM},
+    {0xFFF0007FU, 0xD0300053U, RvOpcode::FCVT_S_LU, InstGroup::RVF, IsaExt::F, InstFormat::R_RM},
+
+    // Bit-move from integer (`FMV.W.X`, `funct7 = 0x78`, `rs2 = 0`, `funct3 = 0`).
+    {0xFFF0707FU, 0xF0000053U, RvOpcode::FMV_W_X, InstGroup::RVF, IsaExt::F, InstFormat::R},
+}};
+
+// -----------------------------------------------------------------------------
+// RV64D Double-Precision Floating-Point Extension Table (32 instructions)
+// -----------------------------------------------------------------------------
+inline constexpr std::array<DecodeEntry, 32> kRvdTable = {{
+    // Double-precision loads & stores (`LOAD-FP` 0x07, `STORE-FP` 0x27, `funct3 = 3`).
+    {0x0000707FU, 0x00003007U, RvOpcode::FLD, InstGroup::RVD, IsaExt::D, InstFormat::I},
+    {0x0000707FU, 0x00003027U, RvOpcode::FSD, InstGroup::RVD, IsaExt::D, InstFormat::S},
+
+    // R4-type double-precision fused multiply-add (`fmt = 0b01` in bits [26:25]).
+    {0x0600007FU, 0x02000043U, RvOpcode::FMADD_D, InstGroup::RVD, IsaExt::D, InstFormat::R4},
+    {0x0600007FU, 0x02000047U, RvOpcode::FMSUB_D, InstGroup::RVD, IsaExt::D, InstFormat::R4},
+    {0x0600007FU, 0x0200004BU, RvOpcode::FNMSUB_D, InstGroup::RVD, IsaExt::D, InstFormat::R4},
+    {0x0600007FU, 0x0200004FU, RvOpcode::FNMADD_D, InstGroup::RVD, IsaExt::D, InstFormat::R4},
+
+    // Arithmetic & square root (`OP-FP` 0x53; `fmt = 0b01`).
+    {0xFE00007FU, 0x02000053U, RvOpcode::FADD_D, InstGroup::RVD, IsaExt::D, InstFormat::R_RM},
+    {0xFE00007FU, 0x0A000053U, RvOpcode::FSUB_D, InstGroup::RVD, IsaExt::D, InstFormat::R_RM},
+    {0xFE00007FU, 0x12000053U, RvOpcode::FMUL_D, InstGroup::RVD, IsaExt::D, InstFormat::R_RM},
+    {0xFE00007FU, 0x1A000053U, RvOpcode::FDIV_D, InstGroup::RVD, IsaExt::D, InstFormat::R_RM},
+    {0xFFF0007FU, 0x5A000053U, RvOpcode::FSQRT_D, InstGroup::RVD, IsaExt::D, InstFormat::R_RM},
+
+    // Sign injection (`funct7 = 0x11`) & min/max (`funct7 = 0x15`).
+    {0xFE00707FU, 0x22000053U, RvOpcode::FSGNJ_D, InstGroup::RVD, IsaExt::D, InstFormat::R},
+    {0xFE00707FU, 0x22001053U, RvOpcode::FSGNJN_D, InstGroup::RVD, IsaExt::D, InstFormat::R},
+    {0xFE00707FU, 0x22002053U, RvOpcode::FSGNJX_D, InstGroup::RVD, IsaExt::D, InstFormat::R},
+    {0xFE00707FU, 0x2A000053U, RvOpcode::FMIN_D, InstGroup::RVD, IsaExt::D, InstFormat::R},
+    {0xFE00707FU, 0x2A001053U, RvOpcode::FMAX_D, InstGroup::RVD, IsaExt::D, InstFormat::R},
+
+    // Single <-> Double conversions (`FCVT.S.D` `rs2=1`, `FCVT.D.S` `rs2=0`).
+    {0xFFF0007FU, 0x40100053U, RvOpcode::FCVT_S_D, InstGroup::RVD, IsaExt::D, InstFormat::R_RM},
+    {0xFFF0007FU, 0x42000053U, RvOpcode::FCVT_D_S, InstGroup::RVD, IsaExt::D, InstFormat::R_RM},
+
+    // Double -> integer conversions (`funct7 = 0x61`, fixed `rs2 = 0..3`).
+    {0xFFF0007FU, 0xC2000053U, RvOpcode::FCVT_W_D, InstGroup::RVD, IsaExt::D, InstFormat::R_RM},
+    {0xFFF0007FU, 0xC2100053U, RvOpcode::FCVT_WU_D, InstGroup::RVD, IsaExt::D, InstFormat::R_RM},
+    {0xFFF0007FU, 0xC2200053U, RvOpcode::FCVT_L_D, InstGroup::RVD, IsaExt::D, InstFormat::R_RM},
+    {0xFFF0007FU, 0xC2300053U, RvOpcode::FCVT_LU_D, InstGroup::RVD, IsaExt::D, InstFormat::R_RM},
+
+    // Bit-move to integer (`FMV.X.D`) & classify (`FCLASS.D`, `funct7 = 0x71`, `rs2 = 0`).
+    {0xFFF0707FU, 0xE2000053U, RvOpcode::FMV_X_D, InstGroup::RVD, IsaExt::D, InstFormat::R},
+    {0xFFF0707FU, 0xE2001053U, RvOpcode::FCLASS_D, InstGroup::RVD, IsaExt::D, InstFormat::R},
+
+    // Comparisons (`funct7 = 0x51`, `funct3 = 2/1/0`).
+    {0xFE00707FU, 0xA2002053U, RvOpcode::FEQ_D, InstGroup::RVD, IsaExt::D, InstFormat::R},
+    {0xFE00707FU, 0xA2001053U, RvOpcode::FLT_D, InstGroup::RVD, IsaExt::D, InstFormat::R},
+    {0xFE00707FU, 0xA2000053U, RvOpcode::FLE_D, InstGroup::RVD, IsaExt::D, InstFormat::R},
+
+    // Integer -> double conversions (`funct7 = 0x69`, fixed `rs2 = 0..3`).
+    {0xFFF0007FU, 0xD2000053U, RvOpcode::FCVT_D_W, InstGroup::RVD, IsaExt::D, InstFormat::R_RM},
+    {0xFFF0007FU, 0xD2100053U, RvOpcode::FCVT_D_WU, InstGroup::RVD, IsaExt::D, InstFormat::R_RM},
+    {0xFFF0007FU, 0xD2200053U, RvOpcode::FCVT_D_L, InstGroup::RVD, IsaExt::D, InstFormat::R_RM},
+    {0xFFF0007FU, 0xD2300053U, RvOpcode::FCVT_D_LU, InstGroup::RVD, IsaExt::D, InstFormat::R_RM},
+
+    // Bit-move from integer (`FMV.D.X`, `funct7 = 0x79`, `rs2 = 0`, `funct3 = 0`).
+    {0xFFF0707FU, 0xF2000053U, RvOpcode::FMV_D_X, InstGroup::RVD, IsaExt::D, InstFormat::R},
 }};
 
 // -----------------------------------------------------------------------------

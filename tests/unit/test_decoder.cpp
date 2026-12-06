@@ -761,7 +761,7 @@ TEST(DecoderTest, RvcIllegalReservedAndHintEncodings) {
     const IsaConfig isa = DefaultRv64Isa();
 
     // Reserved / illegal RVC encodings MUST return std::nullopt / Illegal.
-    const std::array<uint16_t, 14> reserved = {{
+    const std::array<uint16_t, 13> reserved = {{
         0x0000U,  // All-zeros (c.addi4spn nzuimm == 0)
         0x001CU,  // c.addi4spn nzuimm == 0 with non-zero rd'
         0x6101U,  // c.addi16sp nzimm == 0
@@ -775,7 +775,6 @@ TEST(DecoderTest, RvcIllegalReservedAndHintEncodings) {
         0x8000U,  // Q0 funct3=100 reserved
         0x9C41U,  // Q1 CA bit12=1, funct2=10 reserved
         0x9C61U,  // Q1 CA bit12=1, funct2=11 reserved
-        0x2000U,  // Q0 funct3=001 C.FLD (D-extension not in Phase 1)
     }};
     for (const uint16_t hw : reserved) {
         EXPECT_FALSE(prism::DecodeRvc(hw).has_value()) << "hw=0x" << std::hex << hw;
@@ -785,10 +784,11 @@ TEST(DecoderTest, RvcIllegalReservedAndHintEncodings) {
         EXPECT_EQ(inst.raw, hw);
     }
 
-    // Also reject Q0 C.FSD, Q2 C.FLDSP, Q2 C.FSDSP, and 32-bit quadrant (0b11).
-    EXPECT_FALSE(prism::DecodeRvc(0xA000U).has_value());
-    EXPECT_FALSE(prism::DecodeRvc(0x2002U).has_value());
-    EXPECT_FALSE(prism::DecodeRvc(0xA002U).has_value());
+    // Q0 C.FLD/C.FSD and Q2 C.FLDSP/C.FSDSP are gated by `IsaExt::D` (illegal in RV64IMAC),
+    // and 32-bit quadrant (0b11) is always rejected by `DecodeRvc`.
+    for (const uint16_t hw : {0x2000U, 0xA000U, 0x2002U, 0xA002U}) {
+        EXPECT_EQ(prism::DecodeInstruction(hw, isa).op, RvOpcode::ILLEGAL);
+    }
     EXPECT_FALSE(prism::DecodeRvc(0x0013U).has_value());
 
     // Legal RV64C HINT encodings (per RISC-V Spec Table 16.6 & riscv-tests rv64uc-p-rvc).
@@ -869,7 +869,7 @@ TEST(DecoderTest, IsaExtensionGatingAndDisjointTables) {
     EXPECT_EQ(prism::RvOpcodeName(RvOpcode::SFENCE_VMA), "sfence.vma");
     EXPECT_EQ(prism::InstGroupName(InstGroup::PRIV), "priv");
 
-    // Verify every entry across all 5 declarative tables is well-formed and pairwise disjoint.
+    // Verify every entry across all 7 declarative tables is well-formed and pairwise disjoint.
     std::vector<DecodeEntry> all_entries;
     const auto append_table = [&all_entries](const auto& table) {
         all_entries.insert(all_entries.end(), table.begin(), table.end());
@@ -877,6 +877,8 @@ TEST(DecoderTest, IsaExtensionGatingAndDisjointTables) {
     append_table(prism::kRviTable);
     append_table(prism::kRvmTable);
     append_table(prism::kRvaTable);
+    append_table(prism::kRvfTable);
+    append_table(prism::kRvdTable);
     append_table(prism::kZicsrTable);
     append_table(prism::kPrivTable);
 
@@ -890,6 +892,206 @@ TEST(DecoderTest, IsaExtensionGatingAndDisjointTables) {
             EXPECT_NE((all_entries[i].match ^ all_entries[j].match) & common_mask, 0U)
                 << "Decode table overlap at indices " << i << " and " << j;
         }
+    }
+}
+
+TEST(DecoderTest, DecodeRvfAll30InstructionsAndReservedRejections) {
+    const IsaConfig gc_isa = IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+    const IsaConfig no_f_isa = DefaultRv64Isa();
+
+    auto encode_r4 = [](uint32_t rs3, uint32_t fmt, uint32_t rs2, uint32_t rs1, uint32_t rm,
+                        uint32_t rd, uint32_t opcode) -> uint32_t {
+        return ((rs3 & 0x1FU) << 27) | ((fmt & 0x3U) << 25) | ((rs2 & 0x1FU) << 20) |
+               ((rs1 & 0x1FU) << 15) | ((rm & 0x7U) << 12) | ((rd & 0x1FU) << 7) | (opcode & 0x7FU);
+    };
+
+    // FLW / FSW.
+    const DecodedInst flw = prism::DecodeInstruction(EncodeI(-16, 10, 2U, 3, 0x07U), gc_isa);
+    EXPECT_EQ(flw.op, RvOpcode::FLW);
+    EXPECT_EQ(flw.group, InstGroup::RVF);
+    EXPECT_EQ(flw.ext, IsaExt::F);
+    EXPECT_EQ(flw.rd, 3U);
+    EXPECT_EQ(flw.rs1, 10U);
+    EXPECT_EQ(flw.imm, -16);
+    EXPECT_EQ(prism::DecodeInstruction(EncodeI(-16, 10, 2U, 3, 0x07U), no_f_isa).op,
+              RvOpcode::ILLEGAL);
+
+    const DecodedInst fsw = prism::DecodeInstruction(EncodeS(24, 4, 10, 2U, 0x27U), gc_isa);
+    EXPECT_EQ(fsw.op, RvOpcode::FSW);
+    EXPECT_EQ(fsw.group, InstGroup::RVF);
+    EXPECT_EQ(fsw.rs1, 10U);
+    EXPECT_EQ(fsw.rs2, 4U);
+    EXPECT_EQ(fsw.imm, 24);
+
+    // 4 R4-type single-precision FMAs (`fmt == 0`).
+    const std::array<std::pair<uint32_t, RvOpcode>, 4> fma_s = {{
+        {0x43U, RvOpcode::FMADD_S},
+        {0x47U, RvOpcode::FMSUB_S},
+        {0x4BU, RvOpcode::FNMSUB_S},
+        {0x4FU, RvOpcode::FNMADD_S},
+    }};
+    for (const auto& [opc, expected_op] : fma_s) {
+        const DecodedInst inst =
+            prism::DecodeInstruction(encode_r4(7, 0U, 6, 5, 4U, 3, opc), gc_isa);
+        EXPECT_EQ(inst.op, expected_op);
+        EXPECT_EQ(inst.group, InstGroup::RVF);
+        EXPECT_EQ(inst.rd, 3U);
+        EXPECT_EQ(inst.rs1, 5U);
+        EXPECT_EQ(inst.rs2, 6U);
+        EXPECT_EQ(inst.rs3, 7U);
+        EXPECT_EQ(inst.rm, 4U);
+    }
+
+    // All remaining 24 OP-FP single-precision opcodes.
+    struct FpOpCase {
+        uint32_t funct7;
+        uint32_t rs2;
+        uint32_t funct3;
+        RvOpcode op;
+    };
+    const std::array<FpOpCase, 24> rvf_ops = {{
+        {0x00U, 2, 7U, RvOpcode::FADD_S},    {0x04U, 2, 7U, RvOpcode::FSUB_S},
+        {0x08U, 2, 7U, RvOpcode::FMUL_S},    {0x0CU, 2, 7U, RvOpcode::FDIV_S},
+        {0x2CU, 0, 7U, RvOpcode::FSQRT_S},   {0x10U, 2, 0U, RvOpcode::FSGNJ_S},
+        {0x10U, 2, 1U, RvOpcode::FSGNJN_S},  {0x10U, 2, 2U, RvOpcode::FSGNJX_S},
+        {0x14U, 2, 0U, RvOpcode::FMIN_S},    {0x14U, 2, 1U, RvOpcode::FMAX_S},
+        {0x60U, 0, 7U, RvOpcode::FCVT_W_S},  {0x60U, 1, 7U, RvOpcode::FCVT_WU_S},
+        {0x60U, 2, 7U, RvOpcode::FCVT_L_S},  {0x60U, 3, 7U, RvOpcode::FCVT_LU_S},
+        {0x70U, 0, 0U, RvOpcode::FMV_X_W},   {0x70U, 0, 1U, RvOpcode::FCLASS_S},
+        {0x50U, 2, 2U, RvOpcode::FEQ_S},     {0x50U, 2, 1U, RvOpcode::FLT_S},
+        {0x50U, 2, 0U, RvOpcode::FLE_S},     {0x68U, 0, 7U, RvOpcode::FCVT_S_W},
+        {0x68U, 1, 7U, RvOpcode::FCVT_S_WU}, {0x68U, 2, 7U, RvOpcode::FCVT_S_L},
+        {0x68U, 3, 7U, RvOpcode::FCVT_S_LU}, {0x78U, 0, 0U, RvOpcode::FMV_W_X},
+    }};
+    for (const auto& c : rvf_ops) {
+        const uint32_t word = EncodeR(c.funct7, c.rs2, 5, c.funct3, 3, 0x53U);
+        const DecodedInst inst = prism::DecodeInstruction(word, gc_isa);
+        EXPECT_EQ(inst.op, c.op);
+        EXPECT_EQ(inst.group, InstGroup::RVF);
+        EXPECT_EQ(inst.ext, IsaExt::F);
+        EXPECT_EQ(inst.rd, 3U);
+        EXPECT_EQ(inst.rs1, 5U);
+        EXPECT_EQ(prism::DecodeInstruction(word, no_f_isa).op, RvOpcode::ILLEGAL);
+    }
+
+    // Reserved `rs2` and `funct3` rejections.
+    EXPECT_EQ(prism::DecodeInstruction(EncodeR(0x2CU, 1, 5, 0U, 3, 0x53U), gc_isa).op,
+              RvOpcode::ILLEGAL);  // FSQRT.S with rs2 != 0
+    EXPECT_EQ(prism::DecodeInstruction(EncodeR(0x70U, 1, 5, 0U, 3, 0x53U), gc_isa).op,
+              RvOpcode::ILLEGAL);  // FMV.X.W with rs2 != 0
+    EXPECT_EQ(prism::DecodeInstruction(EncodeR(0x70U, 0, 5, 2U, 3, 0x53U), gc_isa).op,
+              RvOpcode::ILLEGAL);  // FMV/FCLASS reserved funct3=2
+    EXPECT_EQ(prism::DecodeInstruction(EncodeR(0x14U, 2, 5, 2U, 3, 0x53U), gc_isa).op,
+              RvOpcode::ILLEGAL);  // FMIN/FMAX reserved funct3=2
+    EXPECT_EQ(prism::DecodeInstruction(EncodeR(0x10U, 2, 5, 3U, 3, 0x53U), gc_isa).op,
+              RvOpcode::ILLEGAL);  // FSGNJ reserved funct3=3
+    EXPECT_EQ(prism::DecodeInstruction(EncodeR(0x50U, 2, 5, 3U, 3, 0x53U), gc_isa).op,
+              RvOpcode::ILLEGAL);  // FEQ/FLT/FLE reserved funct3=3
+}
+
+TEST(DecoderTest, DecodeRvdAll32InstructionsAndRvcFpGating) {
+    const IsaConfig gc_isa = IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+    const IsaConfig only_f_isa = IsaConfig::Parse("rv64imafc_zicsr").Value();
+
+    auto encode_r4 = [](uint32_t rs3, uint32_t fmt, uint32_t rs2, uint32_t rs1, uint32_t rm,
+                        uint32_t rd, uint32_t opcode) -> uint32_t {
+        return ((rs3 & 0x1FU) << 27) | ((fmt & 0x3U) << 25) | ((rs2 & 0x1FU) << 20) |
+               ((rs1 & 0x1FU) << 15) | ((rm & 0x7U) << 12) | ((rd & 0x1FU) << 7) | (opcode & 0x7FU);
+    };
+
+    // FLD / FSD.
+    EXPECT_EQ(prism::DecodeInstruction(EncodeI(32, 10, 3U, 8, 0x07U), gc_isa).op, RvOpcode::FLD);
+    EXPECT_EQ(prism::DecodeInstruction(EncodeS(40, 8, 10, 3U, 0x27U), gc_isa).op, RvOpcode::FSD);
+    EXPECT_EQ(prism::DecodeInstruction(EncodeI(32, 10, 3U, 8, 0x07U), only_f_isa).op,
+              RvOpcode::ILLEGAL);
+
+    // 4 R4-type double-precision FMAs (`fmt == 1`).
+    const std::array<std::pair<uint32_t, RvOpcode>, 4> fma_d = {{
+        {0x43U, RvOpcode::FMADD_D},
+        {0x47U, RvOpcode::FMSUB_D},
+        {0x4BU, RvOpcode::FNMSUB_D},
+        {0x4FU, RvOpcode::FNMADD_D},
+    }};
+    for (const auto& [opc, expected_op] : fma_d) {
+        const uint32_t word = encode_r4(9, 1U, 6, 5, 2U, 3, opc);
+        const DecodedInst inst = prism::DecodeInstruction(word, gc_isa);
+        EXPECT_EQ(inst.op, expected_op);
+        EXPECT_EQ(inst.group, InstGroup::RVD);
+        EXPECT_EQ(inst.ext, IsaExt::D);
+        EXPECT_EQ(inst.rs3, 9U);
+        EXPECT_EQ(inst.rm, 2U);
+        EXPECT_EQ(prism::DecodeInstruction(word, only_f_isa).op, RvOpcode::ILLEGAL);
+    }
+
+    // All remaining 26 OP-FP double-precision opcodes (including `FCVT.S.D` / `FCVT.D.S`).
+    struct FpOpCase {
+        uint32_t funct7;
+        uint32_t rs2;
+        uint32_t funct3;
+        RvOpcode op;
+    };
+    const std::array<FpOpCase, 26> rvd_ops = {{
+        {0x01U, 2, 7U, RvOpcode::FADD_D},    {0x05U, 2, 7U, RvOpcode::FSUB_D},
+        {0x09U, 2, 7U, RvOpcode::FMUL_D},    {0x0DU, 2, 7U, RvOpcode::FDIV_D},
+        {0x2DU, 0, 7U, RvOpcode::FSQRT_D},   {0x11U, 2, 0U, RvOpcode::FSGNJ_D},
+        {0x11U, 2, 1U, RvOpcode::FSGNJN_D},  {0x11U, 2, 2U, RvOpcode::FSGNJX_D},
+        {0x15U, 2, 0U, RvOpcode::FMIN_D},    {0x15U, 2, 1U, RvOpcode::FMAX_D},
+        {0x20U, 1, 7U, RvOpcode::FCVT_S_D},  {0x21U, 0, 7U, RvOpcode::FCVT_D_S},
+        {0x61U, 0, 7U, RvOpcode::FCVT_W_D},  {0x61U, 1, 7U, RvOpcode::FCVT_WU_D},
+        {0x61U, 2, 7U, RvOpcode::FCVT_L_D},  {0x61U, 3, 7U, RvOpcode::FCVT_LU_D},
+        {0x71U, 0, 0U, RvOpcode::FMV_X_D},   {0x71U, 0, 1U, RvOpcode::FCLASS_D},
+        {0x51U, 2, 2U, RvOpcode::FEQ_D},     {0x51U, 2, 1U, RvOpcode::FLT_D},
+        {0x51U, 2, 0U, RvOpcode::FLE_D},     {0x69U, 0, 7U, RvOpcode::FCVT_D_W},
+        {0x69U, 1, 7U, RvOpcode::FCVT_D_WU}, {0x69U, 2, 7U, RvOpcode::FCVT_D_L},
+        {0x69U, 3, 7U, RvOpcode::FCVT_D_LU}, {0x79U, 0, 0U, RvOpcode::FMV_D_X},
+    }};
+    for (const auto& c : rvd_ops) {
+        const uint32_t word = EncodeR(c.funct7, c.rs2, 5, c.funct3, 3, 0x53U);
+        const DecodedInst inst = prism::DecodeInstruction(word, gc_isa);
+        EXPECT_EQ(inst.op, c.op);
+        EXPECT_EQ(inst.group, InstGroup::RVD);
+        EXPECT_EQ(inst.ext, IsaExt::D);
+        EXPECT_EQ(prism::DecodeInstruction(word, only_f_isa).op, RvOpcode::ILLEGAL);
+    }
+
+    // RV64C FP compressed ops: `C.FLD`, `C.FSD`, `C.FLDSP` (including `rd == 0` / `f0`!),
+    // `C.FSDSP`. c.fld f9, 248(x10): funct3=001, uimm[5:3]=111, rs1'=2(x10), uimm[7:6]=11,
+    // rd'=1(f9), op=00 -> 0x3D64
+    const DecodedInst cfld = prism::DecodeInstruction(0x3D64U, gc_isa);
+    EXPECT_EQ(cfld.op, RvOpcode::FLD);
+    EXPECT_EQ(cfld.group, InstGroup::RVD);
+    EXPECT_EQ(cfld.ext, IsaExt::D);
+    EXPECT_EQ(cfld.len, 2U);
+    EXPECT_TRUE(cfld.is_compressed);
+    EXPECT_EQ(cfld.rd, 9U);
+    EXPECT_EQ(cfld.rs1, 10U);
+    EXPECT_EQ(cfld.imm, 248);
+
+    // c.fsd f9, 248(x10): funct3=101 -> 0xBD64
+    const DecodedInst cfsd = prism::DecodeInstruction(0xBD64U, gc_isa);
+    EXPECT_EQ(cfsd.op, RvOpcode::FSD);
+    EXPECT_EQ(cfsd.rs1, 10U);
+    EXPECT_EQ(cfsd.rs2, 9U);
+    EXPECT_EQ(cfsd.imm, 248);
+
+    // c.fldsp f0, 504(sp): funct3=001, bit12=1, rd=0 (LEGAL for FP!), uimm[4:3|8:6]=11111, op=10 ->
+    // 0x307E
+    const DecodedInst cfldsp = prism::DecodeInstruction(0x307EU, gc_isa);
+    EXPECT_EQ(cfldsp.op, RvOpcode::FLD);
+    EXPECT_EQ(cfldsp.rd, 0U);
+    EXPECT_EQ(cfldsp.rs1, 2U);
+    EXPECT_EQ(cfldsp.imm, 504);
+
+    // c.fsdsp f31, 504(sp): funct3=101, uimm[5:3|8:6]=111111, rs2=31, op=10 -> 0xBFFE
+    const DecodedInst cfsdsp = prism::DecodeInstruction(0xBFFEU, gc_isa);
+    EXPECT_EQ(cfsdsp.op, RvOpcode::FSD);
+    EXPECT_EQ(cfsdsp.rs1, 2U);
+    EXPECT_EQ(cfsdsp.rs2, 31U);
+    EXPECT_EQ(cfsdsp.imm, 504);
+
+    // All 4 compressed FP ops MUST decode as `ILLEGAL` under `rv64imafc` (`C+F` without `D`).
+    for (const uint16_t hw : {0x3D64U, 0xBD64U, 0x307EU, 0xBFFEU}) {
+        EXPECT_EQ(prism::DecodeInstruction(hw, only_f_isa).op, RvOpcode::ILLEGAL);
     }
 }
 
