@@ -39,6 +39,7 @@ using prism::Addr;
 using prism::AddressSpace;
 using prism::Arm64Backend;
 using prism::Arm64Trampoline;
+using prism::CachedTb;
 using prism::CodeCache;
 using prism::CompiledTb;
 using prism::CpuState;
@@ -203,8 +204,8 @@ struct JitHarness {
 
   // Resolves (or translates, compiles, and caches) a TB for `pc` under the
   // current architectural context, marking its physical page for SMC tracking.
-  CompiledTb* ResolveTb(Addr pc) {
-    if (CompiledTb* hit = tb_cache.LookupVaddr(pc)) {
+  CachedTb* ResolveTb(Addr pc) {
+    if (CachedTb* hit = tb_cache.LookupVaddr(pc)) {
       return hit;
     }
 
@@ -214,8 +215,8 @@ struct JitHarness {
                              ((csrs.Satp() >> prism::csr::kSatpModeShift) != 0ULL);
     const prism::TbSpecFlags spec = prism::TbSpecFlags::Capture(csrs, cpu, pc, allow_pcrel);
     const TbKey key{phys_pc, cpu.priv, spec.ToRaw()};
-    if (CompiledTb* phys_hit = tb_cache.LookupPhys(key)) {
-      if (spec.pcrel || phys_hit->start_pc == pc) {
+    if (CachedTb* phys_hit = tb_cache.LookupPhys(key)) {
+      if (spec.pcrel || phys_hit->code.start_pc == pc) {
         tb_cache.BindVaddr(pc, *phys_hit);
         return phys_hit;
       }
@@ -256,22 +257,22 @@ struct JitHarness {
   void RunSlice(uint64_t budget, uint32_t max_hops = 64) {
     cpu.exec_budget = budget;
     for (uint32_t hop = 0; hop < max_hops && !cpu.trap_pending; ++hop) {
-      CompiledTb* tb = ResolveTb(cpu.pc);
+      CachedTb* tb = ResolveTb(cpu.pc);
       ASSERT_NE(tb, nullptr);
 
       ++trampoline_entries;
       cpu.pc_page_base = cpu.pc & ~prism::kPageMask;
-      ASSERT_TRUE(trampoline.Enter(cpu, tb->entry).IsOk());
+      ASSERT_TRUE(trampoline.Enter(cpu, tb->code.entry).IsOk());
       if (cpu.trap_pending) {
         break;
       }
 
       if (cpu.exit_reason == static_cast<uint64_t>(JitExitReason::DIRECT_UNCHAINED) &&
           cpu.exit_slot_addr != 0) {
-        CompiledTb* target_tb = ResolveTb(cpu.next_pc);
+        CachedTb* target_tb = ResolveTb(cpu.next_pc);
         ASSERT_NE(target_tb, nullptr);
         for (uint8_t slot = 0; slot < 2; ++slot) {
-          if (tb->exit_patch_addrs[slot] == reinterpret_cast<void*>(cpu.exit_slot_addr)) {
+          if (tb->code.exit_patch_addrs[slot] == reinterpret_cast<void*>(cpu.exit_slot_addr)) {
             ASSERT_TRUE(tb_cache.Chain(*tb, slot, *target_tb).IsOk());
             break;
           }
@@ -338,13 +339,13 @@ TEST(ChainingTest, DirectBlockChainingLoopAndBudgetPreemptionReviewFocus5) {
   // Because `TB_A <-> TB_B` is directly chained, all 400 loop iterations
   // (`400 * 5 = 2,000` instructions) execute natively inside JIT with ZERO
   // intermediate C++ returns, stopping cleanly when `exec_budget` hits 0.
-  CompiledTb* tb_a = h.tb_cache.LookupVaddr(h.cpu.pc);
+  CachedTb* tb_a = h.tb_cache.LookupVaddr(h.cpu.pc);
   ASSERT_NE(tb_a, nullptr);
-  EXPECT_EQ(tb_a->start_pc, kDramBase);
+  EXPECT_EQ(tb_a->code.start_pc, kDramBase);
 
   h.cpu.exec_budget = 2'000ULL;
   const uint64_t entries_before = h.trampoline_entries;
-  ASSERT_TRUE(h.trampoline.Enter(h.cpu, tb_a->entry).IsOk());
+  ASSERT_TRUE(h.trampoline.Enter(h.cpu, tb_a->code.entry).IsOk());
   ++h.trampoline_entries;
 
   EXPECT_EQ(h.trampoline_entries - entries_before, 1U);
@@ -422,11 +423,11 @@ TEST(ChainingTest, InlineJumpCacheHitsAndSerializingBudgetCheck) {
   h.cpu.pc = kDramBase + 0x100ULL;
   h.cpu.gpr[1] = kDramBase + 0x0CULL;  // Already warm in `JumpCache`!
   const uint64_t hits_before = h.cpu.indirect_cache_hits;
-  CompiledTb* callee_tb = h.ResolveTb(h.cpu.pc);
+  CachedTb* callee_tb = h.ResolveTb(h.cpu.pc);
   ASSERT_NE(callee_tb, nullptr);
 
   h.cpu.exec_budget = 2;  // `callee` executes 2 insns -> budget drops to 0 before exit!
-  ASSERT_TRUE(h.trampoline.Enter(h.cpu, callee_tb->entry).IsOk());
+  ASSERT_TRUE(h.trampoline.Enter(h.cpu, callee_tb->code.entry).IsOk());
   EXPECT_EQ(h.cpu.exec_budget, 0ULL);
   EXPECT_EQ(h.cpu.exit_reason, static_cast<uint64_t>(JitExitReason::BUDGET_EXPIRED));
   EXPECT_EQ(h.cpu.pc, kDramBase + 0x0CULL);
@@ -441,16 +442,16 @@ TEST(ChainingTest, InlineJumpCacheHitsAndSerializingBudgetCheck) {
   h.WriteBytes(kDramBase + 0x200ULL, fence_prog);
 
   // Warm `0x8000_0204` in `JumpCache` before running `fence.i` at `0x8000_0200`.
-  CompiledTb* after_fence_tb = h.ResolveTb(kDramBase + 0x204ULL);
+  CachedTb* after_fence_tb = h.ResolveTb(kDramBase + 0x204ULL);
   ASSERT_NE(after_fence_tb, nullptr);
-  CompiledTb* fence_tb = h.ResolveTb(kDramBase + 0x200ULL);
+  CachedTb* fence_tb = h.ResolveTb(kDramBase + 0x200ULL);
   ASSERT_NE(fence_tb, nullptr);
 
   h.cpu.pc = kDramBase + 0x200ULL;
   h.cpu.gpr[15] = 0;
   h.cpu.exec_budget = 100ULL;
   const uint64_t hits_before_fence = h.cpu.indirect_cache_hits;
-  ASSERT_TRUE(h.trampoline.Enter(h.cpu, fence_tb->entry).IsOk());
+  ASSERT_TRUE(h.trampoline.Enter(h.cpu, fence_tb->code.entry).IsOk());
 
   EXPECT_EQ(h.cpu.exec_budget, 0ULL);
   EXPECT_EQ(h.cpu.exit_reason, static_cast<uint64_t>(JitExitReason::BUDGET_EXPIRED));
@@ -466,15 +467,15 @@ TEST(ChainingTest, InlineJumpCacheHitsAndSerializingBudgetCheck) {
   PushU32(sfence_prog, EncodeEcall());
   h.WriteBytes(kDramBase + 0x300ULL, sfence_prog);
 
-  CompiledTb* after_sfence_tb = h.ResolveTb(kDramBase + 0x304ULL);
+  CachedTb* after_sfence_tb = h.ResolveTb(kDramBase + 0x304ULL);
   ASSERT_NE(after_sfence_tb, nullptr);
-  CompiledTb* sfence_tb = h.ResolveTb(kDramBase + 0x300ULL);
+  CachedTb* sfence_tb = h.ResolveTb(kDramBase + 0x300ULL);
   ASSERT_NE(sfence_tb, nullptr);
 
   h.cpu.pc = kDramBase + 0x300ULL;
   h.cpu.gpr[15] = 0;
   h.cpu.exec_budget = 100ULL;
-  ASSERT_TRUE(h.trampoline.Enter(h.cpu, sfence_tb->entry).IsOk());
+  ASSERT_TRUE(h.trampoline.Enter(h.cpu, sfence_tb->code.entry).IsOk());
   EXPECT_EQ(h.cpu.exec_budget, 0ULL);
   EXPECT_EQ(h.cpu.exit_reason, static_cast<uint64_t>(JitExitReason::BUDGET_EXPIRED));
   EXPECT_EQ(h.cpu.pc, kDramBase + 0x304ULL);
@@ -489,7 +490,7 @@ TEST(ChainingTest, InlineJumpCacheHitsAndSerializingBudgetCheck) {
   h.cpu.pc = kDramBase + 0x100ULL;
   h.cpu.gpr[1] = kDramBase + 0x0CULL;
   h.cpu.exec_budget = 50ULL;
-  ASSERT_TRUE(h.trampoline.Enter(h.cpu, callee_tb->entry).IsOk());
+  ASSERT_TRUE(h.trampoline.Enter(h.cpu, callee_tb->code.entry).IsOk());
   EXPECT_EQ(h.cpu.exit_reason, static_cast<uint64_t>(JitExitReason::INDIRECT_MISS));
   EXPECT_EQ(h.cpu.exec_budget, 48ULL);
   EXPECT_EQ(h.cpu.pc, kDramBase + 0x0CULL);
@@ -503,7 +504,7 @@ TEST(ChainingTest, InlineJumpCacheHitsAndSerializingBudgetCheck) {
   h.cpu.gpr[10] = 500ULL;
   const uint64_t instret_before_zero = h.cpu.instret;
   h.cpu.exec_budget = 0ULL;
-  ASSERT_TRUE(h.trampoline.Enter(h.cpu, callee_tb->entry).IsOk());
+  ASSERT_TRUE(h.trampoline.Enter(h.cpu, callee_tb->code.entry).IsOk());
   EXPECT_EQ(h.cpu.exec_budget, 0ULL);
   EXPECT_EQ(h.cpu.exit_reason, static_cast<uint64_t>(JitExitReason::BUDGET_EXPIRED));
   EXPECT_EQ(h.cpu.pc, kDramBase + 0x100ULL);
@@ -541,9 +542,9 @@ TEST(ChainingTest, JumpCacheDistinguishesCompressedBit1AndCollisions) {
   PushU32(jump_tb_code, EncodeI(0, 1, 0U, 0, 0x67U));
   h.WriteBytes(kDramBase + 0x300ULL, jump_tb_code);
 
-  CompiledTb* tb_02 = h.ResolveTb(kDramBase + 2ULL);
-  CompiledTb* tb_20 = h.ResolveTb(kDramBase + 0x20ULL);
-  CompiledTb* tb_jump = h.ResolveTb(kDramBase + 0x300ULL);
+  CachedTb* tb_02 = h.ResolveTb(kDramBase + 2ULL);
+  CachedTb* tb_20 = h.ResolveTb(kDramBase + 0x20ULL);
+  CachedTb* tb_jump = h.ResolveTb(kDramBase + 0x300ULL);
   ASSERT_NE(tb_02, nullptr);
   ASSERT_NE(tb_20, nullptr);
   ASSERT_NE(tb_jump, nullptr);
@@ -860,7 +861,7 @@ TEST(ChainingTest, ExitIndirectWithSpilledTargetProbesJumpCacheCleanly) {
   PushU32(target, EncodeI(42, 10, 0U, 10, 0x13U));
   PushU32(target, EncodeEcall());
   h.WriteBytes(kDramBase + 0x1000ULL, target);
-  CompiledTb* target_tb = h.ResolveTb(kDramBase + 0x1000ULL);
+  CachedTb* target_tb = h.ResolveTb(kDramBase + 0x1000ULL);
   ASSERT_NE(target_tb, nullptr);
 
   // Build an IR block where `target_temp` is forced to spill across a `CallHelper`
@@ -946,7 +947,7 @@ TEST(ChainingTest, TbCacheEdgeCasesNullEntriesSlotBoundsAndExhaustionFlush) {
   const CompiledTb& tb = tb_res.Value();
   ASSERT_NE(tb.entry, nullptr);
 
-  CompiledTb* inserted = tb_cache.Insert(key, kDramBase, tb);
+  CachedTb* inserted = tb_cache.Insert(key, kDramBase, tb);
   ASSERT_NE(inserted, nullptr);
   EXPECT_EQ(tb_cache.LookupVaddr(kDramBase), inserted);
   EXPECT_EQ(tb_cache.LookupPhys(key), inserted);
@@ -1047,9 +1048,9 @@ TEST(ChainingTest, PageGranularInvalidationPreservesOtherPagesAndUnchainsIncomin
   const TbKey key_c{p2, PrivMode::MACHINE, 0};
   const TbKey key_d{p2 + 0x10ULL, PrivMode::MACHINE, 0};
 
-  CompiledTb* const tb_a_before = h.tb_cache.LookupPhys(key_a);
-  CompiledTb* const tb_c_before = h.tb_cache.LookupPhys(key_c);
-  CompiledTb* const tb_d_before = h.tb_cache.LookupPhys(key_d);
+  CachedTb* const tb_a_before = h.tb_cache.LookupPhys(key_a);
+  CachedTb* const tb_c_before = h.tb_cache.LookupPhys(key_c);
+  CachedTb* const tb_d_before = h.tb_cache.LookupPhys(key_d);
   ASSERT_NE(tb_a_before, nullptr);
   ASSERT_NE(h.tb_cache.LookupPhys(key_b), nullptr);
   ASSERT_NE(tb_c_before, nullptr);
@@ -1057,7 +1058,7 @@ TEST(ChainingTest, PageGranularInvalidationPreservesOtherPagesAndUnchainsIncomin
 
   // Capture the patched `B` word in `TB_C` so we verify `TB_C -> TB_D` stays chained.
   uint32_t tb_c_branch_before = 0;
-  std::memcpy(&tb_c_branch_before, tb_c_before->exit_patch_addrs[0], sizeof(uint32_t));
+  std::memcpy(&tb_c_branch_before, tb_c_before->code.exit_patch_addrs[0], sizeof(uint32_t));
 
   // Invalidate ONLY P1 (`TB_B`), leaving P0 and P2 intact.
   const size_t invalidated = h.tb_cache.InvalidatePhysPage(p1);
@@ -1073,7 +1074,7 @@ TEST(ChainingTest, PageGranularInvalidationPreservesOtherPagesAndUnchainsIncomin
 
   // `TB_C -> TB_D` branch word must remain unchanged (still chained!).
   uint32_t tb_c_branch_after = 0;
-  std::memcpy(&tb_c_branch_after, tb_c_before->exit_patch_addrs[0], sizeof(uint32_t));
+  std::memcpy(&tb_c_branch_after, tb_c_before->code.exit_patch_addrs[0], sizeof(uint32_t));
   EXPECT_EQ(tb_c_branch_after, tb_c_branch_before);
 
   // Overwrite `TB_B` on P1 (`addi x10, x0, 99`) and re-run from `TB_A`:
@@ -1111,7 +1112,7 @@ TEST(ChainingTest, PageGranularInvalidationHandlesStraddleTbReviewFocus2) {
   ASSERT_TRUE(compiled_res.IsOk());
 
   const TbKey straddle_key{straddle_pc, PrivMode::MACHINE, 0};
-  CompiledTb* const stored = h.tb_cache.Insert(straddle_key, straddle_pc, compiled_res.Value(), p1);
+  CachedTb* const stored = h.tb_cache.Insert(straddle_key, straddle_pc, compiled_res.Value(), p1);
   ASSERT_NE(stored, nullptr);
   EXPECT_EQ(h.tb_cache.LookupPhys(straddle_key), stored);
 
@@ -1146,7 +1147,7 @@ TEST(ChainingTest, SelfModifyingTbInvalidatesOnlyOwnPageReviewFocus1) {
   const auto p2_tb_res = h.backend.Compile(p2_ir, h.code_cache);
   ASSERT_TRUE(p2_tb_res.IsOk());
   const TbKey key_p2{p2, PrivMode::MACHINE, 0};
-  CompiledTb* const tb_p2 = h.tb_cache.Insert(key_p2, p2, p2_tb_res.Value());
+  CachedTb* const tb_p2 = h.tb_cache.Insert(key_p2, p2, p2_tb_res.Value());
   ASSERT_NE(tb_p2, nullptr);
   h.bus.MarkCodePage(p2);
 
@@ -1182,11 +1183,11 @@ TEST(ChainingTest, SelfModifyingTbInvalidatesOnlyOwnPageReviewFocus1) {
   const auto smc_tb_res = h.backend.Compile(smc_ir, h.code_cache);
   ASSERT_TRUE(smc_tb_res.IsOk());
   const TbKey key_p0{p0, PrivMode::MACHINE, 0};
-  CompiledTb* const tb_p0 = h.tb_cache.Insert(key_p0, p0, smc_tb_res.Value());
+  CachedTb* const tb_p0 = h.tb_cache.Insert(key_p0, p0, smc_tb_res.Value());
   ASSERT_NE(tb_p0, nullptr);
 
   h.cpu.exec_budget = 50;
-  ASSERT_TRUE(h.trampoline.Enter(h.cpu, tb_p0->entry).IsOk());
+  ASSERT_TRUE(h.trampoline.Enter(h.cpu, tb_p0->code.entry).IsOk());
 
   // Self-modifying store invalidated P0, unmarked P0, zeroed `exec_budget`, and spared P2!
   EXPECT_TRUE(tb_p0->invalidated);
@@ -1237,17 +1238,17 @@ TEST(ChainingTest, ThreeBankPrivVaddrJumpCacheIsolationAndPatchOwnerLookup) {
 
   // Insert the exact same virtual PC into all 3 privilege banks (`U`, `S`, `M`).
   h.tb_cache.SetActivePriv(PrivMode::USER);
-  CompiledTb* stored_u =
+  CachedTb* stored_u =
       h.tb_cache.Insert(TbKey{kDramBase + 0x1000ULL, PrivMode::USER, 1U}, kSharedVaddr, tb_u);
   ASSERT_NE(stored_u, nullptr);
 
   h.tb_cache.SetActivePriv(PrivMode::SUPERVISOR);
-  CompiledTb* stored_s =
+  CachedTb* stored_s =
       h.tb_cache.Insert(TbKey{kDramBase + 0x2000ULL, PrivMode::SUPERVISOR, 1U}, kSharedVaddr, tb_s);
   ASSERT_NE(stored_s, nullptr);
 
   h.tb_cache.SetActivePriv(PrivMode::MACHINE);
-  CompiledTb* stored_m =
+  CachedTb* stored_m =
       h.tb_cache.Insert(TbKey{kDramBase + 0x3000ULL, PrivMode::MACHINE, 0U}, kSharedVaddr, tb_m);
   ASSERT_NE(stored_m, nullptr);
 
@@ -1271,7 +1272,7 @@ TEST(ChainingTest, ThreeBankPrivVaddrJumpCacheIsolationAndPatchOwnerLookup) {
   EXPECT_EQ(h.tb_cache.LookupPatchOwner(&patch_slot_u), std::make_pair(stored_u, uint8_t{0}));
   EXPECT_EQ(h.tb_cache.LookupPatchOwner(&patch_slot_s), std::make_pair(stored_s, uint8_t{1}));
   EXPECT_EQ(h.tb_cache.LookupPatchOwner(dummy_m),
-            std::make_pair(static_cast<CompiledTb*>(nullptr), uint8_t{0}));
+            std::make_pair(static_cast<CachedTb*>(nullptr), uint8_t{0}));
 
   // `FlushVaddrCache` invalidates all 3 privilege banks cleanly.
   h.tb_cache.FlushVaddrCache();
@@ -1310,8 +1311,8 @@ TEST(ChainingTest, StraddleMultiVaAliasesInvalidateIndependentlyAcrossPageAndVad
   // Insert two distinct `0x...FFE` straddling TBs sharing `shared_key` (`P0+0xFFE`),
   // spanning different second physical pages (`P1` vs `P2`).
   h.tb_cache.SetActivePriv(PrivMode::USER);
-  CompiledTb* stored1 = h.tb_cache.Insert(shared_key, kVa1, tb1, kP1);
-  CompiledTb* stored2 = h.tb_cache.Insert(shared_key, kVa2, tb2, kP2);
+  CachedTb* stored1 = h.tb_cache.Insert(shared_key, kVa1, tb1, kP1);
+  CachedTb* stored2 = h.tb_cache.Insert(shared_key, kVa2, tb2, kP2);
   ASSERT_NE(stored1, nullptr);
   ASSERT_NE(stored2, nullptr);
   EXPECT_EQ(h.tb_cache.LookupPhys(shared_key), stored2);
@@ -1428,10 +1429,10 @@ TEST(ChainingTest, PcRelUserTbsReuseCodeAndSamePageChainsAcrossAslrVirtualAddres
   EXPECT_EQ(h.cpu.gpr[11], kVa1 + 0x1008ULL);
 
   // Verify the cross-page exit at `+0x48` emitted NO direct patch slot (uses JumpCache).
-  CompiledTb* const tb_cross = h.tb_cache.LookupVaddr(kVa1 + 0x48ULL);
+  CachedTb* const tb_cross = h.tb_cache.LookupVaddr(kVa1 + 0x48ULL);
   ASSERT_NE(tb_cross, nullptr);
-  EXPECT_TRUE(tb_cross->pcrel);
-  EXPECT_EQ(tb_cross->exit_patch_addrs[0], nullptr);
+  EXPECT_TRUE(tb_cross->code.pcrel);
+  EXPECT_EQ(tb_cross->code.exit_patch_addrs[0], nullptr);
 
   // Also compile and execute `EBREAK` at `VA1 + 0xC0`.
   h.cpu.trap_pending = false;
@@ -1510,18 +1511,18 @@ TEST(ChainingTest, PcRelUserTbsReuseCodeAndSamePageChainsAcrossAslrVirtualAddres
   // Verify `TbCache::Chain` defensively refuses to direct-chain mismatched
   // `pcrel` TBs or `pcrel` TBs on different physical pages, and verify
   // `UpdateJumpCache` refreshes a collided JumpCache slot.
-  CompiledTb* const tb_p0 = h.tb_cache.LookupVaddr(kVa2);
-  CompiledTb* const tb_p1 = h.tb_cache.LookupVaddr(kVa2 + 0x1000ULL);
+  CachedTb* const tb_p0 = h.tb_cache.LookupVaddr(kVa2);
+  CachedTb* const tb_p1 = h.tb_cache.LookupVaddr(kVa2 + 0x1000ULL);
   ASSERT_NE(tb_p0, nullptr);
   ASSERT_NE(tb_p1, nullptr);
-  ASSERT_TRUE(tb_p0->pcrel && tb_p1->pcrel);
+  ASSERT_TRUE(tb_p0->code.pcrel && tb_p1->code.pcrel);
   ASSERT_NE(tb_p0->phys_page0, tb_p1->phys_page0);
   const uint64_t chains_before_refuse = h.tb_cache.ChainCount();
   EXPECT_TRUE(h.tb_cache.Chain(*tb_p0, 0, *tb_p1).IsOk());
   EXPECT_EQ(h.tb_cache.ChainCount(), chains_before_refuse);
 
-  CompiledTb non_pcrel_stub = *tb_p1;
-  non_pcrel_stub.pcrel = false;
+  CachedTb non_pcrel_stub = *tb_p1;
+  non_pcrel_stub.code.pcrel = false;
   non_pcrel_stub.phys_page0 = tb_p0->phys_page0;
   EXPECT_TRUE(h.tb_cache.Chain(*tb_p0, 0, non_pcrel_stub).IsOk());
   EXPECT_EQ(h.tb_cache.ChainCount(), chains_before_refuse);
@@ -1530,7 +1531,7 @@ TEST(ChainingTest, PcRelUserTbsReuseCodeAndSamePageChainsAcrossAslrVirtualAddres
   h.tb_cache.JumpCacheData()[jc_idx] = JumpCacheEntry{prism::kInvalidJumpVaddr, nullptr};
   h.tb_cache.UpdateJumpCache(kVa2 + 0x1000ULL, *tb_p1);
   EXPECT_EQ(h.tb_cache.JumpCacheData()[jc_idx].vaddr, kVa2 + 0x1000ULL);
-  EXPECT_EQ(h.tb_cache.JumpCacheData()[jc_idx].tb_entry, tb_p1->entry);
+  EXPECT_EQ(h.tb_cache.JumpCacheData()[jc_idx].tb_entry, tb_p1->code.entry);
 }
 
 TEST(ChainingTest, PatchOwnerTombstonesLiveTbCountMultiVaAndClassifyChain) {
@@ -1541,30 +1542,30 @@ TEST(ChainingTest, PatchOwnerTombstonesLiveTbCountMultiVaAndClassifyChain) {
     uint8_t dummy_a[4]{};
     uint8_t dummy_b[4]{};
 
-    CompiledTb a{};
-    a.entry = dummy_a;
-    a.start_pc = 0x10000ULL;
+    CachedTb a{};
+    a.code.entry = dummy_a;
+    a.code.start_pc = 0x10000ULL;
     a.phys_page0 = kDramBase;
 
-    CompiledTb b{};
-    b.entry = dummy_b;
-    b.start_pc = 0x10040ULL;
+    CachedTb b{};
+    b.code.entry = dummy_b;
+    b.code.start_pc = 0x10040ULL;
     b.phys_page0 = kDramBase;
 
     EXPECT_EQ(prism::TbCache::ClassifyChain(a, b), prism::TbCache::ChainKind::SAME_PAGE);
 
-    b.start_pc = 0x11000ULL;
+    b.code.start_pc = 0x11000ULL;
     EXPECT_EQ(prism::TbCache::ClassifyChain(a, b), prism::TbCache::ChainKind::CROSS_PAGE);
 
-    b.start_pc = 0x10FFEULL;
+    b.code.start_pc = 0x10FFEULL;
     EXPECT_EQ(prism::TbCache::ClassifyChain(a, b), prism::TbCache::ChainKind::CROSS_PAGE);
 
-    a.pcrel = true;
-    b.pcrel = false;
+    a.code.pcrel = true;
+    b.code.pcrel = false;
     EXPECT_EQ(prism::TbCache::ClassifyChain(a, b), prism::TbCache::ChainKind::DISALLOWED);
 
-    b.pcrel = true;
-    b.start_pc = 0x20040ULL;  // Different VA, same physical page -> SAME_PAGE for pcrel.
+    b.code.pcrel = true;
+    b.code.start_pc = 0x20040ULL;  // Different VA, same physical page -> SAME_PAGE for pcrel.
     EXPECT_EQ(prism::TbCache::ClassifyChain(a, b), prism::TbCache::ChainKind::SAME_PAGE);
 
     b.phys_page0 = kDramBase + 0x1000ULL;
@@ -1602,8 +1603,8 @@ TEST(ChainingTest, PatchOwnerTombstonesLiveTbCountMultiVaAndClassifyChain) {
     tb2.exit_patch_addrs[1] = code2 + 8;
 
     h.tb_cache.SetActivePriv(PrivMode::USER);
-    CompiledTb* s1 = h.tb_cache.Insert(shared_key, kVa1, tb1, kP1);
-    CompiledTb* s2 = h.tb_cache.Insert(shared_key, kVa2, tb2, kP2);
+    CachedTb* s1 = h.tb_cache.Insert(shared_key, kVa1, tb1, kP1);
+    CachedTb* s2 = h.tb_cache.Insert(shared_key, kVa2, tb2, kP2);
     ASSERT_NE(s1, nullptr);
     ASSERT_NE(s2, nullptr);
     EXPECT_EQ(h.tb_cache.TbCount(), 2U);
@@ -1638,16 +1639,16 @@ TEST(ChainingTest, PatchOwnerTombstonesLiveTbCountMultiVaAndClassifyChain) {
     PushU32(nop_prog, EncodeI(1, 10, 0U, 10, 0x13U));
     PushU32(nop_prog, EncodeEcall());
     h.WriteBytes(target_pa, nop_prog);
-    CompiledTb* const target_tb = h.ResolveTb(target_pa);
+    CachedTb* const target_tb = h.ResolveTb(target_pa);
     ASSERT_NE(target_tb, nullptr);
 
-    std::vector<CompiledTb*> sources;
+    std::vector<CachedTb*> sources;
     for (uint64_t i = 0; i < 3ULL; ++i) {
       const uint64_t pa = src_pa_base + i * 0x1000ULL;
       std::vector<uint8_t> jmp_prog;
       PushU32(jmp_prog, EncodeJ(static_cast<int32_t>(target_pa - pa), 0, 0x6FU));
       h.WriteBytes(pa, jmp_prog);
-      CompiledTb* const src = h.ResolveTb(pa);
+      CachedTb* const src = h.ResolveTb(pa);
       ASSERT_NE(src, nullptr);
       ASSERT_TRUE(h.tb_cache.Chain(*src, 0U, *target_tb).IsOk());
       sources.push_back(src);
@@ -1683,7 +1684,7 @@ TEST(ChainingTest, PatchOwnerTombstonesLiveTbCountMultiVaAndClassifyChain) {
       synth.start_pc = kSmcPage;
       synth.exit_patch_addrs[0] = &fake_slots[i * 2U + 1U];
 
-      CompiledTb* const stored = h.tb_cache.Insert(smc_key, kSmcPage, synth);
+      CachedTb* const stored = h.tb_cache.Insert(smc_key, kSmcPage, synth);
       ASSERT_NE(stored, nullptr);
       ASSERT_EQ(h.tb_cache.LookupPatchOwner(synth.exit_patch_addrs[0]).first, stored);
       ASSERT_EQ(h.tb_cache.InvalidatePhysPage(kSmcPage), 1U);
@@ -1693,6 +1694,102 @@ TEST(ChainingTest, PatchOwnerTombstonesLiveTbCountMultiVaAndClassifyChain) {
     EXPECT_EQ(h.tb_cache.PatchOwnerCount(), 0U);
     EXPECT_EQ(h.tb_cache.LookupPatchOwner(&fake_slots.back()).first, nullptr);
   }
+}
+
+TEST(ChainingTest, VariableLengthFiveByteUnalignedChainingAndUnchaining) {
+  // Mock backend simulating an x86_64 backend emitting 5-byte `jmp rel32`
+  // (`0xE9 <rel32>`) patch slots at arbitrary 1-byte-aligned offsets inside
+  // `CodeCache`, proving `TbCache` has zero 4-byte ARM64 patching assumptions.
+  class MockX86PatchBackend final : public prism::JitBackend {
+   public:
+    prism::HostArch Arch() const noexcept override { return prism::HostArch::X86_64; }
+
+    prism::Result<CompiledTb> Compile(const IrBlock& block, CodeCache& cache) override {
+      // 1-byte leading `0x90` (NOP) forces the 5-byte `jmp rel32` patch slot to
+      // start at an UNALIGNED `entry + 1` address!
+      const std::array<uint8_t, 8> stub_code{0x90, 0xE9, 0x11, 0x22, 0x33, 0x44, 0xC3, 0x90};
+      uint8_t* const entry = cache.Emit(stub_code.data(), stub_code.size(), 16);
+      CompiledTb tb{};
+      tb.entry = entry;
+      tb.code_size = stub_code.size();
+      tb.start_pc = block.start_pc;
+      tb.guest_insns = 1U;
+      tb.exit_patch_addrs[0] = entry + 1;  // Deliberately unaligned (`% 4 == 1`).
+      return tb;
+    }
+
+    prism::Status PatchDirectJump(CodeCache& cache, void* patch_addr, void* target_entry,
+                                  prism::PatchBackup* out_backup = nullptr) override {
+      if (out_backup != nullptr && out_backup->Empty()) {
+        const prism::Status read_st = cache.ReadBytes(patch_addr, out_backup->bytes.data(), 5U);
+        if (!read_st.IsOk()) {
+          return read_st;
+        }
+        out_backup->size = 5U;
+      }
+
+      const int64_t rel =
+          reinterpret_cast<intptr_t>(target_entry) - (reinterpret_cast<intptr_t>(patch_addr) + 5);
+      const uint32_t rel32 = static_cast<uint32_t>(static_cast<int32_t>(rel));
+      std::array<uint8_t, 5> jmp_bytes{};
+      jmp_bytes[0] = 0xE9U;
+      std::memcpy(jmp_bytes.data() + 1, &rel32, sizeof(rel32));
+      return cache.PatchBytes(patch_addr, jmp_bytes.data(), jmp_bytes.size());
+    }
+  };
+
+  auto cache_res = CodeCache::Create(64 * 1024);
+  ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
+  CodeCache cache = std::move(cache_res).Value();
+  MockX86PatchBackend x86_backend;
+  TbCache tb_cache(cache, x86_backend);
+
+  IrBlock b1{};
+  b1.start_pc = kDramBase;
+  IrBlock b2{};
+  b2.start_pc = kDramBase + 0x1000ULL;  // Cross-page target -> unchained on `FlushVaddrCache`.
+  IrBlock b3{};
+  b3.start_pc = kDramBase + 0x2000ULL;
+
+  const auto c1_res = x86_backend.Compile(b1, cache);
+  const auto c2_res = x86_backend.Compile(b2, cache);
+  const auto c3_res = x86_backend.Compile(b3, cache);
+  ASSERT_TRUE(c1_res.IsOk() && c2_res.IsOk() && c3_res.IsOk());
+
+  CachedTb* const tb1 =
+      tb_cache.Insert(TbKey{kDramBase, PrivMode::MACHINE, 0U}, b1.start_pc, c1_res.Value());
+  CachedTb* const tb2 = tb_cache.Insert(TbKey{kDramBase + 0x1000ULL, PrivMode::MACHINE, 0U},
+                                        b2.start_pc, c2_res.Value());
+  CachedTb* const tb3 = tb_cache.Insert(TbKey{kDramBase + 0x2000ULL, PrivMode::MACHINE, 0U},
+                                        b3.start_pc, c3_res.Value());
+  ASSERT_NE(tb1, nullptr);
+  ASSERT_NE(tb2, nullptr);
+  ASSERT_NE(tb3, nullptr);
+
+  const std::array<uint8_t, 5> orig_bytes{0xE9, 0x11, 0x22, 0x33, 0x44};
+  std::array<uint8_t, 5> cur_bytes{};
+
+  // Chain `tb1 -> tb2`, then re-chain `tb1 -> tb3` (original 5-byte backup must
+  // be preserved across re-chaining, not overwritten with the `tb2` jump!).
+  ASSERT_TRUE(tb_cache.Chain(*tb1, 0U, *tb2).IsOk());
+  ASSERT_TRUE(cache.ReadBytes(tb1->code.exit_patch_addrs[0], cur_bytes.data(), 5U).IsOk());
+  EXPECT_NE(cur_bytes, orig_bytes);
+
+  ASSERT_TRUE(tb_cache.Chain(*tb1, 0U, *tb3).IsOk());
+  ASSERT_TRUE(cache.ReadBytes(tb1->code.exit_patch_addrs[0], cur_bytes.data(), 5U).IsOk());
+  EXPECT_NE(cur_bytes, orig_bytes);
+
+  // `FlushVaddrCache` unchains cross-page `tb1 -> tb3` via `UnpatchDirectJump`,
+  // restoring the EXACT original 5 unaligned bytes!
+  tb_cache.FlushVaddrCache();
+  ASSERT_TRUE(cache.ReadBytes(tb1->code.exit_patch_addrs[0], cur_bytes.data(), 5U).IsOk());
+  EXPECT_EQ(cur_bytes, orig_bytes);
+
+  // Re-chain `tb1 -> tb2` and verify `InvalidatePhysPage(tb2)` also restores all 5 bytes.
+  ASSERT_TRUE(tb_cache.Chain(*tb1, 0U, *tb2).IsOk());
+  EXPECT_EQ(tb_cache.InvalidatePhysPage(kDramBase + 0x1000ULL), 1U);
+  ASSERT_TRUE(cache.ReadBytes(tb1->code.exit_patch_addrs[0], cur_bytes.data(), 5U).IsOk());
+  EXPECT_EQ(cur_bytes, orig_bytes);
 }
 
 }  // namespace

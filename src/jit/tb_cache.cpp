@@ -6,7 +6,6 @@
 
 #include <algorithm>
 #include <cassert>
-#include <cstring>
 
 #include "core/stats.hpp"
 #include "core/tb_spec_flags.hpp"
@@ -26,24 +25,12 @@ size_t VaddrHash(uint64_t vaddr, size_t mask) noexcept {
   return static_cast<size_t>(((vaddr * 0x9e3779b97f4a7c15ULL) >> 32) & mask);
 }
 
+// Byte-granular pointer avalanche hash suitable for both 4-byte aligned ARM64
+// instructions and arbitrary 1-byte aligned x86_64 patch slots.
 size_t PtrHash(const void* ptr, size_t mask) noexcept {
-  const uint64_t v = reinterpret_cast<uintptr_t>(ptr);
-  return static_cast<size_t>((((v >> 2) * 0x9e3779b97f4a7c15ULL) >> 32) & mask);
-}
-
-bool IsActiveCodeU32(const CodeCache& cache, const void* addr) noexcept {
-  if (!cache.Contains(addr) || cache.Base() == nullptr) {
-    return false;
-  }
-
-  const uintptr_t p = reinterpret_cast<uintptr_t>(addr);
-  const uintptr_t base = reinterpret_cast<uintptr_t>(cache.Base());
-  if ((p % sizeof(uint32_t)) != 0U) {
-    return false;
-  }
-
-  const size_t offset = static_cast<size_t>(p - base);
-  return offset <= cache.UsedBytes() && sizeof(uint32_t) <= (cache.UsedBytes() - offset);
+  uint64_t v = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ptr));
+  v ^= v >> 16;
+  return static_cast<size_t>(((v * 0x9e3779b97f4a7c15ULL) >> 32) & mask);
 }
 
 }  // namespace
@@ -63,25 +50,24 @@ TbCache::TbCache(CodeCache& code_cache, JitBackend& backend, ExecStats* stats)
   }
 }
 
-TbCache::ChainKind TbCache::ClassifyChain(const CompiledTb& from_tb,
-                                          const CompiledTb& to_tb) noexcept {
-  if (from_tb.invalidated || to_tb.invalidated || from_tb.entry == nullptr ||
-      to_tb.entry == nullptr) {
+TbCache::ChainKind TbCache::ClassifyChain(const CachedTb& from_tb, const CachedTb& to_tb) noexcept {
+  if (from_tb.invalidated || to_tb.invalidated || from_tb.code.entry == nullptr ||
+      to_tb.code.entry == nullptr) {
     return ChainKind::DISALLOWED;
   }
 
   // Never direct-chain between a PC-relative TB and a non-PC-relative TB (e.g.
   // a `0x...FFE` straddle TB) or across distinct physical pages for PC-relative
-  // TBs: direct `B` bypasses `pc_page_base` updates and would feed a stale page
-  // base into `to_tb`.
-  if (from_tb.pcrel != to_tb.pcrel) {
+  // TBs: direct jump bypasses `pc_page_base` updates and would feed a stale
+  // virtual page base into `to_tb`.
+  if (from_tb.code.pcrel != to_tb.code.pcrel) {
     return ChainKind::DISALLOWED;
   }
 
-  const bool from_straddle = ((from_tb.start_pc & kPageMask) == kStraddlePageOffset);
-  const bool to_straddle = ((to_tb.start_pc & kPageMask) == kStraddlePageOffset);
+  const bool from_straddle = ((from_tb.code.start_pc & kPageMask) == kStraddlePageOffset);
+  const bool to_straddle = ((to_tb.code.start_pc & kPageMask) == kStraddlePageOffset);
 
-  if (from_tb.pcrel) {
+  if (from_tb.code.pcrel) {
     if (from_tb.phys_page0 == kInvalidPhysPage || from_tb.phys_page0 != to_tb.phys_page0) {
       return ChainKind::DISALLOWED;
     }
@@ -93,8 +79,9 @@ TbCache::ChainKind TbCache::ClassifyChain(const CompiledTb& from_tb,
 
   // Non-`pcrel` edges crossing a 4 KiB VA page or touching a `0x...FFE` straddle
   // TB must be unchained on `satp` / `sfence.vma` flushes.
-  const bool cross_page = ((from_tb.start_pc & ~kPageMask) != (to_tb.start_pc & ~kPageMask)) ||
-                          from_straddle || to_straddle;
+  const bool cross_page =
+      ((from_tb.code.start_pc & ~kPageMask) != (to_tb.code.start_pc & ~kPageMask)) ||
+      from_straddle || to_straddle;
   return cross_page ? ChainKind::CROSS_PAGE : ChainKind::SAME_PAGE;
 }
 
@@ -108,10 +95,11 @@ PrivMode TbCache::ActivePriv() const noexcept {
   return PrivMode::MACHINE;
 }
 
-CompiledTb* TbCache::LookupVaddr(uint64_t vaddr) const {
+CachedTb* TbCache::LookupVaddr(uint64_t vaddr) const {
   const PrivVaddrBank& bank = priv_banks_[active_priv_idx_];
   const size_t mask = bank.vaddr_slots.size() - 1U;
   size_t idx = VaddrHash(vaddr, mask);
+
   while (true) {
     const VaddrSlot& slot = bank.vaddr_slots[idx];
     if (slot.gen != bank.vaddr_gen) {
@@ -124,9 +112,10 @@ CompiledTb* TbCache::LookupVaddr(uint64_t vaddr) const {
   }
 }
 
-CompiledTb* TbCache::LookupPhys(const TbKey& key) const {
+CachedTb* TbCache::LookupPhys(const TbKey& key) const {
   const size_t mask = phys_table_.size() - 1U;
   size_t idx = TbKeyHash{}(key)&mask;
+
   while (true) {
     const PhysSlot& slot = phys_table_[idx];
     if (slot.state == kSlotEmpty) {
@@ -158,7 +147,7 @@ void TbCache::RehashPhysTable(size_t new_capacity) {
   phys_tombstones_ = 0U;
 }
 
-void TbCache::PhysInsertOrReplace(const TbKey& key, CompiledTb* tb) {
+void TbCache::PhysInsertOrReplace(const TbKey& key, CachedTb* tb) {
   if ((phys_count_ + phys_tombstones_ + 1U) * 2U >= phys_table_.size()) {
     const size_t next_cap =
         (phys_count_ * 2U >= phys_table_.size()) ? (phys_table_.size() * 2U) : phys_table_.size();
@@ -180,20 +169,24 @@ void TbCache::PhysInsertOrReplace(const TbKey& key, CompiledTb* tb) {
       ++phys_count_;
       return;
     }
+
     if (slot.state == kSlotOccupied && slot.key == key) {
       slot.tb = tb;
       return;
     }
+
     if (slot.state == kSlotTombstone && first_tombstone == phys_table_.size()) {
       first_tombstone = idx;
     }
+
     idx = (idx + 1U) & mask;
   }
 }
 
-bool TbCache::PhysEraseIfMatches(const TbKey& key, const CompiledTb* expected_tb) noexcept {
+bool TbCache::PhysEraseIfMatches(const TbKey& key, const CachedTb* expected_tb) noexcept {
   const size_t mask = phys_table_.size() - 1U;
   size_t idx = TbKeyHash{}(key)&mask;
+
   while (true) {
     PhysSlot& slot = phys_table_[idx];
     if (slot.state == kSlotEmpty) {
@@ -232,7 +225,7 @@ void TbCache::RehashPatchOwners(size_t new_capacity) {
   patch_owner_tombstones_ = 0U;
 }
 
-void TbCache::RegisterPatchOwner(void* patch_addr, CompiledTb* tb, uint8_t slot) {
+void TbCache::RegisterPatchOwner(void* patch_addr, CachedTb* tb, uint8_t slot) {
   if (patch_addr == nullptr) {
     return;
   }
@@ -280,7 +273,7 @@ void TbCache::RegisterPatchOwner(void* patch_addr, CompiledTb* tb, uint8_t slot)
   }
 }
 
-void TbCache::ErasePatchOwner(void* patch_addr, const CompiledTb* expected_tb) noexcept {
+void TbCache::ErasePatchOwner(void* patch_addr, const CachedTb* expected_tb) noexcept {
   if (patch_addr == nullptr) {
     return;
   }
@@ -312,21 +305,22 @@ void TbCache::ErasePatchOwner(void* patch_addr, const CompiledTb* expected_tb) n
   }
 }
 
-void TbCache::EraseTbPatchOwners(const CompiledTb& tb) noexcept {
+void TbCache::EraseTbPatchOwners(const CachedTb& tb) noexcept {
   for (uint8_t slot = 0U; slot < 2U; ++slot) {
-    if (tb.exit_patch_addrs[slot] != nullptr) {
-      ErasePatchOwner(tb.exit_patch_addrs[slot], &tb);
+    if (tb.code.exit_patch_addrs[slot] != nullptr) {
+      ErasePatchOwner(tb.code.exit_patch_addrs[slot], &tb);
     }
   }
 }
 
-std::pair<CompiledTb*, uint8_t> TbCache::LookupPatchOwner(void* patch_addr) const noexcept {
+std::pair<CachedTb*, uint8_t> TbCache::LookupPatchOwner(void* patch_addr) const noexcept {
   if (patch_addr == nullptr) {
     return {nullptr, 0U};
   }
 
   const size_t mask = patch_owner_table_.size() - 1U;
   size_t idx = PtrHash(patch_addr, mask);
+
   while (true) {
     const PatchOwnerSlot& entry = patch_owner_table_[idx];
     if (entry.state == kSlotEmpty) {
@@ -342,6 +336,7 @@ std::pair<CompiledTb*, uint8_t> TbCache::LookupPatchOwner(void* patch_addr) cons
 void TbCache::RehashVaddrSlots(PrivVaddrBank& bank, size_t new_capacity) {
   std::vector<VaddrSlot> next(new_capacity);
   const size_t mask = new_capacity - 1U;
+
   for (const VaddrSlot& old : bank.vaddr_slots) {
     if (old.gen != bank.vaddr_gen) {
       continue;
@@ -352,6 +347,7 @@ void TbCache::RehashVaddrSlots(PrivVaddrBank& bank, size_t new_capacity) {
     }
     next[idx] = old;
   }
+
   bank.vaddr_slots = std::move(next);
 }
 
@@ -372,8 +368,8 @@ void TbCache::InvalidateAllVaddrSlots() noexcept {
   }
 }
 
-void TbCache::BindVaddr(uint64_t vaddr, CompiledTb& tb) {
-  if (tb.entry == nullptr) {
+void TbCache::BindVaddr(uint64_t vaddr, CachedTb& tb) {
+  if (tb.code.entry == nullptr) {
     return;
   }
 
@@ -400,78 +396,74 @@ void TbCache::BindVaddr(uint64_t vaddr, CompiledTb& tb) {
     idx = (idx + 1U) & mask;
   }
 
-  bank.jump_cache[JumpCacheIndex(vaddr)] = JumpCacheEntry{vaddr, tb.entry};
+  bank.jump_cache[JumpCacheIndex(vaddr)] = JumpCacheEntry{vaddr, tb.code.entry};
   bank.jump_cache_dirty = true;
 }
 
-void TbCache::UpdateJumpCache(uint64_t vaddr, const CompiledTb& tb) noexcept {
-  if (tb.entry == nullptr) {
+void TbCache::UpdateJumpCache(uint64_t vaddr, const CachedTb& tb) noexcept {
+  if (tb.code.entry == nullptr) {
     return;
   }
+
   PrivVaddrBank& bank = priv_banks_[active_priv_idx_];
-  bank.jump_cache[JumpCacheIndex(vaddr)] = JumpCacheEntry{vaddr, tb.entry};
+  bank.jump_cache[JumpCacheIndex(vaddr)] = JumpCacheEntry{vaddr, tb.code.entry};
   bank.jump_cache_dirty = true;
 }
 
-CompiledTb* TbCache::Insert(const TbKey& key, uint64_t vaddr, const CompiledTb& tb,
-                            uint64_t phys_page1) {
+CachedTb* TbCache::Insert(const TbKey& key, uint64_t vaddr, const CompiledTb& tb,
+                          uint64_t phys_page1) {
   if (tb.entry == nullptr) {
     return nullptr;
   }
 
-  CompiledTb* stored = nullptr;
-  CompiledTb* const existing = LookupPhys(key);
-  if (existing != nullptr && existing->entry == tb.entry) {
+  CachedTb* stored = nullptr;
+  CachedTb* const existing = LookupPhys(key);
+  if (existing != nullptr && existing->code.entry == tb.entry) {
     stored = existing;
   } else {
-    // Compute the 4 KiB physical page(s) covered by this TB and embed `key`
-    // directly inside `CompiledTb` so `InvalidatePhysPage` needs no side map.
-    TbRecord rec{};
-    rec.tb = tb;
-    rec.tb.phys_page0 = key.phys_pc & ~kPageMask;
-    rec.tb.phys_page1 =
-        (phys_page1 != kInvalidPhysPage && (phys_page1 & ~kPageMask) != rec.tb.phys_page0)
-            ? (phys_page1 & ~kPageMask)
-            : kInvalidPhysPage;
-    rec.tb.key_phys_pc = key.phys_pc;
-    rec.tb.key_flags = key.flags;
-    rec.tb.key_priv = key.priv;
-    rec.tb.invalidated = false;
+    // Wrap the pure `CompiledTb` in a cache-resident `CachedTb`, recording its
+    // 4 KiB physical page(s) and private `TbKey` for O(1) invalidation.
+    CachedTb rec{};
+    rec.code = tb;
+    rec.phys_page0 = key.phys_pc & ~kPageMask;
+    rec.phys_page1 = (phys_page1 != kInvalidPhysPage && (phys_page1 & ~kPageMask) != rec.phys_page0)
+                         ? (phys_page1 & ~kPageMask)
+                         : kInvalidPhysPage;
+    rec.invalidated = false;
+    rec.key_ = key;
 
-    // Append the new live `TbRecord` into stable `std::deque` storage and
-    // publish it under `key`. Multiple non-`pcrel` VA aliases (e.g. `0x...FFE`
-    // straddle TBs spanning different second physical pages) may intentionally
-    // coexist across `vaddr_slots` / `page_tbs_` / `straddle_tbs_`, so
+    // Append into pointer-stable `std::deque<CachedTb>` storage and publish
+    // under `key`. Multiple non-`pcrel` VA aliases (e.g. `0x...FFE` straddle
+    // TBs spanning different second physical pages) intentionally coexist, so
     // `live_tb_count_` tracks every non-invalidated record independently of
     // `phys_count_`.
     tbs_.push_back(rec);
-    TbRecord* const rec_ptr = &tbs_.back();
-    stored = &rec_ptr->tb;
+    stored = &tbs_.back();
     ++live_tb_count_;
     PhysInsertOrReplace(key, stored);
 
-    // Register reverse indices (`page0_idx`, optional `page1_idx`, optional
-    // `straddle_idx`) so subsequent invalidations detach in strict O(1).
+    // Register reverse indices (`page0_idx_`, optional `page1_idx_`, optional
+    // `straddle_idx_`) so subsequent invalidations detach in strict O(1).
     auto& list0 = page_tbs_[stored->phys_page0];
-    rec_ptr->page0_idx = static_cast<uint32_t>(list0.size());
-    list0.push_back(rec_ptr);
+    stored->page0_idx_ = static_cast<uint32_t>(list0.size());
+    list0.push_back(stored);
 
     if (stored->phys_page1 != kInvalidPhysPage) {
       auto& list1 = page_tbs_[stored->phys_page1];
-      rec_ptr->page1_idx = static_cast<uint32_t>(list1.size());
-      list1.push_back(rec_ptr);
+      stored->page1_idx_ = static_cast<uint32_t>(list1.size());
+      list1.push_back(stored);
     }
 
     if ((tb.start_pc & kPageMask) == kStraddlePageOffset) {
-      rec_ptr->straddle_idx = static_cast<uint32_t>(straddle_tbs_.size());
-      straddle_tbs_.push_back(rec_ptr);
+      stored->straddle_idx_ = static_cast<uint32_t>(straddle_tbs_.size());
+      straddle_tbs_.push_back(stored);
     }
 
     // Index direct-chaining patch addresses back to `(stored, slot)` for O(1)
     // lookup when chaining from an unchained direct-exit stub.
     for (uint8_t slot = 0U; slot < 2U; ++slot) {
-      if (stored->exit_patch_addrs[slot] != nullptr) {
-        RegisterPatchOwner(stored->exit_patch_addrs[slot], stored, slot);
+      if (stored->code.exit_patch_addrs[slot] != nullptr) {
+        RegisterPatchOwner(stored->code.exit_patch_addrs[slot], stored, slot);
       }
     }
   }
@@ -505,22 +497,22 @@ void TbCache::DetachIncomingPatch(void* target_entry, void* patch_addr, size_t i
   }
 }
 
-void TbCache::DetachTbFromPage(uint64_t page_base, TbRecord& rec) {
+void TbCache::DetachTbFromPage(uint64_t page_base, CachedTb& rec) {
   uint32_t* idx_slot = nullptr;
-  if (rec.tb.phys_page0 == page_base) {
-    idx_slot = &rec.page0_idx;
-  } else if (rec.tb.phys_page1 == page_base) {
-    idx_slot = &rec.page1_idx;
+  if (rec.phys_page0 == page_base) {
+    idx_slot = &rec.page0_idx_;
+  } else if (rec.phys_page1 == page_base) {
+    idx_slot = &rec.page1_idx_;
   } else {
     return;
   }
 
-  if (*idx_slot == kInvalidListIdx) {
+  if (*idx_slot == CachedTb::kInvalidListIdx) {
     return;
   }
 
   const uint32_t idx = *idx_slot;
-  *idx_slot = kInvalidListIdx;
+  *idx_slot = CachedTb::kInvalidListIdx;
 
   const auto it = page_tbs_.find(page_base);
   if (it == page_tbs_.end()) {
@@ -532,13 +524,13 @@ void TbCache::DetachTbFromPage(uint64_t page_base, TbRecord& rec) {
 
   // O(1) swap-and-pop while keeping the moved record's page index consistent.
   if (static_cast<size_t>(idx) + 1U < list.size()) {
-    TbRecord* const moved = list.back();
+    CachedTb* const moved = list.back();
     list[idx] = moved;
-    if (moved->tb.phys_page0 == page_base) {
-      moved->page0_idx = idx;
+    if (moved->phys_page0 == page_base) {
+      moved->page0_idx_ = idx;
     } else {
-      assert(moved->tb.phys_page1 == page_base);
-      moved->page1_idx = idx;
+      assert(moved->phys_page1 == page_base);
+      moved->page1_idx_ = idx;
     }
   }
   list.pop_back();
@@ -548,31 +540,31 @@ void TbCache::DetachTbFromPage(uint64_t page_base, TbRecord& rec) {
   }
 }
 
-void TbCache::DetachStraddle(TbRecord& rec) noexcept {
-  if (rec.straddle_idx == kInvalidListIdx) {
+void TbCache::DetachStraddle(CachedTb& rec) noexcept {
+  if (rec.straddle_idx_ == CachedTb::kInvalidListIdx) {
     return;
   }
 
-  const uint32_t idx = rec.straddle_idx;
-  rec.straddle_idx = kInvalidListIdx;
+  const uint32_t idx = rec.straddle_idx_;
+  rec.straddle_idx_ = CachedTb::kInvalidListIdx;
   assert(idx < straddle_tbs_.size() && straddle_tbs_[idx] == &rec);
 
   // O(1) swap-and-pop in `straddle_tbs_`.
   if (static_cast<size_t>(idx) + 1U < straddle_tbs_.size()) {
-    TbRecord* const moved = straddle_tbs_.back();
+    CachedTb* const moved = straddle_tbs_.back();
     straddle_tbs_[idx] = moved;
-    moved->straddle_idx = idx;
+    moved->straddle_idx_ = idx;
   }
   straddle_tbs_.pop_back();
 }
 
-Status TbCache::Chain(CompiledTb& from_tb, uint8_t slot, const CompiledTb& to_tb) {
+Status TbCache::Chain(CachedTb& from_tb, uint8_t slot, const CachedTb& to_tb) {
   if (slot >= 2U) {
     return Status::Error(ErrorCode::OUT_OF_RANGE, "TbCache::Chain: exit slot must be 0 or 1");
   }
 
-  void* const patch_addr = from_tb.exit_patch_addrs[slot];
-  if (patch_addr == nullptr || to_tb.entry == nullptr) {
+  void* const patch_addr = from_tb.code.exit_patch_addrs[slot];
+  if (patch_addr == nullptr || to_tb.code.entry == nullptr) {
     return Status::Ok();
   }
 
@@ -582,55 +574,47 @@ Status TbCache::Chain(CompiledTb& from_tb, uint8_t slot, const CompiledTb& to_tb
   }
 
   const auto existing = active_patches_.find(patch_addr);
-  if (existing != active_patches_.end() && existing->second.target_entry == to_tb.entry) {
+  if (existing != active_patches_.end() && existing->second.target_entry == to_tb.code.entry) {
     return Status::Ok();
   }
 
-  // Capture the original unpatched `B direct_stub` word before overwriting so
-  // `FlushVaddrCache()` can restore cross-page exits without a full reset.
-  uint32_t orig_insn = 0;
-  bool have_orig = false;
-  if (existing != active_patches_.end()) {
-    orig_insn = existing->second.orig_insn;
-    have_orig = true;
-  } else if (IsActiveCodeU32(code_cache_, patch_addr)) {
-    std::memcpy(&orig_insn, patch_addr, sizeof(orig_insn));
-    have_orig = true;
-  }
+  // Only capture the original unpatched bytes on the FIRST patch of `patch_addr`;
+  // re-chaining an already patched slot preserves its original `PatchBackup`.
+  PatchBackup captured_backup{};
+  PatchBackup* const backup_out = (existing == active_patches_.end()) ? &captured_backup : nullptr;
 
-  const Status patch_status = backend_.PatchDirectJump(code_cache_, patch_addr, to_tb.entry);
+  const Status patch_status =
+      backend_.PatchDirectJump(code_cache_, patch_addr, to_tb.code.entry, backup_out);
   if (!patch_status.IsOk()) {
     return patch_status;
   }
 
   const bool cross_page = (kind == ChainKind::CROSS_PAGE);
-  if (have_orig) {
-    if (existing != active_patches_.end()) {
-      void* const old_target = existing->second.target_entry;
-      const size_t old_inc_idx = existing->second.incoming_idx;
-      const bool was_cross_page = existing->second.cross_page;
-      DetachIncomingPatch(old_target, patch_addr, old_inc_idx);
+  if (existing != active_patches_.end()) {
+    void* const old_target = existing->second.target_entry;
+    const size_t old_inc_idx = existing->second.incoming_idx;
+    const bool was_cross_page = existing->second.cross_page;
+    DetachIncomingPatch(old_target, patch_addr, old_inc_idx);
 
-      auto& new_list = incoming_patches_[to_tb.entry];
-      const size_t new_inc_idx = new_list.size();
-      new_list.push_back(patch_addr);
+    auto& new_list = incoming_patches_[to_tb.code.entry];
+    const size_t new_inc_idx = new_list.size();
+    new_list.push_back(patch_addr);
 
-      existing->second.target_entry = to_tb.entry;
-      existing->second.incoming_idx = new_inc_idx;
-      existing->second.cross_page = was_cross_page || cross_page;
-      if (!was_cross_page && cross_page) {
-        cross_page_addrs_.push_back(patch_addr);
-      }
-    } else {
-      auto& new_list = incoming_patches_[to_tb.entry];
-      const size_t new_inc_idx = new_list.size();
-      new_list.push_back(patch_addr);
+    existing->second.target_entry = to_tb.code.entry;
+    existing->second.incoming_idx = new_inc_idx;
+    existing->second.cross_page = was_cross_page || cross_page;
+    if (!was_cross_page && cross_page) {
+      cross_page_addrs_.push_back(patch_addr);
+    }
+  } else if (!captured_backup.Empty()) {
+    auto& new_list = incoming_patches_[to_tb.code.entry];
+    const size_t new_inc_idx = new_list.size();
+    new_list.push_back(patch_addr);
 
-      active_patches_.emplace(patch_addr,
-                              PatchedEdge{orig_insn, to_tb.entry, new_inc_idx, cross_page});
-      if (cross_page) {
-        cross_page_addrs_.push_back(patch_addr);
-      }
+    active_patches_.emplace(
+        patch_addr, PatchedEdge{captured_backup, to_tb.code.entry, new_inc_idx, cross_page});
+    if (cross_page) {
+      cross_page_addrs_.push_back(patch_addr);
     }
   }
 
@@ -649,39 +633,38 @@ void TbCache::FlushVaddrCache() {
   // the next virtual page (`P + 1`), so `phys_pc` of byte 0 alone cannot validate
   // them across Sv39 `satp` / `sfence.vma` switches.
   if (!straddle_tbs_.empty()) {
-    for (TbRecord* const rec : straddle_tbs_) {
+    for (CachedTb* const rec : straddle_tbs_) {
       if (rec == nullptr) {
         continue;
       }
-      rec->straddle_idx = kInvalidListIdx;
-      if (rec->tb.invalidated) {
+      rec->straddle_idx_ = CachedTb::kInvalidListIdx;
+      if (rec->invalidated) {
         continue;
       }
 
-      rec->tb.invalidated = true;
+      rec->invalidated = true;
       --live_tb_count_;
-      EraseTbPatchOwners(rec->tb);
-      DetachTbFromPage(rec->tb.phys_page0, *rec);
-      if (rec->tb.phys_page1 != kInvalidPhysPage) {
-        DetachTbFromPage(rec->tb.phys_page1, *rec);
+      EraseTbPatchOwners(*rec);
+      DetachTbFromPage(rec->phys_page0, *rec);
+      if (rec->phys_page1 != kInvalidPhysPage) {
+        DetachTbFromPage(rec->phys_page1, *rec);
       }
-      const TbKey key{rec->tb.key_phys_pc, rec->tb.key_priv, rec->tb.key_flags};
-      (void)PhysEraseIfMatches(key, &rec->tb);
+      (void)PhysEraseIfMatches(rec->key_, rec);
     }
     straddle_tbs_.clear();
   }
 
   if (!cross_page_addrs_.empty()) {
-    // Coalesce host W^X transitions across all restored patches.
+    // Coalesce host W^X transitions across all restored cross-page patches.
     auto batch_scope = code_cache_.BeginBatchPatch();
     for (void* const patch_addr : cross_page_addrs_) {
       const auto it = active_patches_.find(patch_addr);
       if (it == active_patches_.end()) {
         continue;
       }
-      if (IsActiveCodeU32(code_cache_, patch_addr)) {
+      if (code_cache_.ContainsActiveSpan(patch_addr, it->second.backup.size)) {
         const Status unchain_st =
-            code_cache_.PatchBytes(patch_addr, &it->second.orig_insn, sizeof(it->second.orig_insn));
+            backend_.UnpatchDirectJump(code_cache_, patch_addr, it->second.backup);
         assert(unchain_st.IsOk());
         (void)unchain_st;
       }
@@ -703,7 +686,7 @@ size_t TbCache::InvalidatePhysPage(uint64_t paddr) {
 
   // Move out the victim list before mutating `page_tbs_` so sibling-page
   // detaches for straddling TBs never invalidate our iterator.
-  std::vector<TbRecord*> victims = std::move(page_it->second);
+  std::vector<CachedTb*> victims = std::move(page_it->second);
   page_tbs_.erase(page_it);
 
   size_t invalidated_count = 0;
@@ -712,45 +695,43 @@ size_t TbCache::InvalidatePhysPage(uint64_t paddr) {
     // Coalesce host W^X transitions across all restored edges.
     auto batch_scope = code_cache_.BeginBatchPatch();
 
-    for (TbRecord* const rec : victims) {
+    for (CachedTb* const rec : victims) {
       if (rec == nullptr) {
         continue;
       }
-      if (rec->tb.phys_page0 == page) {
-        rec->page0_idx = kInvalidListIdx;
+      if (rec->phys_page0 == page) {
+        rec->page0_idx_ = CachedTb::kInvalidListIdx;
       }
-      if (rec->tb.phys_page1 == page) {
-        rec->page1_idx = kInvalidListIdx;
+      if (rec->phys_page1 == page) {
+        rec->page1_idx_ = CachedTb::kInvalidListIdx;
       }
-      if (rec->tb.invalidated) {
+      if (rec->invalidated) {
         continue;
       }
 
-      CompiledTb* const tb = &rec->tb;
-      tb->invalidated = true;
+      rec->invalidated = true;
       --live_tb_count_;
       ++invalidated_count;
 
       // Reclaim `patch_owner_table_` slots so SMC workloads never leak entries.
-      EraseTbPatchOwners(*tb);
+      EraseTbPatchOwners(*rec);
 
-      // Remove from physical lookup table and straddle tracking using embedded key.
-      const TbKey key{tb->key_phys_pc, tb->key_priv, tb->key_flags};
-      (void)PhysEraseIfMatches(key, tb);
+      // Remove from physical lookup table and straddle tracking using private key.
+      (void)PhysEraseIfMatches(rec->key_, rec);
       DetachStraddle(*rec);
 
       // If this was a `0x...FFE` straddling TB, detach it from its sibling page in O(1).
-      if (tb->phys_page0 != page && tb->phys_page0 != kInvalidPhysPage) {
-        DetachTbFromPage(tb->phys_page0, *rec);
+      if (rec->phys_page0 != page && rec->phys_page0 != kInvalidPhysPage) {
+        DetachTbFromPage(rec->phys_page0, *rec);
       }
-      if (tb->phys_page1 != page && tb->phys_page1 != kInvalidPhysPage) {
-        DetachTbFromPage(tb->phys_page1, *rec);
+      if (rec->phys_page1 != page && rec->phys_page1 != kInvalidPhysPage) {
+        DetachTbFromPage(rec->phys_page1, *rec);
       }
 
-      // Unchain every incoming direct branch targeting `tb->entry` so live
-      // TBs on other pages fall back to their exit stub instead of jumping
-      // into stale machine code.
-      if (const auto inc_it = incoming_patches_.find(tb->entry);
+      // Unchain every incoming direct branch targeting `rec->code.entry` so live
+      // TBs on other pages fall back to their exit stub instead of jumping into
+      // stale machine code.
+      if (const auto inc_it = incoming_patches_.find(rec->code.entry);
           inc_it != incoming_patches_.end()) {
         std::vector<void*> incoming = std::move(inc_it->second);
         incoming_patches_.erase(inc_it);
@@ -760,9 +741,9 @@ size_t TbCache::InvalidatePhysPage(uint64_t paddr) {
           if (act_it == active_patches_.end()) {
             continue;
           }
-          if (IsActiveCodeU32(code_cache_, patch_addr)) {
-            const Status st = code_cache_.PatchBytes(patch_addr, &act_it->second.orig_insn,
-                                                     sizeof(act_it->second.orig_insn));
+          if (code_cache_.ContainsActiveSpan(patch_addr, act_it->second.backup.size)) {
+            const Status st =
+                backend_.UnpatchDirectJump(code_cache_, patch_addr, act_it->second.backup);
             assert(st.IsOk());
             (void)st;
           }
@@ -770,18 +751,18 @@ size_t TbCache::InvalidatePhysPage(uint64_t paddr) {
         }
       }
 
-      // Restore and detach `tb`'s own outgoing patches so every invalidated
-      // TB's exit slot returns to its unchained stub uniformly regardless
-      // of victim iteration order, and target reverse lists stay clean.
+      // Restore and detach `rec`'s own outgoing patches so every invalidated
+      // TB's exit slot returns to its unchained stub uniformly regardless of
+      // victim iteration order, and target reverse lists stay clean.
       for (uint8_t slot = 0; slot < 2U; ++slot) {
-        void* const out_patch = tb->exit_patch_addrs[slot];
+        void* const out_patch = rec->code.exit_patch_addrs[slot];
         if (out_patch == nullptr) {
           continue;
         }
         if (const auto act_it = active_patches_.find(out_patch); act_it != active_patches_.end()) {
-          if (IsActiveCodeU32(code_cache_, out_patch)) {
-            const Status st = code_cache_.PatchBytes(out_patch, &act_it->second.orig_insn,
-                                                     sizeof(act_it->second.orig_insn));
+          if (code_cache_.ContainsActiveSpan(out_patch, act_it->second.backup.size)) {
+            const Status st =
+                backend_.UnpatchDirectJump(code_cache_, out_patch, act_it->second.backup);
             assert(st.IsOk());
             (void)st;
           }

@@ -151,7 +151,7 @@ class JitExecutionEngine final : public ExecutionEngine {
 
     const bool has_bps = (breakpoints != nullptr && !breakpoints->empty());
     bool hit_bp = false;
-    CompiledTb* next_tb = nullptr;
+    CachedTb* next_tb = nullptr;
 
     for (uint32_t hop = 0; hop < kMaxJitHopsPerSlice; ++hop) {
       if (callbacks_.should_stop && callbacks_.should_stop()) {
@@ -173,7 +173,7 @@ class JitExecutionEngine final : public ExecutionEngine {
         break;
       }
 
-      CompiledTb* tb = next_tb;
+      CachedTb* tb = next_tb;
       next_tb = nullptr;
       if (tb == nullptr) {
         auto tb_res = ResolveTb(hart, hart.cpu.pc, breakpoints);
@@ -188,7 +188,7 @@ class JitExecutionEngine final : public ExecutionEngine {
 
       if (opts_.trace_tb && opts_.logger != nullptr) {
         opts_.logger->info("[tb] hart={} jit pc=0x{:x} priv={} insns={}", hart.hart_id, hart.cpu.pc,
-                           PrivModeName(hart.cpu.priv), tb->guest_insns);
+                           PrivModeName(hart.cpu.priv), tb->code.guest_insns);
       }
 
       const uint64_t flush_gen = tb_cache_.FlushCount();
@@ -197,7 +197,7 @@ class JitExecutionEngine final : public ExecutionEngine {
 
       // Anchor PC-relative TBs on the current 4 KiB virtual page base before entry.
       hart.cpu.pc_page_base = hart.cpu.pc & ~kPageMask;
-      const Status enter_st = trampoline_.Enter(hart.cpu, tb->entry);
+      const Status enter_st = trampoline_.Enter(hart.cpu, tb->code.entry);
       if (!enter_st.IsOk()) {
         return enter_st;
       }
@@ -227,7 +227,7 @@ class JitExecutionEngine final : public ExecutionEngine {
         }
 
         void* const exit_slot = reinterpret_cast<void*>(hart.cpu.exit_slot_addr);
-        CompiledTb* owner_tb = nullptr;
+        CachedTb* owner_tb = nullptr;
         uint8_t owner_slot = 0;
 
         if (tb_cache_.FlushCount() == flush_gen && tb_cache_.VaddrFlushCount() == vflush_gen &&
@@ -241,7 +241,7 @@ class JitExecutionEngine final : public ExecutionEngine {
         if (!target_res.IsOk()) {
           return target_res.GetStatus();
         }
-        CompiledTb* const target_tb = target_res.Value();
+        CachedTb* const target_tb = target_res.Value();
         if (target_tb == nullptr) {
           break;
         }
@@ -259,12 +259,15 @@ class JitExecutionEngine final : public ExecutionEngine {
           const bool cross_page = (chain_kind == TbCache::ChainKind::CROSS_PAGE);
 
           // Defer direct-branch patching so one-shot cold edges during Linux boot
-          // never pay `MAP_JIT` W^X toggles, `sys_icache_invalidate`, and patch
-          // tracking overhead. Same-page edges chain on hit >= 2; cross-page edges
-          // chain on hit >= 4 within the same vaddr epoch.
+          // never pay W^X toggles, I-cache invalidation, and patch tracking
+          // overhead. Same-page edges chain on hit >= 2; cross-page edges chain
+          // on hit >= 4 within the same vaddr epoch. Use a byte-granular avalanche
+          // hash so 1-byte aligned x86_64 patch slots hash uniformly too.
           const uintptr_t slot_val = reinterpret_cast<uintptr_t>(exit_slot);
+          const uint64_t slot_mixed =
+              static_cast<uint64_t>(slot_val) ^ (static_cast<uint64_t>(slot_val) >> 16);
           const size_t hot_idx =
-              static_cast<size_t>((((slot_val >> 2) * 0x9e3779b97f4a7c15ULL) >> 52) & kEdgeHotMask);
+              static_cast<size_t>(((slot_mixed * 0x9e3779b97f4a7c15ULL) >> 52) & kEdgeHotMask);
           auto& hot = edge_hot_[hot_idx];
           const bool epoch_match = (hot.slot_addr == slot_val && hot.flush_gen == flush_gen &&
                                     (!cross_page || hot.vflush_gen == vflush_gen));
@@ -305,7 +308,7 @@ class JitExecutionEngine final : public ExecutionEngine {
         if (!target_res.IsOk()) {
           return target_res.GetStatus();
         }
-        CompiledTb* const target_tb = target_res.Value();
+        CachedTb* const target_tb = target_res.Value();
         if (target_tb == nullptr) {
           break;
         }
@@ -349,9 +352,9 @@ class JitExecutionEngine final : public ExecutionEngine {
   }
 
  private:
-  Result<CompiledTb*> ResolveTb(HartContext& hart, Addr pc,
-                                const std::unordered_set<Addr>* breakpoints) {
-    if (CompiledTb* hit = tb_cache_.LookupVaddr(pc)) {
+  Result<CachedTb*> ResolveTb(HartContext& hart, Addr pc,
+                              const std::unordered_set<Addr>* breakpoints) {
+    if (CachedTb* hit = tb_cache_.LookupVaddr(pc)) {
       return hit;
     }
 
@@ -359,19 +362,19 @@ class JitExecutionEngine final : public ExecutionEngine {
       DeliverTrapToHart(hart,
                         TrapCause::Exception(ExceptionCode::INSTRUCTION_ADDRESS_MISALIGNED, pc),
                         opts_.trace_trap, opts_.logger.get());
-      return static_cast<CompiledTb*>(nullptr);
+      return static_cast<CachedTb*>(nullptr);
     }
 
     const TranslateResult tr = hart.mmu.Translate(hart.cpu, hart.csrs, pc, AccessType::FETCH);
     if (!tr.ok) {
       DeliverTrapToHart(hart, tr.fault, opts_.trace_trap, opts_.logger.get());
-      return static_cast<CompiledTb*>(nullptr);
+      return static_cast<CachedTb*>(nullptr);
     }
 
     if (!bus_.IsPhysMapped(tr.paddr, 2)) {
       DeliverTrapToHart(hart, TrapCause::Exception(ExceptionCode::INSTRUCTION_ACCESS_FAULT, pc),
                         opts_.trace_trap, opts_.logger.get());
-      return static_cast<CompiledTb*>(nullptr);
+      return static_cast<CachedTb*>(nullptr);
     }
 
     // CRITICAL SMP ORDERING: mark `tr.paddr` (and shoot down remote `write_tag`s)
@@ -415,7 +418,7 @@ class JitExecutionEngine final : public ExecutionEngine {
 
     if ((pc & kPageMask) == kStraddlePageOffset) {
       if (!mark_and_check_straddle()) {
-        return static_cast<CompiledTb*>(nullptr);
+        return static_cast<CachedTb*>(nullptr);
       }
     }
 
@@ -425,8 +428,8 @@ class JitExecutionEngine final : public ExecutionEngine {
     const TbSpecFlags spec = TbSpecFlags::Capture(hart.csrs, hart.cpu, pc, allow_pcrel);
 
     const TbKey key{tr.paddr, hart.cpu.priv, spec.ToRaw()};
-    if (CompiledTb* phys_hit = tb_cache_.LookupPhys(key)) {
-      if (spec.pcrel || phys_hit->start_pc == pc) {
+    if (CachedTb* phys_hit = tb_cache_.LookupPhys(key)) {
+      if (spec.pcrel || phys_hit->code.start_pc == pc) {
         tb_cache_.BindVaddr(pc, *phys_hit);
         return phys_hit;
       }
@@ -458,7 +461,7 @@ class JitExecutionEngine final : public ExecutionEngine {
         callbacks_.clear_all_code_pages(hart);
       }
       if (!mark_and_check_straddle()) {
-        return static_cast<CompiledTb*>(nullptr);
+        return static_cast<CachedTb*>(nullptr);
       }
       block = hart.translator.TranslateBlock(hart.cpu, hart.csrs, hart.mmu, pc, bps, 0U, spec);
       compiled_res = backend_.Compile(block, code_cache_);

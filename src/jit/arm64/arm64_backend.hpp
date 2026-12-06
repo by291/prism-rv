@@ -42,13 +42,17 @@ class Arm64Backend final : public JitBackend {
                Arm64BackendConfig cfg = {});
   ~Arm64Backend() override;
 
+  HostArch Arch() const noexcept override { return HostArch::ARM64; }
+
   // Compiles `block` into executable ARM64 machine code inside `cache`.
   // Returns `CompiledTb{}` with `entry == nullptr` if `cache` lacks capacity.
   Result<CompiledTb> Compile(const IrBlock& block, CodeCache& cache) override;
 
   // Overwrites the 32-bit `B` instruction at `patch_addr` inside `cache` with
-  // an unconditional direct branch to `target_entry` (validating +-128 MiB).
-  Status PatchDirectJump(CodeCache& cache, void* patch_addr, void* target_entry) override;
+  // an unconditional direct branch to `target_entry` (validating +-128 MiB),
+  // optionally capturing the original 4 bytes into `out_backup`.
+  Status PatchDirectJump(CodeCache& cache, void* patch_addr, void* target_entry,
+                         PatchBackup* out_backup = nullptr) override;
 
  private:
   // Opaque per-hart reusable compilation scratch (`asmjit::CodeHolder`,

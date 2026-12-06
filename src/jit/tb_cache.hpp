@@ -4,11 +4,16 @@
 // jit/tb_cache.hpp — 3-Bank Translation Block Cache, Chaining, & JumpCache
 // =============================================================================
 //
-// Coordinates compiled Translation Block (`CompiledTb`) lookup, direct branch
-// patching (`Chain`), per-privilege inline indirect jump caching (`JumpCache`),
-// and address-space / SMC invalidation (`FlushVaddrCache`, `InvalidatePhysPage`,
-// `FlushAll`):
+// Coordinates cache-resident Translation Blocks (`CachedTb`), variable-length
+// direct branch patching (`Chain` / `JitBackend::UnpatchDirectJump`),
+// per-privilege inline indirect jump caching (`JumpCache`), and address-space
+// / SMC invalidation (`FlushVaddrCache`, `InvalidatePhysPage`, `FlushAll`):
 //
+//   - Clean `CompiledTb` / `CachedTb` Separation:
+//     `JitBackend::Compile` returns a pure `CompiledTb` (entry, code_size,
+//     start_pc, guest_insns, patch slots, pcrel). `TbCache` wraps each inserted
+//     TB in a `CachedTb` owning physical page residency (`phys_page0/1`),
+//     `invalidated`, and private O(1) swap-and-pop indices.
 //   - 3 Privilege Vaddr / `JumpCache` Banks (`USER`, `SUPERVISOR`, `MACHINE`):
 //     Each privilege mode owns an independent open-addressed `vaddr_slots`
 //     table and 2048-entry `JumpCache`. Switching privilege on `ecall`, `sret`,
@@ -18,12 +23,10 @@
 //     Both tables use 3-state open addressing (empty/occupied/tombstone) so
 //     invalidated TBs reclaim their patch-owner slots cleanly under SMC-heavy
 //     workloads without monotonic table growth.
-//   - O(1) Metadata Detachment:
-//     Private `TbRecord` indices (`page0_idx`, `page1_idx`, `straddle_idx`)
-//     and `PatchedEdge::incoming_idx` keep `DetachTbFromPage`, `DetachStraddle`,
-//     and `DetachIncomingPatch` strictly O(1) swap-and-pop.
-//   - `JumpCacheEntry`: 16-byte, 16-byte-aligned `{vaddr, tb_entry}` slot
-//     probed directly in ARM64 assembly on `ExitIndirect` via `(vaddr >> 1) & 0x7FF`.
+//   - Architecture-Neutral Chaining:
+//     All patch capture/overwrite/restore flows through `JitBackend` and
+//     `PatchBackup` + `CodeCache::BeginBatchPatch()`, with zero host ISA or
+//     4-byte alignment assumptions.
 // =============================================================================
 
 #include <array>
@@ -49,22 +52,22 @@ struct ExecStats;
 inline constexpr uint64_t kInvalidJumpVaddr = ~uint64_t{0};
 
 // Fixed capacity of each direct-mapped inline `JumpCache` (must be power of 2
-// matching `ubfx x17, x0, #1, #11` in `Arm64Backend`).
+// matching `(vaddr >> 1) & 0x7FF` inline JIT probing).
 inline constexpr size_t kJumpCacheSize = 2048;
 inline constexpr size_t kJumpCacheIndexMask = kJumpCacheSize - 1U;
 
-// Direct-mapped indirect-branch cache entry read inline by ARM64 `ExitIndirect`.
+// Direct-mapped indirect-branch cache entry read inline by JIT `ExitIndirect`.
 struct alignas(16) JumpCacheEntry {
   uint64_t vaddr = kInvalidJumpVaddr;
   void* tb_entry = nullptr;
 };
 
 static_assert(std::is_standard_layout_v<JumpCacheEntry>,
-              "JumpCacheEntry must remain standard-layout for ARM64 JIT offsetof");
+              "JumpCacheEntry must remain standard-layout for JIT offsetof");
 static_assert(std::is_trivially_copyable_v<JumpCacheEntry>,
               "JumpCacheEntry must remain trivially copyable");
 static_assert(sizeof(JumpCacheEntry) == 16,
-              "JumpCacheEntry must be 16 bytes for ARM64 ldp + lsl #4 indexing");
+              "JumpCacheEntry must be 16 bytes for JIT lsl #4 indexing");
 static_assert(alignof(JumpCacheEntry) == 16, "JumpCacheEntry must be 16-byte aligned");
 static_assert(offsetof(JumpCacheEntry, vaddr) == 0);
 static_assert(offsetof(JumpCacheEntry, tb_entry) == 8);
@@ -92,12 +95,33 @@ struct TbKeyHash {
   }
 };
 
-// Manages compiled Translation Blocks, direct branch chaining, and 3-bank `JumpCache`.
+// Cache-resident Translation Block descriptor owned by `TbCache` inside
+// pointer-stable `std::deque<CachedTb>` storage. Separates pure backend output
+// (`code`) from physical-page residency, invalidation state, and private O(1)
+// reverse-index bookkeeping.
+struct CachedTb {
+  CompiledTb code{};
+  uint64_t phys_page0 = kInvalidPhysPage;
+  uint64_t phys_page1 = kInvalidPhysPage;
+  bool invalidated = false;
+
+ private:
+  friend class TbCache;
+
+  static constexpr uint32_t kInvalidListIdx = ~uint32_t{0};
+
+  TbKey key_{};
+  uint32_t page0_idx_ = kInvalidListIdx;
+  uint32_t page1_idx_ = kInvalidListIdx;
+  uint32_t straddle_idx_ = kInvalidListIdx;
+};
+
+// Manages cached Translation Blocks, direct branch chaining, and 3-bank `JumpCache`.
 class TbCache {
  public:
   static constexpr size_t kNumPrivBanks = 3;
 
-  // Classification of a direct-chaining edge between two `CompiledTb`s, shared
+  // Classification of a direct-chaining edge between two `CachedTb`s, shared
   // between `TbCache::Chain` and `JitExecutionEngine`'s `edge_hot` heuristic.
   enum class ChainKind : uint8_t {
     DISALLOWED = 0,  // Cannot direct-chain (invalidated, pcrel mismatch, or cross-page pcrel).
@@ -112,7 +136,7 @@ class TbCache {
 
   // Single source of truth determining whether `from_tb -> to_tb` may be
   // direct-chained and whether the patched edge requires unchaining on vaddr flush.
-  static ChainKind ClassifyChain(const CompiledTb& from_tb, const CompiledTb& to_tb) noexcept;
+  static ChainKind ClassifyChain(const CachedTb& from_tb, const CachedTb& to_tb) noexcept;
 
   // Selects the active privilege bank (`USER`, `SUPERVISOR`, `MACHINE`) used by
   // `LookupVaddr`, `BindVaddr`, and `JumpCacheData()` without flushing any bank.
@@ -120,33 +144,34 @@ class TbCache {
   PrivMode ActivePriv() const noexcept;
 
   // Fast virtual-address lookup in the active privilege bank.
-  CompiledTb* LookupVaddr(uint64_t vaddr) const;
+  CachedTb* LookupVaddr(uint64_t vaddr) const;
 
   // Physical-address lookup preserved across `satp` switches / `sfence.vma`.
-  CompiledTb* LookupPhys(const TbKey& key) const;
+  CachedTb* LookupPhys(const TbKey& key) const;
 
-  // Looks up the owning `(CompiledTb*, exit_slot)` for a direct-branch patch
-  // address emitted by `Arm64Backend` (returns `{nullptr, 0}` if absent).
-  std::pair<CompiledTb*, uint8_t> LookupPatchOwner(void* patch_addr) const noexcept;
+  // Looks up the owning `(CachedTb*, exit_slot)` for a direct-branch patch
+  // address emitted by `JitBackend` (returns `{nullptr, 0}` if absent).
+  std::pair<CachedTb*, uint8_t> LookupPatchOwner(void* patch_addr) const noexcept;
 
   // Stores `tb` under `key`, registers its patch slots, and binds `vaddr` in
   // the active privilege bank's `vaddr_slots` and `jump_cache`.
   // When `tb` is a `0x...FFE` page-straddling 32-bit instruction, pass `phys_page1`
   // (the second physical page) so `InvalidatePhysPage` on either page evicts it.
   // Returns `nullptr` if `tb.entry == nullptr`.
-  CompiledTb* Insert(const TbKey& key, uint64_t vaddr, const CompiledTb& tb,
-                     uint64_t phys_page1 = kInvalidPhysPage);
+  CachedTb* Insert(const TbKey& key, uint64_t vaddr, const CompiledTb& tb,
+                   uint64_t phys_page1 = kInvalidPhysPage);
 
   // Binds `vaddr` -> `tb` in the active privilege bank's `vaddr_slots` and `jump_cache`.
-  void BindVaddr(uint64_t vaddr, CompiledTb& tb);
+  void BindVaddr(uint64_t vaddr, CachedTb& tb);
 
   // Refreshes the active privilege bank's inline `JumpCache` slot for `vaddr`
   // (e.g., after a `JumpCache` hash-collision eviction on a `vaddr_slots` hit).
-  void UpdateJumpCache(uint64_t vaddr, const CompiledTb& tb) noexcept;
+  void UpdateJumpCache(uint64_t vaddr, const CachedTb& tb) noexcept;
 
-  // Patches `from_tb.exit_patch_addrs[slot]` to jump directly to `to_tb.entry`.
-  // Records cross-page patches so `FlushVaddrCache()` can unchain them safely.
-  Status Chain(CompiledTb& from_tb, uint8_t slot, const CompiledTb& to_tb);
+  // Patches `from_tb.code.exit_patch_addrs[slot]` to jump directly to `to_tb.code.entry`.
+  // Captures the original unpatched bytes via `PatchBackup` so `FlushVaddrCache()`
+  // and `InvalidatePhysPage()` can restore them through `JitBackend::UnpatchDirectJump`.
+  Status Chain(CachedTb& from_tb, uint8_t slot, const CachedTb& to_tb);
 
   // Clears virtual-address mappings across all 3 privilege banks, invalidates
   // dirty `jump_cache`s, and unchains any cross-4 KiB-page direct jumps.
@@ -174,7 +199,7 @@ class TbCache {
     return priv_banks_[PrivBankIndex(priv)].jump_cache.data();
   }
 
-  // Exact count of live (non-invalidated) `CompiledTb` instances in the cache,
+  // Exact count of live (non-invalidated) `CachedTb` instances in the cache,
   // including multiple non-`pcrel` VA aliases that share a `TbKey`.
   size_t TbCount() const noexcept { return live_tb_count_; }
 
@@ -201,21 +226,10 @@ class TbCache {
   }
 
  private:
-  static constexpr uint32_t kInvalidListIdx = ~uint32_t{0};
-
-  // Internal wrapper storing `TbCache`-private list indices alongside each
-  // `CompiledTb` for O(1) swap-and-pop removal from `page_tbs_` and `straddle_tbs_`.
-  struct TbRecord {
-    CompiledTb tb{};
-    uint32_t page0_idx = kInvalidListIdx;
-    uint32_t page1_idx = kInvalidListIdx;
-    uint32_t straddle_idx = kInvalidListIdx;
-  };
-
   struct VaddrSlot {
     uint64_t vaddr = 0;
     uint64_t gen = 0;
-    CompiledTb* tb = nullptr;
+    CachedTb* tb = nullptr;
   };
 
   struct PrivVaddrBank {
@@ -228,19 +242,19 @@ class TbCache {
 
   struct PhysSlot {
     TbKey key{};
-    CompiledTb* tb = nullptr;
+    CachedTb* tb = nullptr;
     uint8_t state = 0;  // `0 = empty`, `1 = occupied`, `2 = tombstone`
   };
 
   struct PatchOwnerSlot {
     void* patch_addr = nullptr;
-    CompiledTb* tb = nullptr;
+    CachedTb* tb = nullptr;
     uint8_t slot = 0;
     uint8_t state = 0;  // `0 = empty`, `1 = occupied`, `2 = tombstone`
   };
 
   struct PatchedEdge {
-    uint32_t orig_insn = 0;
+    PatchBackup backup{};
     void* target_entry = nullptr;
     size_t incoming_idx = 0;  // O(1) index inside `incoming_patches_[target_entry]`.
     bool cross_page = false;
@@ -252,50 +266,47 @@ class TbCache {
   void InvalidateAllVaddrSlots() noexcept;
   void RehashVaddrSlots(PrivVaddrBank& bank, size_t new_capacity);
 
-  void PhysInsertOrReplace(const TbKey& key, CompiledTb* tb);
-  bool PhysEraseIfMatches(const TbKey& key, const CompiledTb* expected_tb) noexcept;
+  void PhysInsertOrReplace(const TbKey& key, CachedTb* tb);
+  bool PhysEraseIfMatches(const TbKey& key, const CachedTb* expected_tb) noexcept;
   void RehashPhysTable(size_t new_capacity);
 
-  void RegisterPatchOwner(void* patch_addr, CompiledTb* tb, uint8_t slot);
-  void ErasePatchOwner(void* patch_addr, const CompiledTb* expected_tb) noexcept;
-  void EraseTbPatchOwners(const CompiledTb& tb) noexcept;
+  void RegisterPatchOwner(void* patch_addr, CachedTb* tb, uint8_t slot);
+  void ErasePatchOwner(void* patch_addr, const CachedTb* expected_tb) noexcept;
+  void EraseTbPatchOwners(const CachedTb& tb) noexcept;
   void RehashPatchOwners(size_t new_capacity);
 
   void DetachIncomingPatch(void* target_entry, void* patch_addr, size_t incoming_idx);
-  void DetachTbFromPage(uint64_t page_base, TbRecord& rec);
-  void DetachStraddle(TbRecord& rec) noexcept;
+  void DetachTbFromPage(uint64_t page_base, CachedTb& rec);
+  void DetachStraddle(CachedTb& rec) noexcept;
 
   CodeCache& code_cache_;
   JitBackend& backend_;
   ExecStats* stats_ = nullptr;
 
-  // Arena owning `TbRecord` descriptors so `CompiledTb*` pointers stay stable across inserts.
-  std::deque<TbRecord> tbs_;
+  // Stable storage owning every cached TB (`std::deque` never invalidates pointers).
+  std::deque<CachedTb> tbs_;
   size_t live_tb_count_ = 0;
 
-  // Flat open-addressed physical TB lookup table (`TbKey -> CompiledTb*`).
+  // Flat open-addressed physical TB lookup table (`TbKey` -> `CachedTb*`).
   std::vector<PhysSlot> phys_table_;
   size_t phys_count_ = 0;
   size_t phys_tombstones_ = 0;
 
-  // Flat 3-state open-addressed direct-exit patch slot owner table (`patch_addr -> {tb, slot}`).
+  // Flat 3-state open-addressed patch owner map (`patch_addr` -> `(CachedTb*, slot)`).
   std::vector<PatchOwnerSlot> patch_owner_table_;
   size_t patch_owner_count_ = 0;
   size_t patch_owner_tombstones_ = 0;
 
-  std::unordered_map<uint64_t, std::vector<TbRecord*>> page_tbs_;
-  // Tracks individual `0x...FFE` straddling `TbRecord*` instances rather than
-  // `TbKey`s so multi-VA aliases to the same physical `0x...FFE` page are each
-  // invalidated independently without erasing a sibling alias.
-  std::vector<TbRecord*> straddle_tbs_;
-
-  // Per-privilege vaddr lookup tables and inline `JumpCache`s (`U`, `S`, `M`).
+  // 3 independent privilege banks (`0=U`, `1=S`, `2=M`).
   std::array<PrivVaddrBank, kNumPrivBanks> priv_banks_{};
-  size_t active_priv_idx_ = 2U;  // Defaults to `PrivMode::MACHINE`.
+  size_t active_priv_idx_ = 2U;  // Starts in Machine mode.
 
-  // Tracks patched direct-exit slots (forward) and incoming edges per target
-  // entry (reverse) so both `FlushVaddrCache` and `InvalidatePhysPage` can
-  // restore original exit stubs without flushing the entire `CodeCache`.
+  // Physical-page reverse index (`phys_page_base` -> live TBs spanning that page)
+  // and list of live `0x...FFE` straddling TBs for O(1) swap-and-pop removal.
+  std::unordered_map<uint64_t, std::vector<CachedTb*>> page_tbs_;
+  std::vector<CachedTb*> straddle_tbs_;
+
+  // Direct-branch patch tracking for O(1) cross-page unchaining and SMC invalidation.
   std::unordered_map<void*, PatchedEdge> active_patches_;
   std::unordered_map<void*, std::vector<void*>> incoming_patches_;
   std::vector<void*> cross_page_addrs_;

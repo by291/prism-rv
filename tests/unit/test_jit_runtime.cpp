@@ -100,6 +100,8 @@ extern "C" uint64_t VerifyAbiAndAlignmentCb(prism::CpuState* cpu, uint64_t arg1)
 
 class MockJitBackend final : public prism::JitBackend {
  public:
+  prism::HostArch Arch() const noexcept override { return prism::HostArch::ARM64; }
+
   prism::Result<prism::CompiledTb> Compile(const prism::IrBlock& block,
                                            prism::CodeCache& cache) override {
     prism::CompiledTb tb{};
@@ -111,9 +113,17 @@ class MockJitBackend final : public prism::JitBackend {
     return tb;
   }
 
-  prism::Status PatchDirectJump(prism::CodeCache& cache, void* patch_addr,
-                                void* target_entry) override {
+  prism::Status PatchDirectJump(prism::CodeCache& cache, void* patch_addr, void* target_entry,
+                                prism::PatchBackup* out_backup = nullptr) override {
     (void)target_entry;
+    if (out_backup != nullptr && out_backup->Empty()) {
+      const prism::Status read_st =
+          cache.ReadBytes(patch_addr, out_backup->bytes.data(), sizeof(uint32_t));
+      if (!read_st.IsOk()) {
+        return read_st;
+      }
+      out_backup->size = static_cast<uint8_t>(sizeof(uint32_t));
+    }
     const uint32_t nop_insn = 0xD503201FU;
     return cache.PatchBytes(patch_addr, &nop_insn, sizeof(nop_insn));
   }

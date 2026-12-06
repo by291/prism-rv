@@ -166,7 +166,8 @@ Result<CompiledTb> Arm64Backend::Compile(const IrBlock& block, CodeCache& cache)
   return tb;
 }
 
-Status Arm64Backend::PatchDirectJump(CodeCache& cache, void* patch_addr, void* target_entry) {
+Status Arm64Backend::PatchDirectJump(CodeCache& cache, void* patch_addr, void* target_entry,
+                                     PatchBackup* out_backup) {
   if (patch_addr == nullptr || target_entry == nullptr) {
     return Status::Error(ErrorCode::INVALID_ARGUMENT,
                          "Arm64Backend::PatchDirectJump: addresses must not be null");
@@ -188,10 +189,30 @@ Status Arm64Backend::PatchDirectJump(CodeCache& cache, void* patch_addr, void* t
                          "Arm64Backend::PatchDirectJump: target exceeds +-128 MiB ARM64 B range");
   }
 
+  // Capture the original unpatched 4-byte `B direct_stub` encoding before
+  // overwriting so `UnpatchDirectJump` can later restore it cleanly.
+  PatchBackup captured{};
+  const bool need_backup = (out_backup != nullptr && out_backup->Empty());
+  if (need_backup) {
+    const Status read_st = cache.ReadBytes(patch_addr, captured.bytes.data(), sizeof(uint32_t));
+    if (!read_st.IsOk()) {
+      return read_st;
+    }
+    captured.size = static_cast<uint8_t>(sizeof(uint32_t));
+  }
+
   // ARM64 unconditional `B #imm26`: opcode `000101` at [31:26] + signed word offset.
   const uint32_t imm26 = static_cast<uint32_t>(delta >> 2) & 0x03FFFFFFU;
   const uint32_t insn = 0x14000000U | imm26;
-  return cache.PatchBytes(patch_addr, &insn, sizeof(insn));
+  const Status patch_st = cache.PatchBytes(patch_addr, &insn, sizeof(insn));
+  if (!patch_st.IsOk()) {
+    return patch_st;
+  }
+
+  if (need_backup) {
+    *out_backup = captured;
+  }
+  return Status::Ok();
 }
 
 }  // namespace prism
