@@ -1587,6 +1587,139 @@ TEST(JitRuntimeTest, Arm64BackendDynamicSpillFrameExceeds512BytesAndChainsCleanl
     EXPECT_EQ(cpu.instret, 2ULL);
     EXPECT_EQ(cpu.exec_budget, 8);
   }
+
+  // Part 3: Dynamic-frame edge cases — mixed `stp` (`off <= 504`) + `str`
+  // (`off > 504`) slow-stub save boundary, mid-TB trap unwinding via `exit_jit`
+  // `mov sp, x29`, entry-budget exhaustion before `EmitAllocateDynamicSp`,
+  // PC-relative cross-page `EXIT_DIRECT` chaining, and `> 32 KiB` frame cap.
+  {
+    // 3a. Mixed `stp` (off = 496 <= 504) + `str` (off = 512, 520 > 504) inside
+    // one `EmitCallerRegSaveRestore` call (`68` live temps across `CALL_HELPER`
+    // -> `62` spilled temps = `496 B` spill + `4` live caller-saved temps
+    // crossing `GUEST_LOAD` = `32 B` save -> `total_frame_bytes = 528 > 512`).
+    constexpr size_t kNumMixed = 68;
+    prism::IrBuilder b_mix(0x8000'7000ULL);
+    b_mix.SetPcRel(true);
+    const prism::IrTemp base = b_mix.EmitReadGpr(1);
+    std::vector<prism::IrTemp> live;
+    live.reserve(kNumMixed);
+    for (size_t i = 0; i < kNumMixed; ++i) {
+      const prism::IrTemp k = b_mix.EmitConst(static_cast<uint64_t>(i + 1));
+      live.push_back(b_mix.EmitAlu(prism::IrOp::ADD, base, k));
+    }
+
+    const prism::IrTemp sp_check = b_mix.EmitCallHelper(
+        reinterpret_cast<void*>(&CheckSpAlignmentHelper), {live[0]}, /*has_ret=*/true);
+
+    std::array<prism::IrTemp, 4> short_live{};
+    for (size_t i = 0; i < short_live.size(); ++i) {
+      short_live[i] = b_mix.EmitReadGpr(static_cast<prism::RegIdx>(2 + i));
+    }
+    const prism::IrTemp slow_val = b_mix.EmitGuestLoad(prism::MemWidth::U64, short_live[0]);
+
+    prism::IrTemp acc = b_mix.EmitAlu(prism::IrOp::ADD, sp_check, slow_val);
+    for (prism::IrTemp t : short_live) {
+      acc = b_mix.EmitAlu(prism::IrOp::ADD, acc, t);
+    }
+    for (prism::IrTemp t : live) {
+      acc = b_mix.EmitAlu(prism::IrOp::ADD, acc, t);
+    }
+    b_mix.EmitWriteGpr(30, acc);
+    // Cross-page PC-relative `EXIT_DIRECT` (`0x8000'5000`, `tail_tb`; `IrBuilder`
+    // encodes the `-0x2000` page-relative delta automatically) routes through
+    // `EmitIndirectJumpCacheProbe` -> `EmitRestoreDefaultSp` -> `br x28`.
+    b_mix.EmitExitDirect(0, 0x8000'5000ULL, 1);
+
+    const prism::RegAllocResult ra_mix =
+        prism::AllocateRegisters(b_mix.Block(), prism::MakeArm64TargetRegInfo());
+    EXPECT_EQ(ra_mix.spill_bytes_needed, 496U);
+    // 4 `short_live` temps + `sp_check` = 5 caller-saved regs (`40 B -> 48 B`),
+    // spanning `[sp, #496]` (`stp`) through `[sp, #512..#528]` (`str`).
+    EXPECT_EQ(ra_mix.max_mem_slow_save_bytes, 48U);
+
+    auto mix_res = backend.Compile(b_mix.Block(), cache);
+    ASSERT_TRUE(mix_res.IsOk()) << mix_res.GetStatus().Message();
+    const prism::CompiledTb mix_tb = mix_res.Value();
+
+    std::array<prism::JumpCacheEntry, prism::kJumpCacheSize> jump_cache{};
+    const size_t jc_idx = (0x8000'5000ULL >> 1) & (prism::kJumpCacheSize - 1U);
+    jump_cache[jc_idx] = prism::JumpCacheEntry{0x8000'5000ULL, tail_tb.entry};
+
+    // Normal execution: exercises mixed `stp`+`str` restore AND pcrel cross-page chaining.
+    g_cold_stub_state = ColdSlowStubState{};
+    g_cold_stub_state.load_return = 0x333ULL;
+
+    prism::CpuState cpu_mix{};
+    cpu_mix.pc_page_base = 0x8000'7000ULL;
+    cpu_mix.gpr[1] = 20ULL;
+    cpu_mix.gpr[2] = 0x4000ULL;
+    cpu_mix.gpr[3] = 3ULL;
+    cpu_mix.gpr[4] = 4ULL;
+    cpu_mix.gpr[5] = 5ULL;
+    cpu_mix.jump_cache_ptr = jump_cache.data();
+    cpu_mix.exec_budget = 10;
+    ASSERT_TRUE(trampoline.Enter(cpu_mix, mix_tb.entry).IsOk());
+
+    uint64_t expected_mix = (21ULL + 0x55AAULL) + 0x333ULL + 0x4000ULL + 3ULL + 4ULL + 5ULL;
+    for (size_t i = 0; i < kNumMixed; ++i) {
+      expected_mix += 20ULL + static_cast<uint64_t>(i + 1);
+    }
+    EXPECT_EQ(cpu_mix.gpr[30], expected_mix + 0x1000ULL);
+    EXPECT_EQ(cpu_mix.gpr[31], 0xABCDULL);
+    EXPECT_EQ(cpu_mix.pc, 0x8000'5004ULL);
+
+    // 3b. Mid-TB trap inside `UsesDynamicFrame()` TB: `load_slow` traps while
+    // `sp == x29 - 528`; `exit_jit` MUST unwind cleanly via `mov sp, x29`.
+    g_cold_stub_state = ColdSlowStubState{};
+    g_cold_stub_state.raise_trap_on_load = true;
+    g_cold_stub_state.trap_pc = 0x8000'7777ULL;
+
+    prism::CpuState cpu_trap{};
+    cpu_trap.pc_page_base = 0x8000'7000ULL;
+    cpu_trap.gpr[1] = 20ULL;
+    cpu_trap.gpr[2] = 0x4000ULL;
+    cpu_trap.exec_budget = 10;
+    ASSERT_TRUE(trampoline.Enter(cpu_trap, mix_tb.entry).IsOk());
+    EXPECT_TRUE(cpu_trap.trap_pending);
+    EXPECT_EQ(cpu_trap.exit_reason, static_cast<uint64_t>(prism::JitExitReason::TRAP));
+    EXPECT_EQ(cpu_trap.pc, 0x8000'7777ULL);
+    EXPECT_EQ(cpu_trap.gpr[30], 0ULL);
+
+    // 3c. Entry budget exhaustion (`exec_budget == 0`) on a `UsesDynamicFrame()`
+    // TB exits BEFORE `EmitAllocateDynamicSp` without touching guest state.
+    g_cold_stub_state = ColdSlowStubState{};
+    prism::CpuState cpu_budget{};
+    cpu_budget.pc_page_base = 0x8000'7000ULL;
+    cpu_budget.exec_budget = 0;
+    ASSERT_TRUE(trampoline.Enter(cpu_budget, mix_tb.entry).IsOk());
+    EXPECT_EQ(cpu_budget.exit_reason, static_cast<uint64_t>(prism::JitExitReason::BUDGET_EXPIRED));
+    EXPECT_EQ(cpu_budget.pc, 0x8000'7000ULL);
+    EXPECT_EQ(g_cold_stub_state.load_calls, 0ULL);
+
+    // 3d. Frame exceeding `kMaxDynamicSpillFrameBytes` (`32768 B`) is rejected
+    // cleanly with `ErrorCode::JIT_ERROR`.
+    constexpr size_t kNumOverflow = 4110;  // 4104 spilled temps = 32832 B > 32768 B.
+    prism::IrBuilder b_over(0x8000'8000ULL);
+    const prism::IrTemp over_base = b_over.EmitReadGpr(1);
+    std::vector<prism::IrTemp> over_live;
+    over_live.reserve(kNumOverflow);
+    for (size_t i = 0; i < kNumOverflow; ++i) {
+      const prism::IrTemp k = b_over.EmitConst(static_cast<uint64_t>(i + 1));
+      over_live.push_back(b_over.EmitAlu(prism::IrOp::ADD, over_base, k));
+    }
+    (void)b_over.EmitCallHelper(reinterpret_cast<void*>(&CheckSpAlignmentHelper), {over_live[0]},
+                                /*has_ret=*/false);
+    prism::IrTemp over_acc = over_live[0];
+    for (size_t i = 1; i < over_live.size(); ++i) {
+      over_acc = b_over.EmitAlu(prism::IrOp::ADD, over_acc, over_live[i]);
+    }
+    b_over.EmitWriteGpr(30, over_acc);
+    b_over.EmitExitDirect(0, 0x8000'8004ULL, 1);
+
+    const auto over_res = backend.Compile(b_over.Block(), cache);
+    ASSERT_FALSE(over_res.IsOk());
+    EXPECT_EQ(over_res.GetStatus().Code(), prism::ErrorCode::JIT_ERROR);
+  }
 }
 
 #endif  // defined(PRISM_HOST_ARM64)

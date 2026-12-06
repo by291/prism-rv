@@ -982,6 +982,81 @@ TEST(RegAllocTest, X86_64TargetConstraintsTwoAddressCoalescingClobbersAndColdMem
     EXPECT_EQ(std::popcount(res.mem_slow_live_caller_masks[store_idx]), 5);
     EXPECT_EQ(res.max_mem_slow_save_bytes, 48U);  // 5 * 8 = 40 -> 16B aligned = 48.
   }
+
+  // Case 4: `DIV` (`fixed_src1 = RAX`, `fixed_dst = RAX`) coalesces `dst` into
+  // `RAX` when `src1` dies in `RAX`, and `MUL_H` places `dst` in `RDX`.
+  {
+    prism::IrBuilder b(0x80000000ULL);
+    const prism::IrTemp t_lhs = b.EmitReadGpr(10);
+    const prism::IrTemp t_rhs = b.EmitReadGpr(11);
+    const prism::IrTemp t_quo = b.EmitAlu(prism::IrOp::DIV, t_lhs, t_rhs);
+    const prism::IrTemp t_mul_rhs = b.EmitReadGpr(12);
+    const prism::IrTemp t_hi = b.EmitAlu(prism::IrOp::MUL_H, t_quo, t_mul_rhs);
+    b.EmitWriteGpr(13, t_hi);
+    b.EmitExitDirect(0, 0x80000008ULL, 2);
+
+    const prism::RegAllocResult res = prism::AllocateRegisters(b.Block(), x64);
+    VerifyAllocationInvariants(b.Block(), x64, res);
+    EXPECT_EQ(res.spill_bytes_needed, 0U);
+    EXPECT_EQ(res.locations[t_lhs].reg, kRax);
+    EXPECT_EQ(res.locations[t_quo].reg, kRax);
+    EXPECT_EQ(res.locations[t_hi].reg, kRdx);
+  }
+}
+
+TEST(RegAllocTest, SpillOrEvictSkipsForbiddenVictimsAndEarlyClobberSpillsWhenExhausted) {
+  // Part 1: `SpillOrEvict` with `early_clobber_dst`:
+  // 2-register pool `{0, 1}` with ARM64 `DIV` (`early_clobber_dst = true`).
+  //   - `t_a` (`reg 0`) ends at inst 6 (furthest!) and is `src1` of `DIV` at inst 2.
+  //   - `t_b` (`reg 1`) ends at inst 5 (second furthest) and is NOT an operand of `DIV`.
+  //   - `t_c = DIV(t_a, t_a)` at inst 2 ends at inst 4 (`< 5 < 6`).
+  // Because `t_a` is a source of `DIV`, `early_clobber_dst` forbids `reg 0`
+  // for `t_c`. `SpillOrEvict` must skip `t_a` (even though `t_a` ends furthest
+  // at 6) and evict `t_b` (`reg 1`, ending at 5 > 4), giving `reg 1` to `t_c`!
+  {
+    prism::TargetRegInfo two_reg = prism::MakeArm64TargetRegInfo();
+    two_reg.caller_saved = {0, 1};
+    two_reg.callee_saved = {};
+
+    prism::IrBuilder b(0x80000000ULL);
+    const prism::IrTemp t_a = b.EmitReadGpr(10);                      // idx 0 -> reg 0, ends @ 5
+    const prism::IrTemp t_b = b.EmitReadGpr(11);                      // idx 1 -> reg 1, ends @ 4
+    const prism::IrTemp t_c = b.EmitAlu(prism::IrOp::DIV, t_a, t_a);  // idx 2, ends @ 3
+    b.EmitWriteGpr(12, t_c);                                          // idx 3
+    b.EmitWriteGpr(13, t_b);                                          // idx 4
+    b.EmitWriteGpr(14, t_a);                                          // idx 5
+    b.EmitExitDirect(0, 0x80000010ULL, 3);
+
+    const prism::RegAllocResult res = prism::AllocateRegisters(b.Block(), two_reg);
+    VerifyAllocationInvariants(b.Block(), two_reg, res);
+    EXPECT_FALSE(res.locations[t_a].is_spilled);
+    EXPECT_EQ(res.locations[t_a].reg, 0);
+    EXPECT_TRUE(res.locations[t_b].is_spilled);
+    EXPECT_FALSE(res.locations[t_c].is_spilled);
+    EXPECT_EQ(res.locations[t_c].reg, 1);
+  }
+
+  // Part 2: `early_clobber_dst` forces a spill when ALL pool registers are
+  // occupied by the op's dying sources (`{0, 1}` held by `t_lhs`, `t_rhs`).
+  {
+    prism::TargetRegInfo two_reg = prism::MakeArm64TargetRegInfo();
+    two_reg.caller_saved = {0, 1};
+    two_reg.callee_saved = {};
+
+    prism::IrBuilder b(0x80000000ULL);
+    const prism::IrTemp t_lhs = b.EmitReadGpr(10);
+    const prism::IrTemp t_rhs = b.EmitReadGpr(11);
+    const prism::IrTemp t_quo = b.EmitAlu(prism::IrOp::DIV, t_lhs, t_rhs);
+    b.EmitWriteGpr(12, t_quo);
+    b.EmitExitDirect(0, 0x80000004ULL, 1);
+
+    const prism::RegAllocResult res = prism::AllocateRegisters(b.Block(), two_reg);
+    VerifyAllocationInvariants(b.Block(), two_reg, res);
+    EXPECT_FALSE(res.locations[t_lhs].is_spilled);
+    EXPECT_FALSE(res.locations[t_rhs].is_spilled);
+    EXPECT_TRUE(res.locations[t_quo].is_spilled);
+    EXPECT_EQ(res.spill_bytes_needed, 16U);
+  }
 }
 
 }  // namespace

@@ -141,14 +141,15 @@ inline TargetRegInfo MakeX86_64TargetRegInfo() {
   }
 
   // `idiv`/`div` consume dividend in `RAX` (sign/zero-extended into `RDX`) and
-  // return quotient in `RAX`, remainder in `RDX`.
+  // return quotient in `RAX`, remainder in `RDX`; `mul`/`imul` read `RAX` and
+  // `src2` before writing `RDX:RAX`. Leave `early_clobber_dst = false` so
+  // `fixed_dst = kRax` can coalesce directly with a dying `fixed_src1 = kRax`.
   constexpr uint64_t kRaxRdxMask = (uint64_t{1} << kRax) | (uint64_t{1} << kRdx);
   for (IrOp op : {IrOp::DIV, IrOp::DIV_U, IrOp::DIV_W, IrOp::DIV_UW}) {
     auto& c = ops[static_cast<size_t>(op)];
     c.fixed_src1 = kRax;
     c.fixed_dst = kRax;
     c.clobber_mask = kRaxRdxMask;
-    c.early_clobber_dst = true;
   }
 
   for (IrOp op : {IrOp::REM, IrOp::REM_U, IrOp::REM_W, IrOp::REM_UW, IrOp::MUL_H, IrOp::MUL_HU,
@@ -157,7 +158,6 @@ inline TargetRegInfo MakeX86_64TargetRegInfo() {
     c.fixed_src1 = kRax;
     c.fixed_dst = kRdx;
     c.clobber_mask = kRaxRdxMask;
-    c.early_clobber_dst = true;
   }
 
   return info;
