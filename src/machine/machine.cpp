@@ -456,7 +456,10 @@ Status Machine::RunHartLoop(HartContext& hart, bool is_primary) {
       (is_primary && gdb_adapter_ != nullptr) ? &gdb_adapter_->AllBreakpoints() : nullptr;
 
   auto has_external_wake_sources = [this]() -> bool {
-    return io_loop_ != nullptr && io_loop_->HasActiveFdWatches();
+    // Keep GDB counted as a live external wake source even during the brief
+    // transition after its one-shot watch fires and before `PollRunning()` re-arms it.
+    return (io_loop_ != nullptr && io_loop_->HasActiveFdWatches()) ||
+           (gdb_stub_ != nullptr && gdb_stub_->PollFd() >= 0);
   };
   auto extra_wake_ready = [this, is_primary]() -> bool {
     return is_primary && gdb_stub_ != nullptr &&

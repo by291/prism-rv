@@ -261,7 +261,10 @@ void IoEventLoop::RemoveTimer(TimerId id) {
 bool IoEventLoop::HasActiveFdWatches() const noexcept {
   std::lock_guard<std::mutex> lock(mu_);
   for (const FdWatch& watch : watches_) {
-    if (watch.armed) {
+    // Treat an in-flight oneshot callback as still active until it finishes so
+    // callers checking wake sources never observe a transient false gap between
+    // oneshot auto-disarm and the callback setting its wake flag.
+    if (watch.armed || watch.id == active_callback_watch_id_) {
       return true;
     }
   }
