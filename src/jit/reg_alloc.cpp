@@ -229,19 +229,24 @@ class LinearScanState {
   }
 
   bool TryAllocateFree(bool crosses_call, uint64_t forbidden_mask, PhysReg preferred_reg,
-                       size_t interval_idx, size_t start, size_t end, IntervalAssignment& out) {
-    // Attempt the preferred register first (fixed-reg hint or 2-address `src1`
-    // coalescing target) when it is allowed and unforbidden.
-    if (preferred_reg != kNoPhysReg && !IsRegForbidden(forbidden_mask, preferred_reg)) {
+                       PhysReg secondary_preferred_reg, size_t interval_idx, size_t start,
+                       size_t end, IntervalAssignment& out) {
+    // Attempt primary preference (fixed-reg hint) first, then secondary
+    // preference (2-address `tie_dst_to_src1` coalescing fallback when the
+    // primary fixed-reg hint is currently occupied).
+    for (PhysReg pref : {preferred_reg, secondary_preferred_reg}) {
+      if (pref == kNoPhysReg || IsRegForbidden(forbidden_mask, pref)) {
+        continue;
+      }
       if (crosses_call) {
-        if (TryTakeSpecific(/*use_callee=*/true, preferred_reg, interval_idx, start, end, out)) {
+        if (TryTakeSpecific(/*use_callee=*/true, pref, interval_idx, start, end, out)) {
           return true;
         }
       } else {
-        if (TryTakeSpecific(/*use_callee=*/false, preferred_reg, interval_idx, start, end, out)) {
+        if (TryTakeSpecific(/*use_callee=*/false, pref, interval_idx, start, end, out)) {
           return true;
         }
-        if (TryTakeSpecific(/*use_callee=*/true, preferred_reg, interval_idx, start, end, out)) {
+        if (TryTakeSpecific(/*use_callee=*/true, pref, interval_idx, start, end, out)) {
           return true;
         }
       }
@@ -466,6 +471,7 @@ void AllocateRegisters(const IrBlock& block, const TargetRegInfo& target,
 
     uint64_t effective_forbidden = iv.forbidden_reg_mask;
     PhysReg effective_preferred = iv.preferred_reg;
+    PhysReg secondary_preferred = kNoPhysReg;
 
     // Apply definition-site `early_clobber_dst` and 2-address `tie_dst_to_src1`
     // rules using the already-assigned registers of `inst`'s dying sources.
@@ -483,15 +489,18 @@ void AllocateRegisters(const IrBlock& block, const TargetRegInfo& target,
               }
             }
           });
-        } else if (constraint.tie_dst_to_src1 && effective_preferred == kNoPhysReg &&
-                   def_inst.src1 != kInvalidTemp &&
+        } else if (constraint.tie_dst_to_src1 && def_inst.src1 != kInvalidTemp &&
                    def_inst.src1 < scratch.temp_to_interval.size()) {
           const size_t src1_iv_idx = scratch.temp_to_interval[def_inst.src1];
           if (src1_iv_idx < i && intervals[src1_iv_idx].end == iv.start &&
               !scratch.assignments[src1_iv_idx].is_spilled) {
             const PhysReg candidate = scratch.assignments[src1_iv_idx].reg;
             if (!IsRegForbidden(effective_forbidden, candidate)) {
-              effective_preferred = candidate;
+              if (effective_preferred == kNoPhysReg) {
+                effective_preferred = candidate;
+              } else if (candidate != effective_preferred) {
+                secondary_preferred = candidate;
+              }
             }
           }
         }
@@ -503,8 +512,8 @@ void AllocateRegisters(const IrBlock& block, const TargetRegInfo& target,
       effective_preferred = kNoPhysReg;
     }
 
-    if (!state.TryAllocateFree(iv.crosses_call, effective_forbidden, effective_preferred, i,
-                               iv.start, iv.end, scratch.assignments[i])) {
+    if (!state.TryAllocateFree(iv.crosses_call, effective_forbidden, effective_preferred,
+                               secondary_preferred, i, iv.start, iv.end, scratch.assignments[i])) {
       state.SpillOrEvict(iv, effective_forbidden, i, scratch.assignments);
     }
   }

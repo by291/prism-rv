@@ -4,18 +4,20 @@
 // jit/arm64/arm64_backend.hpp — ARM64 JIT Compilation Backend (AsmJit)
 // =============================================================================
 //
-// Lowers verified/optimized flat `IrBlock` instances into Apple Silicon ARM64
+// Lowers verified/optimized flat `IrBlock` instances into ARM64 (AAPCS64)
 // machine code via `asmjit::a64::Assembler` + `asmjit::CodeHolder`:
-//   - Consumes register assignments from `allocate_registers(block,
-//     make_arm64_target_reg_info())` using `x19` (`CpuState*`), `x20`
-//     (`exec_budget`), `x16`/`x17`/`x28` scratch registers, and the shared
-//     512-byte trampoline stack spill frame (`[sp, #0..#504]`).
-//   - Emits an inline ~8-instruction SoftTLB fast path on `GuestLoad` and
-//     `GuestStore` with out-of-line slow-path stubs calling `load_slow` /
-//     `store_slow` and precise mid-TB trap exit checks (`cpu->trap_pending`).
-//   - Emits TB entry budget checks (`cbz x20, exit_budget`) and single-insn
-//     patchable `B` exit slots (`exit_patch_addrs[0..1]`) patched in place by
-//     `patch_direct_jump` for zero-dispatcher direct block chaining.
+//   - Consumes register assignments from `AllocateRegisters(block,
+//     MakeArm64TargetRegInfo())` using `x19` (`CpuState*`), `x20`
+//     (`exec_budget`), `x21` (`tlb_ptr`), `x16`/`x17`/`x28` scratch registers,
+//     and the trampoline's 512-byte default spill frame (expanding dynamically
+//     off `x29`/`fp` up to `Arm64Trampoline::kMaxDynamicSpillFrameBytes`).
+//   - Emits an inline ~8-instruction SoftTLB fast path on `GUEST_LOAD` and
+//     `GUEST_STORE` with out-of-line slow-path stubs (`MemSlowStub`) saving
+//     live `caller_saved` registers, calling `load_slow`/`store_slow`, and
+//     checking `cpu->trap_pending` for precise mid-TB traps.
+//   - Emits TB entry budget checks (`cmp x20, #0; b.le exit_budget`) and
+//     single-insn patchable `B` exit slots (`exit_patch_addrs[0..1]`) patched
+//     and restored in place via `PatchDirectJump` / `UnpatchDirectJump`.
 // =============================================================================
 
 #include <memory>

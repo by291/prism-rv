@@ -1002,6 +1002,31 @@ TEST(RegAllocTest, X86_64TargetConstraintsTwoAddressCoalescingClobbersAndColdMem
     EXPECT_EQ(res.locations[t_quo].reg, kRax);
     EXPECT_EQ(res.locations[t_hi].reg, kRdx);
   }
+
+  // Case 5: Secondary `tie_dst_to_src1` fallback + `MOV` coalescing.
+  // When `t_sum = ADD(t_a, t_b)` has a downstream `fixed_src1 = RAX` hint from
+  // `DIV` while `RAX` is currently occupied by `t_hold_rax`, `t_sum` must fall
+  // back to `t_a`'s just-expired register instead of picking an arbitrary free
+  // register; and `MOV` must coalesce with a dying `src1`.
+  {
+    prism::IrBuilder b(0x80000000ULL);
+    const prism::IrTemp t_hold_rax = b.EmitReadGpr(9);                  // Takes `RAX` (pool[0]).
+    const prism::IrTemp t_a = b.EmitReadGpr(10);                        // Takes `RCX` (pool[1]).
+    const prism::IrTemp t_b = b.EmitReadGpr(11);                        // Takes `RDX` (pool[2]).
+    const prism::IrTemp t_sum = b.EmitAlu(prism::IrOp::ADD, t_a, t_b);  // `t_a` dies; `RAX` busy!
+    b.EmitWriteGpr(12, t_hold_rax);  // Release `RAX` before `DIV`.
+    const prism::IrTemp t_quo = b.EmitAlu(prism::IrOp::DIV, t_sum, t_b);
+    const prism::IrTemp t_moved = b.EmitMov(t_quo);
+    b.EmitWriteGpr(13, t_moved);
+    b.EmitExitDirect(0, 0x80000008ULL, 2);
+
+    const prism::RegAllocResult res = prism::AllocateRegisters(b.Block(), x64);
+    VerifyAllocationInvariants(b.Block(), x64, res);
+    EXPECT_EQ(res.spill_bytes_needed, 0U);
+    EXPECT_EQ(res.locations[t_hold_rax].reg, kRax);
+    EXPECT_EQ(res.locations[t_sum].reg, res.locations[t_a].reg);
+    EXPECT_EQ(res.locations[t_moved].reg, res.locations[t_quo].reg);
+  }
 }
 
 TEST(RegAllocTest, SpillOrEvictSkipsForbiddenVictimsAndEarlyClobberSpillsWhenExhausted) {

@@ -22,7 +22,9 @@
 //   x28        : Third backend scratch register (saved/restored by trampoline)
 //   x29 / x30  : AAPCS64 frame/link pointers (`blr` clobbers `x30` inside TB,
 //                restored cleanly by `exit_jit` via `[x29, #8]`)
-//   [sp, #0..#504] : 512-byte 16-byte-aligned spill slot frame
+//   [sp, #0..#spill-8] : 16-byte-aligned spill slots (default 512 B trampoline
+//                        frame, or `fp`-anchored dynamic frame up to 32 KiB)
+//   [sp, #spill..#spill+save-8] : Cold `MemSlowStub` live `x0`–`x15` save area
 // =============================================================================
 
 #include <asmjit/a64.h>
