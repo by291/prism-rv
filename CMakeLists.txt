@@ -160,9 +160,10 @@ target_link_libraries(prism_jit
     prism_warnings
 )
 
-# Capstone-backed RV64 & ARM64 disassembler for diagnostics and tests.
+# Capstone-backed RV64 & ARM64 disassembler and GDB Remote Serial Protocol stub.
 add_library(prism_debug STATIC
   src/debug/disassembler.cpp
+  src/debug/gdb_rsp.cpp
 )
 target_link_libraries(prism_debug
   PUBLIC
@@ -223,6 +224,7 @@ add_executable(prism_unit_tests
   tests/unit/test_decoder.cpp
   tests/unit/test_devices.cpp
   tests/unit/test_fp_helpers.cpp
+  tests/unit/test_gdb_stub.cpp
   tests/unit/test_ir.cpp
   tests/unit/test_jit_runtime.cpp
   tests/unit/test_machine_elf.cpp
