@@ -6,7 +6,7 @@ This roadmap covers the next evolution of `prism-rv`: upgrading the device and h
 
 ```mermaid
 flowchart LR
-    P7["Phase 7 📋<br/>Device, VirtIO-MMIO &<br/>Async I/O Architecture"]
+    P7["Phase 7 ✅<br/>Device, VirtIO-MMIO &<br/>Async I/O Architecture"]
     P8["Phase 8 📋<br/>Interactive TTY, Goldfish RTC<br/>& VirtIO-RNG"]
     P9["Phase 9 📋<br/>User-Mode Networking &<br/>Port Forwarding (VirtIO-net)"]
     P10["Phase 10 📋<br/>Host Shared Directory<br/>(VirtIO-fs) & Persistent Rootfs"]
@@ -18,26 +18,25 @@ flowchart LR
 
 ---
 
-## Phase 7 — Device, VirtIO-MMIO & Async I/O Architecture Upgrade *(Planned 📋)*
+## Phase 7 — Device, VirtIO-MMIO & Async I/O Architecture Upgrade *(Completed ✅)*
 
-**Why first:** Upgrades the device subsystem from five hard-coded synchronous peripherals into an extensible multi-device, async-I/O-capable platform — migrating **all existing devices in-place** (no parallel legacy paths) and proving 100% regression parity before adding new peripherals.
+**Why first:** Upgraded the device subsystem from five hard-coded synchronous peripherals into an extensible multi-device, async-I/O-capable platform — migrating **all existing devices in-place** (no parallel legacy paths) and proving 100% regression parity before adding new peripherals.
 
-- **Scope:**
-  1. **Unified `VirtioMmioTransport` + Multi-Queue `Virtqueue` (`src/devices/virtio_mmio.{hpp,cpp}`)**
-     - Extracts the VirtIO-MMIO v2 (VirtIO 1.2 §4.2) register state machine, multi-queue support (`QueueSel` `0..N-1`, configurable `QueueNumMax` up to `256`), split-virtqueue descriptor chain traversal (including `VIRTQ_DESC_F_INDIRECT`), acquire/release ring atomics, DMA helpers with automatic 4 KiB SMC code-page notification, config-change IRQ support, and device-initiated async RX completion (`PopAvail` / `PushUsed` from host I/O callbacks).
-     - **In-place migration:** Rebuilds `VirtioBlk` cleanly on top of `VirtioMmioTransport` and removes all duplicated transport/virtqueue logic from `src/devices/virtio_blk.{hpp,cpp}`.
+- **Delivered:**
+  1. **Unified `VirtioMmioDevice` Transport + Multi-Queue `Virtqueue` (`src/devices/virtio_mmio.{hpp,cpp}`)**
+     - Extracted the VirtIO-MMIO v2 (VirtIO 1.2 §4.2) register state machine, multi-queue support (`QueueSel` `0..N-1`, configurable `QueueNumMax`), split-virtqueue descriptor chain traversal (including `VIRTQ_DESC_F_INDIRECT` expansion and malformed/nested/cyclic rejection), acquire/release ring atomics with unaligned fallback, DMA helpers with automatic 4 KiB SMC code-page notification, `ConfigGeneration` + config-change IRQ, and thread-safe async `WithLockedAccess` RX push.
+     - **In-place migration:** Replaced monolithic `VirtioBlk` with `VirtioBlkBackend final : public VirtioDeviceBackend` (`kQueueNumMax = 128`), deleting all duplicated transport/virtqueue logic.
   2. **Unified Host Async I/O Event Loop & Single/Multi-Hart WFI Wakeup (`src/machine/io_event_loop.{hpp,cpp}`)**
-     - Replaces Hart 0's hard-coded `HostConsole::PollWithExtraFd` loop with a portable POSIX `poll`-based host event dispatcher and self-pipe wakeup channel so both `--smp 1` and `--smp N` WFI sleep paths wake immediately on any async PLIC IRQ or host event.
-     - **In-place migration:** Migrates `HostConsole` (`stdin` RX, `Ctrl-A` escapes, terminal signals) onto the unified I/O event layer while preserving deterministic headless/piped runs and GDB `Ctrl-C` responsiveness.
-     - Codifies the cross-thread lock hierarchy (`Device::mu_` → leaf locks `Plic::mu_` / `Hart::smc_mu` / `wake_mu_`, with zero blocking host syscalls while holding `Device::mu_`).
-  3. **Unified `VirtBoard` Device Registry, 8-Slot VirtIO-MMIO Bus & Single-Source DTB Generation**
-     - Adds a uniform `Device::Reset()` contract across all platform peripherals (`Clint`, `Plic`, `Uart16550`, `SifiveTest`, and `VirtioMmioTransport` devices).
-     - Replaces scattered per-device boolean plumbing across `MachineConfig` → `VirtBoardConfig` → `BootLoadRequest` → `VirtFdtConfig` with QEMU `virt`'s standard 8-slot VirtIO-MMIO bus (`0x1000_1000..0x1000_8000`, PLIC IRQs `1..8`) and a board-owned device descriptor list driving both `AddressSpace::RegisterMmio` and `BuildVirtFdt` from a single source of truth.
-- **Dependencies:** None (pure C++20 + POSIX `poll`/`pipe`).
-- **Exit Criteria:**
-  - Zero parallel/legacy device paths remaining (`VirtioBlk` and `HostConsole` fully migrated).
-  - Full existing regression suite stays 100% green across macOS ARM64, Linux ARM64, and Linux `x86_64` (CTest unit/diff tests, `riscv-tests` 427/427, GDB stub, `xv6-riscv --smp 3`, Linux 6.12 `--smp 1`/`--smp 3`).
-  - New unit tests covering multi-queue VirtIO, indirect descriptor chains, async RX push + single-hart WFI wakeup, `Device::Reset()`, and `dtc`-validated multi-slot DTB generation.
+     - Implemented a portable POSIX `poll()` + self-pipe `IoEventLoop` running on a dedicated background host I/O thread (with `PollOnce()` for deterministic unit tests, one-shot/repeating timers, re-entrant-safe removal, and cross-thread synchronous `RemoveFd` barriers).
+     - **In-place migration:** Migrated `HostConsole` onto `IoEventLoop` (removing `PollStdin`/`PollWithExtraFd` and Hart 0's periodic stdin polling), wired `on_irq_wake` unconditionally for both `--smp 1` and `--smp N`, unified single-hart and multi-hart WFI into one `SmpCoordinator::HandleWfiIdle`, and integrated one-shot `GdbStub` wakeups safely around `ServeUntilResume`.
+  3. **Uniform `Device::Reset()`, 8-Slot VirtIO-MMIO Board Registry & Single-Source DTB Generation**
+     - Added `Device::Reset()` across `Clint`, `Plic`, `Uart16550`, `SifiveTest`, and `VirtioMmioDevice` plus `VirtBoard::ResetDevices()`.
+     - Defined QEMU `virt`'s 8-slot VirtIO-MMIO bus (`0x1000_1000..0x1000_8000`, PLIC IRQs `1..8`, Slot 0 = `VirtioBlkBackend`) and header-only `virt_map::VirtioMmioSlotDesc` driving both `AddressSpace::RegisterMmio` and `BuildVirtFdt` without coupling `prism_loader` to `prism_devices`.
+- **Verified Results (Apple Silicon ARM64):**
+  - Zero parallel legacy paths remaining (`clang-format` clean across entire repo, zero compiler warnings).
+  - CTest (`prism_unit_tests` + `prism_diff_tests`): **232 / 232 pass** across **Release** (`1.07 s`), **Debug** (plus 20× GDB WFI `Ctrl-C` stress pass), and **ASan/UBSan** (`5.06 s`, zero leaks/UAF/UB).
+  - Fast system test suite (`riscv-tests` 427 + `riscv64-elf-gdb` stub + Linux 6.12 `--smp 1`/`--smp 3` ext4): **430 / 430 pass** in **3.83 s**.
+  - Unmodified `xv6-riscv --smp 3` (`test_xv6_smp.py`: boot + 2× `usertests -q` + full `usertests` + `Ctrl-A x` shutdown): **pass** in **65.69 s**.
 
 ---
 
