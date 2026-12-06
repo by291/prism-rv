@@ -1722,14 +1722,35 @@ TEST(JitRuntimeTest, Arm64BackendDynamicSpillFrameExceeds512BytesAndChainsCleanl
   }
 }
 
-#else   // !defined(PRISM_HOST_ARM64)
+#else  // !defined(PRISM_HOST_ARM64)
 
 TEST(JitRuntimeTest, UnimplementedHostJitReportsUnimplementedStatus) {
   EXPECT_FALSE(prism::HostHasJitBackend());
+#if defined(PRISM_HOST_X86_64)
+  EXPECT_EQ(prism::CurrentHostArch(), prism::HostArch::X86_64);
+#endif
 
   const auto tramp_res = prism::GetSharedHostTrampoline();
   ASSERT_FALSE(tramp_res.IsOk());
   EXPECT_EQ(tramp_res.GetStatus().Code(), prism::ErrorCode::UNIMPLEMENTED);
+
+  // Also verify `CreateHostJitBackend` reports `ErrorCode::UNIMPLEMENTED`.
+  class DummyTrampoline final : public prism::JitTrampoline {
+   public:
+    void* ExitEpilogueAddr() const noexcept override { return nullptr; }
+    void* EnterEntryAddr() const noexcept override { return nullptr; }
+    size_t CodeSize() const noexcept override { return 0; }
+    prism::HostArch Arch() const noexcept override { return prism::CurrentHostArch(); }
+
+   protected:
+    void EnterRaw(prism::CpuState&, void*) const noexcept override {}
+  };
+
+  DummyTrampoline dummy_trampoline;
+  const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
+  const auto backend_res = prism::CreateHostJitBackend(dummy_trampoline, helpers);
+  ASSERT_FALSE(backend_res.IsOk());
+  EXPECT_EQ(backend_res.GetStatus().Code(), prism::ErrorCode::UNIMPLEMENTED);
 }
 
 #endif  // defined(PRISM_HOST_ARM64)

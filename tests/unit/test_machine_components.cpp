@@ -21,6 +21,7 @@
 #include "core/runtime_helpers.hpp"
 #include "devices/virt_map.hpp"
 #include "ir/ir_op.hpp"
+#include "jit/jit_target.hpp"
 #include "machine/execution_engine.hpp"
 #include "machine/gdb_adapter.hpp"
 #include "machine/hart_context.hpp"
@@ -275,31 +276,54 @@ TEST(MachineComponentsTest, ExecutionEngineIrAndJitStepAndBreakpoints) {
   hart.env.bus = &board.Bus();
   hart.env.stats = &hart.stats;
 
-  // Test JIT engine hitting a breakpoint on instruction 1 without executing it.
   prism::ExecutionOptions opts{};
   opts.code_cache_bytes = 2ULL * 1024ULL * 1024ULL;
   prism::ExecutionCallbacks cbs{};
+
+  // Helper that resets guest registers/PC and verifies breakpoint stop + single-step.
+  // `IrInterpExecutionEngine::RunSlice` runs one TB (stopping right before the
+  // breakpoint with `pc == kDramBase + 4`), while `JitExecutionEngine::RunSlice`
+  // loops hops internally and reports `hit_breakpoint == true`.
+  auto verify_engine = [&](std::unique_ptr<prism::ExecutionEngine> engine, bool expect_hit_bp) {
+    hart.cpu.pc = prism::virt_map::kDramBase;
+    hart.cpu.gpr[10] = 0ULL;
+    hart.cpu.gpr[11] = 0ULL;
+    hart.engine = std::move(engine);
+
+    prism::MachineGdbAdapter gdb_adapter(hart, isa, [&]() { hart.engine->FlushAll(hart); });
+    EXPECT_FALSE(gdb_adapter.CsrList().empty());
+    EXPECT_TRUE(gdb_adapter.AddBreakpoint(prism::virt_map::kDramBase + 4ULL, /*is_hw=*/false));
+    EXPECT_EQ(gdb_adapter.BreakpointStopReason(prism::virt_map::kDramBase + 4ULL),
+              prism::GdbStopReason::SW_BREAK);
+
+    auto slice_res = hart.engine->RunSlice(hart, 64ULL, &gdb_adapter.AllBreakpoints());
+    ASSERT_TRUE(slice_res.IsOk()) << slice_res.GetStatus().Message();
+    if (expect_hit_bp) {
+      EXPECT_TRUE(slice_res.Value().hit_breakpoint);
+    }
+    EXPECT_EQ(hart.cpu.gpr[10], 7ULL);
+    EXPECT_EQ(hart.cpu.gpr[11], 0ULL);
+    EXPECT_EQ(hart.cpu.pc, prism::virt_map::kDramBase + 4ULL);
+
+    // Single-stepping executes instruction 1 via shared IR without polluting JIT caches.
+    hart.engine->StepOne(hart, &gdb_adapter.AllBreakpoints());
+    EXPECT_EQ(hart.cpu.gpr[11], 12ULL);
+    EXPECT_EQ(hart.cpu.pc, prism::virt_map::kDramBase + 8ULL);
+  };
+
+  // Always exercise the reference flat-IR execution engine on every host ISA.
+  verify_engine(prism::CreateIrInterpExecutionEngine(opts), /*expect_hit_bp=*/false);
+
+  // Exercise the native JIT execution engine when supported on this host ISA,
+  // or verify `CreateJitExecutionEngine` fails cleanly with `UNIMPLEMENTED`.
   auto jit_res = prism::CreateJitExecutionEngine(hart, isa, board.Bus(), helpers, opts, cbs);
-  ASSERT_TRUE(jit_res.IsOk()) << jit_res.GetStatus().Message();
-  hart.engine = std::move(jit_res).Value();
-
-  prism::MachineGdbAdapter gdb_adapter(hart, isa, [&]() { hart.engine->FlushAll(hart); });
-  EXPECT_FALSE(gdb_adapter.CsrList().empty());
-  EXPECT_TRUE(gdb_adapter.AddBreakpoint(prism::virt_map::kDramBase + 4ULL, /*is_hw=*/false));
-  EXPECT_EQ(gdb_adapter.BreakpointStopReason(prism::virt_map::kDramBase + 4ULL),
-            prism::GdbStopReason::SW_BREAK);
-
-  auto slice_res = hart.engine->RunSlice(hart, 64ULL, &gdb_adapter.AllBreakpoints());
-  ASSERT_TRUE(slice_res.IsOk()) << slice_res.GetStatus().Message();
-  EXPECT_TRUE(slice_res.Value().hit_breakpoint);
-  EXPECT_EQ(hart.cpu.gpr[10], 7ULL);
-  EXPECT_EQ(hart.cpu.gpr[11], 0ULL);
-  EXPECT_EQ(hart.cpu.pc, prism::virt_map::kDramBase + 4ULL);
-
-  // Single-stepping executes instruction 1 via shared IR without polluting JIT caches.
-  hart.engine->StepOne(hart, &gdb_adapter.AllBreakpoints());
-  EXPECT_EQ(hart.cpu.gpr[11], 12ULL);
-  EXPECT_EQ(hart.cpu.pc, prism::virt_map::kDramBase + 8ULL);
+  if (prism::HostHasJitBackend()) {
+    ASSERT_TRUE(jit_res.IsOk()) << jit_res.GetStatus().Message();
+    verify_engine(std::move(jit_res).Value(), /*expect_hit_bp=*/true);
+  } else {
+    ASSERT_FALSE(jit_res.IsOk());
+    EXPECT_EQ(jit_res.GetStatus().Code(), prism::ErrorCode::UNIMPLEMENTED);
+  }
 }
 
 }  // namespace

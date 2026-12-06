@@ -54,36 +54,42 @@ jobs:
         run: |
           brew install ninja dtc
 
-      - name: Ensure vcpkg is available
+      - name: Ensure writable vcpkg is available
         run: |
           mkdir -p "$VCPKG_DEFAULT_BINARY_CACHE"
-          if [ -n "${VCPKG_INSTALLATION_ROOT:-}" ] && [ -x "$VCPKG_INSTALLATION_ROOT/vcpkg" ]; then
-            echo "VCPKG_ROOT=$VCPKG_INSTALLATION_ROOT" >> "$GITHUB_ENV"
+          if [ -n "${VCPKG_INSTALLATION_ROOT:-}" ] \
+            && [ -x "$VCPKG_INSTALLATION_ROOT/vcpkg" ] \
+            && [ -w "$VCPKG_INSTALLATION_ROOT" ]; then
+            VCPKG_DIR="$VCPKG_INSTALLATION_ROOT"
           else
-            git clone --depth=1 https://github.com/microsoft/vcpkg.git "$HOME/vcpkg"
-            "$HOME/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
-            echo "VCPKG_ROOT=$HOME/vcpkg" >> "$GITHUB_ENV"
+            VCPKG_DIR="$HOME/vcpkg"
+            git clone --depth=1 https://github.com/microsoft/vcpkg.git "$VCPKG_DIR"
+            "$VCPKG_DIR/bootstrap-vcpkg.sh" -disableMetrics
           fi
+          VCPKG_SHA="$(git -C "$VCPKG_DIR" rev-parse HEAD 2>/dev/null || echo unknown)"
+          echo "VCPKG_ROOT=$VCPKG_DIR" >> "$GITHUB_ENV"
+          echo "VCPKG_COMMIT=$VCPKG_SHA" >> "$GITHUB_ENV"
 
       - name: Restore vcpkg binary cache
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/vcpkg-cache
-          key: vcpkg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('vcpkg.json', 'cmake/vcpkg-ports/**') }}
+          key: vcpkg-${{ runner.os }}-${{ runner.arch }}-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json', 'cmake/vcpkg-ports/**') }}
           restore-keys: |
+            vcpkg-${{ runner.os }}-${{ runner.arch }}-${{ env.VCPKG_COMMIT }}-
             vcpkg-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Configure, build, and test (Release)
         run: |
           cmake --preset default
           cmake --build --preset default --parallel
-          ctest --preset default --output-on-failure --parallel
+          ctest --preset default --output-on-failure -j "$(sysctl -n hw.ncpu)"
 
       - name: Configure, build, and test (Debug)
         run: |
           cmake --preset debug
           cmake --build --preset debug --parallel
-          ctest --preset debug --output-on-failure --parallel
+          ctest --preset debug --output-on-failure -j "$(sysctl -n hw.ncpu)"
 
   linux-arm64:
     name: Linux ARM64 (Release + Debug + ASan/UBSan)
@@ -103,42 +109,48 @@ jobs:
             build-essential cmake ninja-build pkg-config \
             curl zip unzip tar git device-tree-compiler
 
-      - name: Ensure vcpkg is available
+      - name: Ensure writable vcpkg is available
         run: |
           mkdir -p "$VCPKG_DEFAULT_BINARY_CACHE"
-          if [ -n "${VCPKG_INSTALLATION_ROOT:-}" ] && [ -x "$VCPKG_INSTALLATION_ROOT/vcpkg" ]; then
-            echo "VCPKG_ROOT=$VCPKG_INSTALLATION_ROOT" >> "$GITHUB_ENV"
+          if [ -n "${VCPKG_INSTALLATION_ROOT:-}" ] \
+            && [ -x "$VCPKG_INSTALLATION_ROOT/vcpkg" ] \
+            && [ -w "$VCPKG_INSTALLATION_ROOT" ]; then
+            VCPKG_DIR="$VCPKG_INSTALLATION_ROOT"
           else
-            git clone --depth=1 https://github.com/microsoft/vcpkg.git "$HOME/vcpkg"
-            "$HOME/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
-            echo "VCPKG_ROOT=$HOME/vcpkg" >> "$GITHUB_ENV"
+            VCPKG_DIR="$HOME/vcpkg"
+            git clone --depth=1 https://github.com/microsoft/vcpkg.git "$VCPKG_DIR"
+            "$VCPKG_DIR/bootstrap-vcpkg.sh" -disableMetrics
           fi
+          VCPKG_SHA="$(git -C "$VCPKG_DIR" rev-parse HEAD 2>/dev/null || echo unknown)"
+          echo "VCPKG_ROOT=$VCPKG_DIR" >> "$GITHUB_ENV"
+          echo "VCPKG_COMMIT=$VCPKG_SHA" >> "$GITHUB_ENV"
 
       - name: Restore vcpkg binary cache
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/vcpkg-cache
-          key: vcpkg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('vcpkg.json', 'cmake/vcpkg-ports/**') }}
+          key: vcpkg-${{ runner.os }}-${{ runner.arch }}-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json', 'cmake/vcpkg-ports/**') }}
           restore-keys: |
+            vcpkg-${{ runner.os }}-${{ runner.arch }}-${{ env.VCPKG_COMMIT }}-
             vcpkg-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Configure, build, and test (Release)
         run: |
           cmake --preset default
           cmake --build --preset default --parallel
-          ctest --preset default --output-on-failure --parallel
+          ctest --preset default --output-on-failure -j "$(nproc)"
 
       - name: Configure, build, and test (Debug)
         run: |
           cmake --preset debug
           cmake --build --preset debug --parallel
-          ctest --preset debug --output-on-failure --parallel
+          ctest --preset debug --output-on-failure -j "$(nproc)"
 
       - name: Configure, build, and test (ASan + UBSan)
         run: |
           cmake --preset asan-ubsan
           cmake --build --preset asan-ubsan --parallel
-          ctest --preset asan-ubsan --output-on-failure --parallel
+          ctest --preset asan-ubsan --output-on-failure -j "$(nproc)"
 
   linux-x86_64:
     name: Linux x86_64 (Release Build + Non-JIT CTest)
@@ -156,27 +168,33 @@ jobs:
             build-essential cmake ninja-build pkg-config \
             curl zip unzip tar git device-tree-compiler
 
-      - name: Ensure vcpkg is available
+      - name: Ensure writable vcpkg is available
         run: |
           mkdir -p "$VCPKG_DEFAULT_BINARY_CACHE"
-          if [ -n "${VCPKG_INSTALLATION_ROOT:-}" ] && [ -x "$VCPKG_INSTALLATION_ROOT/vcpkg" ]; then
-            echo "VCPKG_ROOT=$VCPKG_INSTALLATION_ROOT" >> "$GITHUB_ENV"
+          if [ -n "${VCPKG_INSTALLATION_ROOT:-}" ] \
+            && [ -x "$VCPKG_INSTALLATION_ROOT/vcpkg" ] \
+            && [ -w "$VCPKG_INSTALLATION_ROOT" ]; then
+            VCPKG_DIR="$VCPKG_INSTALLATION_ROOT"
           else
-            git clone --depth=1 https://github.com/microsoft/vcpkg.git "$HOME/vcpkg"
-            "$HOME/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
-            echo "VCPKG_ROOT=$HOME/vcpkg" >> "$GITHUB_ENV"
+            VCPKG_DIR="$HOME/vcpkg"
+            git clone --depth=1 https://github.com/microsoft/vcpkg.git "$VCPKG_DIR"
+            "$VCPKG_DIR/bootstrap-vcpkg.sh" -disableMetrics
           fi
+          VCPKG_SHA="$(git -C "$VCPKG_DIR" rev-parse HEAD 2>/dev/null || echo unknown)"
+          echo "VCPKG_ROOT=$VCPKG_DIR" >> "$GITHUB_ENV"
+          echo "VCPKG_COMMIT=$VCPKG_SHA" >> "$GITHUB_ENV"
 
       - name: Restore vcpkg binary cache
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/vcpkg-cache
-          key: vcpkg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('vcpkg.json', 'cmake/vcpkg-ports/**') }}
+          key: vcpkg-${{ runner.os }}-${{ runner.arch }}-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json', 'cmake/vcpkg-ports/**') }}
           restore-keys: |
+            vcpkg-${{ runner.os }}-${{ runner.arch }}-${{ env.VCPKG_COMMIT }}-
             vcpkg-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Configure, build, and test (Release)
         run: |
           cmake --preset default
           cmake --build --preset default --parallel
-          ctest --preset default --output-on-failure --parallel
+          ctest --preset default --output-on-failure -j "$(nproc)"

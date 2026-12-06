@@ -53,7 +53,8 @@ def compile_compute_bench(out_elf: Path) -> None:
     )
     if not (shutil.which(cc) or os.path.isfile(cc)):
         raise RuntimeError(
-            "riscv64-elf-gcc not found (install via: brew install riscv64-elf-gcc)"
+            "RISC-V GCC not found (install via: brew install riscv64-elf-gcc on macOS, "
+            "or apt install gcc-riscv64-linux-gnu / gcc-riscv64-unknown-elf on Linux)"
         )
 
     cmd = [
@@ -66,6 +67,9 @@ def compile_compute_bench(out_elf: Path) -> None:
         "-nostartfiles",
         "-ffreestanding",
         "-fno-builtin",
+        "-fno-stack-protector",
+        "-fno-pie",
+        "-no-pie",
         "-Wall",
         "-Wextra",
         "-T",

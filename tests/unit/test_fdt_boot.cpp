@@ -4,9 +4,11 @@
 
 #include <gtest/gtest.h>
 
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <array>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -43,42 +45,46 @@ uint32_t ReadBe32(const std::vector<uint8_t>& buf, size_t offset) noexcept {
          (static_cast<uint32_t>(buf[offset + 2U]) << 8) | static_cast<uint32_t>(buf[offset + 3U]);
 }
 
-// Locates an executable `dtc` binary across standard Linux/macOS locations and
-// `$PATH` so DTB schema verification runs identically on Ubuntu and macOS.
+bool IsExecutableRegularFile(const std::filesystem::path& candidate) {
+  std::error_code ec;
+  return std::filesystem::is_regular_file(candidate, ec) && !ec &&
+         ::access(candidate.c_str(), X_OK) == 0;
+}
+
+// Locates an executable `dtc` binary respecting `$PATH` precedence first and
+// then checking standard macOS/Linux install paths.
 std::string FindDtcExecutable() {
-  for (const char* candidate : {"/usr/bin/dtc", "/usr/local/bin/dtc", "/opt/homebrew/bin/dtc"}) {
-    if (::access(candidate, X_OK) == 0) {
+  const char* path_env = std::getenv("PATH");
+  if (path_env != nullptr) {
+    std::string_view remaining(path_env);
+    while (!remaining.empty()) {
+      const size_t sep = remaining.find(':');
+      const std::string_view dir =
+          (sep == std::string_view::npos) ? remaining : remaining.substr(0, sep);
+      if (!dir.empty()) {
+        const std::filesystem::path candidate = std::filesystem::path(dir) / "dtc";
+        if (IsExecutableRegularFile(candidate)) {
+          return candidate.string();
+        }
+      }
+
+      if (sep == std::string_view::npos) {
+        break;
+      }
+      remaining.remove_prefix(sep + 1U);
+    }
+  }
+
+  for (const char* candidate : {"/opt/homebrew/bin/dtc", "/usr/local/bin/dtc", "/usr/bin/dtc"}) {
+    if (IsExecutableRegularFile(candidate)) {
       return candidate;
     }
-  }
-
-  const char* path_env = std::getenv("PATH");
-  if (path_env == nullptr) {
-    return {};
-  }
-
-  std::string_view remaining(path_env);
-  while (!remaining.empty()) {
-    const size_t sep = remaining.find(':');
-    const std::string_view dir =
-        (sep == std::string_view::npos) ? remaining : remaining.substr(0, sep);
-    if (!dir.empty()) {
-      const std::filesystem::path candidate = std::filesystem::path(dir) / "dtc";
-      if (::access(candidate.c_str(), X_OK) == 0) {
-        return candidate.string();
-      }
-    }
-
-    if (sep == std::string_view::npos) {
-      break;
-    }
-    remaining.remove_prefix(sep + 1U);
   }
   return {};
 }
 
-// Invokes `dtc -I dtb -O dts` when available on the host to validate binary
-// DTB conformance against the official Device Tree Compiler.
+// Invokes `dtc -q -I dtb -O dts <dtb_path>` directly via `fork` + `execv`
+// (avoiding `/bin/sh` quoting hazards) to validate binary DTB conformance.
 bool DecompileDtbWithDtc(const std::vector<uint8_t>& dtb, const std::string& tag,
                          std::string& dts_out) {
   const std::string dtc_path = FindDtcExecutable();
@@ -96,18 +102,57 @@ bool DecompileDtbWithDtc(const std::vector<uint8_t>& dtb, const std::string& tag
     EXPECT_TRUE(out.good());
   }
 
-  const std::string cmd =
-      "\"" + dtc_path + "\" -q -I dtb -O dts \"" + dtb_path.string() + "\" 2>&1";
-  FILE* pipe = ::popen(cmd.c_str(), "r");
-  EXPECT_NE(pipe, nullptr);
+  int pipe_fds[2] = {-1, -1};
+  EXPECT_EQ(::pipe(pipe_fds), 0);
   dts_out.clear();
-  if (pipe != nullptr) {
-    std::array<char, 512> chunk{};
-    while (std::fgets(chunk.data(), static_cast<int>(chunk.size()), pipe) != nullptr) {
-      dts_out += chunk.data();
+
+  if (pipe_fds[0] >= 0 && pipe_fds[1] >= 0) {
+    const pid_t pid = ::fork();
+    EXPECT_GE(pid, 0);
+    if (pid == 0) {
+      ::close(pipe_fds[0]);
+      ::dup2(pipe_fds[1], STDOUT_FILENO);
+      ::dup2(pipe_fds[1], STDERR_FILENO);
+      ::close(pipe_fds[1]);
+
+      std::string dtb_arg = dtb_path.string();
+      char arg0[] = "dtc";
+      char arg1[] = "-q";
+      char arg2[] = "-I";
+      char arg3[] = "dtb";
+      char arg4[] = "-O";
+      char arg5[] = "dts";
+      char* const argv[] = {arg0, arg1, arg2, arg3, arg4, arg5, dtb_arg.data(), nullptr};
+      ::execv(dtc_path.c_str(), argv);
+      ::_exit(127);
     }
-    const int status = ::pclose(pipe);
-    EXPECT_EQ(status, 0) << "dtc rejected generated DTB:\n" << dts_out;
+
+    ::close(pipe_fds[1]);
+    if (pid > 0) {
+      std::array<char, 512> chunk{};
+      while (true) {
+        const ssize_t n = ::read(pipe_fds[0], chunk.data(), chunk.size());
+        if (n > 0) {
+          dts_out.append(chunk.data(), static_cast<size_t>(n));
+        } else if (n < 0 && errno == EINTR) {
+          continue;
+        } else {
+          break;
+        }
+      }
+      ::close(pipe_fds[0]);
+
+      int status = 0;
+      pid_t waited = -1;
+      do {
+        waited = ::waitpid(pid, &status, 0);
+      } while (waited < 0 && errno == EINTR);
+      EXPECT_EQ(waited, pid);
+      EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << "dtc rejected generated DTB:\n"
+                                                                 << dts_out;
+    } else {
+      ::close(pipe_fds[0]);
+    }
   }
 
   std::error_code ec;
