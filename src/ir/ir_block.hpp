@@ -60,8 +60,8 @@ struct IrInst {
   uint16_t insns_so_far = 0;   // Guest instructions retired prior to op (or at exit).
   uint8_t subop = 0;           // `RegIdx`, `CondCode`, `MemWidth`, or exit slot (0/1).
   uint8_t helper_argc = 0;     // Active argument count in `helper_args` (`0..4`).
-  IrTemp helper_args[4] = {    // Argument temporaries passed to `CallHelper`.
-                           kInvalidTemp, kInvalidTemp, kInvalidTemp, kInvalidTemp};
+  // Argument temporaries passed to `CallHelper`.
+  IrTemp helper_args[4] = {kInvalidTemp, kInvalidTemp, kInvalidTemp, kInvalidTemp};
 };
 
 // Single-entry, multiple-exit Translation Block represented as flat linear IR.
