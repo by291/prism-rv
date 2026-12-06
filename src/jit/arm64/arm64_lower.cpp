@@ -737,7 +737,7 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
       }
       ctx.CommitDst(inst.dst, d);
       ctx.Check(a.bind(resume_label), "bind load_resume");
-      ctx.mem_slow_stubs.push_back(MemSlowStub{inst, slow_label, resume_label});
+      ctx.mem_slow_stubs.push_back(MemSlowStub{idx, inst, slow_label, resume_label});
       return;
     }
 
@@ -766,7 +766,7 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
           break;
       }
       ctx.Check(a.bind(resume_label), "bind store_resume");
-      ctx.mem_slow_stubs.push_back(MemSlowStub{inst, slow_label, resume_label});
+      ctx.mem_slow_stubs.push_back(MemSlowStub{idx, inst, slow_label, resume_label});
       return;
     }
 
@@ -834,6 +834,11 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
       }
 
       EmitConsumeBudget(ctx, inst.insns_so_far);
+      // Restore the trampoline's default 512-byte stack frame before the
+      // patchable `B` so chained targets always enter with `sp == x29 - 512`.
+      if (ctx.UsesDynamicFrame()) {
+        EmitRestoreDefaultSp(ctx);
+      }
       ctx.direct_slot_used[slot] = true;
       ctx.direct_exit_targets[slot] = ctx.block.pcrel ? (start_page + inst.imm) : inst.imm;
       // Single patchable 32-bit `B` instruction overwritten in place by

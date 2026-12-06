@@ -38,6 +38,7 @@
 #include "core/types.hpp"
 #include "ir/ir_block.hpp"
 #include "ir/ir_op.hpp"
+#include "jit/arm64/trampoline.hpp"
 #include "jit/jit_backend.hpp"
 #include "jit/reg_alloc.hpp"
 #include "jit/tb_cache.hpp"
@@ -126,6 +127,7 @@ struct LiveNzcv {
 
 // Deferred out-of-line slow-path stub descriptor for `GUEST_LOAD` / `GUEST_STORE`.
 struct MemSlowStub {
+  size_t inst_idx = 0;  // Index into `block.insts` for `mem_slow_live_caller_masks`.
   IrInst inst;
   asmjit::Label slow_label;
   asmjit::Label resume_label;
@@ -147,6 +149,7 @@ struct EmitCtx {
   const RuntimeHelperTable& helpers;
   void* exit_epilogue_addr = nullptr;
   bool enable_inline_stats = false;
+  uint32_t total_frame_bytes = 0;  // `spill_bytes_needed + max_mem_slow_save_bytes` (16B aligned).
   Status error = Status::Ok();
   LiveNzcv live_nzcv{};
 
@@ -167,7 +170,8 @@ struct EmitCtx {
   EmitCtx(asmjit::a64::Assembler& assembler, const IrBlock& ir_block,
           const Arm64FoldingPlan& fold_plan, const RegAllocResult& ra,
           const RuntimeHelperTable& helper_table, void* epilogue_addr, bool inline_stats,
-          std::vector<asmjit::Label>& labels_scratch, std::vector<MemSlowStub>& stubs_scratch)
+          uint32_t frame_bytes, std::vector<asmjit::Label>& labels_scratch,
+          std::vector<MemSlowStub>& stubs_scratch)
       : a(assembler),
         block(ir_block),
         folding(fold_plan),
@@ -175,6 +179,7 @@ struct EmitCtx {
         helpers(helper_table),
         exit_epilogue_addr(epilogue_addr),
         enable_inline_stats(inline_stats),
+        total_frame_bytes(frame_bytes),
         inst_labels(labels_scratch),
         exit_budget_label(assembler.newLabel()),
         exit_trap_label(assembler.newLabel()),
@@ -196,6 +201,13 @@ struct EmitCtx {
   }
 
   bool Ok() const noexcept { return error.IsOk(); }
+
+  // True iff this TB exceeds the trampoline's default 512-byte spill frame and
+  // must allocate `sub sp, x29, #total_frame_bytes` on entry and restore
+  // `sub sp, x29, #512` before any tail-chaining jump (`EXIT_DIRECT` / `JumpCache`).
+  bool UsesDynamicFrame() const noexcept {
+    return total_frame_bytes > Arm64Trampoline::kSpillFrameBytes;
+  }
 
   void Check(asmjit::Error err, const char* step) {
     if (err != asmjit::kErrorOk && error.IsOk()) {
@@ -267,6 +279,8 @@ void EmitLoadPcRelAddr(EmitCtx& ctx, const asmjit::a64::GpX& rd, const asmjit::a
                        uint64_t delta);
 void EmitMoveArgsToCAbi(EmitCtx& ctx, const IrTemp* args, uint8_t argc, bool zero_unused = true);
 void EmitConsumeBudget(EmitCtx& ctx, uint16_t retired);
+void EmitAllocateDynamicSp(EmitCtx& ctx, uint32_t total_frame_bytes);
+void EmitRestoreDefaultSp(EmitCtx& ctx);
 void EmitIndirectJumpCacheProbe(EmitCtx& ctx, uint16_t insns_so_far);
 void EmitHelperBlrAndTrapCheck(EmitCtx& ctx, uint64_t fn_addr);
 SoftTlbFastRegs EmitSoftTlbFastPath(EmitCtx& ctx, const IrInst& inst, bool is_store,

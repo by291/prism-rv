@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -31,6 +32,8 @@
 #include "jit/jit_target.hpp"
 #include "jit/jit_trampoline.hpp"
 #include "jit/reg_alloc.hpp"
+#include "jit/target_reg_info.hpp"
+#include "jit/tb_cache.hpp"
 #include "mmu/soft_tlb.hpp"
 
 namespace {
@@ -1215,6 +1218,375 @@ TEST(JitRuntimeTest, SharedHostTrampolineAndBackendFactoryCompileAndRun) {
   const prism::Status moved_st = src_tramp.Enter(cpu, tb_res.Value().entry);
   EXPECT_EQ(moved_st.Code(), prism::ErrorCode::JIT_ERROR);
   EXPECT_NE(dst_tramp.EnterEntryAddr(), nullptr);
+}
+
+namespace {
+
+// Aggressively poisons ARM64 caller-saved scratch registers `x1`–`x15` to
+// verify that `MemSlowStub` saves and restores every live caller-saved temp.
+[[gnu::noinline]] void ClobberArm64CallerSavedX1ToX15(uint64_t poison) noexcept {
+  asm volatile(
+      "mov x1, %0\n"
+      "mov x2, %0\n"
+      "mov x3, %0\n"
+      "mov x4, %0\n"
+      "mov x5, %0\n"
+      "mov x6, %0\n"
+      "mov x7, %0\n"
+      "mov x8, %0\n"
+      "mov x9, %0\n"
+      "mov x10, %0\n"
+      "mov x11, %0\n"
+      "mov x12, %0\n"
+      "mov x13, %0\n"
+      "mov x14, %0\n"
+      "mov x15, %0\n"
+      :
+      : "r"(poison)
+      : "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14",
+        "x15");
+}
+
+struct ColdSlowStubState {
+  uint64_t load_vaddr = 0;
+  uint64_t store_vaddr = 0;
+  uint64_t store_val = 0;
+  uint64_t load_calls = 0;
+  uint64_t store_calls = 0;
+  uint64_t load_return = 0;
+  bool raise_trap_on_load = false;
+  uint64_t trap_pc = 0;
+};
+
+ColdSlowStubState g_cold_stub_state{};
+
+uint64_t ClobberingLoadSlow(prism::CpuState* cpu, uint64_t vaddr, uint64_t, uint64_t, uint64_t) {
+  ++g_cold_stub_state.load_calls;
+  g_cold_stub_state.load_vaddr = vaddr;
+  if (g_cold_stub_state.raise_trap_on_load) {
+    cpu->trap_pending = true;
+    cpu->pc = g_cold_stub_state.trap_pc;
+    return 0ULL;
+  }
+  ClobberArm64CallerSavedX1ToX15(0xBAD0'1111'2222'3333ULL);
+  return g_cold_stub_state.load_return;
+}
+
+uint64_t ClobberingStoreSlow(prism::CpuState*, uint64_t vaddr, uint64_t val, uint64_t, uint64_t) {
+  ++g_cold_stub_state.store_calls;
+  g_cold_stub_state.store_vaddr = vaddr;
+  g_cold_stub_state.store_val = val;
+  ClobberArm64CallerSavedX1ToX15(0xBAD1'4444'5555'6666ULL);
+  return 0xDEAD'BEEF'CAFE'BABEULL;  // Also clobbers `x0` on return!
+}
+
+uint64_t CheckSpAlignmentHelper(prism::CpuState*, uint64_t a0, uint64_t, uint64_t, uint64_t) {
+  uint64_t sp_val = 0;
+  asm volatile("mov %0, sp" : "=r"(sp_val));
+  return ((sp_val & 15ULL) == 0ULL) ? (a0 + 0x55AAULL) : 0ULL;
+}
+
+}  // namespace
+
+TEST(JitRuntimeTest, Arm64BackendColdMemSlowStubPreservesLiveCallerSavedIncludingX0) {
+  auto trampoline_res = prism::Arm64Trampoline::Create();
+  ASSERT_TRUE(trampoline_res.IsOk()) << trampoline_res.GetStatus().Message();
+  prism::Arm64Trampoline trampoline = std::move(trampoline_res).Value();
+
+  auto cache_res = prism::CodeCache::Create(1024 * 1024);
+  ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
+  prism::CodeCache cache = std::move(cache_res).Value();
+
+  prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
+  helpers.load_slow = &ClobberingLoadSlow;
+  helpers.store_slow = &ClobberingStoreSlow;
+  prism::Arm64Backend backend(trampoline, helpers);
+
+  // Build an IR block with 12 simultaneously live temps spanning both
+  // `GUEST_LOAD` and `GUEST_STORE`. Because ARM64 has only 6 callee-saved
+  // registers (`x22`–`x27`), cold-path slow-stub saving keeps all 12 in
+  // `x0`–`x15` with zero spills — including `x0` itself!
+  prism::IrBuilder b(0x8000'1000ULL);
+  std::array<prism::IrTemp, 12> live{};
+  for (size_t i = 0; i < live.size(); ++i) {
+    live[i] = b.EmitReadGpr(static_cast<prism::RegIdx>(1 + i));
+  }
+
+  const size_t load_idx = b.NextInstIndex();
+  const prism::IrTemp loaded = b.EmitGuestLoad(prism::MemWidth::U64, live[0]);
+  const size_t store_idx = b.NextInstIndex();
+  b.EmitGuestStore(prism::MemWidth::U64, live[1], loaded);
+
+  for (size_t i = 0; i < live.size(); ++i) {
+    b.EmitWriteGpr(static_cast<prism::RegIdx>(13 + i), live[i]);
+  }
+  b.EmitWriteGpr(25, loaded);
+  b.EmitExitDirect(0, 0x8000'1020ULL, 2);
+
+  std::string err;
+  ASSERT_TRUE(prism::VerifyIr(b.Block(), &err)) << err;
+
+  // Confirm `RegAlloc` placed live crossing temps into `caller_saved` including
+  // `x0` (bit 0) with zero spills.
+  const prism::RegAllocResult ra =
+      prism::AllocateRegisters(b.Block(), prism::MakeArm64TargetRegInfo());
+  EXPECT_EQ(ra.spill_bytes_needed, 0U);
+  ASSERT_GT(ra.mem_slow_live_caller_masks.size(), store_idx);
+  EXPECT_NE(ra.mem_slow_live_caller_masks[load_idx] & 1ULL, 0ULL)
+      << "Expected x0 to be live across GUEST_LOAD to test return-value staging";
+  EXPECT_EQ(std::popcount(ra.mem_slow_live_caller_masks[load_idx]), 12);
+  // Across `store_idx`, `loaded` is also live (written to `gpr[25]` afterward).
+  EXPECT_EQ(std::popcount(ra.mem_slow_live_caller_masks[store_idx]), 13);
+
+  auto compiled_res = backend.Compile(b.Block(), cache);
+  ASSERT_TRUE(compiled_res.IsOk()) << compiled_res.GetStatus().Message();
+  const prism::CompiledTb tb = compiled_res.Value();
+
+  // Case 1: SoftTLB miss (`tlb_ptr == nullptr`) — slow paths clobber `x0..x15`.
+  g_cold_stub_state = ColdSlowStubState{};
+  g_cold_stub_state.load_return = 0x1122'3344'5566'7788ULL;
+
+  prism::CpuState cpu{};
+  cpu.exec_budget = 10;
+  for (size_t i = 0; i < live.size(); ++i) {
+    cpu.gpr[1 + i] = 0x1000'0000'0000'0000ULL + static_cast<uint64_t>(i + 1) * 0x1000ULL +
+                     static_cast<uint64_t>(i);
+  }
+  ASSERT_TRUE(trampoline.Enter(cpu, tb.entry).IsOk());
+
+  EXPECT_EQ(g_cold_stub_state.load_calls, 1ULL);
+  EXPECT_EQ(g_cold_stub_state.store_calls, 1ULL);
+  EXPECT_EQ(g_cold_stub_state.load_vaddr, cpu.gpr[1]);
+  EXPECT_EQ(g_cold_stub_state.store_vaddr, cpu.gpr[2]);
+  EXPECT_EQ(g_cold_stub_state.store_val, 0x1122'3344'5566'7788ULL);
+  EXPECT_EQ(cpu.gpr[25], 0x1122'3344'5566'7788ULL);
+  for (size_t i = 0; i < live.size(); ++i) {
+    EXPECT_EQ(cpu.gpr[13 + i], cpu.gpr[1 + i]) << "caller-saved temp #" << i << " corrupted";
+  }
+
+  // Case 2: SoftTLB fast-path hit — zero slow-path calls, exact RAM transfer.
+  alignas(4096) std::array<uint8_t, 4096> ram_page{};
+  const uint64_t initial_val = 0xCAFE'BABE'0123'4567ULL;
+  std::memcpy(ram_page.data() + 0x40, &initial_val, sizeof(initial_val));
+
+  prism::SoftTlb tlb;
+  tlb.InstallRead(0x8000'2000ULL, ram_page.data());
+  tlb.InstallWrite(0x8000'2000ULL, ram_page.data());
+
+  g_cold_stub_state = ColdSlowStubState{};
+  prism::CpuState cpu_fast{};
+  cpu_fast.tlb_ptr = tlb.Data();
+  cpu_fast.exec_budget = 10;
+  cpu_fast.gpr[1] = 0x8000'2040ULL;  // load address
+  cpu_fast.gpr[2] = 0x8000'2080ULL;  // store address
+  for (size_t i = 2; i < live.size(); ++i) {
+    cpu_fast.gpr[1 + i] = 0xABCD'0000ULL + static_cast<uint64_t>(i);
+  }
+  ASSERT_TRUE(trampoline.Enter(cpu_fast, tb.entry).IsOk());
+
+  EXPECT_EQ(g_cold_stub_state.load_calls, 0ULL);
+  EXPECT_EQ(g_cold_stub_state.store_calls, 0ULL);
+  EXPECT_EQ(cpu_fast.gpr[25], initial_val);
+  uint64_t stored_in_ram = 0;
+  std::memcpy(&stored_in_ram, ram_page.data() + 0x80, sizeof(stored_in_ram));
+  EXPECT_EQ(stored_in_ram, initial_val);
+  for (size_t i = 0; i < live.size(); ++i) {
+    EXPECT_EQ(cpu_fast.gpr[13 + i], cpu_fast.gpr[1 + i]);
+  }
+
+  // Case 3: Dead-destination (`IsUnused()`) `GUEST_LOAD` must still execute
+  // and raise synchronous guest traps cleanly without corrupting later state.
+  prism::IrBuilder b_dead(0x8000'3000ULL);
+  const prism::IrTemp addr = b_dead.EmitReadGpr(1);
+  const prism::IrTemp dead_dst = b_dead.EmitGuestLoad(prism::MemWidth::U64, addr);
+  const prism::IrTemp sentinel = b_dead.EmitConst(0x9999ULL);
+  b_dead.EmitWriteGpr(10, sentinel);
+  b_dead.EmitExitDirect(0, 0x8000'3008ULL, 2);
+
+  const prism::RegAllocResult ra_dead =
+      prism::AllocateRegisters(b_dead.Block(), prism::MakeArm64TargetRegInfo());
+  EXPECT_TRUE(ra_dead.locations[dead_dst].IsUnused());
+
+  auto dead_tb_res = backend.Compile(b_dead.Block(), cache);
+  ASSERT_TRUE(dead_tb_res.IsOk()) << dead_tb_res.GetStatus().Message();
+
+  g_cold_stub_state = ColdSlowStubState{};
+  g_cold_stub_state.raise_trap_on_load = true;
+  g_cold_stub_state.trap_pc = 0x8000'9990ULL;
+
+  prism::CpuState cpu_trap{};
+  cpu_trap.gpr[1] = 0xDEAD'0000ULL;
+  cpu_trap.exec_budget = 10;
+  ASSERT_TRUE(trampoline.Enter(cpu_trap, dead_tb_res.Value().entry).IsOk());
+
+  EXPECT_EQ(g_cold_stub_state.load_calls, 1ULL);
+  EXPECT_TRUE(cpu_trap.trap_pending);
+  EXPECT_EQ(cpu_trap.exit_reason, static_cast<uint64_t>(prism::JitExitReason::TRAP));
+  EXPECT_EQ(cpu_trap.pc, 0x8000'9990ULL);
+  EXPECT_EQ(cpu_trap.gpr[10], 0ULL);
+}
+
+TEST(JitRuntimeTest, Arm64BackendDynamicSpillFrameExceeds512BytesAndChainsCleanly) {
+  auto trampoline_res = prism::Arm64Trampoline::Create();
+  ASSERT_TRUE(trampoline_res.IsOk()) << trampoline_res.GetStatus().Message();
+  prism::Arm64Trampoline trampoline = std::move(trampoline_res).Value();
+
+  auto cache_res = prism::CodeCache::Create(2 * 1024 * 1024);
+  ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
+  prism::CodeCache cache = std::move(cache_res).Value();
+
+  prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
+  helpers.load_slow = &ClobberingLoadSlow;
+  prism::Arm64Backend backend(trampoline, helpers);
+
+  // Build a normal `<= 512 B` follower TB at `0x8000'5000` that adds `0x1000`
+  // to `x30` and stamps `x31 = 0xABCD` so we can verify SP restoration across
+  // both direct (`EXIT_DIRECT`) and indirect (`JumpCache`) tail-chaining.
+  prism::IrBuilder b_tail(0x8000'5000ULL);
+  const prism::IrTemp in_sum = b_tail.EmitReadGpr(30);
+  const prism::IrTemp add_k = b_tail.EmitConst(0x1000ULL);
+  const prism::IrTemp out_sum = b_tail.EmitAlu(prism::IrOp::ADD, in_sum, add_k);
+  b_tail.EmitWriteGpr(30, out_sum);
+  const prism::IrTemp tag = b_tail.EmitConst(0xABCDULL);
+  b_tail.EmitWriteGpr(31, tag);
+  b_tail.EmitExitDirect(0, 0x8000'5004ULL, 1);
+
+  auto tail_res = backend.Compile(b_tail.Block(), cache);
+  ASSERT_TRUE(tail_res.IsOk()) << tail_res.GetStatus().Message();
+  const prism::CompiledTb tail_tb = tail_res.Value();
+
+  // Part 1: Mega-TB with 80 simultaneously live temps crossing `CALL_HELPER`
+  // (`74` spilled temps -> `608 B > 512 B`), plus 4 short-lived caller-saved
+  // temps crossing a slow-path `GUEST_LOAD` (save slots at `[sp, #608 + k*8]`,
+  // exercising the `> 504 B` `str`/`ldr` fallback!), directly chained into
+  // `tail_tb`.
+  {
+    constexpr size_t kNumLive = 80;
+    prism::IrBuilder b(0x8000'4000ULL);
+    const prism::IrTemp base = b.EmitReadGpr(1);
+    std::vector<prism::IrTemp> live;
+    live.reserve(kNumLive);
+    for (size_t i = 0; i < kNumLive; ++i) {
+      const prism::IrTemp k = b.EmitConst(static_cast<uint64_t>(i + 1));
+      live.push_back(b.EmitAlu(prism::IrOp::ADD, base, k));
+    }
+
+    // Call a helper that checks 16-byte SP alignment on entry.
+    const prism::IrTemp sp_check = b.EmitCallHelper(
+        reinterpret_cast<void*>(&CheckSpAlignmentHelper), {live[0]}, /*has_ret=*/true);
+
+    // Keep 4 short-lived caller-saved temps live across a slow-path `GUEST_LOAD`
+    // while `spill_bytes_needed > 512` to test `str`/`ldr` save/restore at >504B.
+    std::array<prism::IrTemp, 4> short_live{};
+    for (size_t i = 0; i < short_live.size(); ++i) {
+      short_live[i] = b.EmitReadGpr(static_cast<prism::RegIdx>(2 + i));
+    }
+    const prism::IrTemp slow_val = b.EmitGuestLoad(prism::MemWidth::U64, short_live[0]);
+
+    prism::IrTemp acc = b.EmitAlu(prism::IrOp::ADD, sp_check, slow_val);
+    for (prism::IrTemp t : short_live) {
+      acc = b.EmitAlu(prism::IrOp::ADD, acc, t);
+    }
+    for (prism::IrTemp t : live) {
+      acc = b.EmitAlu(prism::IrOp::ADD, acc, t);
+    }
+    b.EmitWriteGpr(30, acc);
+    b.EmitExitDirect(0, 0x8000'5000ULL, 1);
+
+    std::string err;
+    ASSERT_TRUE(prism::VerifyIr(b.Block(), &err)) << err;
+
+    const prism::RegAllocResult ra =
+        prism::AllocateRegisters(b.Block(), prism::MakeArm64TargetRegInfo());
+    EXPECT_GT(ra.spill_bytes_needed, prism::Arm64Trampoline::kSpillFrameBytes);
+    EXPECT_GT(ra.max_mem_slow_save_bytes, 0U);
+
+    auto mega_res = backend.Compile(b.Block(), cache);
+    ASSERT_TRUE(mega_res.IsOk()) << mega_res.GetStatus().Message();
+    const prism::CompiledTb mega_tb = mega_res.Value();
+
+    // Direct-chain `mega_tb` -> `tail_tb`.
+    ASSERT_NE(mega_tb.exit_patch_addrs[0], nullptr);
+    ASSERT_TRUE(backend.PatchDirectJump(cache, mega_tb.exit_patch_addrs[0], tail_tb.entry).IsOk());
+
+    g_cold_stub_state = ColdSlowStubState{};
+    g_cold_stub_state.load_return = 0x777ULL;
+
+    prism::CpuState cpu{};
+    cpu.gpr[1] = 100ULL;
+    cpu.gpr[2] = 0x2000ULL;
+    cpu.gpr[3] = 30ULL;
+    cpu.gpr[4] = 40ULL;
+    cpu.gpr[5] = 50ULL;
+    cpu.exec_budget = 10;
+    ASSERT_TRUE(trampoline.Enter(cpu, mega_tb.entry).IsOk());
+
+    uint64_t expected = (101ULL + 0x55AAULL) + 0x777ULL + 0x2000ULL + 30ULL + 40ULL + 50ULL;
+    for (size_t i = 0; i < kNumLive; ++i) {
+      expected += 100ULL + static_cast<uint64_t>(i + 1);
+    }
+    EXPECT_EQ(cpu.gpr[30], expected + 0x1000ULL);
+    EXPECT_EQ(cpu.gpr[31], 0xABCDULL);
+    EXPECT_EQ(cpu.pc, 0x8000'5004ULL);
+    EXPECT_EQ(cpu.instret, 2ULL);
+    EXPECT_EQ(cpu.exec_budget, 8);
+  }
+
+  // Part 2: Mega-TB exceeding 4 KiB (`560` live temps across `CALL_HELPER` ->
+  // `> 4096 B` with non-zero low 12-bit remainder, exercising two-instruction
+  // `sub sp, x29, #hi; sub sp, sp, #lo`) chained via `JumpCache` (`EXIT_INDIRECT`)
+  // into `tail_tb`.
+  {
+    constexpr size_t kNumHuge = 560;
+    prism::IrBuilder b(0x8000'6000ULL);
+    const prism::IrTemp base = b.EmitReadGpr(1);
+    std::vector<prism::IrTemp> live;
+    live.reserve(kNumHuge);
+    for (size_t i = 0; i < kNumHuge; ++i) {
+      const prism::IrTemp k = b.EmitConst(static_cast<uint64_t>(i + 1));
+      live.push_back(b.EmitAlu(prism::IrOp::ADD, base, k));
+    }
+
+    const prism::IrTemp sp_check = b.EmitCallHelper(
+        reinterpret_cast<void*>(&CheckSpAlignmentHelper), {live[0]}, /*has_ret=*/true);
+
+    prism::IrTemp acc = sp_check;
+    for (prism::IrTemp t : live) {
+      acc = b.EmitAlu(prism::IrOp::ADD, acc, t);
+    }
+    b.EmitWriteGpr(30, acc);
+    const prism::IrTemp next_target = b.EmitReadGpr(2);
+    b.EmitExitIndirect(next_target, 1);
+
+    const prism::RegAllocResult ra =
+        prism::AllocateRegisters(b.Block(), prism::MakeArm64TargetRegInfo());
+    EXPECT_GT(ra.spill_bytes_needed, 4096U);
+    EXPECT_NE(ra.spill_bytes_needed & 0xFFFU, 0U);
+
+    auto huge_res = backend.Compile(b.Block(), cache);
+    ASSERT_TRUE(huge_res.IsOk()) << huge_res.GetStatus().Message();
+
+    std::array<prism::JumpCacheEntry, prism::kJumpCacheSize> jump_cache{};
+    const size_t jc_idx = (0x8000'5000ULL >> 1) & (prism::kJumpCacheSize - 1U);
+    jump_cache[jc_idx] = prism::JumpCacheEntry{0x8000'5000ULL, tail_tb.entry};
+
+    prism::CpuState cpu{};
+    cpu.gpr[1] = 10ULL;
+    cpu.gpr[2] = 0x8000'5000ULL;
+    cpu.jump_cache_ptr = jump_cache.data();
+    cpu.exec_budget = 10;
+    ASSERT_TRUE(trampoline.Enter(cpu, huge_res.Value().entry).IsOk());
+
+    uint64_t expected = 11ULL + 0x55AAULL;
+    for (size_t i = 0; i < kNumHuge; ++i) {
+      expected += 10ULL + static_cast<uint64_t>(i + 1);
+    }
+    EXPECT_EQ(cpu.gpr[30], expected + 0x1000ULL);
+    EXPECT_EQ(cpu.gpr[31], 0xABCDULL);
+    EXPECT_EQ(cpu.pc, 0x8000'5004ULL);
+    EXPECT_EQ(cpu.instret, 2ULL);
+    EXPECT_EQ(cpu.exec_budget, 8);
+  }
 }
 
 #endif  // defined(PRISM_HOST_ARM64)

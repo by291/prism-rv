@@ -30,9 +30,16 @@ namespace prism {
 // Generates and owns the shared ARM64 C++ <-> JIT execution trampoline.
 class Arm64Trampoline final : public JitTrampoline {
  public:
-  // Fixed 16-byte-aligned stack spill area reserved below saved callee-saved
-  // registers (`64` 8-byte slots at `[sp, #0]` .. `[sp, #504]`).
+  // Default 16-byte-aligned stack spill area reserved by `enter_jit` below
+  // saved callee-saved registers (`64` 8-byte slots at `[sp, #0]`..`[sp, #504]`).
+  // Normal TBs with `total_frame_bytes <= kSpillFrameBytes` emit zero prologue
+  // or epilogue stack adjustments.
   static constexpr uint32_t kSpillFrameBytes = 512;
+
+  // Hard upper bound for `fp`-anchored dynamic spill + slow-stub save frames
+  // (`32 KiB`, matching ARM64 unsigned 12-bit scaled-by-8 `str`/`ldr [sp, #off]`
+  // addressing up to offset `32760`).
+  static constexpr uint32_t kMaxDynamicSpillFrameBytes = 32768;
 
   static Result<Arm64Trampoline> Create();
 

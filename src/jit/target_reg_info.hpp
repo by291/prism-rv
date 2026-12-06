@@ -86,7 +86,10 @@ inline TargetRegInfo MakeArm64TargetRegInfo() {
       // `x28` scratch, `x29`/`x30` fp/lr).
       .callee_saved = {22, 23, 24, 25, 26, 27},
       .spill_slot_bytes = 8,
-      .preserve_caller_saved_in_mem_slow_stub = false,
+      // `Arm64Backend` saves/restores live `caller_saved` registers inside
+      // cold out-of-line `MemSlowStub` blocks so temps crossing `GUEST_LOAD` /
+      // `GUEST_STORE` stay in `x0..x15` on the SoftTLB fast path.
+      .preserve_caller_saved_in_mem_slow_stub = true,
   };
 
   // Multi-instruction signed/unsigned division & remainder lowering reads both

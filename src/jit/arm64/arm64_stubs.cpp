@@ -15,9 +15,59 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 
 namespace prism::arm64_detail {
+
+namespace {
+
+// Saves or restores every caller-saved register (`x0..x15`) whose bit is set
+// in `live_mask` at `[sp, #base_off + k * 8]`. Uses paired `stp`/`ldp` while
+// `off <= 504` (ARM64 signed 7-bit scaled-by-8 pair-offset limit) and falls
+// back cleanly to single `str`/`ldr` (`off <= 32760`) for mega-TBs or a
+// trailing odd register.
+void EmitCallerRegSaveRestore(EmitCtx& ctx, uint64_t live_mask, uint32_t base_off, bool is_save) {
+  if (live_mask == 0ULL) {
+    return;
+  }
+
+  std::array<uint8_t, 16> regs{};
+  size_t count = 0;
+  uint64_t remaining = live_mask;
+  while (remaining != 0ULL && count < regs.size()) {
+    const uint8_t reg = static_cast<uint8_t>(std::countr_zero(remaining));
+    regs[count++] = reg;
+    remaining &= (remaining - 1ULL);
+  }
+
+  asmjit::a64::Assembler& a = ctx.a;
+  size_t i = 0;
+  while (i < count) {
+    const uint32_t off = base_off + static_cast<uint32_t>(i) * 8U;
+    if (i + 1U < count && off <= 504U) {
+      const asmjit::a64::Mem mem = asmjit::a64::ptr(asmjit::a64::sp, static_cast<int32_t>(off));
+      if (is_save) {
+        ctx.Check(a.stp(asmjit::a64::x(regs[i]), asmjit::a64::x(regs[i + 1U]), mem),
+                  "stp mem_slow save");
+      } else {
+        ctx.Check(a.ldp(asmjit::a64::x(regs[i]), asmjit::a64::x(regs[i + 1U]), mem),
+                  "ldp mem_slow restore");
+      }
+      i += 2U;
+    } else {
+      const asmjit::a64::Mem mem = asmjit::a64::ptr(asmjit::a64::sp, static_cast<int32_t>(off));
+      if (is_save) {
+        ctx.Check(a.str(asmjit::a64::x(regs[i]), mem), "str mem_slow save");
+      } else {
+        ctx.Check(a.ldr(asmjit::a64::x(regs[i]), mem), "ldr mem_slow restore");
+      }
+      ++i;
+    }
+  }
+}
+
+}  // namespace
 
 void EmitMovU64(EmitCtx& ctx, const asmjit::a64::GpX& rd, uint64_t val) {
   if (val == 0) {
@@ -152,6 +202,31 @@ void EmitConsumeBudget(EmitCtx& ctx, uint16_t retired) {
   }
 }
 
+void EmitAllocateDynamicSp(EmitCtx& ctx, uint32_t total_frame_bytes) {
+  // Split `total_frame_bytes` (16-byte aligned, <= 32768) into high 4 KiB
+  // chunks (`imm12 << 12`) and low 12-bit remainder (`<= 4080`) so `sp` stays
+  // 16-byte aligned at every instruction boundary without touching any scratch
+  // register.
+  const uint32_t hi = total_frame_bytes & ~0xFFFU;
+  const uint32_t lo = total_frame_bytes & 0xFFFU;
+
+  if (hi != 0U) {
+    ctx.Check(ctx.a.sub(asmjit::a64::sp, asmjit::a64::x29, hi), "sub sp, x29, hi");
+    if (lo != 0U) {
+      ctx.Check(ctx.a.sub(asmjit::a64::sp, asmjit::a64::sp, lo), "sub sp, sp, lo");
+    }
+  } else {
+    ctx.Check(ctx.a.sub(asmjit::a64::sp, asmjit::a64::x29, lo), "sub sp, x29, lo");
+  }
+}
+
+void EmitRestoreDefaultSp(EmitCtx& ctx) {
+  // Re-anchor `sp` to the trampoline's default 512-byte frame without touching
+  // any GPR or NZCV flags (`x0` and `x28` remain live before `br x28`).
+  ctx.Check(ctx.a.sub(asmjit::a64::sp, asmjit::a64::x29, Arm64Trampoline::kSpillFrameBytes),
+            "sub sp, x29, default_frame");
+}
+
 void EmitIndirectJumpCacheProbe(EmitCtx& ctx, uint16_t insns_so_far) {
   asmjit::a64::Assembler& a = ctx.a;
   ctx.needs_indirect_exit = true;
@@ -192,13 +267,17 @@ void EmitIndirectJumpCacheProbe(EmitCtx& ctx, uint16_t insns_so_far) {
   ctx.Check(a.str(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kPcPageBaseOffset)),
             "str pc_page_base");
 
-  // JumpCache hit: optionally increment inline counter and tail-jump directly.
+  // JumpCache hit: optionally increment inline counter, restore the default
+  // 512-byte stack frame for mega-TBs, and tail-jump directly.
   if (ctx.enable_inline_stats) {
     ctx.Check(a.ldr(asmjit::a64::x17, asmjit::a64::ptr(asmjit::a64::x19, kIndirectCacheHitsOffset)),
               "ldr indirect_cache_hits");
     ctx.Check(a.add(asmjit::a64::x17, asmjit::a64::x17, 1), "add indirect_cache_hits");
     ctx.Check(a.str(asmjit::a64::x17, asmjit::a64::ptr(asmjit::a64::x19, kIndirectCacheHitsOffset)),
               "str indirect_cache_hits");
+  }
+  if (ctx.UsesDynamicFrame()) {
+    EmitRestoreDefaultSp(ctx);
   }
   ctx.Check(a.br(asmjit::a64::x28), "br jump_cache_tb");
 }
@@ -345,11 +424,19 @@ void EmitOutOfLineStubs(EmitCtx& ctx) {
   asmjit::a64::Assembler& a = ctx.a;
 
   // 1. Out-of-line SoftTLB miss / cross-page slow-path stubs.
+  const uint32_t save_base_off = ctx.regalloc.spill_bytes_needed;
   for (const MemSlowStub& stub : ctx.mem_slow_stubs) {
     ctx.Check(a.bind(stub.slow_label), "bind mem_slow");
     const IrInst& inst = stub.inst;
     const MemWidth width = static_cast<MemWidth>(inst.subop);
     const uint64_t packed_arg = PackMemArg(width, inst.insns_so_far);
+    const uint64_t live_mask = (stub.inst_idx < ctx.regalloc.mem_slow_live_caller_masks.size())
+                                   ? ctx.regalloc.mem_slow_live_caller_masks[stub.inst_idx]
+                                   : 0ULL;
+
+    // Save all live `caller_saved` registers (`x0..x15`) crossing this memory
+    // instruction BEFORE setting up C-ABI arguments in `x0..x4`.
+    EmitCallerRegSaveRestore(ctx, live_mask, save_base_off, /*is_save=*/true);
 
     if (inst.op == IrOp::GUEST_LOAD) {
       // Skip zeroing unused C-ABI slots here because `x2..x4` are explicitly
@@ -364,7 +451,17 @@ void EmitOutOfLineStubs(EmitCtx& ctx) {
       }
       ctx.Check(a.movz(asmjit::a64::x4, 0), "movz load_slow a3");
       EmitHelperBlrAndTrapCheck(ctx, reinterpret_cast<uint64_t>(ctx.helpers.load_slow));
-      ctx.CommitDst(inst.dst, asmjit::a64::x0);
+
+      // If another live temp owns `x0` across this load, preserve `load_slow`'s
+      // return value in scratch `x16` before restoring `x0`, then commit `dst`.
+      if ((live_mask & 1ULL) != 0ULL) {
+        ctx.Check(a.mov(asmjit::a64::x16, asmjit::a64::x0), "mov load_slow ret");
+        EmitCallerRegSaveRestore(ctx, live_mask, save_base_off, /*is_save=*/false);
+        ctx.CommitDst(inst.dst, asmjit::a64::x16);
+      } else {
+        EmitCallerRegSaveRestore(ctx, live_mask, save_base_off, /*is_save=*/false);
+        ctx.CommitDst(inst.dst, asmjit::a64::x0);
+      }
     } else {
       // Skip zeroing unused C-ABI slots here because `x3` (`packed_arg`) and
       // `x4` (`guest_pc`) are explicitly populated immediately below.
@@ -377,6 +474,7 @@ void EmitOutOfLineStubs(EmitCtx& ctx) {
         EmitMovU64(ctx, asmjit::a64::x4, inst.guest_pc);
       }
       EmitHelperBlrAndTrapCheck(ctx, reinterpret_cast<uint64_t>(ctx.helpers.store_slow));
+      EmitCallerRegSaveRestore(ctx, live_mask, save_base_off, /*is_save=*/false);
     }
 
     ctx.Check(a.b(stub.resume_label), "b mem_resume");

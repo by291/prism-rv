@@ -28,6 +28,7 @@ namespace prism {
 
 using arm64_detail::AnalyzeArm64Folding;
 using arm64_detail::Arm64FoldingPlan;
+using arm64_detail::EmitAllocateDynamicSp;
 using arm64_detail::EmitCtx;
 using arm64_detail::EmitInst;
 using arm64_detail::EmitOutOfLineStubs;
@@ -79,15 +80,25 @@ Result<CompiledTb> Arm64Backend::Compile(const IrBlock& block, CodeCache& cache)
   AnalyzeArm64Folding(block, s.folding);
   AllocateRegisters(block, s.target_reg_info, &s.folding.elided_temps, s.regalloc_scratch,
                     s.regalloc_result);
-  if (s.regalloc_result.spill_bytes_needed > Arm64Trampoline::kSpillFrameBytes) {
+
+  // Compute the combined 16-byte-aligned stack frame size covering both regular
+  // spill slots `[sp, #0..#spill-8]` and out-of-line `MemSlowStub` live
+  // caller-saved register save slots `[sp, #spill..#spill+save-8]`.
+  const uint64_t raw_frame_bytes = static_cast<uint64_t>(s.regalloc_result.spill_bytes_needed) +
+                                   static_cast<uint64_t>(s.regalloc_result.max_mem_slow_save_bytes);
+  const uint64_t aligned_frame_bytes = (raw_frame_bytes + 15ULL) & ~15ULL;
+  if (aligned_frame_bytes > Arm64Trampoline::kMaxDynamicSpillFrameBytes) {
     return Status::Errorf(
         ErrorCode::JIT_ERROR,
-        "Arm64Backend::Compile: spill bytes ({}) exceed Arm64Trampoline::kSpillFrameBytes",
-        s.regalloc_result.spill_bytes_needed);
+        "Arm64Backend::Compile: total frame bytes ({} = {} spill + {} slow-stub save) exceed "
+        "Arm64Trampoline::kMaxDynamicSpillFrameBytes ({})",
+        aligned_frame_bytes, s.regalloc_result.spill_bytes_needed,
+        s.regalloc_result.max_mem_slow_save_bytes, Arm64Trampoline::kMaxDynamicSpillFrameBytes);
   }
+  const uint32_t total_frame_bytes = static_cast<uint32_t>(aligned_frame_bytes);
 
   // Stage 2: Soft-reset AsmJit's zone slabs and emit TB entry budget guard,
-  // lowered IR body, and deferred slow-path / exit stubs.
+  // optional dynamic frame expansion, lowered IR body, and deferred stubs.
   s.code.reset(asmjit::ResetPolicy::kSoft);
   if (const asmjit::Error init_err = s.code.init(asmjit::Environment::host());
       init_err != asmjit::kErrorOk) {
@@ -96,13 +107,19 @@ Result<CompiledTb> Arm64Backend::Compile(const IrBlock& block, CodeCache& cache)
   asmjit::a64::Assembler a(&s.code);
 
   EmitCtx ctx(a, block, s.folding, s.regalloc_result, helpers_, trampoline_.ExitEpilogueAddr(),
-              cfg_.enable_inline_stats, s.inst_labels, s.mem_slow_stubs);
+              cfg_.enable_inline_stats, total_frame_bytes, s.inst_labels, s.mem_slow_stubs);
 
   // TB Entry Budget Check: if signed `exec_budget` (`x20`) is `<= 0`
   // (including negative overshoot from a chained predecessor TB), exit
   // immediately at `block.start_pc` before executing any instruction.
   ctx.Check(a.cmp(asmjit::a64::x20, 0), "cmp entry budget");
   ctx.Check(a.b_le(ctx.exit_budget_label), "b.le entry budget");
+
+  // Mega-TBs requiring > 512 bytes expand `sp` directly from `x29` (`fp`) after
+  // passing the entry budget guard; normal TBs (`<= 512 B`) emit zero prologue.
+  if (ctx.UsesDynamicFrame()) {
+    EmitAllocateDynamicSp(ctx, total_frame_bytes);
+  }
 
   for (size_t i = 0; i < block.insts.size() && ctx.Ok(); ++i) {
     EmitInst(ctx, i);

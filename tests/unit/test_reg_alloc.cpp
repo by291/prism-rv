@@ -555,6 +555,7 @@ TEST(RegAllocTest, RetroactiveEvictionDoesNotCollideWithExpiredSpillSlot) {
 TEST(RegAllocTest, Arm64TargetPoolExcludesReservedRegsAndHandlesRealisticBlock) {
   const prism::TargetRegInfo arm64 = prism::MakeArm64TargetRegInfo();
   EXPECT_EQ(arm64.spill_slot_bytes, 8U);
+  EXPECT_TRUE(arm64.preserve_caller_saved_in_mem_slow_stub);
   EXPECT_EQ(arm64.caller_saved.size(), 16U);  // x0..x15
   EXPECT_EQ(arm64.callee_saved.size(), 6U);   // x22..x27
 

@@ -19,10 +19,10 @@
 // Trampoline Stack Frame Layout (`enter_jit` -> TB -> `exit_jit`):
 // -------------------------------------------------------------------------
 //   Low addresses
-//   +-----------------------------------------------+  <-- sp (during TB & helper calls)
-//   | Spill Slot Area (`kSpillFrameBytes` = 512 B)  |
-//   |   [sp, #0]   .. [sp, #504]  (64 x 8-byte)     |  16-byte aligned for `blr` calls!
-//   +-----------------------------------------------+  <-- x29 (fp) = sp + 512
+//   +-----------------------------------------------+  <-- sp (default: x29 - 512;
+//   | Spill Slot Area (`[sp, #0..#spill-8]`)        |      mega-TB: x29 - total_frame_bytes,
+//   |   + Cold MemSlowStub Save Area (above spill)  |      up to 32 KiB, 16-byte aligned)
+//   +-----------------------------------------------+  <-- x29 (fp)
 //   | [x29, #0]  saved x29 (caller fp)              |
 //   | [x29, #8]  saved x30 (caller lr)              |  AAPCS64 frame record (`96` bytes total)
 //   | [x29, #16] saved x19                          |
@@ -75,6 +75,9 @@ static_assert(offsetof(CpuState, tlb_ptr) % 8 == 0 && offsetof(CpuState, tlb_ptr
 static_assert(Arm64Trampoline::kSpillFrameBytes % 16U == 0U &&
                   Arm64Trampoline::kSpillFrameBytes <= 4095U,
               "kSpillFrameBytes must be 16-byte aligned and fit in ARM64 add/sub #imm12");
+static_assert(Arm64Trampoline::kMaxDynamicSpillFrameBytes % 16U == 0U &&
+                  Arm64Trampoline::kMaxDynamicSpillFrameBytes <= 4096U * 8U,
+              "kMaxDynamicSpillFrameBytes must fit single-insn ARM64 ldr/str [sp, #off]");
 
 // Shared static all-invalid SoftTLB table loaded into `x21` whenever
 // `cpu.tlb_ptr == nullptr`. Because every tag is `kInvalidTlbTag`, any inline
@@ -180,8 +183,11 @@ Result<Arm64Trampoline> Arm64Trampoline::Create() {
   CheckAsm(a.str(asmjit::a64::x20, asmjit::a64::ptr(asmjit::a64::x19, kExecBudgetOffset)),
            "str x20, exec_budget");
 
-  // Pop the spill area and restore `x19`–`x30` in reverse order.
-  CheckAsm(a.add(asmjit::a64::sp, asmjit::a64::sp, kSpillFrameBytes), "add sp, spill");
+  // Re-anchor `sp` directly to `x29` (`fp`) so both standard 512-byte TBs and
+  // dynamic-frame mega-TBs (including mid-TB trap exits) unwind cleanly in one
+  // instruction without tracking the active TB's frame size, then restore
+  // `x19`–`x30` in reverse order.
+  CheckAsm(a.mov(asmjit::a64::sp, asmjit::a64::x29), "mov sp, x29");
   CheckAsm(a.ldp(asmjit::a64::x19, asmjit::a64::x20, asmjit::a64::ptr(asmjit::a64::sp, 16)),
            "ldp x19, x20");
   CheckAsm(a.ldp(asmjit::a64::x21, asmjit::a64::x22, asmjit::a64::ptr(asmjit::a64::sp, 32)),
