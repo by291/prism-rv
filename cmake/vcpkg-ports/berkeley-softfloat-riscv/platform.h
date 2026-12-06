@@ -8,9 +8,7 @@
  */
 #define LITTLEENDIAN 1
 
-#ifdef __GNUC_STDC_INLINE__
-#define INLINE extern inline
-#else
+#ifndef INLINE
 #define INLINE static inline
 #endif
 

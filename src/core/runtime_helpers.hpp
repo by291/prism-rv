@@ -79,6 +79,81 @@ enum class AmoOp : uint8_t {
     MAX_U,
 };
 
+// RV64F/D floating-point arithmetic & min/max operation kinds (`fp_arith`).
+enum class FpArithOp : uint8_t {
+    ADD = 0,  // `FADD.{S,D}`
+    SUB,      // `FSUB.{S,D}`
+    MUL,      // `FMUL.{S,D}`
+    DIV,      // `FDIV.{S,D}`
+    SQRT,     // `FSQRT.{S,D}` (unary; ignores `rs2`)
+    MIN,      // `FMIN.{S,D}` (IEEE 754-2008 `minNum` with `-0.0 < +0.0`)
+    MAX,      // `FMAX.{S,D}` (IEEE 754-2008 `maxNum` with `-0.0 < +0.0`)
+};
+
+// RV64F/D fused multiply-add operation kinds (`fp_fma`).
+enum class FpFmaOp : uint8_t {
+    MADD = 0,  // `+(rs1 * rs2) + rs3`
+    MSUB,      // `+(rs1 * rs2) - rs3`
+    NMSUB,     // `-(rs1 * rs2) + rs3`
+    NMADD,     // `-(rs1 * rs2) - rs3`
+};
+
+// RV64F/D comparison & classification operation kinds (`fp_cmp`).
+enum class FpCmpOp : uint8_t {
+    EQ = 0,  // `FEQ.{S,D}` (quiet equality; signals `NV` only on sNaN)
+    LT,      // `FLT.{S,D}` (signaling `<`; signals `NV` on any NaN)
+    LE,      // `FLE.{S,D}` (signaling `<=`; signals `NV` on any NaN)
+    CLASS,   // `FCLASS.{S,D}` (10-bit one-hot IEEE category; no flags, no FS dirty)
+};
+
+// RV64F/D conversion operation kinds (`fp_cvt`).
+enum class FpCvtOp : uint8_t {
+    W_S = 0,  // `FCVT.W.S`  (f32 -> i32, sign-extended to 64-bit)
+    WU_S,     // `FCVT.WU.S` (f32 -> u32, sign-extended from bit 31 to 64-bit)
+    L_S,      // `FCVT.L.S`  (f32 -> i64)
+    LU_S,     // `FCVT.LU.S` (f32 -> u64)
+    S_W,      // `FCVT.S.W`  (i32 -> NaN-boxed f32)
+    S_WU,     // `FCVT.S.WU` (u32 -> NaN-boxed f32)
+    S_L,      // `FCVT.S.L`  (i64 -> NaN-boxed f32)
+    S_LU,     // `FCVT.S.LU` (u64 -> NaN-boxed f32)
+    W_D,      // `FCVT.W.D`  (f64 -> i32, sign-extended to 64-bit)
+    WU_D,     // `FCVT.WU.D` (f64 -> u32, sign-extended from bit 31 to 64-bit)
+    L_D,      // `FCVT.L.D`  (f64 -> i64)
+    LU_D,     // `FCVT.LU.D` (f64 -> u64)
+    D_W,      // `FCVT.D.W`  (i32 -> f64)
+    D_WU,     // `FCVT.D.WU` (u32 -> f64)
+    D_L,      // `FCVT.D.L`  (i64 -> f64)
+    D_LU,     // `FCVT.D.LU` (u64 -> f64)
+    S_D,      // `FCVT.S.D`  (f64 -> NaN-boxed f32)
+    D_S,      // `FCVT.D.S`  (NaN-unboxed f32 -> f64)
+};
+
+// -----------------------------------------------------------------------------
+// RV64F/D Floating-Point Operation Packing (`fp_arith` / `fp_fma` / `fp_cmp` / `fp_cvt`)
+// -----------------------------------------------------------------------------
+// Layout:
+//   [7:0]   Sub-operation enum (`FpArithOp` / `FpFmaOp` / `FpCmpOp` / `FpCvtOp`)
+//   [8]     Width flag (`0` = single `.S`, `1` = double `.D`)
+//   [11:9]  3-bit RISC-V rounding mode (`0..4` static, `7` dynamic `fcsr.frm`)
+// -----------------------------------------------------------------------------
+
+constexpr uint64_t PackFpArg(uint8_t op, bool is_double, uint8_t rm) noexcept {
+    return (static_cast<uint64_t>(op) & 0xFFULL) | (is_double ? (uint64_t{1} << 8) : 0ULL) |
+           ((static_cast<uint64_t>(rm) & 0x7ULL) << 9);
+}
+
+constexpr uint8_t UnpackFpOp(uint64_t packed) noexcept {
+    return static_cast<uint8_t>(packed & 0xFFULL);
+}
+
+constexpr bool UnpackFpIsDouble(uint64_t packed) noexcept {
+    return ((packed >> 8) & 0x1ULL) != 0ULL;
+}
+
+constexpr uint8_t UnpackFpRm(uint64_t packed) noexcept {
+    return static_cast<uint8_t>((packed >> 9) & 0x7ULL);
+}
+
 // -----------------------------------------------------------------------------
 // Slow-Path Memory Access Packing (`load_slow` / `store_slow`)
 // -----------------------------------------------------------------------------
@@ -244,9 +319,15 @@ struct RuntimeHelperTable {
     HelperFn sfence_vma = nullptr;
     HelperFn fence_i = nullptr;
     HelperFn wfi = nullptr;
+    HelperFn fp_arith = nullptr;
+    HelperFn fp_fma = nullptr;
+    HelperFn fp_cmp = nullptr;
+    HelperFn fp_cvt = nullptr;
+    HelperFn fp_mark_dirty = nullptr;
 };
 
-// Default C-ABI runtime helper functions (implemented in `runtime_helpers.cpp`).
+// Default C-ABI runtime helper functions (implemented in `runtime_helpers.cpp`
+// and `fp_helpers.cpp`).
 extern "C" {
 uint64_t HelperLoadSlow(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
 uint64_t HelperStoreSlow(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
@@ -260,6 +341,11 @@ uint64_t HelperSret(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64
 uint64_t HelperSfenceVma(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
 uint64_t HelperFenceI(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
 uint64_t HelperWfi(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
+uint64_t HelperFpArith(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
+uint64_t HelperFpFma(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
+uint64_t HelperFpCmp(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
+uint64_t HelperFpCvt(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
+uint64_t HelperFpMarkDirty(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
 }
 
 // Returns the default production `RuntimeHelperTable` wired to `Machine`.

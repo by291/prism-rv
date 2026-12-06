@@ -124,8 +124,9 @@ target_link_libraries(prism_frontend
     prism_warnings
 )
 
-# C-ABI runtime helpers bridging core state, Sv39 MMU, SoftTLB, and stats.
+# C-ABI runtime helpers bridging core state, Sv39 MMU, SoftTLB, SoftFloat-3, and stats.
 add_library(prism_runtime STATIC
+  src/core/fp_helpers.cpp
   src/core/runtime_helpers.cpp
 )
 target_link_libraries(prism_runtime
@@ -219,6 +220,7 @@ add_executable(prism_unit_tests
   tests/unit/test_csr_trap.cpp
   tests/unit/test_decoder.cpp
   tests/unit/test_devices.cpp
+  tests/unit/test_fp_helpers.cpp
   tests/unit/test_ir.cpp
   tests/unit/test_jit_runtime.cpp
   tests/unit/test_machine_elf.cpp

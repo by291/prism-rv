@@ -622,6 +622,11 @@ RuntimeHelperTable MakeDefaultRuntimeHelpers() {
     table.sfence_vma = &HelperSfenceVma;
     table.fence_i = &HelperFenceI;
     table.wfi = &HelperWfi;
+    table.fp_arith = &HelperFpArith;
+    table.fp_fma = &HelperFpFma;
+    table.fp_cmp = &HelperFpCmp;
+    table.fp_cvt = &HelperFpCvt;
+    table.fp_mark_dirty = &HelperFpMarkDirty;
     return table;
 }
 
