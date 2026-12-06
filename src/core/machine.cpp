@@ -153,6 +153,30 @@ Result<size_t> ComputeDramBytes(size_t ram_mb) {
   return ram_mb * kBytesPerMb;
 }
 
+uint64_t ComputeWallWfiWaitUs(uint64_t ticks_left, uint64_t hz) noexcept {
+  constexpr uint64_t kMinWaitUs = 50ULL;
+  constexpr uint64_t kMaxWaitUs = 2000ULL;
+  constexpr uint64_t kUsPerSec = 1'000'000ULL;
+
+  if (ticks_left == 0ULL) {
+    return kMinWaitUs;
+  }
+
+  const uint64_t safe_hz = std::max<uint64_t>(1ULL, hz);
+  // Saturate at `kMaxWaitUs` (2 ms = 1/500 s) before multiplying so portable
+  // 64-bit arithmetic never overflows for arbitrary timer frequencies.
+  const uint64_t max_ticks_for_cap =
+      (safe_hz / 500ULL) + ((safe_hz % 500ULL) != 0ULL ? 1ULL : 0ULL);
+  if (ticks_left >= max_ticks_for_cap) {
+    return kMaxWaitUs;
+  }
+
+  const uint64_t us = (ticks_left <= (std::numeric_limits<uint64_t>::max() / kUsPerSec))
+                          ? ((ticks_left * kUsPerSec) / safe_hz)
+                          : (ticks_left / std::max<uint64_t>(1ULL, safe_hz / kUsPerSec));
+  return std::clamp(us, kMinWaitUs, kMaxWaitUs);
+}
+
 uint32_t BuildTbFlags(const CsrBank& csrs, const CpuState& cpu, Addr pc) noexcept {
   const uint32_t satp_active = ((csrs.Satp() >> csr::kSatpModeShift) != 0ULL) ? 1U : 0U;
   const uint32_t straddle = ((pc & kPageMask) == kStraddlePageOffset) ? 2U : 0U;
@@ -470,6 +494,11 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
   if (cfg.bios_path.empty() && !cfg.initrd_path.empty()) {
     return Status::Error(ErrorCode::INVALID_ARGUMENT,
                          "Machine: --initrd requires --bios (OpenSBI firmware)");
+  }
+
+  if (cfg.bios_path.empty() && !cfg.dtb_dump_path.empty()) {
+    return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                         "Machine: --dtb-dump requires --bios (OpenSBI firmware)");
   }
 
   auto dram_bytes_res = ComputeDramBytes(cfg.ram_mb);
@@ -995,12 +1024,26 @@ bool Machine::HandleWfiIdleSingleHart(Hart& hart, bool tty_active) {
 
   uint64_t next_timer = std::numeric_limits<uint64_t>::max();
   const uint64_t now = clint_.Mtime();
-  if ((hart.csrs.Mie() & csr::kIrqMtip) != 0ULL && clint_.Mtimecmp(0U) > now) {
-    next_timer = std::min(next_timer, clint_.Mtimecmp(0U));
+  if ((hart.csrs.Mie() & csr::kIrqMtip) != 0ULL) {
+    const uint64_t cmp = clint_.Mtimecmp(0U);
+    // In wall-clock mode, `mtime` can cross `mtimecmp` between `SyncIrqLines`
+    // and this check; wake immediately instead of treating the timer as absent.
+    if (cmp <= now) {
+      SyncIrqLines(hart);
+      hart.env.wfi_requested = false;
+      return true;
+    }
+    next_timer = std::min(next_timer, cmp);
   }
   if (isa_.Has(IsaExt::SSTC) && (hart.csrs.Menvcfg() & csr::kMenvcfgStce) != 0ULL &&
-      (hart.csrs.Mie() & csr::kIrqStip) != 0ULL && hart.csrs.Stimecmp() > now) {
-    next_timer = std::min(next_timer, hart.csrs.Stimecmp());
+      (hart.csrs.Mie() & csr::kIrqStip) != 0ULL) {
+    const uint64_t cmp = hart.csrs.Stimecmp();
+    if (cmp <= now) {
+      SyncIrqLines(hart);
+      hart.env.wfi_requested = false;
+      return true;
+    }
+    next_timer = std::min(next_timer, cmp);
   }
 
   if (gdb_stub_ != nullptr && gdb_stub_->PollRunning()) {
@@ -1072,11 +1115,7 @@ bool Machine::HandleWfiIdleSingleHart(Hart& hart, bool tty_active) {
       // Wait for real wall-clock deadline (in small slices so stdin/GDB remain responsive).
       const uint64_t cur = clint_.Mtime();
       if (next_timer > cur) {
-        const uint64_t ticks_left = next_timer - cur;
-        const uint64_t hz = std::max<uint64_t>(1ULL, clint_.WallClockHz());
-        const uint64_t us_left =
-            static_cast<uint64_t>((static_cast<unsigned __int128>(ticks_left) * 1'000'000ULL) / hz);
-        const uint64_t sleep_us = std::clamp<uint64_t>(us_left, 50ULL, 2000ULL);
+        const uint64_t sleep_us = ComputeWallWfiWaitUs(next_timer - cur, clint_.WallClockHz());
         std::this_thread::sleep_for(std::chrono::microseconds(sleep_us));
       }
       SyncIrqLines(hart);
@@ -1181,10 +1220,7 @@ bool Machine::HandleWfiIdleMultiHart(Hart& hart, bool tty_active) {
           // an IPI/PLIC wakeup without warping `mtime` ahead.
           const uint64_t cur = clint_.Mtime();
           const uint64_t ticks_left = (min_timer > cur) ? (min_timer - cur) : 0ULL;
-          const uint64_t hz = std::max<uint64_t>(1ULL, clint_.WallClockHz());
-          const uint64_t us_left = static_cast<uint64_t>(
-              (static_cast<unsigned __int128>(ticks_left) * 1'000'000ULL) / hz);
-          const uint64_t wait_us = std::clamp<uint64_t>(us_left, 50ULL, 2000ULL);
+          const uint64_t wait_us = ComputeWallWfiWaitUs(ticks_left, clint_.WallClockHz());
           wake_cv_.wait_for(lock, std::chrono::microseconds(wait_us), has_enabled_wake);
         } else if (!can_poll_stdin) {
           --sleeping_harts_;
@@ -1223,7 +1259,7 @@ bool Machine::HandleWfiIdleMultiHart(Hart& hart, bool tty_active) {
           min_timer = std::min(min_timer, hart_next_timer_[i]);
         }
       }
-      if (min_timer != std::numeric_limits<uint64_t>::max()) {
+      if (min_timer != std::numeric_limits<uint64_t>::max() && !clint_.WallClockEnabled()) {
         clint_.AdvanceTo(min_timer);
         wake_cv_.notify_all();
       }

@@ -16,6 +16,8 @@
 #include <string_view>
 #include <vector>
 
+#include <elfio/elfio.hpp>
+
 #include "core/isa_config.hpp"
 #include "core/machine.hpp"
 #include "core/status.hpp"
@@ -350,11 +352,21 @@ TEST(FdtBootTest, MachineFirmwareBootHandsOffA0A1A2AndExecutesKernel) {
     ASSERT_TRUE(out.good());
   }
 
-  // 1. `--initrd` without `--bios` must fail cleanly with `INVALID_ARGUMENT`.
+  // 1. `--initrd` or `--dtb-dump` without `--bios` must fail cleanly with `INVALID_ARGUMENT`.
   {
     prism::MachineConfig bad_cfg{};
     bad_cfg.kernel_path = kernel_path.string();
     bad_cfg.initrd_path = initrd_path.string();
+    bad_cfg.ram_mb = 16;
+    bad_cfg.enable_stdin = false;
+    auto bad_res = prism::Machine::Create(bad_cfg);
+    ASSERT_FALSE(bad_res.IsOk());
+    EXPECT_EQ(bad_res.GetStatus().Code(), ErrorCode::INVALID_ARGUMENT);
+  }
+  {
+    prism::MachineConfig bad_cfg{};
+    bad_cfg.kernel_path = kernel_path.string();
+    bad_cfg.dtb_dump_path = (tmp_dir / ("prism_unused_dtb_" + suffix + ".dtb")).string();
     bad_cfg.ram_mb = 16;
     bad_cfg.enable_stdin = false;
     auto bad_res = prism::Machine::Create(bad_cfg);
@@ -390,6 +402,163 @@ TEST(FdtBootTest, MachineFirmwareBootHandsOffA0A1A2AndExecutesKernel) {
     ASSERT_TRUE(rc.IsOk()) << rc.GetStatus().Message();
     EXPECT_EQ(rc.Value(), 0);
   }
+}
+
+TEST(FdtBootTest, ElfBiosAndKernelAutoDetectAndOverlapRejections) {
+  const auto tmp_dir = std::filesystem::temp_directory_path();
+  const std::string suffix = std::to_string(::getpid());
+  const auto elf_bios_path = tmp_dir / ("prism_elf_bios_" + suffix + ".elf");
+  const auto elf_kernel_ok_path = tmp_dir / ("prism_elf_kernel_ok_" + suffix + ".elf");
+  const auto elf_kernel_overlap_path = tmp_dir / ("prism_elf_kernel_ovl_" + suffix + ".elf");
+  const auto huge_bios_path = tmp_dir / ("prism_huge_bios_" + suffix + ".bin");
+  const auto huge_kernel_path = tmp_dir / ("prism_huge_kernel_" + suffix + ".bin");
+  const auto initrd_path = tmp_dir / ("prism_ovl_initrd_" + suffix + ".cpio");
+
+  struct CleanupGuard {
+    std::vector<std::filesystem::path> paths;
+    ~CleanupGuard() {
+      std::error_code ec;
+      for (const auto& p : paths) {
+        std::filesystem::remove(p, ec);
+      }
+    }
+  } cleanup{{elf_bios_path, elf_kernel_ok_path, elf_kernel_overlap_path, huge_bios_path,
+             huge_kernel_path, initrd_path}};
+
+  auto write_rv64_elf = [](const std::filesystem::path& path, uint64_t load_addr,
+                           const std::vector<uint8_t>& payload) {
+    ELFIO::elfio writer;
+    writer.create(ELFIO::ELFCLASS64, ELFIO::ELFDATA2LSB);
+    writer.set_os_abi(ELFIO::ELFOSABI_NONE);
+    writer.set_type(ELFIO::ET_EXEC);
+    writer.set_machine(ELFIO::EM_RISCV);
+
+    ELFIO::section* text = writer.sections.add(".text");
+    text->set_type(ELFIO::SHT_PROGBITS);
+    text->set_flags(ELFIO::SHF_ALLOC | ELFIO::SHF_EXECINSTR);
+    text->set_addr_align(4);
+    text->set_data(reinterpret_cast<const char*>(payload.data()), payload.size());
+
+    ELFIO::segment* seg = writer.segments.add();
+    seg->set_type(ELFIO::PT_LOAD);
+    seg->set_virtual_address(load_addr);
+    seg->set_physical_address(load_addr);
+    seg->set_flags(ELFIO::PF_R | ELFIO::PF_X);
+    seg->set_align(0x1000);
+    seg->add_section_index(text->get_index(), text->get_addr_align());
+
+    writer.set_entry(load_addr);
+    ASSERT_TRUE(writer.save(path.string()));
+  };
+
+  auto write_raw = [](const std::filesystem::path& path, size_t bytes, uint8_t fill) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    std::vector<uint8_t> buf(bytes, fill);
+    out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    ASSERT_TRUE(out.good());
+  };
+
+  constexpr uint64_t kDramBase = 0x8000'0000ULL;
+  constexpr size_t kDramSize = 8ULL * 1024ULL * 1024ULL;
+  const std::vector<uint8_t> bios_payload(256, 0x13);
+  const std::vector<uint8_t> kernel_payload(256, 0x33);
+
+  write_rv64_elf(elf_bios_path, kDramBase, bios_payload);
+  write_rv64_elf(elf_kernel_ok_path, kDramBase + prism::kLinuxKernelOffset, kernel_payload);
+  // ELF kernel linked at `0x8000'0080` overlaps BIOS `[0x8000'0000, 0x8000'0100)`.
+  write_rv64_elf(elf_kernel_overlap_path, kDramBase + 0x80ULL, kernel_payload);
+  // Raw BIOS exceeding 2 MiB overlaps `kLinuxKernelOffset`.
+  write_raw(huge_bios_path, static_cast<size_t>(prism::kLinuxKernelOffset) + 4096U, 0xAA);
+  // Raw kernel of 5 MiB fits in 8 MiB DRAM but overlaps DTB / initrd near top of DRAM.
+  write_raw(huge_kernel_path, 5ULL * 1024ULL * 1024ULL, 0xBB);
+  write_raw(initrd_path, 2ULL * 1024ULL * 1024ULL, 0xCC);
+
+  const IsaConfig isa = IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+
+  // 1. ELF64 BIOS + ELF64 kernel auto-detection succeeds and populates `FwDynamicInfo`.
+  {
+    prism::AddressSpace bus(kDramBase, kDramSize);
+    prism::BootLoadRequest req{};
+    req.bios_path = elf_bios_path.string();
+    req.kernel_path = elf_kernel_ok_path.string();
+    req.num_harts = 1U;
+    req.isa = isa;
+
+    auto res = prism::LoadFirmwareBootImages(req, bus);
+    ASSERT_TRUE(res.IsOk()) << res.GetStatus().Message();
+    EXPECT_EQ(res.Value().entry_pc, kDramBase);
+    EXPECT_EQ(res.Value().kernel_entry_pc, kDramBase + prism::kLinuxKernelOffset);
+  }
+
+  // 2. ELF64 kernel overlapping BIOS DRAM must be rejected with `INVALID_ARGUMENT`.
+  {
+    prism::AddressSpace bus(kDramBase, kDramSize);
+    prism::BootLoadRequest req{};
+    req.bios_path = elf_bios_path.string();
+    req.kernel_path = elf_kernel_overlap_path.string();
+    req.num_harts = 1U;
+    req.isa = isa;
+
+    auto res = prism::LoadFirmwareBootImages(req, bus);
+    ASSERT_FALSE(res.IsOk());
+    EXPECT_EQ(res.GetStatus().Code(), ErrorCode::INVALID_ARGUMENT);
+  }
+
+  // 3. Raw BIOS overlapping `kLinuxKernelOffset` must be rejected with `INVALID_ARGUMENT`.
+  {
+    prism::AddressSpace bus(kDramBase, kDramSize);
+    prism::BootLoadRequest req{};
+    req.bios_path = huge_bios_path.string();
+    req.kernel_path = elf_kernel_ok_path.string();
+    req.num_harts = 1U;
+    req.isa = isa;
+
+    auto res = prism::LoadFirmwareBootImages(req, bus);
+    ASSERT_FALSE(res.IsOk());
+    EXPECT_EQ(res.GetStatus().Code(), ErrorCode::INVALID_ARGUMENT);
+  }
+
+  // 4. Kernel overlapping initrd and kernel overlapping DTB must both be rejected.
+  {
+    prism::AddressSpace bus(kDramBase, kDramSize);
+    prism::BootLoadRequest req{};
+    req.bios_path = elf_bios_path.string();
+    req.kernel_path = huge_kernel_path.string();
+    req.initrd_path = initrd_path.string();
+    req.num_harts = 1U;
+    req.isa = isa;
+
+    auto res = prism::LoadFirmwareBootImages(req, bus);
+    ASSERT_FALSE(res.IsOk());
+    EXPECT_EQ(res.GetStatus().Code(), ErrorCode::INVALID_ARGUMENT);
+  }
+  {
+    prism::AddressSpace bus(kDramBase, 6ULL * 1024ULL * 1024ULL);
+    prism::BootLoadRequest req{};
+    req.bios_path = elf_bios_path.string();
+    req.kernel_path = huge_kernel_path.string();
+    req.num_harts = 1U;
+    req.isa = isa;
+
+    auto res = prism::LoadFirmwareBootImages(req, bus);
+    ASSERT_FALSE(res.IsOk());
+    EXPECT_EQ(res.GetStatus().Code(), ErrorCode::INVALID_ARGUMENT);
+  }
+}
+
+TEST(FdtBootTest, BuildVirtFdtOrdersZbbBeforeSstcInCanonicalIsaString) {
+  VirtFdtConfig cfg{};
+  cfg.dram_base = 0x8000'0000ULL;
+  cfg.dram_size = 128ULL * 1024ULL * 1024ULL;
+  cfg.num_harts = 1U;
+  cfg.isa = IsaConfig::Parse("rv64gc_zicntr_zbb_sstc").Value();
+
+  auto dtb_res = BuildVirtFdt(cfg);
+  ASSERT_TRUE(dtb_res.IsOk()) << dtb_res.GetStatus().Message();
+  const std::vector<uint8_t>& dtb = dtb_res.Value();
+
+  const std::string_view raw(reinterpret_cast<const char*>(dtb.data()), dtb.size());
+  EXPECT_NE(raw.find("rv64imafdc_zicsr_zifencei_zicntr_zbb_sstc"), std::string_view::npos);
 }
 
 }  // namespace

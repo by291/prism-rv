@@ -86,8 +86,8 @@ void BuildIsaProperties(const IsaConfig& isa, std::string& isa_str,
       {IsaExt::ZICSR, nullptr, "zicsr"},
       {IsaExt::ZIFENCEI, nullptr, "zifencei"},
       {IsaExt::ZICNTR, nullptr, "zicntr"},
-      {IsaExt::SSTC, nullptr, "sstc"},
       {IsaExt::ZBB, nullptr, "zbb"},
+      {IsaExt::SSTC, nullptr, "sstc"},
   }};
 
   for (const ExtMapping& m : kMappings) {

@@ -72,13 +72,20 @@ void Clint::EnableWallClock(uint64_t freq_hz) noexcept {
 }
 
 uint64_t Clint::WallClockTicks() const noexcept {
+  constexpr uint64_t kNsPerSec = 1'000'000'000ULL;
   const auto elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                               std::chrono::steady_clock::now() - wall_clock_epoch_)
                               .count();
   const uint64_t ns = (elapsed_ns > 0) ? static_cast<uint64_t>(elapsed_ns) : 0ULL;
-  // Scale nanoseconds to `wall_clock_hz_` without 64-bit overflow via 128-bit math.
-  return static_cast<uint64_t>((static_cast<unsigned __int128>(ns) * wall_clock_hz_) /
-                               1'000'000'000ULL);
+
+  // Compute `(ns * wall_clock_hz_) / 1e9` in portable standard C++20 64-bit
+  // arithmetic without `__int128`: both `rem_ns` and `hz_mod` are `< 1e9`, so
+  // `rem_ns * hz_mod < 1e18 < UINT64_MAX` for every possible `wall_clock_hz_`.
+  const uint64_t secs = ns / kNsPerSec;
+  const uint64_t rem_ns = ns % kNsPerSec;
+  const uint64_t hz_div = wall_clock_hz_ / kNsPerSec;
+  const uint64_t hz_mod = wall_clock_hz_ % kNsPerSec;
+  return secs * wall_clock_hz_ + rem_ns * hz_div + (rem_ns * hz_mod) / kNsPerSec;
 }
 
 uint64_t Clint::Mtime() const noexcept {

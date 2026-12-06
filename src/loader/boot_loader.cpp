@@ -161,8 +161,18 @@ Result<BootLoadResult> LoadFirmwareBootImages(const BootLoadRequest& req, Addres
     if (!elf_res.IsOk()) {
       return elf_res.GetStatus();
     }
-    kernel_entry = elf_res.Value().entry_pc;
-    kernel_end = elf_res.Value().max_paddr;
+    const LoadedElf& kernel_elf = elf_res.Value();
+    // Reject any ELF64 kernel whose segments or entry point overlap the loaded
+    // BIOS region `[dram_base, bios_end)`.
+    if (kernel_elf.min_paddr < bios_end || kernel_elf.entry_pc < bios_end) {
+      return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
+                            "LoadFirmwareBootImages: ELF kernel '{}' (min_paddr=0x{:x}, "
+                            "entry=0x{:x}) overlaps BIOS region [0x{:x}, 0x{:x})",
+                            req.kernel_path, kernel_elf.min_paddr, kernel_elf.entry_pc, dram_base,
+                            bios_end);
+    }
+    kernel_entry = kernel_elf.entry_pc;
+    kernel_end = kernel_elf.max_paddr;
   } else {
     auto kernel_size_res = LoadRawBinary(req.kernel_path, bus, kernel_default_addr);
     if (!kernel_size_res.IsOk()) {
@@ -283,6 +293,7 @@ Result<BootLoadResult> LoadFirmwareBootImages(const BootLoadRequest& req, Addres
                             req.dtb_dump_path);
     }
     dump.write(reinterpret_cast<const char*>(dtb.data()), static_cast<std::streamsize>(dtb.size()));
+    dump.flush();
     if (!dump.good()) {
       return Status::Errorf(ErrorCode::IO_ERROR,
                             "LoadFirmwareBootImages: failed to write --dtb-dump '{}'",

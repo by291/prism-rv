@@ -19,10 +19,11 @@
 
 namespace prism {
 
-// Entry point, highest loaded physical end address, and optional HTIF `tohost`
-// address extracted from an RV64 ELF64 binary.
+// Entry point, physical load bounds, and optional HTIF `tohost` address
+// extracted from an RV64 ELF64 binary.
 struct LoadedElf {
   Addr entry_pc = 0;
+  Addr min_paddr = 0;  // Lowest `PT_LOAD` physical start address (`0` if none).
   Addr max_paddr = 0;  // Exclusive end address of the highest `PT_LOAD` segment.
   std::optional<Addr> tohost_addr;
 };
