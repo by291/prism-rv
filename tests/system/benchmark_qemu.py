@@ -45,7 +45,12 @@ class RunResult:
 
 def compile_compute_bench(out_elf: Path) -> None:
     """Compile freestanding compute_bench.c into `out_elf` using riscv64-elf-gcc."""
-    cc = shutil.which("riscv64-elf-gcc") or "/opt/homebrew/bin/riscv64-elf-gcc"
+    cc = (
+        shutil.which("riscv64-elf-gcc")
+        or shutil.which("riscv64-unknown-elf-gcc")
+        or shutil.which("riscv64-linux-gnu-gcc")
+        or "/opt/homebrew/bin/riscv64-elf-gcc"
+    )
     if not (shutil.which(cc) or os.path.isfile(cc)):
         raise RuntimeError(
             "riscv64-elf-gcc not found (install via: brew install riscv64-elf-gcc)"

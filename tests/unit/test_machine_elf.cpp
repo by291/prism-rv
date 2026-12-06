@@ -20,6 +20,7 @@
 #include "core/status.hpp"
 #include "core/types.hpp"
 #include "devices/uart16550.hpp"
+#include "jit/jit_target.hpp"
 #include "loader/elf_loader.hpp"
 #include "machine/machine.hpp"
 #include "mmu/address_space.hpp"
@@ -33,6 +34,15 @@ using prism::Machine;
 using prism::MachineConfig;
 using prism::PrivMode;
 using prism::RegIdx;
+
+// Returns the execution modes available on this host (`IR_INTERP` + `JIT` when
+// a native JIT backend is built; `IR_INTERP` alone on pre-6B `x86_64` hosts).
+std::vector<MachineConfig::ExecMode> SupportedExecModes() {
+  if (prism::HostHasJitBackend()) {
+    return {MachineConfig::ExecMode::IR_INTERP, MachineConfig::ExecMode::JIT};
+  }
+  return {MachineConfig::ExecMode::IR_INTERP};
+}
 
 constexpr Addr kDramBase = 0x8000'0000ULL;
 constexpr Addr kUartBase = 0x1000'0000ULL;
@@ -330,7 +340,7 @@ TEST(MachineElfTest, HelloUartAndHtifPassInIrInterpAndJit) {
   WriteRv64Elf(elf_file.path, kDramBase, kDramBase, kDramBase, code, /*extra_bss_bytes=*/0x2000,
                kTohostAddr);
 
-  for (const auto mode : {MachineConfig::ExecMode::IR_INTERP, MachineConfig::ExecMode::JIT}) {
+  for (const auto mode : SupportedExecModes()) {
     std::string uart_out;
     MachineConfig cfg;
     cfg.kernel_path = elf_file.path.string();
@@ -467,7 +477,7 @@ TEST(MachineElfTest, SupervisorSstcTimerInterruptViaWfiInIrInterpAndJit) {
   WriteRv64Elf(elf_file.path, kDramBase, kDramBase, kDramBase, image,
                /*extra_bss_bytes=*/0x2000, kTohostAddr);
 
-  for (const auto mode : {MachineConfig::ExecMode::IR_INTERP, MachineConfig::ExecMode::JIT}) {
+  for (const auto mode : SupportedExecModes()) {
     std::string uart_out;
     MachineConfig cfg;
     cfg.kernel_path = elf_file.path.string();
@@ -500,7 +510,7 @@ TEST(MachineElfTest, HtifFailureCodeAndMaxInsnsTermination) {
     WriteRv64Elf(fail_elf.path, kDramBase, kDramBase, kDramBase, code, 0x2000, kTohostAddr);
   }
 
-  for (const auto mode : {MachineConfig::ExecMode::IR_INTERP, MachineConfig::ExecMode::JIT}) {
+  for (const auto mode : SupportedExecModes()) {
     MachineConfig cfg;
     cfg.kernel_path = fail_elf.path.string();
     cfg.ram_mb = 4;
@@ -523,7 +533,7 @@ TEST(MachineElfTest, HtifFailureCodeAndMaxInsnsTermination) {
     WriteRv64Elf(spin_elf.path, kDramBase, kDramBase, kDramBase, code);
   }
 
-  for (const auto mode : {MachineConfig::ExecMode::IR_INTERP, MachineConfig::ExecMode::JIT}) {
+  for (const auto mode : SupportedExecModes()) {
     MachineConfig cfg;
     cfg.kernel_path = spin_elf.path.string();
     cfg.ram_mb = 4;
@@ -635,7 +645,7 @@ TEST(MachineElfTest, UartRxInterruptViaPlicInSupervisorMode) {
 
   WriteRv64Elf(elf_file.path, kDramBase, kDramBase, kDramBase, image, 0x2000, kTohostAddr);
 
-  for (const auto mode : {MachineConfig::ExecMode::IR_INTERP, MachineConfig::ExecMode::JIT}) {
+  for (const auto mode : SupportedExecModes()) {
     std::string uart_out;
     MachineConfig cfg;
     cfg.kernel_path = elf_file.path.string();
@@ -742,7 +752,7 @@ TEST(MachineElfTest, Sv39PagingSmcAndFenceIInIrInterpAndJit) {
 
   WriteRv64Elf(elf_file.path, kDramBase, kDramBase, kDramBase, image, 0x5000, kTohostAddr);
 
-  for (const auto mode : {MachineConfig::ExecMode::IR_INTERP, MachineConfig::ExecMode::JIT}) {
+  for (const auto mode : SupportedExecModes()) {
     std::string uart_out;
     MachineConfig cfg;
     cfg.kernel_path = elf_file.path.string();
@@ -805,6 +815,10 @@ TEST(MachineElfTest, FenceIWithoutSmcPreservesCodeCacheAndTracksTlbHits) {
   cfg.enable_inline_stats = true;
   cfg.enable_htif = true;
   cfg.enable_stdin = false;
+
+  if (!prism::HostHasJitBackend()) {
+    GTEST_SKIP() << "Host JIT backend not yet implemented for this architecture";
+  }
 
   auto machine_res = Machine::Create(cfg);
   ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
@@ -884,7 +898,7 @@ TEST(MachineElfTest, ClosedStdinHaltsCleanlyOnWfi) {
     WriteRv64Elf(closed_before_wfi_elf.path, kDramBase, kDramBase, kDramBase, code);
   }
 
-  for (const auto mode : {MachineConfig::ExecMode::IR_INTERP, MachineConfig::ExecMode::JIT}) {
+  for (const auto mode : SupportedExecModes()) {
     {
       MachineConfig cfg;
       cfg.kernel_path = closed_from_start_elf.path.string();
@@ -943,7 +957,7 @@ TEST(MachineElfTest, DirectUnchainedAtMaxInsnsDoesNotSpeculativelyFaultNextPc) {
   PushU32(code, EncodeJal(-8, 0));
   WriteRv64Elf(elf_file.path, kDramBase, kDramBase, kDramBase, code);
 
-  for (const auto mode : {MachineConfig::ExecMode::IR_INTERP, MachineConfig::ExecMode::JIT}) {
+  for (const auto mode : SupportedExecModes()) {
     MachineConfig cfg;
     cfg.kernel_path = elf_file.path.string();
     cfg.ram_mb = 4;
@@ -1097,7 +1111,7 @@ TEST(MachineElfTest, DefaultIsaRv64gcExecutesFpAndDynamicFrmAndFsTbCacheInvalida
 
   WriteRv64Elf(elf_file.path, kDramBase, kDramBase, kTohostAddr, code);
 
-  for (const auto mode : {MachineConfig::ExecMode::IR_INTERP, MachineConfig::ExecMode::JIT}) {
+  for (const auto mode : SupportedExecModes()) {
     MachineConfig cfg;
     cfg.kernel_path = elf_file.path.string();
     cfg.ram_mb = 4;
@@ -1150,7 +1164,7 @@ TEST(MachineElfTest, Rv64imacIsaStrictlyTrapsFpInstructionsEndToEnd) {
 
   WriteRv64Elf(elf_file.path, kDramBase, kDramBase, kTohostAddr, code);
 
-  for (const auto mode : {MachineConfig::ExecMode::IR_INTERP, MachineConfig::ExecMode::JIT}) {
+  for (const auto mode : SupportedExecModes()) {
     MachineConfig cfg;
     cfg.kernel_path = elf_file.path.string();
     cfg.isa_str = "rv64imac_zicsr_zifencei_zicntr_sstc";

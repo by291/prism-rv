@@ -30,6 +30,7 @@
 #include "debug/gdb_rsp.hpp"
 #include "debug/gdb_stub.hpp"
 #include "debug/gdb_target.hpp"
+#include "jit/jit_target.hpp"
 #include "machine/machine.hpp"
 
 namespace {
@@ -715,7 +716,14 @@ class TestRspClient {
 
 }  // namespace
 
-class GdbMachineTest : public ::testing::TestWithParam<prism::MachineConfig::ExecMode> {};
+class GdbMachineTest : public ::testing::TestWithParam<prism::MachineConfig::ExecMode> {
+ protected:
+  void SetUp() override {
+    if (GetParam() == prism::MachineConfig::ExecMode::JIT && !prism::HostHasJitBackend()) {
+      GTEST_SKIP() << "Host JIT backend not yet implemented for this architecture";
+    }
+  }
+};
 
 TEST_P(GdbMachineTest, EntryPauseInspectStepBreakpointStepOverAndDetach) {
   constexpr uint64_t kEntry = 0x8000'0000ULL;
@@ -892,6 +900,10 @@ INSTANTIATE_TEST_SUITE_P(BothBackends, GdbMachineTest,
                                            prism::MachineConfig::ExecMode::IR_INTERP));
 
 TEST(GdbMachineReviewFixesTest, WarmedJumpCacheEvictedOnIndirectTargetBreakpoint) {
+  if (!prism::HostHasJitBackend()) {
+    GTEST_SKIP() << "Host JIT backend not yet implemented for this architecture";
+  }
+
   constexpr uint64_t kEntry = 0x8000'0000ULL;
   // Loop that repeatedly invokes indirect callee at `+24` (`0x8000_0018`) to warm `JumpCache`:
   //   +0:  auipc x12, 0
@@ -959,7 +971,8 @@ TEST(GdbMachineReviewFixesTest, NowaitLateAttachWakesWfiWithoutUnsolicitedStop) 
   prism::MachineConfig cfg;
   cfg.kernel_path = elf_path;
   cfg.ram_mb = 8;
-  cfg.exec_mode = prism::MachineConfig::ExecMode::JIT;
+  cfg.exec_mode = prism::HostHasJitBackend() ? prism::MachineConfig::ExecMode::JIT
+                                             : prism::MachineConfig::ExecMode::IR_INTERP;
   cfg.enable_stdin = false;
   cfg.gdb_listen = "127.0.0.1:0";
   cfg.gdb_wait = false;  // `--gdb-nowait`: enter WFI immediately before client attaches.
@@ -992,6 +1005,10 @@ TEST(GdbMachineReviewFixesTest, NowaitLateAttachWakesWfiWithoutUnsolicitedStop) 
 }
 
 TEST(GdbMachineReviewFixesTest, GdbWriteFrmInvalidFlushesVaddrCacheAndTrapsDynamicFp) {
+  if (!prism::HostHasJitBackend()) {
+    GTEST_SKIP() << "Host JIT backend not yet implemented for this architecture";
+  }
+
   constexpr uint64_t kEntry = 0x8000'0000ULL;
   // Program in M-mode:
   //   +0:  auipc x5, 0

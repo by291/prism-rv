@@ -34,6 +34,17 @@ struct JitBackendOptions {
 // Returns the host ISA selected at configure/compile time.
 HostArch CurrentHostArch() noexcept;
 
+// Returns true iff this build includes a native JIT backend for the active
+// host architecture (`ARM64` today; `X86_64` once Phase 6B lands). Hosts
+// returning `false` remain fully functional in `IR_INTERP` mode.
+inline constexpr bool HostHasJitBackend() noexcept {
+#if defined(PRISM_HOST_ARM64)
+  return true;
+#else
+  return false;
+#endif
+}
+
 // Returns the lazily created, process-wide shared immutable `JitTrampoline`
 // for the current host ISA (zero per-hart `JitMemory` duplication).
 Result<const JitTrampoline*> GetSharedHostTrampoline();

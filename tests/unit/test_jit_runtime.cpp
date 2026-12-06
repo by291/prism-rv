@@ -1722,6 +1722,16 @@ TEST(JitRuntimeTest, Arm64BackendDynamicSpillFrameExceeds512BytesAndChainsCleanl
   }
 }
 
+#else   // !defined(PRISM_HOST_ARM64)
+
+TEST(JitRuntimeTest, UnimplementedHostJitReportsUnimplementedStatus) {
+  EXPECT_FALSE(prism::HostHasJitBackend());
+
+  const auto tramp_res = prism::GetSharedHostTrampoline();
+  ASSERT_FALSE(tramp_res.IsOk());
+  EXPECT_EQ(tramp_res.GetStatus().Code(), prism::ErrorCode::UNIMPLEMENTED);
+}
+
 #endif  // defined(PRISM_HOST_ARM64)
 
 }  // namespace

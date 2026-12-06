@@ -24,6 +24,7 @@
 #include "devices/plic.hpp"
 #include "devices/sifive_test.hpp"
 #include "devices/uart16550.hpp"
+#include "jit/jit_target.hpp"
 #include "machine/machine.hpp"
 #include "mmu/address_space.hpp"
 
@@ -263,7 +264,14 @@ TEST(SmpTest, ConfigValidationRejectsOutOfRangeHartsAndSmpGdb) {
   }
 }
 
-class SmpModeTest : public ::testing::TestWithParam<MachineConfig::ExecMode> {};
+class SmpModeTest : public ::testing::TestWithParam<MachineConfig::ExecMode> {
+ protected:
+  void SetUp() override {
+    if (GetParam() == MachineConfig::ExecMode::JIT && !prism::HostHasJitBackend()) {
+      GTEST_SKIP() << "Host JIT backend not yet implemented for this architecture";
+    }
+  }
+};
 
 TEST_P(SmpModeTest, FourHartAtomicContentionExactness) {
   constexpr uint32_t kNumHarts = 4U;
@@ -471,6 +479,10 @@ INSTANTIATE_TEST_SUITE_P(SmpExecModes, SmpModeTest,
                                            MachineConfig::ExecMode::IR_INTERP));
 
 TEST(SmpTest, CrossHartLiveSmcInvalidatesHotLoop) {
+  if (!prism::HostHasJitBackend()) {
+    GTEST_SKIP() << "Host JIT backend not yet implemented for this architecture";
+  }
+
   // Proves wait-free Dekker remote `SoftTlbEntry::write_tag` shootdown +
   // per-hart cross-hart SMC invalidation WITHOUT any guest `fence.i`:
   //   1. Hart 0 first writes a dummy word into `kHotCodePage + 0xFF8` to warm
@@ -646,7 +658,8 @@ TEST(SmpTest, Hart0WfiPollsStdinWhileSiblingHartRemainsActive) {
   cfg.kernel_path = elf.Path();
   cfg.ram_mb = 4;
   cfg.num_harts = 2;
-  cfg.exec_mode = MachineConfig::ExecMode::JIT;
+  cfg.exec_mode = prism::HostHasJitBackend() ? MachineConfig::ExecMode::JIT
+                                             : MachineConfig::ExecMode::IR_INTERP;
   cfg.enable_stdin = true;
 
   auto machine_res = Machine::Create(cfg);

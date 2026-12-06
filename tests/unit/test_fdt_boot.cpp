@@ -9,6 +9,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -22,6 +23,7 @@
 #include "core/isa_config.hpp"
 #include "core/status.hpp"
 #include "devices/sifive_test.hpp"
+#include "jit/jit_target.hpp"
 #include "loader/boot_loader.hpp"
 #include "loader/fdt_builder.hpp"
 #include "machine/machine.hpp"
@@ -41,12 +43,46 @@ uint32_t ReadBe32(const std::vector<uint8_t>& buf, size_t offset) noexcept {
          (static_cast<uint32_t>(buf[offset + 2U]) << 8) | static_cast<uint32_t>(buf[offset + 3U]);
 }
 
-// Invokes `/opt/homebrew/bin/dtc -I dtb -O dts` when available on the host to
-// validate binary DTB conformance against the official Device Tree Compiler.
+// Locates an executable `dtc` binary across standard Linux/macOS locations and
+// `$PATH` so DTB schema verification runs identically on Ubuntu and macOS.
+std::string FindDtcExecutable() {
+  for (const char* candidate : {"/usr/bin/dtc", "/usr/local/bin/dtc", "/opt/homebrew/bin/dtc"}) {
+    if (::access(candidate, X_OK) == 0) {
+      return candidate;
+    }
+  }
+
+  const char* path_env = std::getenv("PATH");
+  if (path_env == nullptr) {
+    return {};
+  }
+
+  std::string_view remaining(path_env);
+  while (!remaining.empty()) {
+    const size_t sep = remaining.find(':');
+    const std::string_view dir =
+        (sep == std::string_view::npos) ? remaining : remaining.substr(0, sep);
+    if (!dir.empty()) {
+      const std::filesystem::path candidate = std::filesystem::path(dir) / "dtc";
+      if (::access(candidate.c_str(), X_OK) == 0) {
+        return candidate.string();
+      }
+    }
+
+    if (sep == std::string_view::npos) {
+      break;
+    }
+    remaining.remove_prefix(sep + 1U);
+  }
+  return {};
+}
+
+// Invokes `dtc -I dtb -O dts` when available on the host to validate binary
+// DTB conformance against the official Device Tree Compiler.
 bool DecompileDtbWithDtc(const std::vector<uint8_t>& dtb, const std::string& tag,
                          std::string& dts_out) {
-  constexpr const char* kDtcPath = "/opt/homebrew/bin/dtc";
-  if (!std::filesystem::exists(kDtcPath)) {
+  const std::string dtc_path = FindDtcExecutable();
+  if (dtc_path.empty()) {
     return false;
   }
 
@@ -61,7 +97,7 @@ bool DecompileDtbWithDtc(const std::vector<uint8_t>& dtb, const std::string& tag
   }
 
   const std::string cmd =
-      std::string(kDtcPath) + " -q -I dtb -O dts \"" + dtb_path.string() + "\" 2>&1";
+      "\"" + dtc_path + "\" -q -I dtb -O dts \"" + dtb_path.string() + "\" 2>&1";
   FILE* pipe = ::popen(cmd.c_str(), "r");
   EXPECT_NE(pipe, nullptr);
   dts_out.clear();
@@ -385,6 +421,8 @@ TEST(FdtBootTest, MachineFirmwareBootHandsOffA0A1A2AndExecutesKernel) {
     cfg.cmdline = "console=ttyS0";
     cfg.ram_mb = 16;
     cfg.num_harts = 2U;
+    cfg.exec_mode = prism::HostHasJitBackend() ? prism::MachineConfig::ExecMode::JIT
+                                               : prism::MachineConfig::ExecMode::IR_INTERP;
     cfg.enable_stdin = false;
 
     auto mach_res = prism::Machine::Create(cfg);

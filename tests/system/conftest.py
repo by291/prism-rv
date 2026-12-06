@@ -101,6 +101,8 @@ def resolve_opensbi_bios(linux_dir: Optional[Path] = None) -> Optional[Path]:
             Path("/opt/homebrew/share/qemu/opensbi-riscv64-generic-fw_dynamic.bin"),
             Path("/usr/local/share/qemu/opensbi-riscv64-generic-fw_dynamic.bin"),
             Path("/usr/share/qemu/opensbi-riscv64-generic-fw_dynamic.bin"),
+            Path("/usr/lib/riscv64-linux-gnu/opensbi/generic/fw_dynamic.bin"),
+            Path("/usr/share/opensbi/lp64/generic/firmware/fw_dynamic.bin"),
         ]
     )
     for candidate in candidates:

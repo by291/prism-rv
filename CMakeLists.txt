@@ -16,6 +16,7 @@ find_package(elfio CONFIG REQUIRED)
 find_package(fmt CONFIG REQUIRED)
 find_package(GTest CONFIG REQUIRED)
 find_package(spdlog CONFIG REQUIRED)
+find_package(Threads REQUIRED)
 
 # Verify every imported vcpkg target name at configure time so downstream
 # subsystems can link them directly without target-name mismatches.
@@ -103,6 +104,7 @@ target_link_libraries(prism_devices
     prism_core
     prism_mmu
   PRIVATE
+    Threads::Threads
     prism_warnings
 )
 # VirtIO ring indices use `std::atomic_ref<uint16_t>` over `uint8_t`-backed DRAM.
@@ -246,6 +248,7 @@ target_link_libraries(prism_machine
   PUBLIC
     prism_core
   PRIVATE
+    Threads::Threads
     prism_debug
     prism_devices
     prism_frontend
@@ -302,6 +305,7 @@ target_link_libraries(prism_unit_tests PRIVATE
   prism_mmu
   prism_runtime
   prism_warnings
+  Threads::Threads
   elfio::elfio
   GTest::gtest_main
 )
