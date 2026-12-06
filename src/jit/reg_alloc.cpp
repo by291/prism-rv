@@ -292,7 +292,6 @@ void AllocateRegisters(const IrBlock& block, const TargetRegInfo& target,
                        RegAllocResult& out_result) {
   out_result.locations.assign(block.temp_count, TempLocation{});
   out_result.spill_bytes_needed = 0U;
-  out_result.used_callee_saved_mask = 0U;
 
   BuildLiveIntervals(block, elided_temps, scratch);
   const std::vector<LiveInterval>& intervals = scratch.intervals;
@@ -322,9 +321,6 @@ void AllocateRegisters(const IrBlock& block, const TargetRegInfo& target,
         .reg = assign.reg,
         .spill_offset = 0,
     };
-    if (assign.is_callee_pool && assign.reg < 32) {
-      out_result.used_callee_saved_mask |= (uint32_t{1} << assign.reg);
-    }
   }
 
   const uint32_t slot_bytes = target.spill_slot_bytes == 0 ? 8U : target.spill_slot_bytes;

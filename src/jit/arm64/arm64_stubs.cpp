@@ -55,7 +55,7 @@ void EmitLoadPcRelAddr(EmitCtx& ctx, const asmjit::a64::GpX& rd, const asmjit::a
   ctx.Check(ctx.a.add(rd, rd, scratch), "add pc_page_base delta");
 }
 
-void EmitMoveArgsToCAbi(EmitCtx& ctx, const IrTemp* args, uint8_t argc) {
+void EmitMoveArgsToCAbi(EmitCtx& ctx, const IrTemp* args, uint8_t argc, bool zero_unused) {
   const uint8_t count = std::min<uint8_t>(argc, 4);
   std::array<uint8_t, 4> cur_reg{};
   std::array<bool, 4> is_reg{};
@@ -129,10 +129,12 @@ void EmitMoveArgsToCAbi(EmitCtx& ctx, const IrTemp* args, uint8_t argc) {
     }
   }
 
-  // Phase 3: Zero unused argument slots and set `x0 = CpuState*` (`x19`) last
-  // so `x0` cannot be clobbered before it is read as an argument source.
-  for (uint8_t i = count; i < 4; ++i) {
-    ctx.Check(ctx.a.movz(asmjit::a64::x(1U + i), 0), "zero unused c_arg");
+  // Phase 3: Optionally zero unused argument slots and set `x0 = CpuState*` (`x19`)
+  // last so `x0` cannot be clobbered before it is read as an argument source.
+  if (zero_unused) {
+    for (uint8_t i = count; i < 4; ++i) {
+      ctx.Check(ctx.a.movz(asmjit::a64::x(1U + i), 0), "zero unused c_arg");
+    }
   }
   ctx.Check(ctx.a.mov(asmjit::a64::x0, asmjit::a64::x19), "mov x0, x19");
 }
@@ -243,13 +245,34 @@ void EmitHelperBlrAndTrapCheck(EmitCtx& ctx, uint64_t fn_addr) {
       ctx.a.str(asmjit::a64::x20, asmjit::a64::ptr(asmjit::a64::x19, kSliceStartBudgetOffset)),
       "sync slice_start_budget after helper");
 
+#ifndef NDEBUG
+  // Enforce the `x21` (`tlb_ptr`) reload contract in debug/sanitizer builds:
+  // any helper that switches `cpu->tlb_ptr` (`HelperCsr`, `HelperMret`,
+  // `HelperSret`) MUST set `cpu->exec_budget = 0` so the TB exits before any
+  // subsequent SoftTLB probe runs. Skip when `cpu->tlb_ptr == nullptr` (unit
+  // tests using the trampoline's dummy empty TLB fallback).
+  const asmjit::Label tlb_ptr_ok = ctx.a.newLabel();
+  ctx.Check(ctx.a.cmp(asmjit::a64::x20, 0), "cmp dbg tlb_ptr budget");
+  ctx.Check(ctx.a.b_le(tlb_ptr_ok), "b.le dbg tlb_ptr ok");
+  ctx.Check(ctx.a.ldr(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kTlbPtrOffset)),
+            "ldr dbg tlb_ptr");
+  ctx.Check(ctx.a.cbz(asmjit::a64::x16, tlb_ptr_ok), "cbz dbg null tlb_ptr");
+  ctx.Check(ctx.a.cmp(asmjit::a64::x16, asmjit::a64::x21), "cmp dbg tlb_ptr");
+  ctx.Check(ctx.a.b_eq(tlb_ptr_ok), "b.eq dbg tlb_ptr ok");
+  ctx.Check(ctx.a.brk(0x544CU), "brk dbg stale x21 tlb_ptr");
+  ctx.Check(ctx.a.bind(tlb_ptr_ok), "bind dbg tlb_ptr ok");
+#endif
+
   ctx.Check(ctx.a.ldrb(asmjit::a64::w16, asmjit::a64::ptr(asmjit::a64::x19, kTrapPendingOffset)),
             "ldrb trap_pending");
   ctx.Check(ctx.a.cbnz(asmjit::a64::w16, ctx.exit_trap_label), "cbnz exit_trap");
 }
 
-asmjit::a64::GpX EmitSoftTlbFastPath(EmitCtx& ctx, const IrInst& inst, bool is_store,
-                                     const asmjit::Label& slow_label) {
+SoftTlbFastRegs EmitSoftTlbFastPath(EmitCtx& ctx, const IrInst& inst, bool is_store,
+                                    const asmjit::Label& slow_label) {
+  static_assert((kInvalidTlbTag & 1ULL) != 0ULL,
+                "Spilled SoftTLB fast path uses bit 0 to reject kInvalidTlbTag");
+
   asmjit::a64::Assembler& a = ctx.a;
   const MemWidth width = static_cast<MemWidth>(inst.subop);
   const uint8_t size = MemWidthBytes(width);
@@ -284,9 +307,22 @@ asmjit::a64::GpX EmitSoftTlbFastPath(EmitCtx& ctx, const IrInst& inst, bool is_s
   ctx.Check(a.ldr(asmjit::a64::x17,
                   asmjit::a64::ptr(asmjit::a64::x16, is_store ? kWriteTagOffset : kReadTagOffset)),
             "ldr tlb_tag");
-  ctx.Check(a.and_(asmjit::a64::x28, vaddr_reg, ~uint64_t{kPageMask}), "and page_vaddr");
-  ctx.Check(a.cmp(asmjit::a64::x17, asmjit::a64::x28), "cmp tlb_tag");
-  ctx.Check(a.b_ne(slow_label), "b.ne tlb_miss");
+
+  if (src1_loc.is_spilled) {
+    // Preserve `vaddr_reg` (`x28`) across tag comparison so a spilled address
+    // never pays a second stack reload:
+    //   1. Reject `kInvalidTlbTag` via bit 0 (every valid tag has bits [11:0] == 0).
+    //   2. Compare upper page bits `[63:12]` via `eor` + `tst #~0xFFF`.
+    ctx.Check(a.tbnz(asmjit::a64::x17, 0, slow_label), "tbnz tlb_invalid");
+    ctx.Check(a.eor(asmjit::a64::x17, asmjit::a64::x17, vaddr_reg), "eor tlb_tag");
+    ctx.Check(a.tst(asmjit::a64::x17, ~uint64_t{kPageMask}), "tst tlb_page");
+    ctx.Check(a.b_ne(slow_label), "b.ne tlb_miss");
+  } else {
+    ctx.Check(a.and_(asmjit::a64::x28, vaddr_reg, ~uint64_t{kPageMask}), "and page_vaddr");
+    ctx.Check(a.cmp(asmjit::a64::x17, asmjit::a64::x28), "cmp tlb_tag");
+    ctx.Check(a.b_ne(slow_label), "b.ne tlb_miss");
+  }
+
   ctx.Check(a.ldr(asmjit::a64::x17, asmjit::a64::ptr(asmjit::a64::x16, kHostAddendOffset)),
             "ldr host_addend");
 
@@ -299,12 +335,7 @@ asmjit::a64::GpX EmitSoftTlbFastPath(EmitCtx& ctx, const IrInst& inst, bool is_s
               "str tlb_hits");
   }
 
-  if (src1_loc.is_spilled) {
-    // Restore unmasked `vaddr` into `x28` after using `x28` for `page_vaddr`.
-    ctx.LoadSpill(asmjit::a64::x28, src1_loc.spill_offset);
-  }
-
-  return vaddr_reg;
+  return SoftTlbFastRegs{vaddr_reg, asmjit::a64::x17};
 }
 
 void EmitOutOfLineStubs(EmitCtx& ctx) {
@@ -319,7 +350,7 @@ void EmitOutOfLineStubs(EmitCtx& ctx) {
 
     if (inst.op == IrOp::GUEST_LOAD) {
       const IrTemp args[1] = {inst.src1};
-      EmitMoveArgsToCAbi(ctx, args, 1);
+      EmitMoveArgsToCAbi(ctx, args, 1, /*zero_unused=*/false);
       EmitMovU64(ctx, asmjit::a64::x2, packed_arg);
       if (ctx.block.pcrel) {
         EmitLoadPcRelAddr(ctx, asmjit::a64::x3, asmjit::a64::x16, inst.guest_pc & kPageMask);
@@ -331,7 +362,7 @@ void EmitOutOfLineStubs(EmitCtx& ctx) {
       ctx.CommitDst(inst.dst, asmjit::a64::x0);
     } else {
       const IrTemp args[2] = {inst.src1, inst.src2};
-      EmitMoveArgsToCAbi(ctx, args, 2);
+      EmitMoveArgsToCAbi(ctx, args, 2, /*zero_unused=*/false);
       EmitMovU64(ctx, asmjit::a64::x3, packed_arg);
       if (ctx.block.pcrel) {
         EmitLoadPcRelAddr(ctx, asmjit::a64::x4, asmjit::a64::x16, inst.guest_pc & kPageMask);

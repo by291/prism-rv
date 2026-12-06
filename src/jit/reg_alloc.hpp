@@ -51,7 +51,6 @@ struct TempLocation {
 struct RegAllocResult {
   std::vector<TempLocation> locations;  // Indexed by `IrTemp` (`0..block.temp_count-1`).
   uint32_t spill_bytes_needed = 0;      // Total spill frame bytes, 16-byte aligned.
-  uint32_t used_callee_saved_mask = 0;  // Bit `r` set iff callee-saved `PhysReg r` (< 32) used.
 };
 
 // Reusable per-hart scratch buffers eliminating per-TB heap allocations in `AllocateRegisters`.

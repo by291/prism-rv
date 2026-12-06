@@ -130,6 +130,13 @@ struct MemSlowStub {
   asmjit::Label resume_label;
 };
 
+// Explicit register pair returned by `EmitSoftTlbFastPath` so `GUEST_LOAD` and
+// `GUEST_STORE` never rely on an implicit magic scratch register for `host_addend`.
+struct SoftTlbFastRegs {
+  asmjit::a64::GpX vaddr;
+  asmjit::a64::GpX host_addend;
+};
+
 // Shared per-TB emission context holding labels, regalloc results, and stubs.
 struct EmitCtx {
   asmjit::a64::Assembler& a;
@@ -254,12 +261,12 @@ void EmitAddSubImm64(EmitCtx& ctx, const asmjit::a64::GpX& d, const asmjit::a64:
 void EmitMovU64(EmitCtx& ctx, const asmjit::a64::GpX& rd, uint64_t val);
 void EmitLoadPcRelAddr(EmitCtx& ctx, const asmjit::a64::GpX& rd, const asmjit::a64::GpX& scratch,
                        uint64_t delta);
-void EmitMoveArgsToCAbi(EmitCtx& ctx, const IrTemp* args, uint8_t argc);
+void EmitMoveArgsToCAbi(EmitCtx& ctx, const IrTemp* args, uint8_t argc, bool zero_unused = true);
 void EmitConsumeBudget(EmitCtx& ctx, uint16_t retired);
 void EmitIndirectJumpCacheProbe(EmitCtx& ctx, uint16_t insns_so_far);
 void EmitHelperBlrAndTrapCheck(EmitCtx& ctx, uint64_t fn_addr);
-asmjit::a64::GpX EmitSoftTlbFastPath(EmitCtx& ctx, const IrInst& inst, bool is_store,
-                                     const asmjit::Label& slow_label);
+SoftTlbFastRegs EmitSoftTlbFastPath(EmitCtx& ctx, const IrInst& inst, bool is_store,
+                                    const asmjit::Label& slow_label);
 
 // Per-instruction lowering (`arm64_lower.cpp`) and out-of-line stubs (`arm64_stubs.cpp`).
 void EmitInst(EmitCtx& ctx, size_t idx);

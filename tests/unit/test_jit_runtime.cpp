@@ -23,6 +23,8 @@
 #include "jit/code_cache.hpp"
 #include "jit/jit_backend.hpp"
 #include "jit/jit_memory.hpp"
+#include "jit/reg_alloc.hpp"
+#include "mmu/soft_tlb.hpp"
 
 namespace {
 
@@ -832,6 +834,257 @@ TEST(JitRuntimeTest, Arm64BackendPcRelBackwardCrossPageExitDirect) {
   ASSERT_TRUE(trampoline.Enter(cpu2, tb.entry).IsOk());
   EXPECT_EQ(cpu2.next_pc, 0x3FFF'EFFCULL);
   EXPECT_EQ(cpu2.instret, 2ULL);
+}
+
+TEST(JitRuntimeTest, Arm64BackendSpilledSoftTlbFastPathAndEdgeMisses) {
+  auto trampoline_res = prism::Arm64Trampoline::Create();
+  ASSERT_TRUE(trampoline_res.IsOk()) << trampoline_res.GetStatus().Message();
+  prism::Arm64Trampoline trampoline = std::move(trampoline_res).Value();
+
+  auto cache_res = prism::CodeCache::Create(1024 * 1024);
+  ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
+  prism::CodeCache cache = std::move(cache_res).Value();
+
+  // Spy slow-path memory helpers that count invocations and record the last
+  // `(vaddr, val)` pair instead of faulting, allowing us to distinguish exact
+  // inline SoftTLB hits from slow-path misses across edge virtual addresses.
+  struct SlowSpy {
+    uint32_t load_calls = 0;
+    uint32_t store_calls = 0;
+    uint64_t last_load_va = 0;
+    uint64_t last_store_va = 0;
+    uint64_t last_store_val = 0;
+    uint64_t return_val = 0xCAFE'BABE'DEAD'BEEFULL;
+  };
+  static SlowSpy g_spy{};
+  g_spy = SlowSpy{};
+
+  prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
+  helpers.load_slow =
+      +[](prism::CpuState*, uint64_t vaddr, uint64_t, uint64_t, uint64_t) -> uint64_t {
+    ++g_spy.load_calls;
+    g_spy.last_load_va = vaddr;
+    return g_spy.return_val;
+  };
+  helpers.store_slow =
+      +[](prism::CpuState*, uint64_t vaddr, uint64_t val, uint64_t, uint64_t) -> uint64_t {
+    ++g_spy.store_calls;
+    g_spy.last_store_va = vaddr;
+    g_spy.last_store_val = val;
+    return 0ULL;
+  };
+
+  prism::Arm64BackendConfig backend_cfg{};
+  backend_cfg.enable_inline_stats = true;
+  prism::Arm64Backend backend(trampoline, helpers, backend_cfg);
+
+  // Build an IR block with 25 simultaneously live temps so linear-scan regalloc
+  // is guaranteed to spill `vaddr` (the longest-lived temp spilled last) into a
+  // stack slot before `GUEST_LOAD` and `GUEST_STORE`.
+  prism::IrBuilder b(0x8000'0000ULL);
+  std::array<prism::IrTemp, 24> pinned{};
+  for (size_t i = 0; i < pinned.size(); ++i) {
+    pinned[i] = b.EmitReadGpr(static_cast<uint8_t>(1U + i));
+  }
+  const prism::IrTemp vaddr = b.EmitReadGpr(25);
+  const prism::IrTemp store_val = b.EmitReadGpr(26);
+
+  const prism::IrTemp loaded = b.EmitGuestLoad(prism::MemWidth::U64, vaddr);
+  b.EmitWriteGpr(27, loaded);
+  b.EmitGuestStore(prism::MemWidth::U64, vaddr, store_val);
+
+  // Consume every pinned temp after both memory ops so all 24 stay live across
+  // `GUEST_LOAD` and `GUEST_STORE`, then write `vaddr` last so linear-scan
+  // regalloc (which spills the furthest-ending active interval) is guaranteed
+  // to spill `vaddr` itself rather than one of the `pinned` temps.
+  prism::IrTemp sum = pinned[0];
+  for (size_t i = 1; i < pinned.size(); ++i) {
+    sum = b.EmitAlu(prism::IrOp::ADD, sum, pinned[i]);
+  }
+  b.EmitWriteGpr(28, sum);
+  b.EmitWriteGpr(29, vaddr);
+  b.EmitExitDirect(0, 0x8000'0008ULL, 2);
+
+  // Confirm that `vaddr` is actually spilled (otherwise this test wouldn't
+  // exercise the spilled `tbnz` + `eor` + `tst` SoftTLB tag-check path).
+  const prism::RegAllocResult alloc =
+      prism::AllocateRegisters(b.Block(), prism::MakeArm64TargetRegInfo());
+  ASSERT_TRUE(alloc.locations[vaddr].is_spilled)
+      << "Expected vaddr temp to be spilled under 26-temp register pressure";
+
+  auto compiled_res = backend.Compile(b.Block(), cache);
+  ASSERT_TRUE(compiled_res.IsOk()) << compiled_res.GetStatus().Message();
+  const prism::CompiledTb tb = compiled_res.Value();
+
+  alignas(4096) std::array<uint8_t, prism::kPageSize> host_page{};
+  prism::SoftTlb tlb{};
+  tlb.SetActiveBank(prism::TlbBank::MACHINE);
+
+  auto init_cpu = [&](uint64_t va, uint64_t sval) {
+    prism::CpuState cpu{};
+    cpu.tlb_ptr = tlb.Data();
+    cpu.exec_budget = 10;
+    uint64_t expected_sum = 0;
+    for (size_t i = 0; i < pinned.size(); ++i) {
+      cpu.gpr[1 + i] = 0x100ULL + i;
+      expected_sum += cpu.gpr[1 + i];
+    }
+    cpu.gpr[25] = va;
+    cpu.gpr[26] = sval;
+    return std::pair{cpu, expected_sum};
+  };
+
+  // Case 1: Spilled SoftTLB HIT on both load and store (zero slow-path calls).
+  constexpr uint64_t kMappedVa = 0x1000'0080ULL;
+  constexpr uint64_t kInitialMemVal = 0x1122'3344'5566'7788ULL;
+  constexpr uint64_t kStoreVal = 0x99AA'BBCC'DDEE'FF00ULL;
+  std::memcpy(host_page.data() + 0x80U, &kInitialMemVal, sizeof(kInitialMemVal));
+  tlb.InstallRead(kMappedVa, host_page.data());
+  tlb.InstallWrite(kMappedVa, host_page.data());
+
+  {
+    auto [cpu, expected_sum] = init_cpu(kMappedVa, kStoreVal);
+    ASSERT_TRUE(trampoline.Enter(cpu, tb.entry).IsOk());
+    EXPECT_EQ(g_spy.load_calls, 0U);
+    EXPECT_EQ(g_spy.store_calls, 0U);
+    EXPECT_EQ(cpu.tlb_hits, 2ULL);
+    EXPECT_EQ(cpu.gpr[27], kInitialMemVal);
+    EXPECT_EQ(cpu.gpr[28], expected_sum);
+    EXPECT_EQ(cpu.gpr[29], kMappedVa);
+
+    uint64_t stored_mem = 0;
+    std::memcpy(&stored_mem, host_page.data() + 0x80U, sizeof(stored_mem));
+    EXPECT_EQ(stored_mem, kStoreVal);
+  }
+
+  // Case 2: Wrong-page alias in the same SoftTLB slot (`idx == 0`) MUST miss.
+  constexpr uint64_t kAliasVa = kMappedVa + (prism::SoftTlb::kSize * prism::kPageSize);
+  {
+    auto [cpu, expected_sum] = init_cpu(kAliasVa, 0x1234ULL);
+    ASSERT_TRUE(trampoline.Enter(cpu, tb.entry).IsOk());
+    EXPECT_EQ(g_spy.load_calls, 1U);
+    EXPECT_EQ(g_spy.store_calls, 1U);
+    EXPECT_EQ(g_spy.last_load_va, kAliasVa);
+    EXPECT_EQ(g_spy.last_store_va, kAliasVa);
+    EXPECT_EQ(g_spy.last_store_val, 0x1234ULL);
+    EXPECT_EQ(cpu.tlb_hits, 0ULL);
+    EXPECT_EQ(cpu.gpr[27], g_spy.return_val);
+    EXPECT_EQ(cpu.gpr[28], expected_sum);
+    EXPECT_EQ(cpu.gpr[29], kAliasVa);
+  }
+
+  // Case 3: High-canonical VA `0xFFFF_FFFF_FFFF_F000` against `kInvalidTlbTag`
+  // (`~0ULL`) shares upper bits `[63:12]` with the invalid sentinel and MUST
+  // miss via the bit-0 `tbnz` check rather than false-hitting!
+  tlb.FlushAll();
+  constexpr uint64_t kHighCanonicalVa = 0xFFFF'FFFF'FFFF'F000ULL;
+  {
+    auto [cpu, expected_sum] = init_cpu(kHighCanonicalVa, 0x5678ULL);
+    ASSERT_TRUE(trampoline.Enter(cpu, tb.entry).IsOk());
+    EXPECT_EQ(g_spy.load_calls, 2U);
+    EXPECT_EQ(g_spy.store_calls, 2U);
+    EXPECT_EQ(g_spy.last_load_va, kHighCanonicalVa);
+    EXPECT_EQ(g_spy.last_store_va, kHighCanonicalVa);
+    EXPECT_EQ(g_spy.last_store_val, 0x5678ULL);
+    EXPECT_EQ(cpu.tlb_hits, 0ULL);
+    EXPECT_EQ(cpu.gpr[27], g_spy.return_val);
+    EXPECT_EQ(cpu.gpr[28], expected_sum);
+    EXPECT_EQ(cpu.gpr[29], kHighCanonicalVa);
+  }
+}
+
+TEST(JitRuntimeTest, Arm64BackendLiveNzcvClearsAcrossNonWhitelistedOp) {
+  auto trampoline_res = prism::Arm64Trampoline::Create();
+  ASSERT_TRUE(trampoline_res.IsOk()) << trampoline_res.GetStatus().Message();
+  prism::Arm64Trampoline trampoline = std::move(trampoline_res).Value();
+
+  auto cache_res = prism::CodeCache::Create(1024 * 1024);
+  ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
+  prism::CodeCache cache = std::move(cache_res).Value();
+
+  const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
+  prism::Arm64Backend backend(trampoline, helpers);
+
+  // Case A: Non-whitelisted `DIV` (which clobbers ARM64 NZCV internally) sits
+  // between `SET_COND` and `BRANCH_COND`. `LiveNzcv` must auto-clear so the
+  // branch tests the materialized boolean temp rather than stale `DIV` flags.
+  prism::IrBuilder b_div(0x8000'1000ULL);
+  const prism::IrTemp a = b_div.EmitReadGpr(1);
+  const prism::IrTemp b = b_div.EmitReadGpr(2);
+  const prism::IrTemp x = b_div.EmitReadGpr(3);
+  const prism::IrTemp y = b_div.EmitReadGpr(4);
+  const prism::IrTemp cond = b_div.EmitSetCond(prism::CondCode::LT, a, b);
+  const prism::IrTemp quot = b_div.EmitAlu(prism::IrOp::DIV, x, y);
+  b_div.EmitWriteGpr(5, quot);
+  const prism::IrTemp zero = b_div.EmitConst(0ULL);
+  const size_t br_div = b_div.EmitBranchCond(prism::CondCode::NE, cond, zero, 0);
+  b_div.EmitExitDirect(0, 0x8000'1010ULL, 2);
+  const size_t taken_div = b_div.NextInstIndex();
+  b_div.EmitExitDirect(1, 0x8000'1020ULL, 2);
+  b_div.PatchBranchTarget(br_div, taken_div);
+
+  auto tb_div_res = backend.Compile(b_div.Block(), cache);
+  ASSERT_TRUE(tb_div_res.IsOk()) << tb_div_res.GetStatus().Message();
+  const prism::CompiledTb tb_div = tb_div_res.Value();
+
+  // `a < b` is true (`1 < 5`), while `DIV(10, 0)` runs its divide-by-zero flag
+  // path right before `BRANCH_COND`; must still branch to `0x8000'1020`.
+  prism::CpuState cpu1{};
+  cpu1.gpr[1] = 1ULL;
+  cpu1.gpr[2] = 5ULL;
+  cpu1.gpr[3] = 10ULL;
+  cpu1.gpr[4] = 0ULL;
+  cpu1.exec_budget = 10;
+  ASSERT_TRUE(trampoline.Enter(cpu1, tb_div.entry).IsOk());
+  EXPECT_EQ(cpu1.gpr[5], ~uint64_t{0});
+  EXPECT_EQ(cpu1.next_pc, 0x8000'1020ULL);
+
+  // `a < b` is false (`9 < 2`), while `DIV(10, 2)` leaves non-zero quotient;
+  // must fall through to `0x8000'1010`.
+  prism::CpuState cpu2{};
+  cpu2.gpr[1] = 9ULL;
+  cpu2.gpr[2] = 2ULL;
+  cpu2.gpr[3] = 10ULL;
+  cpu2.gpr[4] = 2ULL;
+  cpu2.exec_budget = 10;
+  ASSERT_TRUE(trampoline.Enter(cpu2, tb_div.entry).IsOk());
+  EXPECT_EQ(cpu2.gpr[5], 5ULL);
+  EXPECT_EQ(cpu2.next_pc, 0x8000'1010ULL);
+
+  // Case B: Whitelisted flag-preserving ops (`WRITE_GPR`, `FENCE`) between
+  // `SET_COND` and `BRANCH_COND` preserve live NZCV and still branch accurately.
+  prism::IrBuilder b_keep(0x8000'2000ULL);
+  const prism::IrTemp c1 = b_keep.EmitReadGpr(1);
+  const prism::IrTemp c2 = b_keep.EmitReadGpr(2);
+  const prism::IrTemp keep_cond = b_keep.EmitSetCond(prism::CondCode::LT, c1, c2);
+  b_keep.EmitWriteGpr(6, keep_cond);
+  b_keep.EmitFence();
+  const prism::IrTemp zero_keep = b_keep.EmitConst(0ULL);
+  const size_t br_keep = b_keep.EmitBranchCond(prism::CondCode::NE, keep_cond, zero_keep, 0);
+  b_keep.EmitExitDirect(0, 0x8000'2010ULL, 2);
+  const size_t taken_keep = b_keep.NextInstIndex();
+  b_keep.EmitExitDirect(1, 0x8000'2020ULL, 2);
+  b_keep.PatchBranchTarget(br_keep, taken_keep);
+
+  auto tb_keep_res = backend.Compile(b_keep.Block(), cache);
+  ASSERT_TRUE(tb_keep_res.IsOk()) << tb_keep_res.GetStatus().Message();
+  const prism::CompiledTb tb_keep = tb_keep_res.Value();
+
+  prism::CpuState cpu3{};
+  cpu3.gpr[1] = 3ULL;
+  cpu3.gpr[2] = 8ULL;
+  cpu3.exec_budget = 10;
+  ASSERT_TRUE(trampoline.Enter(cpu3, tb_keep.entry).IsOk());
+  EXPECT_EQ(cpu3.gpr[6], 1ULL);
+  EXPECT_EQ(cpu3.next_pc, 0x8000'2020ULL);
+
+  prism::CpuState cpu4{};
+  cpu4.gpr[1] = 8ULL;
+  cpu4.gpr[2] = 3ULL;
+  cpu4.exec_budget = 10;
+  ASSERT_TRUE(trampoline.Enter(cpu4, tb_keep.entry).IsOk());
+  EXPECT_EQ(cpu4.gpr[6], 0ULL);
+  EXPECT_EQ(cpu4.next_pc, 0x8000'2010ULL);
 }
 
 }  // namespace

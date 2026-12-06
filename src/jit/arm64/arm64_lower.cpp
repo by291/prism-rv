@@ -311,25 +311,49 @@ void EmitAddSubImm64(EmitCtx& ctx, const asmjit::a64::GpX& d, const asmjit::a64:
   }
 }
 
-void EmitInst(EmitCtx& ctx, size_t idx) {
+// Explicit opt-in whitelist of IR opcodes whose ARM64 lowering is guaranteed
+// NEVER to clobber host NZCV flags. Every other opcode (including any future
+// `IrOp` added later) defaults to clearing `ctx.live_nzcv` automatically.
+constexpr bool IrOpPreservesArm64Nzcv(IrOp op) noexcept {
+  switch (op) {
+    case IrOp::CONST_I64:
+    case IrOp::MOV:
+    case IrOp::READ_GPR:
+    case IrOp::WRITE_GPR:
+    case IrOp::READ_FPR:
+    case IrOp::WRITE_FPR:
+    case IrOp::READ_PC_PAGE_BASE:
+    case IrOp::ADD:
+    case IrOp::SUB:
+    case IrOp::MUL:
+    case IrOp::MUL_H:
+    case IrOp::MUL_HU:
+    case IrOp::MUL_HSU:
+    case IrOp::AND:
+    case IrOp::OR:
+    case IrOp::XOR:
+    case IrOp::SHL:
+    case IrOp::SHR_U:
+    case IrOp::SHR_S:
+    case IrOp::ADD_W:
+    case IrOp::SUB_W:
+    case IrOp::MUL_W:
+    case IrOp::SHL_W:
+    case IrOp::SHR_UW:
+    case IrOp::SHR_SW:
+    case IrOp::SEXT32:
+    case IrOp::ZEXT32:
+    case IrOp::FENCE:
+      return true;
+    default:
+      return false;
+  }
+}
+
+void EmitInstBody(EmitCtx& ctx, size_t idx) {
   asmjit::a64::Assembler& a = ctx.a;
   const IrInst& inst = ctx.block.insts[idx];
   const FoldSlot fold = ctx.folding.fold_slot[idx];
-
-  // Any incoming branch target merges control flow from another path whose
-  // NZCV flags may differ, so bind its label and invalidate `live_nzcv`.
-  if (ctx.folding.is_branch_target[idx] != 0U) {
-    ctx.Check(a.bind(ctx.inst_labels[idx]), "bind inst_label");
-    ctx.live_nzcv.Clear();
-  }
-
-  // Helper for flag-preserving ops: keep `live_nzcv` intact unless this
-  // instruction overwrites the temp currently associated with NZCV.
-  auto clear_nzcv_if_redefined = [&](IrTemp dst) {
-    if (dst != kInvalidTemp && dst == ctx.live_nzcv.temp) {
-      ctx.live_nzcv.Clear();
-    }
-  };
 
   switch (inst.op) {
     case IrOp::CONST_I64: {
@@ -341,7 +365,6 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
       const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x16);
       EmitMovU64(ctx, d, inst.imm);
       ctx.CommitDst(inst.dst, d);
-      clear_nzcv_if_redefined(inst.dst);
       return;
     }
 
@@ -360,7 +383,6 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
         ctx.LoadSpill(asmjit::a64::x16, src_loc.spill_offset);
         ctx.StoreSpill(asmjit::a64::x16, dst_loc.spill_offset);
       }
-      clear_nzcv_if_redefined(inst.dst);
       return;
     }
 
@@ -374,7 +396,6 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
             "ldr gpr");
       }
       ctx.CommitDst(inst.dst, d);
-      clear_nzcv_if_redefined(inst.dst);
       return;
     }
 
@@ -394,7 +415,6 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
                                           kFprOffset + static_cast<int32_t>(inst.subop) * 8)),
                 "ldr fpr");
       ctx.CommitDst(inst.dst, d);
-      clear_nzcv_if_redefined(inst.dst);
       return;
     }
 
@@ -413,7 +433,6 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
       ctx.Check(a.ldr(d, asmjit::a64::ptr(asmjit::a64::x19, kPcPageBaseOffset)),
                 "ldr pc_page_base");
       ctx.CommitDst(inst.dst, d);
-      clear_nzcv_if_redefined(inst.dst);
       return;
     }
 
@@ -473,7 +492,6 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
             break;
         }
         ctx.CommitDst(inst.dst, d);
-        clear_nzcv_if_redefined(inst.dst);
         return;
       }
 
@@ -517,7 +535,6 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
           break;
       }
       ctx.CommitDst(inst.dst, d);
-      clear_nzcv_if_redefined(inst.dst);
       return;
     }
 
@@ -531,41 +548,32 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
       ctx.Check(a.and_(asmjit::a64::x16, asmjit::a64::x16, a2), "and sign_corr");
       ctx.Check(a.sub(d, asmjit::a64::x28, asmjit::a64::x16), "sub mulhsu");
       ctx.CommitDst(inst.dst, d);
-      clear_nzcv_if_redefined(inst.dst);
       return;
     }
 
     case IrOp::DIV:
       EmitSignedDivRem(ctx, inst, /*is_rem=*/false, /*is_w=*/false);
-      ctx.live_nzcv.Clear();
       return;
     case IrOp::REM:
       EmitSignedDivRem(ctx, inst, /*is_rem=*/true, /*is_w=*/false);
-      ctx.live_nzcv.Clear();
       return;
     case IrOp::DIV_W:
       EmitSignedDivRem(ctx, inst, /*is_rem=*/false, /*is_w=*/true);
-      ctx.live_nzcv.Clear();
       return;
     case IrOp::REM_W:
       EmitSignedDivRem(ctx, inst, /*is_rem=*/true, /*is_w=*/true);
-      ctx.live_nzcv.Clear();
       return;
     case IrOp::DIV_U:
       EmitUnsignedDivRem(ctx, inst, /*is_rem=*/false, /*is_w=*/false);
-      ctx.live_nzcv.Clear();
       return;
     case IrOp::REM_U:
       EmitUnsignedDivRem(ctx, inst, /*is_rem=*/true, /*is_w=*/false);
-      ctx.live_nzcv.Clear();
       return;
     case IrOp::DIV_UW:
       EmitUnsignedDivRem(ctx, inst, /*is_rem=*/false, /*is_w=*/true);
-      ctx.live_nzcv.Clear();
       return;
     case IrOp::REM_UW:
       EmitUnsignedDivRem(ctx, inst, /*is_rem=*/true, /*is_w=*/true);
-      ctx.live_nzcv.Clear();
       return;
 
     case IrOp::ADD_W:
@@ -613,7 +621,6 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
             break;
         }
         ctx.CommitDst(inst.dst, d);
-        clear_nzcv_if_redefined(inst.dst);
         return;
       }
 
@@ -643,7 +650,6 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
       }
       ctx.Check(a.sxtw(d, d.w()), "sxtw");
       ctx.CommitDst(inst.dst, d);
-      clear_nzcv_if_redefined(inst.dst);
       return;
     }
 
@@ -652,7 +658,6 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
       const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x16);
       ctx.Check(a.sxtw(d, s.w()), "sxtw");
       ctx.CommitDst(inst.dst, d);
-      clear_nzcv_if_redefined(inst.dst);
       return;
     }
 
@@ -661,7 +666,6 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
       const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x16);
       ctx.Check(a.mov(d.w(), s.w()), "zext32");
       ctx.CommitDst(inst.dst, d);
-      clear_nzcv_if_redefined(inst.dst);
       return;
     }
 
@@ -692,14 +696,12 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
     }
 
     case IrOp::GUEST_LOAD: {
-      ctx.live_nzcv.Clear();
       const asmjit::Label slow_label = a.newLabel();
       const asmjit::Label resume_label = a.newLabel();
-      const asmjit::a64::GpX vaddr_reg =
-          EmitSoftTlbFastPath(ctx, inst, /*is_store=*/false, slow_label);
+      const SoftTlbFastRegs fast = EmitSoftTlbFastPath(ctx, inst, /*is_store=*/false, slow_label);
 
       const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x16);
-      const asmjit::a64::Mem mem = asmjit::a64::ptr(vaddr_reg, asmjit::a64::x17);
+      const asmjit::a64::Mem mem = asmjit::a64::ptr(fast.vaddr, fast.host_addend);
       switch (static_cast<MemWidth>(inst.subop)) {
         case MemWidth::I8:
           ctx.Check(a.ldrsb(d, mem), "ldrsb");
@@ -730,14 +732,12 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
     }
 
     case IrOp::GUEST_STORE: {
-      ctx.live_nzcv.Clear();
       const asmjit::Label slow_label = a.newLabel();
       const asmjit::Label resume_label = a.newLabel();
-      const asmjit::a64::GpX vaddr_reg =
-          EmitSoftTlbFastPath(ctx, inst, /*is_store=*/true, slow_label);
+      const SoftTlbFastRegs fast = EmitSoftTlbFastPath(ctx, inst, /*is_store=*/true, slow_label);
 
       const asmjit::a64::GpX val_reg = ctx.ReadTemp(inst.src2, asmjit::a64::x16);
-      const asmjit::a64::Mem mem = asmjit::a64::ptr(vaddr_reg, asmjit::a64::x17);
+      const asmjit::a64::Mem mem = asmjit::a64::ptr(fast.vaddr, fast.host_addend);
       switch (static_cast<MemWidth>(inst.subop)) {
         case MemWidth::I8:
         case MemWidth::U8:
@@ -777,7 +777,6 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
             const asmjit::arm::CondCode br_cc =
                 (cc == CondCode::NE) ? ctx.live_nzcv.arm_cc : InvertArmCc(ctx.live_nzcv.arm_cc);
             ctx.Check(a.b(br_cc, target_label), "b.cc live_nzcv");
-            ctx.live_nzcv.Clear();
             return;
           }
 
@@ -787,7 +786,6 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
           } else {
             ctx.Check(a.cbnz(reg, target_label), "cbnz br_cond");
           }
-          ctx.live_nzcv.Clear();
           return;
         }
 
@@ -797,7 +795,6 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
         const asmjit::arm::CondCode arm_cc =
             (fold == FoldSlot::SRC2) ? ToArmCc(ctx, cc) : SwapArmCc(ctx, cc);
         ctx.Check(a.b(arm_cc, target_label), "b.cc imm");
-        ctx.live_nzcv.Clear();
         return;
       }
 
@@ -805,12 +802,10 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
       const asmjit::a64::GpX a2 = ctx.ReadTemp(inst.src2, asmjit::a64::x17);
       ctx.Check(a.cmp(a1, a2), "cmp br_cond");
       ctx.Check(a.b(ToArmCc(ctx, cc), target_label), "b.cc");
-      ctx.live_nzcv.Clear();
       return;
     }
 
     case IrOp::EXIT_DIRECT: {
-      ctx.live_nzcv.Clear();
       const uint8_t slot = inst.subop;
       const uint64_t start_page = ctx.block.start_pc & ~kPageMask;
 
@@ -839,7 +834,6 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
     }
 
     case IrOp::EXIT_INDIRECT: {
-      ctx.live_nzcv.Clear();
       const asmjit::a64::GpX target = ctx.ReadTemp(inst.src1, asmjit::a64::x0);
       if (target.id() != asmjit::a64::x0.id()) {
         ctx.Check(a.mov(asmjit::a64::x0, target), "mov indirect target");
@@ -852,14 +846,12 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
       // Unchainable trap terminator: retire any `insns_so_far` (matching
       // `RunIrBlock` for synthetic non-trapping stubs) and branch straight to
       // the shared trap exit stub without allocating a direct-chaining slot.
-      ctx.live_nzcv.Clear();
       EmitConsumeBudget(ctx, inst.insns_so_far);
       ctx.needs_trap_exit = true;
       ctx.Check(a.b(ctx.exit_trap_label), "b exit_trap");
       return;
 
     case IrOp::CALL_HELPER: {
-      ctx.live_nzcv.Clear();
       EmitMoveArgsToCAbi(ctx, inst.helper_args, inst.helper_argc);
       EmitHelperBlrAndTrapCheck(ctx, inst.imm);
       if (inst.dst != kInvalidTemp) {
@@ -875,6 +867,29 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
 
     case IrOp::COUNT:
       return;
+  }
+}
+
+void EmitInst(EmitCtx& ctx, size_t idx) {
+  const IrInst& inst = ctx.block.insts[idx];
+
+  // Any incoming branch target merges control flow from another path whose
+  // NZCV flags may differ, so bind its label and invalidate `live_nzcv`.
+  if (ctx.folding.is_branch_target[idx] != 0U) {
+    ctx.Check(ctx.a.bind(ctx.inst_labels[idx]), "bind inst_label");
+    ctx.live_nzcv.Clear();
+  }
+
+  EmitInstBody(ctx, idx);
+
+  // Fail-safe NZCV tracking: `SET_COND` establishes fresh flags; every other
+  // instruction clears `live_nzcv` automatically unless it is on the explicit
+  // flag-preserving whitelist and does not redefine `live_nzcv.temp`.
+  if (inst.op != IrOp::SET_COND) {
+    if (!IrOpPreservesArm64Nzcv(inst.op) ||
+        (inst.dst != kInvalidTemp && inst.dst == ctx.live_nzcv.temp)) {
+      ctx.live_nzcv.Clear();
+    }
   }
 }
 

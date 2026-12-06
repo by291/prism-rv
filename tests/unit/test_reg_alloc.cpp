@@ -39,8 +39,6 @@ bool ContainsReg(const std::vector<prism::PhysReg>& pool, prism::PhysReg reg) {
 //   4. At every instruction index `idx`, all simultaneously live temps have
 //      pairwise distinct physical registers (if unspilled) and pairwise distinct
 //      spill offsets (if spilled).
-//   5. `used_callee_saved_mask` matches the exact set of assigned `callee_saved`
-//      registers (`< 32`).
 void VerifyAllocationInvariants(const prism::IrBlock& block, const prism::TargetRegInfo& target,
                                 const prism::RegAllocResult& res) {
   ASSERT_EQ(res.locations.size(), block.temp_count);
@@ -83,7 +81,6 @@ void VerifyAllocationInvariants(const prism::IrBlock& block, const prism::Target
     }
   }
 
-  uint32_t expected_callee_mask = 0;
   for (prism::IrTemp t = 0; t < block.temp_count; ++t) {
     ExpectedInterval& iv = intervals[t];
     const prism::TempLocation& loc = res.locations[t];
@@ -117,13 +114,8 @@ void VerifyAllocationInvariants(const prism::IrBlock& block, const prism::Target
         EXPECT_FALSE(in_caller) << "call-crossing temp t" << t << " got caller-saved reg "
                                 << static_cast<int>(loc.reg);
       }
-      if (in_callee && loc.reg < 32) {
-        expected_callee_mask |= (uint32_t{1} << loc.reg);
-      }
     }
   }
-
-  EXPECT_EQ(res.used_callee_saved_mask, expected_callee_mask);
 
   // Check zero register/spill conflicts at every instruction index `idx`.
   for (size_t idx = 0; idx < n; ++idx) {
@@ -161,7 +153,6 @@ TEST(RegAllocTest, EmptyBlockAndUnusedTemps) {
     const prism::RegAllocResult res = prism::AllocateRegisters(empty, target);
     EXPECT_TRUE(res.locations.empty());
     EXPECT_EQ(res.spill_bytes_needed, 0U);
-    EXPECT_EQ(res.used_callee_saved_mask, 0U);
   }
 
   // Empty instruction stream with pre-allocated unused temp IDs.
@@ -171,7 +162,6 @@ TEST(RegAllocTest, EmptyBlockAndUnusedTemps) {
     const prism::RegAllocResult res = prism::AllocateRegisters(unused, target);
     VerifyAllocationInvariants(unused, target, res);
     EXPECT_EQ(res.spill_bytes_needed, 0U);
-    EXPECT_EQ(res.used_callee_saved_mask, 0U);
   }
 
   // Block containing an unreferenced temp hole plus dead defined temps
@@ -223,7 +213,6 @@ TEST(RegAllocTest, NonOverlappingIntervalsReusePhysicalRegister) {
   VerifyAllocationInvariants(b.Block(), single_reg_target, res);
 
   EXPECT_EQ(res.spill_bytes_needed, 0U);
-  EXPECT_EQ(res.used_callee_saved_mask, 0U);
   for (prism::IrTemp t : {t0, t1, t2}) {
     EXPECT_FALSE(res.locations[t].is_spilled);
     EXPECT_EQ(res.locations[t].reg, 5);
@@ -305,7 +294,6 @@ TEST(RegAllocTest, TempsStartingOrEndingAtCallSiteCanUseCallerSaved) {
     const prism::RegAllocResult res = prism::AllocateRegisters(b.Block(), caller_only_target);
     VerifyAllocationInvariants(b.Block(), caller_only_target, res);
     EXPECT_EQ(res.spill_bytes_needed, 0U);
-    EXPECT_EQ(res.used_callee_saved_mask, 0U);
   }
 
   // Contrast: if `t_arg` is used AFTER CallHelper as well, it strictly spans
@@ -362,7 +350,6 @@ TEST(RegAllocTest, ExhaustedCalleeSavedPoolSpillsNeverAssignsCallerSaved) {
   }
   EXPECT_EQ(in_callee_saved, 2);
   EXPECT_EQ(spilled, 3);
-  EXPECT_EQ(res.used_callee_saved_mask, (uint32_t{1} << 21) | (uint32_t{1} << 22));
   EXPECT_EQ(res.spill_bytes_needed, 32U);
 }
 
@@ -404,7 +391,6 @@ TEST(RegAllocTest, HighRegisterPressureTwentyLiveTempsOnFourRegisters) {
   EXPECT_EQ(unspilled_count, 4);
   EXPECT_EQ(spill_offsets.size(), 16U);
   EXPECT_EQ(res.spill_bytes_needed, 128U);
-  EXPECT_EQ(res.used_callee_saved_mask, (uint32_t{1} << 21) | (uint32_t{1} << 22));
 }
 
 TEST(RegAllocTest, RetroactiveEvictionDoesNotCollideWithExpiredSpillSlot) {
