@@ -800,6 +800,7 @@ TEST(MachineElfTest, FenceIWithoutSmcPreservesCodeCacheAndTracksTlbHits) {
     cfg.kernel_path = elf_file.path.string();
     cfg.ram_mb = 4;
     cfg.exec_mode = MachineConfig::ExecMode::JIT;
+    cfg.enable_inline_stats = true;
     cfg.enable_htif = true;
     cfg.enable_stdin = false;
 

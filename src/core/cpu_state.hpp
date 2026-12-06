@@ -30,8 +30,8 @@ namespace prism {
 // 1. `CpuState` MUST stay strictly standard-layout and trivially copyable so
 //    both C++ code and emitted ARM64 machine code agree on every `offsetof`.
 // 2. While executing inside compiled Translation Blocks (TBs), the ARM64
-//    trampoline pins callee-saved `x19` to `CpuState*` and `x20` to the active
-//    `exec_budget`.
+//    trampoline pins callee-saved `x19` to `CpuState*`, `x20` to the active
+//    signed `exec_budget`, and `x21` to the non-null `SoftTlbEntry*` table.
 // 3. `gpr[32]` MUST sit at byte offset 0 so any guest register `r` can be
 //    addressed directly as `[x19, #r*8]` (`0..248` fits in ARM64's 12-bit
 //    scaled unsigned immediate without pointer arithmetic).
@@ -42,7 +42,8 @@ struct CpuState {
     uint64_t gpr[kNumGprs]{};           // RISC-V integer registers x0..x31 (`gpr[0]` always 0)
     uint64_t pc = 0;                    // Next guest PC, or faulting PC on synchronous trap
     PrivMode priv = PrivMode::MACHINE;  // Current privilege mode (U=0, S=1, M=3)
-    uint64_t exec_budget = 0;           // Remaining JIT slice budget (mirrored in ARM64 `x20`)
+    int64_t exec_budget = 0;            // Signed JIT slice budget (mirrored in ARM64 `x20`)
+    int64_t slice_start_budget = 0;     // Anchor budget for lazy `instret` delta accounting
     uint64_t instret = 0;               // Total retired guest instructions (`minstret`/`instret`)
     uint64_t mhartid = 0;               // Hardware thread ID (always 0 in Phase 1)
 

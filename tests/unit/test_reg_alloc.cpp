@@ -470,12 +470,12 @@ TEST(RegAllocTest, Arm64TargetPoolExcludesReservedRegsAndHandlesRealisticBlock) 
     const prism::TargetRegInfo arm64 = prism::MakeArm64TargetRegInfo();
     EXPECT_EQ(arm64.spill_slot_bytes, 8U);
     EXPECT_EQ(arm64.caller_saved.size(), 16U);  // x0..x15
-    EXPECT_EQ(arm64.callee_saved.size(), 7U);   // x21..x27
+    EXPECT_EQ(arm64.callee_saved.size(), 6U);   // x22..x27
 
     // Fixed / reserved ARM64 registers must NEVER appear in either pool:
     // x16/x17 (scratch), x18 (Darwin platform reserved), x19 (CpuState*),
-    // x20 (exec_budget), x28, x29 (fp), x30 (lr), 31 (sp/xzr).
-    for (prism::PhysReg reserved : {16, 17, 18, 19, 20, 28, 29, 30, 31}) {
+    // x20 (exec_budget), x21 (pinned tlb_ptr), x28, x29 (fp), x30 (lr), 31 (sp/xzr).
+    for (prism::PhysReg reserved : {16, 17, 18, 19, 20, 21, 28, 29, 30, 31}) {
         EXPECT_FALSE(ContainsReg(arm64.caller_saved, reserved)) << "reg " << int(reserved);
         EXPECT_FALSE(ContainsReg(arm64.callee_saved, reserved)) << "reg " << int(reserved);
     }

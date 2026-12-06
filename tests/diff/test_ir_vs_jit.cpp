@@ -45,6 +45,7 @@
 #include "jit/jit_backend.hpp"
 #include "jit/reg_alloc.hpp"
 #include "jit/target_reg_info.hpp"
+#include "jit/tb_cache.hpp"
 #include "mmu/address_space.hpp"
 #include "mmu/mmu.hpp"
 #include "mmu/soft_tlb.hpp"
@@ -1178,7 +1179,7 @@ TEST(IrVsJitDiffTest, CapstoneDisassemblerProducesReadableArm64AndRv64) {
     ASSERT_TRUE(arm_asm_res.IsOk()) << arm_asm_res.GetStatus().Message();
     const std::string& arm_asm = arm_asm_res.Value();
     EXPECT_FALSE(arm_asm.empty());
-    EXPECT_NE(arm_asm.find("cbz"), std::string::npos) << arm_asm;
+    EXPECT_NE(arm_asm.find("b.le"), std::string::npos) << arm_asm;
     EXPECT_NE(arm_asm.find("str"), std::string::npos) << arm_asm;
 }
 
@@ -1587,13 +1588,18 @@ TEST(IrVsJitDiffTest, Arm64ImmediateFoldingLogicalBitmasksAndLiveNzcvReuse) {
             EXPECT_NE(arm.find("#0xa"), std::string::npos) << arm;
             EXPECT_NE(arm.find("b.lt "), std::string::npos) << arm;
 
+            // Count `cmp` instructions in the TB: exactly 2 should appear
+            // (`cmp x20, #0` at TB entry + `cmp x..., #0xa` for `slti`), with
+            // zero `cbz`/`cbnz` because `bne` reuses live NZCV directly via `b.lt`!
             size_t cmp_count = 0;
             size_t pos = 0;
             while ((pos = arm.find("cmp ", pos)) != std::string::npos) {
                 ++cmp_count;
                 pos += 4;
             }
-            EXPECT_EQ(cmp_count, 1U) << "Expected single cmp (reused NZCV) in:\n" << arm;
+            EXPECT_EQ(cmp_count, 2U) << "Expected entry cmp + single slti cmp in:\n" << arm;
+            EXPECT_EQ(arm.find("cbz "), std::string::npos) << arm;
+            EXPECT_EQ(arm.find("cbnz "), std::string::npos) << arm;
         }
 
         // Program C: `slti a0, a1, 10; ld a3, 0(a4); bne a0, x0, +8; addi a2, x0, 1; ecall`
@@ -1614,6 +1620,166 @@ TEST(IrVsJitDiffTest, Arm64ImmediateFoldingLogicalBitmasksAndLiveNzcvReuse) {
             init.gpr[14] = kDramBase + 0x4000ULL;
             RunAndCompare(prog_clobbered_nzcv, init, {}, /*max_tbs=*/4);
         }
+    }
+}
+
+TEST(IrVsJitDiffTest, LazyInstretOvershootNullTlbFallbackAndInlineStatsConfig) {
+    // 1. Review Focus #4: Chained 4-instruction TB with `exec_budget = 1`
+    //    (overshooting `x20` to `-3`), followed by mid-TB `csrr minstret`,
+    //    mid-TB `csrw minstret`, and a mid-TB faulting `GuestLoad` — verify
+    //    bit-exact `cpu.instret` against `IrInterpreter` at every step!
+    {
+        // TB1 (+0): 4 instructions ending in direct jump to TB2 (+16)
+        //   +0:  addi x5, x0, 1
+        //   +4:  addi x6, x0, 2
+        //   +8:  add  x7, x5, x6
+        //   +12: j +4 (-> +16)
+        // TB2 (+16): mid-TB `csrr` + `csrw minstret` + `csrr` + `addi` + `ld` fault
+        //   +16: addi x8, x0, 3
+        //   +20: csrrs x10, minstret, x0      (reads instret == 5!)
+        //   +24: csrrwi x0, minstret, 17      (writes minstret = 17, exits TB!)
+        // TB3 (+28):
+        //   +28: addi x9, x0, 9
+        //   +32: csrrs x11, minstret, x0      (reads instret == 18!)
+        //   +36: ld x12, 0(x13)               (unmapped Sv39 fault -> instret == 19!)
+        std::vector<uint8_t> prog;
+        PushU32(prog, EncodeI(1, 0, 0U, 5, 0x13U));
+        PushU32(prog, EncodeI(2, 0, 0U, 6, 0x13U));
+        PushU32(prog, EncodeR(0x00U, 6, 5, 0U, 7, 0x33U));
+        PushU32(prog, EncodeJ(4, 0, 0x6FU));
+        PushU32(prog, EncodeI(3, 0, 0U, 8, 0x13U));
+        PushU32(prog, EncodeCsrrs(10, prism::csr::kMinstret, 0));
+        PushU32(prog, EncodeCsrrwi(0, prism::csr::kMinstret, 17));
+        PushU32(prog, EncodeI(9, 0, 0U, 9, 0x13U));
+        PushU32(prog, EncodeCsrrs(11, prism::csr::kMinstret, 0));
+        PushU32(prog, EncodeI(0, 13, 3U, 12, 0x03U));
+
+        ExecEnv ir_env;
+        ExecEnv jit_env;
+        ir_env.WriteBytes(kDramBase, prog);
+        jit_env.WriteBytes(kDramBase, prog);
+        ir_env.cpu.pc = kDramBase;
+        jit_env.cpu.pc = kDramBase;
+        ir_env.cpu.gpr[13] = 0x0000'0000'0000'1000ULL;  // Unmapped -> LoadAccessFault
+        jit_env.cpu.gpr[13] = 0x0000'0000'0000'1000ULL;
+
+        // Pre-compile TB1 and TB2 in JIT and chain TB1 -> TB2 directly.
+        IrBlock b1 =
+            jit_env.translator.TranslateBlock(jit_env.cpu, jit_env.csrs, jit_env.mmu, kDramBase);
+        IrBlock b2 = jit_env.translator.TranslateBlock(jit_env.cpu, jit_env.csrs, jit_env.mmu,
+                                                       kDramBase + 16ULL);
+        const auto tb1_res = jit_env.backend.Compile(b1, jit_env.code_cache);
+        const auto tb2_res = jit_env.backend.Compile(b2, jit_env.code_cache);
+        ASSERT_TRUE(tb1_res.IsOk()) << tb1_res.GetStatus().Message();
+        ASSERT_TRUE(tb2_res.IsOk()) << tb2_res.GetStatus().Message();
+        ASSERT_TRUE(jit_env.backend
+                        .PatchDirectJump(jit_env.code_cache, tb1_res.Value().exit_patch_addrs[0],
+                                         tb2_res.Value().entry)
+                        .IsOk());
+
+        // Step 1: Run TB1 with `exec_budget = 1` -> overshoots `x20` to `-3`,
+        // TB2 entry sees `x20 <= 0` and exits immediately; `instret` must be 4!
+        ir_env.StepIrTb();
+        jit_env.cpu.exec_budget = 1;
+        ASSERT_TRUE(jit_env.trampoline.Enter(jit_env.cpu, tb1_res.Value().entry).IsOk());
+        AssertStatesIdentical(ir_env, jit_env, "lazy_instret_overshoot_tb1");
+        EXPECT_EQ(jit_env.cpu.instret, 4ULL);
+        EXPECT_EQ(jit_env.cpu.exec_budget, 0);
+
+        // Step 2: Run TB2 (`addi` + `csrr minstret` + `csrw minstret 17`).
+        ir_env.StepIrTb();
+        jit_env.cpu.exec_budget = 100;
+        ASSERT_TRUE(jit_env.trampoline.Enter(jit_env.cpu, tb2_res.Value().entry).IsOk());
+        AssertStatesIdentical(ir_env, jit_env, "lazy_instret_csrr_csrw_tb2");
+        EXPECT_EQ(jit_env.cpu.gpr[10], 5ULL);
+        EXPECT_EQ(jit_env.cpu.instret, 17ULL);
+
+        // Step 3: Run TB3 (`addi` + `csrr minstret` + mid-TB faulting `ld`).
+        ir_env.StepIrTb();
+        jit_env.StepJitTb(100);
+        AssertStatesIdentical(ir_env, jit_env, "lazy_instret_mid_tb_fault_tb3");
+        EXPECT_TRUE(jit_env.cpu.trap_pending);
+        EXPECT_EQ(jit_env.cpu.gpr[11], 18ULL);
+        EXPECT_EQ(jit_env.cpu.instret, 19ULL);
+    }
+
+    // 2. Review Focus #5: Running a `GuestLoad` TB with `cpu.tlb_ptr == nullptr`
+    //    must miss cleanly into the slow path via the pinned dummy TLB in `x21`
+    //    without crashing.
+    {
+        std::vector<uint8_t> load_prog;
+        PushU32(load_prog, EncodeI(0, 10, 3U, 11, 0x03U));  // ld x11, 0(x10)
+        PushU32(load_prog, 0x00000073U);                    // ecall
+
+        ExecEnv ir_env;
+        ExecEnv jit_env;
+        ir_env.WriteBytes(kDramBase, load_prog);
+        jit_env.WriteBytes(kDramBase, load_prog);
+        ASSERT_TRUE(ir_env.bus.WritePhys(kDramBase + 0x4000ULL, 8, 0x1122334455667788ULL));
+        ASSERT_TRUE(jit_env.bus.WritePhys(kDramBase + 0x4000ULL, 8, 0x1122334455667788ULL));
+
+        ir_env.cpu.pc = kDramBase;
+        jit_env.cpu.pc = kDramBase;
+        ir_env.cpu.gpr[10] = kDramBase + 0x4000ULL;
+        jit_env.cpu.gpr[10] = kDramBase + 0x4000ULL;
+        jit_env.cpu.tlb_ptr = nullptr;
+
+        ir_env.StepIrTb();
+        jit_env.StepJitTb(100);
+        AssertStatesIdentical(ir_env, jit_env, "null_tlb_ptr_slow_path");
+        EXPECT_EQ(jit_env.cpu.gpr[11], 0x1122334455667788ULL);
+        EXPECT_EQ(jit_env.cpu.tlb_ptr, nullptr);
+    }
+
+    // 3. `Arm64BackendConfig::enable_inline_stats` gating:
+    //    `false` (default) emits smaller machine code and leaves `tlb_hits == 0`
+    //    and `indirect_cache_hits == 0`; `true` increments both counters!
+    {
+        std::vector<uint8_t> prog;
+        PushU32(prog, EncodeI(0, 10, 3U, 11, 0x03U));  // ld x11, 0(x10)
+        PushU32(prog, EncodeI(0, 12, 0U, 0, 0x67U));   // jr x12 (ExitIndirect)
+
+        ExecEnv env_off;
+        env_off.WriteBytes(kDramBase, prog);
+        env_off.cpu.pc = kDramBase;
+        env_off.cpu.gpr[10] = kDramBase + 0x4000ULL;
+        env_off.cpu.gpr[12] = kDramBase;
+
+        IrBlock blk =
+            env_off.translator.TranslateBlock(env_off.cpu, env_off.csrs, env_off.mmu, kDramBase);
+
+        Arm64Backend backend_off(env_off.trampoline, env_off.helpers,
+                                 prism::Arm64BackendConfig{.enable_inline_stats = false});
+        Arm64Backend backend_on(env_off.trampoline, env_off.helpers,
+                                prism::Arm64BackendConfig{.enable_inline_stats = true});
+
+        const auto tb_off_res = backend_off.Compile(blk, env_off.code_cache);
+        const auto tb_on_res = backend_on.Compile(blk, env_off.code_cache);
+        ASSERT_TRUE(tb_off_res.IsOk()) << tb_off_res.GetStatus().Message();
+        ASSERT_TRUE(tb_on_res.IsOk()) << tb_on_res.GetStatus().Message();
+        const CompiledTb& tb_off = tb_off_res.Value();
+        const CompiledTb& tb_on = tb_on_res.Value();
+
+        EXPECT_LT(tb_off.code_size, tb_on.code_size);
+
+        // Warm SoftTLB + JumpCache pointing back to `tb_off.entry`.
+        std::array<prism::JumpCacheEntry, prism::kJumpCacheSize> jc{};
+        const size_t jc_slot = (kDramBase >> 1) & (prism::kJumpCacheSize - 1U);
+        jc[jc_slot] = prism::JumpCacheEntry{kDramBase, tb_off.entry};
+        env_off.cpu.jump_cache_ptr = jc.data();
+
+        env_off.cpu.exec_budget = 10;
+        ASSERT_TRUE(env_off.trampoline.Enter(env_off.cpu, tb_off.entry).IsOk());
+        EXPECT_EQ(env_off.cpu.tlb_hits, 0ULL);
+        EXPECT_EQ(env_off.cpu.indirect_cache_hits, 0ULL);
+
+        // Now point JumpCache to `tb_on.entry` and run with `enable_inline_stats = true`.
+        jc[jc_slot] = prism::JumpCacheEntry{kDramBase, tb_on.entry};
+        env_off.cpu.pc = kDramBase;
+        env_off.cpu.exec_budget = 10;
+        ASSERT_TRUE(env_off.trampoline.Enter(env_off.cpu, tb_on.entry).IsOk());
+        EXPECT_GT(env_off.cpu.tlb_hits, 0ULL);
+        EXPECT_GT(env_off.cpu.indirect_cache_hits, 0ULL);
     }
 }
 

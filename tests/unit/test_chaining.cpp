@@ -164,7 +164,8 @@ struct JitHarness {
     Translator translator{isa, helpers};
     Arm64Trampoline trampoline = Arm64Trampoline::Create().Value();
     CodeCache code_cache = CodeCache::Create(4ULL * 1024ULL * 1024ULL).Value();
-    Arm64Backend backend{trampoline, helpers};
+    Arm64Backend backend{trampoline, helpers,
+                         prism::Arm64BackendConfig{.enable_inline_stats = true}};
     TbCache tb_cache{code_cache, backend, &stats};
     Mmu mmu{bus, tlb, [this](uint64_t /*paddr*/) {
                 tb_cache.FlushAll();

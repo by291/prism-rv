@@ -27,10 +27,16 @@
 
 namespace prism {
 
+// Optional codegen toggles for `Arm64Backend`.
+struct Arm64BackendConfig {
+    bool enable_inline_stats = false;  // Emit inline `tlb_hits++` / `indirect_cache_hits++`.
+};
+
 // Apple Silicon / Darwin AAPCS64 JIT compilation backend.
 class Arm64Backend final : public JitBackend {
   public:
-    Arm64Backend(const Arm64Trampoline& trampoline, const RuntimeHelperTable& helpers);
+    Arm64Backend(const Arm64Trampoline& trampoline, const RuntimeHelperTable& helpers,
+                 Arm64BackendConfig cfg = {});
 
     // Compiles `block` into executable ARM64 machine code inside `cache`.
     // Returns `CompiledTb{}` with `entry == nullptr` if `cache` lacks capacity.
@@ -43,6 +49,7 @@ class Arm64Backend final : public JitBackend {
   private:
     const Arm64Trampoline& trampoline_;
     RuntimeHelperTable helpers_;
+    Arm64BackendConfig cfg_;
 };
 
 }  // namespace prism

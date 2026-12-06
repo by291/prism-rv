@@ -8,8 +8,9 @@
 //   x16 – x17  : Backend intra-instruction scratch registers (IP0/IP1)
 //   x18        : Apple Darwin platform-reserved register (NEVER touched!)
 //   x19        : Fixed `CpuState*` pointer (`gpr[32]` sits at `[x19, #0]`)
-//   x20        : Fixed remaining `exec_budget` counter
-//   x21 – x27  : Callee-saved allocatable pool (`TargetRegInfo::callee_saved`)
+//   x20        : Fixed signed remaining `exec_budget` counter
+//   x21        : Fixed non-null `SoftTlbEntry*` base pointer (dummy table if null)
+//   x22 – x27  : Callee-saved allocatable pool (`TargetRegInfo::callee_saved`)
 //   x28        : Reserved (saved/restored by trampoline, excluded from pool)
 //   x29 (fp)   : AAPCS64 frame pointer -> `{saved_x29, saved_x30}` record
 //   x30 (lr)   : AAPCS64 link register (saved on entry, used by helper `blr`)
@@ -42,6 +43,7 @@
 
 #include <asmjit/a64.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -50,6 +52,7 @@
 #include <vector>
 
 #include "core/cpu_state.hpp"
+#include "mmu/soft_tlb.hpp"
 
 namespace prism {
 
@@ -63,12 +66,24 @@ constexpr int32_t kSavedFrameBytes = 96;
 constexpr size_t kTrampolineAllocHintBytes = 4096;
 
 constexpr int32_t kExecBudgetOffset = static_cast<int32_t>(offsetof(CpuState, exec_budget));
+constexpr int32_t kTlbPtrOffset = static_cast<int32_t>(offsetof(CpuState, tlb_ptr));
 static_assert(offsetof(CpuState, exec_budget) % 8 == 0 &&
                   offsetof(CpuState, exec_budget) <= 4095U * 8U,
               "CpuState::exec_budget must be 8-byte aligned for single-insn ARM64 ldr/str");
+static_assert(offsetof(CpuState, tlb_ptr) % 8 == 0 && offsetof(CpuState, tlb_ptr) <= 4095U * 8U,
+              "CpuState::tlb_ptr must be 8-byte aligned for single-insn ARM64 ldr");
 static_assert(Arm64Trampoline::kSpillFrameBytes % 16U == 0U &&
                   Arm64Trampoline::kSpillFrameBytes <= 4095U,
               "kSpillFrameBytes must be 16-byte aligned and fit in ARM64 add/sub #imm12");
+
+// Shared static all-invalid SoftTLB table loaded into `x21` whenever
+// `cpu.tlb_ptr == nullptr`. Because every tag is `kInvalidTlbTag`, any inline
+// SoftTLB lookup misses cleanly into the C++ slow path without needing a null
+// check on every guest load or store.
+const SoftTlbEntry* NullTlbFallback() noexcept {
+    alignas(32) static const std::array<SoftTlbEntry, SoftTlb::kSize> kInvalidTlb{};
+    return kInvalidTlb.data();
+}
 
 Status MakeAsmError(asmjit::Error err, const char* step) {
     return Status::Errorf(ErrorCode::JIT_ERROR, "Arm64Trampoline: AsmJit error at {} ({})", step,
@@ -128,10 +143,35 @@ Result<Arm64Trampoline> Arm64Trampoline::Create() {
     // Reserve the fixed 16-byte-aligned spill area `[sp, #0..#504]`.
     CheckAsm(a.sub(asmjit::a64::sp, asmjit::a64::sp, kSpillFrameBytes), "sub sp, spill");
 
-    // Pin `x19 = CpuState*`, load `x20 = cpu->exec_budget`, and tail-jump to TB.
+    // Pin `x19 = CpuState*`, load `x20 = cpu->exec_budget`, pin `x21 = non-null
+    // SoftTlbEntry*` (falling back to the static all-invalid table when null),
+    // and tail-jump to `tb_entry`.
     CheckAsm(a.mov(asmjit::a64::x19, asmjit::a64::x0), "mov x19, x0");
     CheckAsm(a.ldr(asmjit::a64::x20, asmjit::a64::ptr(asmjit::a64::x19, kExecBudgetOffset)),
              "ldr x20, exec_budget");
+    CheckAsm(a.ldr(asmjit::a64::x21, asmjit::a64::ptr(asmjit::a64::x19, kTlbPtrOffset)),
+             "ldr x21, tlb_ptr");
+    const asmjit::Label tlb_ready = a.newLabel();
+    CheckAsm(a.cbnz(asmjit::a64::x21, tlb_ready), "cbnz x21, tlb_ready");
+    const uint64_t fallback_addr = reinterpret_cast<uint64_t>(NullTlbFallback());
+    CheckAsm(a.movz(asmjit::a64::x21, static_cast<uint32_t>(fallback_addr & 0xFFFFULL), 0),
+             "movz x21 fallback");
+    if (((fallback_addr >> 16) & 0xFFFFULL) != 0ULL) {
+        CheckAsm(
+            a.movk(asmjit::a64::x21, static_cast<uint32_t>((fallback_addr >> 16) & 0xFFFFULL), 16),
+            "movk x21 fallback 16");
+    }
+    if (((fallback_addr >> 32) & 0xFFFFULL) != 0ULL) {
+        CheckAsm(
+            a.movk(asmjit::a64::x21, static_cast<uint32_t>((fallback_addr >> 32) & 0xFFFFULL), 32),
+            "movk x21 fallback 32");
+    }
+    if (((fallback_addr >> 48) & 0xFFFFULL) != 0ULL) {
+        CheckAsm(
+            a.movk(asmjit::a64::x21, static_cast<uint32_t>((fallback_addr >> 48) & 0xFFFFULL), 48),
+            "movk x21 fallback 48");
+    }
+    CheckAsm(a.bind(tlb_ready), "bind tlb_ready");
     CheckAsm(a.br(asmjit::a64::x1), "br x1");
 
     // -------------------------------------------------------------------------
@@ -225,9 +265,27 @@ Status Arm64Trampoline::Enter(CpuState& cpu, void* tb_entry) const {
         return Status::Error(ErrorCode::INVALID_ARGUMENT,
                              "Arm64Trampoline::Enter: tb_entry must not be null");
     }
+
+    // Anchor `slice_start_budget` before entering JIT code so hot TB exits only
+    // decrement signed `x20` and lazy `instret` delta is folded once on return
+    // (or before cold C-ABI helper calls).
+    if (cpu.exec_budget < 0) {
+        cpu.exec_budget = 0;
+    }
+    cpu.slice_start_budget = cpu.exec_budget;
+
     using EnterFn = void (*)(CpuState*, void*);
     const auto fn = reinterpret_cast<EnterFn>(enter_addr_);
     fn(&cpu, tb_entry);
+
+    const int64_t delta = cpu.slice_start_budget - cpu.exec_budget;
+    if (delta > 0) {
+        cpu.instret += static_cast<uint64_t>(delta);
+    }
+    if (cpu.exec_budget < 0) {
+        cpu.exec_budget = 0;
+    }
+    cpu.slice_start_budget = cpu.exec_budget;
     return Status::Ok();
 }
 

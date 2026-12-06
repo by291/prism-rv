@@ -10,27 +10,30 @@
 //   x16 – x17  : Backend intra-instruction scratch registers (IP0/IP1)
 //   x18        : Apple Darwin platform-reserved register (NEVER touched)
 //   x19        : Fixed `CpuState*` base pointer (`gpr[32]` sits at `[x19, #0]`)
-//   x20        : Fixed remaining `exec_budget` counter (`uint64_t >= 0`)
-//   x21 – x27  : Callee-saved allocatable pool (`TargetRegInfo::callee_saved`)
+//   x20        : Fixed signed remaining `exec_budget` counter (`int64_t`)
+//   x21        : Fixed non-null `SoftTlbEntry*` table pointer
+//   x22 – x27  : Callee-saved allocatable pool (`TargetRegInfo::callee_saved`)
 //   x28        : Third backend scratch register (saved/restored by trampoline)
 //   x29 / x30  : AAPCS64 frame/link pointers (`blr` clobbers `x30` inside TB,
 //                restored cleanly by `exit_jit` via `[x29, #8]`)
 //   [sp, #0..#504] : 512-byte 16-byte-aligned spill slot frame
 //
 // Execution & Chaining Invariants:
-//   1. TB Entry Budget Gate: Every `tb.entry` starts with `cbz x20, exit_budget`
-//      so chained TBs immediately return to the C++ dispatcher when budget
-//      reaches 0 without retiring an extra TB or miscounting `instret`.
-//   2. TB Exit Budget & Instret Accounting: Both `ExitDirect` (before the
-//      patchable `B` slot!) and `ExitIndirect` increment `cpu->instret` by
-//      `insns_so_far` and decrement `x20` (`subs` + clamp to 0 on borrow), so
-//      chained direct transitions continue tracking budget and `instret`.
-//   3. C-ABI Helper Budget Sync: Before any `blr` (`CallHelper` or slow path),
-//      `x20` is flushed to `cpu->exec_budget` and reloaded afterwards so helpers
-//      that request slice termination (`satp`/`mret`/`wfi`/`mie`) take effect.
+//   1. TB Entry Budget Gate: Every `tb.entry` starts with `cmp x20, #0; b.le
+//      exit_budget` so chained TBs immediately return to the C++ dispatcher
+//      when signed budget drops to `<= 0` without retiring an extra TB.
+//   2. Lazy `instret` Accounting: Both `ExitDirect` (before the patchable `B`
+//      slot) and `ExitIndirect` decrement signed `x20` (`subs x20, x20, #n`)
+//      without clamping or touching `cpu->instret`. `Arm64Trampoline::Enter`
+//      folds `slice_start_budget - x20` once on exit.
+//   3. C-ABI Helper Sync: Before any `blr` (`CallHelper` or slow path), the
+//      lazy `instret` delta is flushed into `cpu->instret`, `exec_budget` and
+//      `slice_start_budget` are synced to `x20`, and both are re-anchored
+//      after return so `csrr`/`csrw minstret`, traps, and serializing exits
+//      stay bit-exact.
 //   4. Inline SoftTLB Fast Path: `GuestLoad` / `GuestStore` verify single-page
 //      bounds (`(vaddr & 0xFFF) + size <= 0x1000`), check `reservation_valid`
-//      on stores, probe `tlb_ptr[((vaddr >> 12) & 0x3FF) << 5]` against
+//      on stores, probe pinned `x21 + (((vaddr >> 12) & 0x3FF) << 5)` against
 //      `vaddr & ~0xFFF`, and index `[vaddr, host_addend]` directly.
 // =============================================================================
 
@@ -60,11 +63,12 @@ namespace {
 // Verified byte offsets into `CpuState` for single-instruction `[x19, #off]` access.
 constexpr int32_t kPcOffset = static_cast<int32_t>(offsetof(CpuState, pc));
 constexpr int32_t kExecBudgetOffset = static_cast<int32_t>(offsetof(CpuState, exec_budget));
+constexpr int32_t kSliceStartBudgetOffset =
+    static_cast<int32_t>(offsetof(CpuState, slice_start_budget));
 constexpr int32_t kInstretOffset = static_cast<int32_t>(offsetof(CpuState, instret));
 constexpr int32_t kReservationValidOffset =
     static_cast<int32_t>(offsetof(CpuState, reservation_valid));
 constexpr int32_t kTrapPendingOffset = static_cast<int32_t>(offsetof(CpuState, trap_pending));
-constexpr int32_t kTlbPtrOffset = static_cast<int32_t>(offsetof(CpuState, tlb_ptr));
 constexpr int32_t kJumpCachePtrOffset = static_cast<int32_t>(offsetof(CpuState, jump_cache_ptr));
 constexpr int32_t kExitReasonOffset = static_cast<int32_t>(offsetof(CpuState, exit_reason));
 constexpr int32_t kExitSlotAddrOffset = static_cast<int32_t>(offsetof(CpuState, exit_slot_addr));
@@ -85,9 +89,9 @@ static_assert(sizeof(JumpCacheEntry) == 16 && kJumpCacheSize == 2048,
 static_assert(offsetof(JumpCacheEntry, vaddr) == 0 && offsetof(JumpCacheEntry, tb_entry) == 8,
               "JumpCache fast path assumes ldp {vaddr, tb_entry}");
 static_assert(offsetof(CpuState, gpr) == 0, "CpuState::gpr must start at offset 0");
-static_assert(kJumpCachePtrOffset % 8 == 0 && kTlbHitsOffset % 8 == 0 &&
-                  kIndirectCacheHitsOffset % 8 == 0,
-              "CpuState SoftTLB/JumpCache fields must remain 8-byte aligned");
+static_assert(kSliceStartBudgetOffset % 8 == 0 && kJumpCachePtrOffset % 8 == 0 &&
+                  kTlbHitsOffset % 8 == 0 && kIndirectCacheHitsOffset % 8 == 0,
+              "CpuState budget/SoftTLB/JumpCache fields must remain 8-byte aligned");
 static_assert(kIndirectCacheHitsOffset + 8 <= 4096,
               "CpuState offsets must fit ARM64 single-insn ldr/str");
 
@@ -340,6 +344,7 @@ struct EmitCtx {
     const RegAllocResult& regalloc;
     const RuntimeHelperTable& helpers;
     void* exit_epilogue_addr = nullptr;
+    bool enable_inline_stats = false;
     Status error = Status::Ok();
     LiveNzcv live_nzcv{};
 
@@ -359,13 +364,14 @@ struct EmitCtx {
 
     EmitCtx(asmjit::a64::Assembler& assembler, const IrBlock& ir_block,
             const Arm64FoldingPlan& fold_plan, const RegAllocResult& ra,
-            const RuntimeHelperTable& helper_table, void* epilogue_addr)
+            const RuntimeHelperTable& helper_table, void* epilogue_addr, bool inline_stats)
         : a(assembler),
           block(ir_block),
           folding(fold_plan),
           regalloc(ra),
           helpers(helper_table),
           exit_epilogue_addr(epilogue_addr),
+          enable_inline_stats(inline_stats),
           exit_budget_label(assembler.newLabel()),
           exit_trap_label(assembler.newLabel()),
           exit_indirect_budget_label(assembler.newLabel()),
@@ -706,23 +712,13 @@ void EmitMoveArgsToCAbi(EmitCtx& ctx, const IrTemp* args, uint8_t argc) {
     ctx.Check(ctx.a.mov(asmjit::a64::x0, asmjit::a64::x19), "mov x0, x19");
 }
 
-// Emits `cpu->instret += retired` and clamps `x20` (`exec_budget`) on subtraction.
-void EmitRetireAndConsumeBudget(EmitCtx& ctx, uint16_t retired) {
-    if (retired == 0) {
+// Decrements signed `x20` (`exec_budget`) by `retired` without clamping or
+// touching `cpu->instret`. `Arm64Trampoline::Enter` and cold helper syncs fold
+// `slice_start_budget - x20` into `cpu->instret` lazily.
+void EmitConsumeBudget(EmitCtx& ctx, uint16_t retired) {
+    if (retired == 0U) {
         return;
     }
-
-    ctx.Check(ctx.a.ldr(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kInstretOffset)),
-              "ldr instret");
-    if (retired <= 4095U) {
-        ctx.Check(ctx.a.add(asmjit::a64::x16, asmjit::a64::x16, retired), "add instret");
-    } else {
-        EmitMovU64(ctx, asmjit::a64::x17, retired);
-        ctx.Check(ctx.a.add(asmjit::a64::x16, asmjit::a64::x16, asmjit::a64::x17),
-                  "add instret reg");
-    }
-    ctx.Check(ctx.a.str(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kInstretOffset)),
-              "str instret");
 
     if (retired <= 4095U) {
         ctx.Check(ctx.a.subs(asmjit::a64::x20, asmjit::a64::x20, retired), "subs x20 budget");
@@ -730,13 +726,10 @@ void EmitRetireAndConsumeBudget(EmitCtx& ctx, uint16_t retired) {
         EmitMovU64(ctx, asmjit::a64::x17, retired);
         ctx.Check(ctx.a.subs(asmjit::a64::x20, asmjit::a64::x20, asmjit::a64::x17), "subs x20 reg");
     }
-    ctx.Check(ctx.a.csel(asmjit::a64::x20, asmjit::a64::xzr, asmjit::a64::x20,
-                         asmjit::arm::CondCode::kLO),
-              "clamp x20 budget");
 }
 
-// Emits a C-ABI `blr` with `x20` (`exec_budget`) synced across `CpuState` and a
-// synchronous `cpu->trap_pending` exit check right after return.
+// Emits a C-ABI `blr` with lazy `instret` + `exec_budget` / `slice_start_budget`
+// synced before and after the call, followed by a synchronous `trap_pending` check.
 void EmitHelperBlrAndTrapCheck(EmitCtx& ctx, uint64_t fn_addr) {
     ctx.needs_trap_exit = true;
     if (fn_addr == 0) {
@@ -749,20 +742,45 @@ void EmitHelperBlrAndTrapCheck(EmitCtx& ctx, uint64_t fn_addr) {
         return;
     }
 
+    // Flush retired instructions from all prior TBs in this slice into
+    // `cpu->instret` using scratch registers `x16`/`x17` (preserving C-ABI args
+    // `x0`..`x4`) so `csrr minstret`, `csrw minstret`, and `RaiseTrap` observe
+    // bit-exact architectural `instret`.
+    ctx.Check(
+        ctx.a.ldr(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kSliceStartBudgetOffset)),
+        "ldr slice_start_budget");
+    ctx.Check(ctx.a.sub(asmjit::a64::x16, asmjit::a64::x16, asmjit::a64::x20), "sub instret delta");
+    ctx.Check(ctx.a.ldr(asmjit::a64::x17, asmjit::a64::ptr(asmjit::a64::x19, kInstretOffset)),
+              "ldr instret");
+    ctx.Check(ctx.a.add(asmjit::a64::x17, asmjit::a64::x17, asmjit::a64::x16), "add instret");
+    ctx.Check(ctx.a.str(asmjit::a64::x17, asmjit::a64::ptr(asmjit::a64::x19, kInstretOffset)),
+              "str instret");
     ctx.Check(ctx.a.str(asmjit::a64::x20, asmjit::a64::ptr(asmjit::a64::x19, kExecBudgetOffset)),
               "flush x20 before helper");
+    ctx.Check(
+        ctx.a.str(asmjit::a64::x20, asmjit::a64::ptr(asmjit::a64::x19, kSliceStartBudgetOffset)),
+        "sync slice_start_budget before helper");
+
     EmitMovU64(ctx, asmjit::a64::x16, fn_addr);
     ctx.Check(ctx.a.blr(asmjit::a64::x16), "blr helper");
+
+    // Re-anchor `slice_start_budget = x20` after reload so any helper that
+    // zeroes `cpu->exec_budget` (`satp`/`mret`/`wfi`/`mie`) or writes `minstret`
+    // is reflected cleanly without double-counting on trampoline exit.
     ctx.Check(ctx.a.ldr(asmjit::a64::x20, asmjit::a64::ptr(asmjit::a64::x19, kExecBudgetOffset)),
               "reload x20 after helper");
+    ctx.Check(
+        ctx.a.str(asmjit::a64::x20, asmjit::a64::ptr(asmjit::a64::x19, kSliceStartBudgetOffset)),
+        "sync slice_start_budget after helper");
 
     ctx.Check(ctx.a.ldrb(asmjit::a64::w16, asmjit::a64::ptr(asmjit::a64::x19, kTrapPendingOffset)),
               "ldrb trap_pending");
     ctx.Check(ctx.a.cbnz(asmjit::a64::w16, ctx.exit_trap_label), "cbnz exit_trap");
 }
 
-// Emits the ~8-instruction inline SoftTLB fast path and returns the register
-// holding `vaddr` (`x28` if `inst.src1` was spilled, or its allocated register).
+// Emits the ~7-instruction inline SoftTLB fast path using pinned `x21`
+// (`SoftTlbEntry*`, guaranteed non-null by `Arm64Trampoline`) and returns the
+// register holding `vaddr` (`x28` if `inst.src1` was spilled, or its reg).
 asmjit::a64::GpX EmitSoftTlbFastPath(EmitCtx& ctx, const IrInst& inst, bool is_store,
                                      const asmjit::Label& slow_label) {
     asmjit::a64::Assembler& a = ctx.a;
@@ -793,11 +811,10 @@ asmjit::a64::GpX EmitSoftTlbFastPath(EmitCtx& ctx, const IrInst& inst, bool is_s
         ctx.Check(a.b_hi(slow_label), "b.hi slow_path");
     }
 
-    // Direct-mapped SoftTLB lookup: `entry = tlb_ptr + (((vaddr >> 12) & 1023) << 5)`.
-    ctx.Check(a.ldr(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kTlbPtrOffset)),
-              "ldr tlb_ptr");
+    // Direct-mapped SoftTLB lookup via pinned `x21`:
+    //   `entry = x21 + (((vaddr >> 12) & 1023) << 5)`.
     ctx.Check(a.ubfx(asmjit::a64::x17, vaddr_reg, kPageShift, 10), "ubfx tlb_idx");
-    ctx.Check(a.add(asmjit::a64::x16, asmjit::a64::x16, asmjit::a64::x17, asmjit::arm::lsl(5)),
+    ctx.Check(a.add(asmjit::a64::x16, asmjit::a64::x21, asmjit::a64::x17, asmjit::arm::lsl(5)),
               "add tlb_slot");
     ctx.Check(
         a.ldr(asmjit::a64::x17,
@@ -809,12 +826,14 @@ asmjit::a64::GpX EmitSoftTlbFastPath(EmitCtx& ctx, const IrInst& inst, bool is_s
     ctx.Check(a.ldr(asmjit::a64::x17, asmjit::a64::ptr(asmjit::a64::x16, kHostAddendOffset)),
               "ldr host_addend");
 
-    // Track inline SoftTLB hits in `CpuState::tlb_hits` (`x16` is free scratch).
-    ctx.Check(a.ldr(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kTlbHitsOffset)),
-              "ldr tlb_hits");
-    ctx.Check(a.add(asmjit::a64::x16, asmjit::a64::x16, 1), "add tlb_hits");
-    ctx.Check(a.str(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kTlbHitsOffset)),
-              "str tlb_hits");
+    // Optionally track inline SoftTLB hits when `--inline-stats` is enabled.
+    if (ctx.enable_inline_stats) {
+        ctx.Check(a.ldr(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kTlbHitsOffset)),
+                  "ldr tlb_hits");
+        ctx.Check(a.add(asmjit::a64::x16, asmjit::a64::x16, 1), "add tlb_hits");
+        ctx.Check(a.str(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kTlbHitsOffset)),
+                  "str tlb_hits");
+    }
 
     if (src1_loc.is_spilled) {
         // Restore unmasked `vaddr` into `x28` after using `x28` for `page_vaddr`.
@@ -1424,11 +1443,11 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
         case IrOp::EXIT_DIRECT: {
             ctx.live_nzcv.Clear();
             const uint8_t slot = inst.subop;
-            EmitRetireAndConsumeBudget(ctx, inst.insns_so_far);
+            EmitConsumeBudget(ctx, inst.insns_so_far);
             ctx.direct_slot_used[slot] = true;
             ctx.direct_exit_targets[slot] = inst.imm;
             // Single patchable 32-bit `B` instruction overwritten in place by
-            // `patch_direct_jump` during Task 11 direct block chaining.
+            // `PatchDirectJump` during direct block chaining.
             ctx.Check(a.bind(ctx.direct_patch_labels[slot]), "bind direct_patch");
             ctx.Check(a.b(ctx.direct_stub_labels[slot]), "b direct_stub");
             return;
@@ -1441,18 +1460,20 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
             if (target.id() != asmjit::a64::x0.id()) {
                 ctx.Check(a.mov(asmjit::a64::x0, target), "mov indirect target");
             }
-            ctx.Check(a.str(asmjit::a64::x0, asmjit::a64::ptr(asmjit::a64::x19, kPcOffset)),
-                      "str indirect pc");
-            ctx.Check(a.str(asmjit::a64::x0, asmjit::a64::ptr(asmjit::a64::x19, kNextPcOffset)),
-                      "str indirect next_pc");
 
-            // Account retired instructions and check `exec_budget` (`x20`) BEFORE
-            // probing `JumpCache` so budget exhaustion and serializing instructions
+            // Decrement signed `exec_budget` (`x20`) and check `x20 <= 0` BEFORE
+            // probing `JumpCache` so budget exhaustion and serializing helpers
             // (`mret`/`sret`/`sfence.vma`/`fence.i`/`wfi`/CSR write setting
             // `exec_budget = 0`) always return directly to the C++ dispatcher.
-            EmitRetireAndConsumeBudget(ctx, inst.insns_so_far);
-            ctx.Check(a.cbz(asmjit::a64::x20, ctx.exit_indirect_budget_label),
-                      "cbz indirect budget");
+            // `pc`/`next_pc` stores are deferred into `indirect_exit_common` so
+            // `JumpCache` hits execute zero `CpuState` memory writes!
+            if (inst.insns_so_far > 0U) {
+                EmitConsumeBudget(ctx, inst.insns_so_far);
+                ctx.Check(a.b_le(ctx.exit_indirect_budget_label), "b.le indirect budget");
+            } else {
+                ctx.Check(a.cmp(asmjit::a64::x20, 0), "cmp indirect budget");
+                ctx.Check(a.b_le(ctx.exit_indirect_budget_label), "b.le indirect budget");
+            }
 
             // Inline 2048-entry direct-mapped `JumpCache` probe:
             //   slot = jump_cache_ptr + (((next_pc >> 1) & 0x7FF) << 4)
@@ -1471,14 +1492,16 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
             ctx.Check(a.b_ne(ctx.exit_indirect_miss_label), "b.ne jump_cache_miss");
             ctx.Check(a.cbz(asmjit::a64::x28, ctx.exit_indirect_miss_label), "cbz jump_cache_tb");
 
-            // JumpCache hit: increment inline counter and tail-jump directly to target TB.
-            ctx.Check(a.ldr(asmjit::a64::x17,
-                            asmjit::a64::ptr(asmjit::a64::x19, kIndirectCacheHitsOffset)),
-                      "ldr indirect_cache_hits");
-            ctx.Check(a.add(asmjit::a64::x17, asmjit::a64::x17, 1), "add indirect_cache_hits");
-            ctx.Check(a.str(asmjit::a64::x17,
-                            asmjit::a64::ptr(asmjit::a64::x19, kIndirectCacheHitsOffset)),
-                      "str indirect_cache_hits");
+            // JumpCache hit: optionally increment inline counter and tail-jump directly.
+            if (ctx.enable_inline_stats) {
+                ctx.Check(a.ldr(asmjit::a64::x17,
+                                asmjit::a64::ptr(asmjit::a64::x19, kIndirectCacheHitsOffset)),
+                          "ldr indirect_cache_hits");
+                ctx.Check(a.add(asmjit::a64::x17, asmjit::a64::x17, 1), "add indirect_cache_hits");
+                ctx.Check(a.str(asmjit::a64::x17,
+                                asmjit::a64::ptr(asmjit::a64::x19, kIndirectCacheHitsOffset)),
+                          "str indirect_cache_hits");
+            }
             ctx.Check(a.br(asmjit::a64::x28), "br jump_cache_tb");
             return;
         }
@@ -1571,6 +1594,12 @@ void EmitOutOfLineStubs(EmitCtx& ctx) {
         EmitMovU64(ctx, asmjit::a64::x16, static_cast<uint64_t>(JitExitReason::INDIRECT_MISS));
 
         ctx.Check(a.bind(indirect_exit_common), "bind indirect_exit_common");
+        // Deferred stores: `x0` still holds the indirect branch target PC from
+        // `IrOp::EXIT_INDIRECT`, avoiding two memory writes on `JumpCache` hits.
+        ctx.Check(a.str(asmjit::a64::x0, asmjit::a64::ptr(asmjit::a64::x19, kPcOffset)),
+                  "str indirect pc");
+        ctx.Check(a.str(asmjit::a64::x0, asmjit::a64::ptr(asmjit::a64::x19, kNextPcOffset)),
+                  "str indirect next_pc");
         ctx.Check(a.str(asmjit::a64::xzr, asmjit::a64::ptr(asmjit::a64::x19, kExitSlotAddrOffset)),
                   "str indirect slot_addr");
         ctx.Check(a.str(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kExitReasonOffset)),
@@ -1600,8 +1629,9 @@ void EmitOutOfLineStubs(EmitCtx& ctx) {
 
 }  // namespace
 
-Arm64Backend::Arm64Backend(const Arm64Trampoline& trampoline, const RuntimeHelperTable& helpers)
-    : trampoline_(trampoline), helpers_(helpers) {}
+Arm64Backend::Arm64Backend(const Arm64Trampoline& trampoline, const RuntimeHelperTable& helpers,
+                           Arm64BackendConfig cfg)
+    : trampoline_(trampoline), helpers_(helpers), cfg_(cfg) {}
 
 Result<CompiledTb> Arm64Backend::Compile(const IrBlock& block, CodeCache& cache) {
     std::string verify_err;
@@ -1631,11 +1661,14 @@ Result<CompiledTb> Arm64Backend::Compile(const IrBlock& block, CodeCache& cache)
     }
     asmjit::a64::Assembler a(&code);
 
-    EmitCtx ctx(a, block, folding, regalloc, helpers_, trampoline_.ExitEpilogueAddr());
+    EmitCtx ctx(a, block, folding, regalloc, helpers_, trampoline_.ExitEpilogueAddr(),
+                cfg_.enable_inline_stats);
 
-    // TB Entry Budget Check: if remaining `exec_budget` (`x20`) is 0, exit
+    // TB Entry Budget Check: if signed `exec_budget` (`x20`) is `<= 0`
+    // (including negative overshoot from a chained predecessor TB), exit
     // immediately at `block.start_pc` before executing any instruction.
-    ctx.Check(a.cbz(asmjit::a64::x20, ctx.exit_budget_label), "cbz entry budget");
+    ctx.Check(a.cmp(asmjit::a64::x20, 0), "cmp entry budget");
+    ctx.Check(a.b_le(ctx.exit_budget_label), "b.le entry budget");
 
     for (size_t i = 0; i < block.insts.size() && ctx.Ok(); ++i) {
         EmitInst(ctx, i);

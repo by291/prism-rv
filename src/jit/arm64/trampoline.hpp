@@ -9,10 +9,14 @@
 // destroys the shared trampoline) containing two generated machine-code stubs:
 //   - `enter_jit(CpuState* cpu, void* tb_entry)`: saves AAPCS64 callee-saved
 //     registers (`x19`–`x30`), reserves a 16-byte-aligned `kSpillFrameBytes`
-//     spill area at `[sp, #0..#kSpillFrameBytes-8]`, pins `x19 = cpu` and
-//     `x20 = cpu->exec_budget`, and tail-branches to `tb_entry`.
+//     spill area at `[sp, #0..#kSpillFrameBytes-8]`, pins `x19 = cpu`,
+//     `x20 = cpu->exec_budget`, and `x21 = non-null SoftTlbEntry*`, and
+//     tail-branches to `tb_entry`.
 //   - `exit_jit`: writes `x20` back to `cpu->exec_budget`, pops the spill
 //     frame, restores `x19`–`x30`, and returns cleanly to the C++ caller.
+//   - `Enter()`: anchors `cpu.slice_start_budget`, invokes `enter_jit`, folds
+//     lazy retired count (`slice_start_budget - cpu.exec_budget`) into
+//     `cpu.instret`, and clamps negative overshoot on `cpu.exec_budget` to 0.
 // =============================================================================
 
 #include <cstddef>

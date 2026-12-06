@@ -36,11 +36,17 @@ int main(int argc, char** argv) {
     app.add_option("--trace", cfg.trace_channels,
                    "Comma-separated trace channels (tb,trap,irq,all)");
     app.add_flag("--stats", cfg.print_stats, "Print execution statistics summary to stderr");
+    app.add_flag("--inline-stats", cfg.enable_inline_stats,
+                 "Emit inline JIT SoftTLB/JumpCache hit counters (implies --stats)");
     app.add_option("--max-insns", cfg.max_insns,
                    "Maximum guest instructions to execute before halting (0 = unlimited)")
         ->default_val(0);
 
     CLI11_PARSE(app, argc, argv);
+
+    if (cfg.enable_inline_stats) {
+        cfg.print_stats = true;
+    }
 
     cfg.exec_mode = (exec_mode == "ir-interp") ? prism::MachineConfig::ExecMode::IR_INTERP
                                                : prism::MachineConfig::ExecMode::JIT;

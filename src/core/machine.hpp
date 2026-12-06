@@ -71,6 +71,7 @@ struct MachineConfig {
     bool dump_ir = false;
     bool dump_asm = false;
     bool print_stats = false;
+    bool enable_inline_stats = false;  // Emit inline SoftTLB/JumpCache hit counters in JIT code.
     bool enable_htif = false;
     uint64_t max_insns = 0;
     std::string trace_channels;
@@ -118,7 +119,8 @@ class Machine {
         static constexpr size_t kCrossPageHotMask = kCrossPageHotSize - 1U;
 
         static Result<std::unique_ptr<JitState>> Create(const RuntimeHelperTable& helpers,
-                                                        ExecStats* stats);
+                                                        ExecStats* stats,
+                                                        Arm64BackendConfig backend_cfg);
 
         Arm64Trampoline trampoline;
         CodeCache code_cache;
@@ -129,7 +131,7 @@ class Machine {
 
       private:
         JitState(Arm64Trampoline tramp, CodeCache cache, const RuntimeHelperTable& helpers,
-                 ExecStats* stats);
+                 ExecStats* stats, Arm64BackendConfig backend_cfg);
     };
 
     Machine(const MachineConfig& cfg, const IsaConfig& isa, AddressSpace bus);

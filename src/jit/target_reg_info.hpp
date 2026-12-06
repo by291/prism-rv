@@ -12,13 +12,14 @@
 // - Caller-saved pool: `x0`–`x15`. All caller-saved registers are treated as
 //   clobbered across `CallHelper` and SoftTLB slow-path calls (`GuestLoad` /
 //   `GuestStore`).
-// - Callee-saved pool: `x21`–`x27`. Preserved across C++ ABI calls by the
+// - Callee-saved pool: `x22`–`x27`. Preserved across C++ ABI calls by the
 //   shared `Arm64Trampoline` prologue/epilogue.
 // - Fixed / reserved registers EXCLUDED from both pools:
 //     `x16`, `x17` : Backend intra-instruction scratch registers
 //     `x18`        : Darwin / macOS ARM64 platform-reserved (NEVER modify!)
 //     `x19`        : `CpuState*` fixed guest-state pointer
-//     `x20`        : `exec_budget` fixed remaining-instruction counter
+//     `x20`        : Signed `exec_budget` fixed remaining-instruction counter
+//     `x21`        : Pinned non-null `SoftTlbEntry*` table pointer
 //     `x28`        : Reserved (saved/restored by trampoline, unallocated)
 //     `x29`, `x30` : AAPCS64 frame pointer (`fp`) and link register (`lr`)
 //     `31`         : `sp` / `xzr`
@@ -43,14 +44,15 @@ struct TargetRegInfo {
     uint32_t spill_slot_bytes = 8;      // Byte size of one 64-bit stack spill slot.
 };
 
-// Returns the Phase 1 Apple Silicon (Darwin ARM64) register pool per Spec §5.4.
+// Returns the Apple Silicon (Darwin ARM64) allocatable register pool.
 inline TargetRegInfo MakeArm64TargetRegInfo() {
     return TargetRegInfo{
         // `x0`–`x15`: AAPCS64 caller-saved / temporary GPRs.
         .caller_saved = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
-        // `x21`–`x27`: AAPCS64 callee-saved GPRs (`x18` platform-reserved,
-        // `x19` = `CpuState*`, `x20` = `exec_budget`, `x28` reserved, `x29`/`x30` fp/lr).
-        .callee_saved = {21, 22, 23, 24, 25, 26, 27},
+        // `x22`–`x27`: AAPCS64 callee-saved GPRs (`x18` platform-reserved,
+        // `x19` = `CpuState*`, `x20` = `exec_budget`, `x21` = `tlb_ptr`,
+        // `x28` scratch/reserved, `x29`/`x30` fp/lr).
+        .callee_saved = {22, 23, 24, 25, 26, 27},
         .spill_slot_bytes = 8,
     };
 }

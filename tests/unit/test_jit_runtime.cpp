@@ -521,7 +521,60 @@ TEST(JitRuntimeTest, TrampolinePreservesAllCallerCalleeSavedRegisters) {
     const auto harness = reinterpret_cast<HarnessFn>(caller_fn_addr);
     const uint64_t corrupted_mask = harness(&cpu, tb_entry);
     EXPECT_EQ(corrupted_mask, 0ULL);
-    EXPECT_EQ(cpu.exec_budget, 9ULL);
+    EXPECT_EQ(cpu.exec_budget, 9);
+}
+
+TEST(JitRuntimeTest, TrampolinePinsX21TlbPtrWithNullFallbackAndLazyInstretOvershoot) {
+    auto trampoline_res = prism::Arm64Trampoline::Create();
+    ASSERT_TRUE(trampoline_res.IsOk()) << trampoline_res.GetStatus().Message();
+    prism::Arm64Trampoline trampoline = std::move(trampoline_res).Value();
+    auto cache_res = prism::CodeCache::Create(1024 * 1024);
+    ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
+    prism::CodeCache cache = std::move(cache_res).Value();
+
+    // Emit a tiny TB snippet that records pinned `x21` (`tlb_ptr`) into
+    // `cpu.gpr[5]` (`[x19, #40]`), subtracts `4` from signed `x20`
+    // (`exec_budget`) without clamping, and exits to `exit_epilogue_addr()`.
+    asmjit::CodeHolder code;
+    ASSERT_EQ(code.init(asmjit::Environment::host()), asmjit::kErrorOk);
+    asmjit::a64::Assembler a(&code);
+    a.str(asmjit::a64::x21, asmjit::a64::ptr(asmjit::a64::x19, 40));
+    a.subs(asmjit::a64::x20, asmjit::a64::x20, 4);
+    EmitJumpToExit(a, trampoline);
+
+    const std::vector<uint8_t> bytes = FinalizeBytes(code);
+    uint8_t* const entry = cache.Emit(bytes.data(), bytes.size(), 16);
+    ASSERT_NE(entry, nullptr);
+
+    // 1. Non-null `cpu.tlb_ptr`: `x21` equals `cpu.tlb_ptr`, and negative `x20`
+    //    overshoot (`1 - 4 = -3`) advances `cpu.instret` by exact `4` while
+    //    clamping `cpu.exec_budget` to `0`.
+    alignas(32) std::array<uint8_t, 64> fake_tlb{};
+    prism::CpuState cpu{};
+    cpu.tlb_ptr = fake_tlb.data();
+    cpu.exec_budget = 1;
+    cpu.instret = 100;
+
+    ASSERT_TRUE(trampoline.Enter(cpu, entry).IsOk());
+    EXPECT_EQ(cpu.gpr[5], reinterpret_cast<uint64_t>(fake_tlb.data()));
+    EXPECT_EQ(cpu.instret, 104ULL);
+    EXPECT_EQ(cpu.exec_budget, 0);
+    EXPECT_EQ(cpu.slice_start_budget, 0);
+
+    // 2. Null `cpu.tlb_ptr`: `x21` must receive a non-null static all-invalid
+    //    fallback SoftTLB table (first word == `~0ULL`), while `cpu.tlb_ptr`
+    //    remains `nullptr` and `instret` advances accurately again.
+    cpu.tlb_ptr = nullptr;
+    cpu.gpr[5] = 0;
+    cpu.exec_budget = 10;
+    ASSERT_TRUE(trampoline.Enter(cpu, entry).IsOk());
+    EXPECT_EQ(cpu.tlb_ptr, nullptr);
+    ASSERT_NE(cpu.gpr[5], 0ULL);
+    const auto* fallback_words = reinterpret_cast<const uint64_t*>(cpu.gpr[5]);
+    EXPECT_EQ(fallback_words[0], ~uint64_t{0});  // read_tag == kInvalidTlbTag
+    EXPECT_EQ(fallback_words[1], ~uint64_t{0});  // write_tag == kInvalidTlbTag
+    EXPECT_EQ(cpu.instret, 108ULL);
+    EXPECT_EQ(cpu.exec_budget, 6);
 }
 
 }  // namespace

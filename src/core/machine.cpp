@@ -130,14 +130,15 @@ uint32_t BuildTbFlags(const CsrBank& csrs, Addr pc) noexcept {
 }  // namespace
 
 Machine::JitState::JitState(Arm64Trampoline tramp, CodeCache cache,
-                            const RuntimeHelperTable& helpers, ExecStats* stats)
+                            const RuntimeHelperTable& helpers, ExecStats* stats,
+                            Arm64BackendConfig backend_cfg)
     : trampoline(std::move(tramp)),
       code_cache(std::move(cache)),
-      backend(trampoline, helpers),
+      backend(trampoline, helpers, backend_cfg),
       tb_cache(code_cache, backend, stats) {}
 
 Result<std::unique_ptr<Machine::JitState>> Machine::JitState::Create(
-    const RuntimeHelperTable& helpers, ExecStats* stats) {
+    const RuntimeHelperTable& helpers, ExecStats* stats, Arm64BackendConfig backend_cfg) {
     auto trampoline_res = Arm64Trampoline::Create();
     if (!trampoline_res.IsOk()) {
         return trampoline_res.GetStatus();
@@ -147,7 +148,8 @@ Result<std::unique_ptr<Machine::JitState>> Machine::JitState::Create(
         return cache_res.GetStatus();
     }
     return std::unique_ptr<JitState>(new JitState(std::move(trampoline_res).Value(),
-                                                  std::move(cache_res).Value(), helpers, stats));
+                                                  std::move(cache_res).Value(), helpers, stats,
+                                                  backend_cfg));
 }
 
 Machine::Machine(const MachineConfig& cfg, const IsaConfig& isa, AddressSpace bus)
@@ -226,7 +228,10 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
     machine->tohost_addr_ = loaded.tohost_addr;
 
     if (machine->cfg_.exec_mode == MachineConfig::ExecMode::JIT) {
-        auto jit_res = JitState::Create(machine->helpers_, &machine->stats_);
+        const Arm64BackendConfig backend_cfg{
+            .enable_inline_stats = machine->cfg_.enable_inline_stats,
+        };
+        auto jit_res = JitState::Create(machine->helpers_, &machine->stats_, backend_cfg);
         if (!jit_res.IsOk()) {
             return jit_res.GetStatus();
         }
@@ -613,7 +618,9 @@ Result<CompiledTb*> Machine::ResolveTb(Addr pc) {
 }
 
 Status Machine::RunJitSlice(uint64_t slice_budget) {
-    cpu_.exec_budget = slice_budget;
+    const uint64_t capped_budget = std::min<uint64_t>(
+        slice_budget, static_cast<uint64_t>(std::numeric_limits<int64_t>::max()));
+    cpu_.exec_budget = static_cast<int64_t>(capped_budget);
     CompiledTb* next_tb = nullptr;
 
     for (uint32_t hop = 0; hop < kMaxJitHopsPerSlice; ++hop) {
@@ -660,7 +667,7 @@ Status Machine::RunJitSlice(uint64_t slice_budget) {
             // Stop before fetching/translating `next_pc` when the slice budget is
             // already exhausted so `max_insns`, `tohost`, and pending interrupts run
             // before any speculative fault can fire on `next_pc`.
-            if (cpu_.exec_budget == 0ULL) {
+            if (cpu_.exec_budget <= 0) {
                 break;
             }
 
@@ -720,7 +727,7 @@ Status Machine::RunJitSlice(uint64_t slice_budget) {
                 }
             }
 
-            if (cpu_.exec_budget == 0ULL) {
+            if (cpu_.exec_budget <= 0) {
                 break;
             }
             if (jit_->tb_cache.FlushCount() == flush_gen &&
@@ -733,7 +740,7 @@ Status Machine::RunJitSlice(uint64_t slice_budget) {
         }
 
         if (cpu_.exit_reason == static_cast<uint64_t>(JitExitReason::INDIRECT_MISS) &&
-            cpu_.exec_budget > 0ULL) {
+            cpu_.exec_budget > 0) {
             continue;
         }
 
