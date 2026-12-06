@@ -366,8 +366,9 @@ size_t TbCache::InvalidatePhysPage(uint64_t paddr) {
                 }
             }
 
-            // Detach `tb`'s own outgoing patches from target reverse lists so
-            // future invalidations of those targets do not touch dead slots.
+            // Restore and detach `tb`'s own outgoing patches so every invalidated
+            // TB's exit slot returns to its unchained stub uniformly regardless
+            // of victim iteration order, and target reverse lists stay clean.
             for (uint8_t slot = 0; slot < 2U; ++slot) {
                 void* const out_patch = tb->exit_patch_addrs[slot];
                 if (out_patch == nullptr) {
@@ -375,11 +376,26 @@ size_t TbCache::InvalidatePhysPage(uint64_t paddr) {
                 }
                 if (const auto act_it = active_patches_.find(out_patch);
                     act_it != active_patches_.end()) {
+                    if (IsActiveCodeU32(code_cache_, out_patch)) {
+                        const Status st = code_cache_.PatchU32(out_patch, act_it->second.orig_insn);
+                        assert(st.IsOk());
+                        (void)st;
+                    }
                     DetachIncomingPatch(act_it->second.target_entry, out_patch);
                     active_patches_.erase(act_it);
                 }
             }
         }
+    }
+
+    // Periodically prune dead entries from `cross_page_addrs_` so SMC-heavy
+    // workloads without `sfence.vma` do not accumulate stale patch pointers.
+    if (cross_page_addrs_.size() > active_patches_.size() * 2U + 64U) {
+        cross_page_addrs_.erase(
+            std::remove_if(
+                cross_page_addrs_.begin(), cross_page_addrs_.end(),
+                [this](void* addr) { return active_patches_.find(addr) == active_patches_.end(); }),
+            cross_page_addrs_.end());
     }
 
     if (invalidated_count > 0U) {

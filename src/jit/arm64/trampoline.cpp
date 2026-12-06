@@ -278,9 +278,12 @@ Status Arm64Trampoline::Enter(CpuState& cpu, void* tb_entry) const {
     const auto fn = reinterpret_cast<EnterFn>(enter_addr_);
     fn(&cpu, tb_entry);
 
-    const int64_t delta = cpu.slice_start_budget - cpu.exec_budget;
-    if (delta > 0) {
-        cpu.instret += static_cast<uint64_t>(delta);
+    if (cpu.slice_start_budget > cpu.exec_budget) {
+        // Use unsigned subtraction to avoid signed overflow UB even on synthetic
+        // extreme inputs (e.g., `slice_start_budget == INT64_MAX` overshooting < 0).
+        const uint64_t delta =
+            static_cast<uint64_t>(cpu.slice_start_budget) - static_cast<uint64_t>(cpu.exec_budget);
+        cpu.instret += delta;
     }
     if (cpu.exec_budget < 0) {
         cpu.exec_budget = 0;

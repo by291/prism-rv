@@ -125,6 +125,12 @@ inline constexpr uint64_t kSstatusSpp = kMstatusSpp;
 inline constexpr uint64_t kSstatusSum = kMstatusSum;
 inline constexpr uint64_t kSstatusMxr = kMstatusMxr;
 
+// Subset of `mstatus`/`sstatus` bits affecting address translation or memory
+// access permissions (`SUM`, `MXR`, `MPRV`, `MPP`); toggling only `MIE`/`SIE`
+// leaves virtual-to-physical mappings intact.
+inline constexpr uint64_t kMstatusTranslationMask =
+    kMstatusSum | kMstatusMxr | kMstatusMprv | kMstatusMppMask;
+
 // Interrupt pending/enable bit masks (`mip`, `mie`, `sip`, `sie`, `mideleg`).
 inline constexpr uint64_t kIrqSsip = uint64_t{1} << 1;
 inline constexpr uint64_t kIrqMsip = uint64_t{1} << 3;

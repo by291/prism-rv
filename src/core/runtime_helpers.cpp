@@ -139,12 +139,6 @@ bool EvalAmoOp(AmoOp op, UInt old_val, UInt src_val, UInt& out_val) noexcept {
     }
 }
 
-// Bits of `mstatus` / `sstatus` that affect address translation or memory
-// access permissions (`SUM`, `MXR`, `MPRV`, `MPP`). Toggling only interrupt
-// enables (`SIE`/`MIE`) does NOT invalidate `SoftTlb` or virtual TB caches.
-constexpr uint64_t kMstatusTranslationMask =
-    csr::kMstatusSum | csr::kMstatusMxr | csr::kMstatusMprv | csr::kMstatusMppMask;
-
 bool IsIrqControlCsr(uint16_t addr) noexcept {
     switch (addr) {
         case csr::kMie:
@@ -287,7 +281,7 @@ uint64_t HelperCsr(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
         if (addr == csr::kMstatus || addr == csr::kSstatus) {
             const uint64_t new_mstatus = env->csrs->Mstatus();
             const uint64_t changed_bits = old_mstatus ^ new_mstatus;
-            if ((changed_bits & kMstatusTranslationMask) != 0ULL) {
+            if ((changed_bits & csr::kMstatusTranslationMask) != 0ULL) {
                 FlushTranslationAndExitSlice(cpu, env, /*flush_tlb=*/true);
             } else if ((((~old_mstatus) & new_mstatus & (csr::kMstatusMie | csr::kMstatusSie)) !=
                         0ULL) ||
@@ -506,13 +500,13 @@ uint64_t HelperSret(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64
     }
 
     const PrivMode old_priv = cpu->priv;
-    const uint64_t old_trans = env->csrs->Mstatus() & kMstatusTranslationMask;
+    const uint64_t old_trans = env->csrs->Mstatus() & csr::kMstatusTranslationMask;
     if (!ExecSret(*cpu, *env->csrs)) {
         return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::ILLEGAL_INSTRUCTION, raw), pc,
                          insns);
     }
 
-    const uint64_t new_trans = env->csrs->Mstatus() & kMstatusTranslationMask;
+    const uint64_t new_trans = env->csrs->Mstatus() & csr::kMstatusTranslationMask;
     if (cpu->priv != old_priv || new_trans != old_trans) {
         FlushTranslationAndExitSlice(cpu, env, /*flush_tlb=*/true);
     } else {

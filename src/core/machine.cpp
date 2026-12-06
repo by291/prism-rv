@@ -353,11 +353,9 @@ bool Machine::DeliverPendingIrq() {
                       cpu_.pc);
     }
     const PrivMode old_priv = cpu_.priv;
-    const uint64_t old_trans = csrs_.Mstatus() & (csr::kMstatusSum | csr::kMstatusMxr |
-                                                  csr::kMstatusMprv | csr::kMstatusMppMask);
+    const uint64_t old_trans = csrs_.Mstatus() & csr::kMstatusTranslationMask;
     TakeTrap(cpu_, csrs_, *irq);
-    const uint64_t new_trans = csrs_.Mstatus() & (csr::kMstatusSum | csr::kMstatusMxr |
-                                                  csr::kMstatusMprv | csr::kMstatusMppMask);
+    const uint64_t new_trans = csrs_.Mstatus() & csr::kMstatusTranslationMask;
     if (cpu_.priv != old_priv || new_trans != old_trans) {
         tlb_.FlushAll();
         FlushVaddrJit();
@@ -481,11 +479,9 @@ void Machine::RaiseImmediateTrap(const TrapCause& trap) {
                       trap.code, trap.tval, cpu_.pc, PrivModeName(cpu_.priv));
     }
     const PrivMode old_priv = cpu_.priv;
-    const uint64_t old_trans = csrs_.Mstatus() & (csr::kMstatusSum | csr::kMstatusMxr |
-                                                  csr::kMstatusMprv | csr::kMstatusMppMask);
+    const uint64_t old_trans = csrs_.Mstatus() & csr::kMstatusTranslationMask;
     TakeTrap(cpu_, csrs_, trap);
-    const uint64_t new_trans = csrs_.Mstatus() & (csr::kMstatusSum | csr::kMstatusMxr |
-                                                  csr::kMstatusMprv | csr::kMstatusMppMask);
+    const uint64_t new_trans = csrs_.Mstatus() & csr::kMstatusTranslationMask;
     if (cpu_.priv != old_priv || new_trans != old_trans) {
         tlb_.FlushAll();
         FlushVaddrJit();
@@ -872,7 +868,7 @@ Result<int> Machine::Run() {
                 return slice_st;
             }
             // One JIT slice may execute up to `slice_budget + max_tb_insns` instructions
-            // before the target TB's entry `cbz x20` check fires.
+            // before the target TB's entry `cmp x20, #0; b.le` check fires.
             if (SyncAfterSlice(slice_budget + translator_.MaxTbInsns(), exit_code)) {
                 break;
             }
