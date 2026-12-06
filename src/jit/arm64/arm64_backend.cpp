@@ -1538,9 +1538,11 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
     }
 
     case IrOp::EXIT_TRAP:
-      // Unchainable trap terminator: branch straight to the shared trap exit
-      // stub without allocating a direct-chaining patch slot or dead stub.
+      // Unchainable trap terminator: retire any `insns_so_far` (matching
+      // `RunIrBlock` for synthetic non-trapping stubs) and branch straight to
+      // the shared trap exit stub without allocating a direct-chaining slot.
       ctx.live_nzcv.Clear();
+      EmitConsumeBudget(ctx, inst.insns_so_far);
       ctx.needs_trap_exit = true;
       ctx.Check(a.b(ctx.exit_trap_label), "b exit_trap");
       return;

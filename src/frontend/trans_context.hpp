@@ -10,8 +10,8 @@
 //
 // ARCHITECTURAL INVARIANTS:
 // 1. Every translator appends IR ops for a single `DecodedInst` at `ctx.pc`
-//    using `ctx.ir` and returns `TransStatus::EndBlock` iff it already emitted
-//    an `ExitDirect` / `ExitIndirect` block terminator.
+//    using `ctx.ir` and returns `TransStatus::END_BLOCK` iff it already emitted
+//    an `EXIT_DIRECT`, `EXIT_INDIRECT`, or `EXIT_TRAP` block terminator.
 // 2. When `TransStatus::Continue` is returned, no terminator was emitted; the
 //    calling TB loop (or test harness) may append more instructions or close the
 //    block with `ExitDirect(0, next_pc, total_insns)`.
@@ -33,7 +33,7 @@ namespace prism {
 // Control-flow status returned by translating a single decoded instruction.
 enum class TransStatus : uint8_t {
   CONTINUE = 0,   // Sequential instruction; caller may continue appending to TB.
-  END_BLOCK = 1,  // Terminator already emitted (`ExitDirect` or `ExitIndirect`).
+  END_BLOCK = 1,  // Terminator already emitted (`EXIT_DIRECT`, `EXIT_INDIRECT`, or `EXIT_TRAP`).
 };
 
 // Mutable state passed into per-extension instruction translators.

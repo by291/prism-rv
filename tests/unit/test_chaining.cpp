@@ -214,19 +214,18 @@ struct JitHarness {
 
     const auto tr = mmu.Translate(cpu, csrs, pc, AccessType::FETCH);
     const uint64_t phys_pc = tr.ok ? tr.paddr : pc;
-    const bool pcrel = enable_pcrel && (cpu.priv == PrivMode::USER) &&
-                       ((csrs.Satp() >> 60) != 0ULL) &&
-                       ((pc & prism::kPageMask) != (prism::kPageSize - 2ULL));
-    const uint32_t flags = static_cast<uint32_t>(csrs.Satp() >> 60) | (pcrel ? (1U << 5) : 0U);
-    const TbKey key{phys_pc, cpu.priv, flags};
+    const bool allow_pcrel = enable_pcrel && (cpu.priv == PrivMode::USER) &&
+                             ((csrs.Satp() >> prism::csr::kSatpModeShift) != 0ULL);
+    const prism::TbSpecFlags spec = prism::TbSpecFlags::Capture(csrs, cpu, pc, allow_pcrel);
+    const TbKey key{phys_pc, cpu.priv, spec.ToRaw()};
     if (CompiledTb* phys_hit = tb_cache.LookupPhys(key)) {
-      if (pcrel || phys_hit->start_pc == pc) {
+      if (spec.pcrel || phys_hit->start_pc == pc) {
         tb_cache.BindVaddr(pc, *phys_hit);
         return phys_hit;
       }
     }
 
-    IrBlock block = translator.TranslateBlock(cpu, csrs, mmu, pc, nullptr, 0U, pcrel);
+    IrBlock block = translator.TranslateBlock(cpu, csrs, mmu, pc, nullptr, 0U, spec);
     if (tr.ok) {
       bus.MarkCodePage(phys_pc);
       tlb.InvalidateAllWriteTags();

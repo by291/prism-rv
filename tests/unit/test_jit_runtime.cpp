@@ -755,13 +755,14 @@ TEST(JitRuntimeTest, Arm64BackendExitTrapEmitsZeroDirectPatchSlots) {
   prism::Arm64Backend backend(trampoline, helpers);
 
   // Synthetic no-op helper that leaves `trap_pending == false`, ensuring the
-  // trailing `EXIT_TRAP` path itself still exits cleanly via `TRAP_PENDING`.
+  // trailing `EXIT_TRAP` path itself still exits cleanly via `JitExitReason::TRAP`
+  // and retires `insns_so_far` consistently with `RunIrBlock`.
   static auto noop_helper =
       +[](prism::CpuState*, uint64_t, uint64_t, uint64_t, uint64_t) -> uint64_t { return 0ULL; };
 
   prism::IrBuilder b(0x8000'0000ULL);
   (void)b.EmitCallHelper(reinterpret_cast<void*>(noop_helper), {}, false);
-  b.EmitExitTrap(0);
+  b.EmitExitTrap(3);
 
   auto compiled_res = backend.Compile(b.Block(), cache);
   ASSERT_TRUE(compiled_res.IsOk()) << compiled_res.GetStatus().Message();
@@ -775,6 +776,62 @@ TEST(JitRuntimeTest, Arm64BackendExitTrapEmitsZeroDirectPatchSlots) {
   cpu.exec_budget = 10;
   ASSERT_TRUE(trampoline.Enter(cpu, tb.entry).IsOk());
   EXPECT_EQ(cpu.exit_reason, static_cast<uint64_t>(prism::JitExitReason::TRAP));
+  EXPECT_EQ(cpu.instret, 3ULL);
+  EXPECT_EQ(cpu.exec_budget, 7);
+}
+
+TEST(JitRuntimeTest, Arm64BackendPcRelBackwardCrossPageExitDirect) {
+  auto trampoline_res = prism::Arm64Trampoline::Create();
+  ASSERT_TRUE(trampoline_res.IsOk()) << trampoline_res.GetStatus().Message();
+  prism::Arm64Trampoline trampoline = std::move(trampoline_res).Value();
+
+  auto cache_res = prism::CodeCache::Create(1024 * 1024);
+  ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
+  prism::CodeCache cache = std::move(cache_res).Value();
+
+  const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
+  prism::Arm64Backend backend(trampoline, helpers);
+
+  // Compile a PC-relative block at `VA1 = 0x10000020` with two backward
+  // cross-page direct exits:
+  //   - fallthrough: `0x0FFFF000` (`rel = -0x1000`, shifted-12-bit `sub` fast path)
+  //   - taken:       `0x0FFFEFFC` (`rel = -0x1004`, unencodable imm -> `movz/movk + add`)
+  prism::IrBuilder b(0x1000'0020ULL);
+  b.SetPcRel(true);
+  const prism::IrTemp sel = b.EmitReadGpr(5);
+  const prism::IrTemp zero = b.EmitConst(0ULL);
+  const size_t br = b.EmitBranchCond(prism::CondCode::NE, sel, zero, 0);
+  b.EmitExitDirect(0, 0x0FFF'F000ULL, 2);
+
+  const size_t taken = b.NextInstIndex();
+  b.EmitExitDirect(1, 0x0FFF'EFFCULL, 2);
+  b.PatchBranchTarget(br, taken);
+
+  auto compiled_res = backend.Compile(b.Block(), cache);
+  ASSERT_TRUE(compiled_res.IsOk()) << compiled_res.GetStatus().Message();
+  const prism::CompiledTb tb = compiled_res.Value();
+
+  // Neither cross-page exit on a `pcrel` TB allocates a direct-chaining slot.
+  EXPECT_EQ(tb.exit_patch_addrs[0], nullptr);
+  EXPECT_EQ(tb.exit_patch_addrs[1], nullptr);
+
+  // Relocate to `VA2 = 0x30000000` and execute fallthrough (`rel = -0x1000`).
+  prism::CpuState cpu1{};
+  cpu1.pc_page_base = 0x3000'0000ULL;
+  cpu1.gpr[5] = 0ULL;
+  cpu1.exec_budget = 10;
+  ASSERT_TRUE(trampoline.Enter(cpu1, tb.entry).IsOk());
+  EXPECT_EQ(cpu1.next_pc, 0x2FFF'F000ULL);
+  EXPECT_EQ(cpu1.instret, 2ULL);
+
+  // Relocate to `VA3 = 0x40000000` and execute taken (`rel = -0x1004`).
+  prism::CpuState cpu2{};
+  cpu2.pc_page_base = 0x4000'0000ULL;
+  cpu2.gpr[5] = 1ULL;
+  cpu2.exec_budget = 10;
+  ASSERT_TRUE(trampoline.Enter(cpu2, tb.entry).IsOk());
+  EXPECT_EQ(cpu2.next_pc, 0x3FFF'EFFCULL);
+  EXPECT_EQ(cpu2.instret, 2ULL);
 }
 
 }  // namespace
