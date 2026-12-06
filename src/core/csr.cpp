@@ -238,6 +238,36 @@ bool CsrBank::Write(uint16_t addr, CpuState& cpu, uint64_t val, bool& context_ch
   return true;
 }
 
+CsrResult CsrBank::DebugRead(uint16_t addr, const CpuState& cpu) const {
+  const CsrDescriptor* desc = FindDescriptor(addr);
+  if (desc == nullptr || !desc->read) {
+    return CsrResult{false, 0};
+  }
+
+  if (desc->required_ext.has_value() && !isa_.Has(*desc->required_ext)) {
+    return CsrResult{false, 0};
+  }
+
+  return CsrResult{true, desc->read(*this, cpu)};
+}
+
+bool CsrBank::DebugWrite(uint16_t addr, CpuState& cpu, uint64_t val, bool& context_changed) {
+  context_changed = false;
+
+  const CsrDescriptor* desc = FindDescriptor(addr);
+  if (desc == nullptr || desc->read_only || !desc->write) {
+    return false;
+  }
+
+  if (desc->required_ext.has_value() && !isa_.Has(*desc->required_ext)) {
+    return false;
+  }
+
+  desc->write(*this, cpu, val);
+  context_changed = IsContextChangingCsr(addr);
+  return true;
+}
+
 void CsrBank::SetMtimeSource(std::function<uint64_t()> fn) {
   mtime_source_ = std::move(fn);
 }

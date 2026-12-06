@@ -590,4 +590,56 @@ TEST(CsrTrapTest, HelperCsrFlushesVaddrOnFsAndFrmInvalidTransitionsWithoutFlushi
   EXPECT_EQ(tlb.EntryFor(kProbeVaddr).read_tag, kProbeVaddr);
 }
 
+TEST(CsrTrapTest, DebugReadWriteBypassesPrivilegeAndFsGate) {
+  const IsaConfig isa = IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+  CsrBank csrs(isa);
+  CpuState cpu{};
+  bool context_changed = false;
+
+  // Seed M/S CSRs from M-mode while leaving `mstatus.FS == Off`, then drop to U-mode.
+  cpu.priv = PrivMode::MACHINE;
+  ASSERT_TRUE(csrs.Write(prism::csr::kMscratch, cpu, 0xCAFE'BABEULL, context_changed));
+  ASSERT_TRUE(csrs.Write(prism::csr::kSatp, cpu, (8ULL << 60) | 0x80001ULL, context_changed));
+  cpu.fcsr = 0x25U;
+  cpu.priv = PrivMode::USER;
+
+  // Architectural reads must fail for M/S CSRs from U-mode and for `fcsr` when `FS == Off`.
+  EXPECT_FALSE(csrs.Read(prism::csr::kMstatus, cpu).ok);
+  EXPECT_FALSE(csrs.Read(prism::csr::kMscratch, cpu).ok);
+  EXPECT_FALSE(csrs.Read(prism::csr::kSatp, cpu).ok);
+  EXPECT_FALSE(csrs.Read(prism::csr::kFcsr, cpu).ok);
+
+  // Debugger reads bypass privilege and `FS == Off` checks and return live values.
+  EXPECT_TRUE(csrs.DebugRead(prism::csr::kMstatus, cpu).ok);
+  const auto mscratch = csrs.DebugRead(prism::csr::kMscratch, cpu);
+  EXPECT_TRUE(mscratch.ok);
+  EXPECT_EQ(mscratch.value, 0xCAFE'BABEULL);
+
+  const auto satp = csrs.DebugRead(prism::csr::kSatp, cpu);
+  EXPECT_TRUE(satp.ok);
+  EXPECT_EQ(satp.value, (8ULL << 60) | 0x80001ULL);
+
+  const auto fcsr = csrs.DebugRead(prism::csr::kFcsr, cpu);
+  EXPECT_TRUE(fcsr.ok);
+  EXPECT_EQ(fcsr.value, 0x25ULL);
+
+  // Debugger writes bypass privilege checks, track `context_changed`, and reject RO CSRs.
+  context_changed = true;
+  EXPECT_TRUE(csrs.DebugWrite(prism::csr::kSscratch, cpu, 0x1234'5678ULL, context_changed));
+  EXPECT_FALSE(context_changed);
+  EXPECT_EQ(csrs.DebugRead(prism::csr::kSscratch, cpu).value, 0x1234'5678ULL);
+
+  context_changed = false;
+  EXPECT_TRUE(csrs.DebugWrite(prism::csr::kSatp, cpu, (8ULL << 60) | 0x80002ULL, context_changed));
+  EXPECT_TRUE(context_changed);
+  EXPECT_EQ(csrs.Satp(), (8ULL << 60) | 0x80002ULL);
+
+  EXPECT_FALSE(csrs.DebugWrite(prism::csr::kMhartid, cpu, 1ULL, context_changed));
+
+  // ISA-disabled CSRs remain absent even for debugger access.
+  CsrBank no_fp_csrs(MakePhase1Isa());
+  EXPECT_FALSE(no_fp_csrs.DebugRead(prism::csr::kFcsr, cpu).ok);
+  EXPECT_FALSE(no_fp_csrs.DebugWrite(prism::csr::kFcsr, cpu, 0ULL, context_changed));
+}
+
 }  // namespace

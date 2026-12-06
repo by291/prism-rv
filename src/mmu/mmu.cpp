@@ -4,8 +4,10 @@
 
 #include "mmu/mmu.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <utility>
+#include <vector>
 
 namespace prism {
 namespace {
@@ -395,6 +397,169 @@ bool Mmu::Load(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size,
 
 bool Mmu::Fetch(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size, uint64_t& out) {
   return ReadMem(cpu, csrs, vaddr, size, AccessType::FETCH, out);
+}
+
+std::optional<uint64_t> Mmu::TranslateDebug(const CpuState& cpu, const CsrBank& csrs,
+                                            uint64_t vaddr) const noexcept {
+  const uint64_t satp = csrs.Satp();
+  const uint64_t mode = satp >> csr::kSatpModeShift;
+
+  // In M-mode or Bare mode, virtual addresses map 1-to-1 to physical addresses.
+  if (cpu.priv == PrivMode::MACHINE || mode == csr::kSatpModeBare) {
+    return vaddr;
+  }
+
+  if (mode != csr::kSatpModeSv39 || !IsCanonicalSv39Vaddr(vaddr)) {
+    return std::nullopt;
+  }
+
+  uint64_t table_paddr = (satp & kSatpPpnMask) << kPageShift;
+
+  for (int level = 2; level >= 0; --level) {
+    const uint64_t vpn = (vaddr >> (kPageShift + (static_cast<uint64_t>(level) * 9ULL))) & 0x1FFULL;
+    const uint64_t pte_addr = table_paddr + (vpn * 8ULL);
+
+    uint64_t pte = 0;
+    if (!bus_.ReadPhys(pte_addr, 8, pte)) {
+      return std::nullopt;
+    }
+
+    // Reject invalid PTEs, reserved `R=0 && W=1`, and non-zero reserved bits `[63:54]`.
+    if ((pte & kPteV) == 0ULL || ((pte & kPteR) == 0ULL && (pte & kPteW) != 0ULL) ||
+        (pte & kPteReservedMask) != 0ULL) {
+      return std::nullopt;
+    }
+
+    const uint64_t ppn = (pte >> kPtePpnShift) & kPtePpnMask;
+    const bool is_leaf = (pte & (kPteR | kPteX)) != 0ULL;
+    if (!is_leaf) {
+      if (level == 0) {
+        return std::nullopt;
+      }
+      table_paddr = ppn << kPageShift;
+      continue;
+    }
+
+    // Verify superpage PPN alignment without enforcing `U/SUM/MXR/R/W/X` or mutating `A/D`.
+    const uint64_t low_ppn_bits = static_cast<uint64_t>(level) * 9ULL;
+    const uint64_t ppn_align_mask = (uint64_t{1} << low_ppn_bits) - 1ULL;
+    if ((ppn & ppn_align_mask) != 0ULL) {
+      return std::nullopt;
+    }
+
+    const uint64_t page_offset_mask = (uint64_t{1} << (kPageShift + low_ppn_bits)) - 1ULL;
+    return ((ppn << kPageShift) & ~page_offset_mask) | (vaddr & page_offset_mask);
+  }
+
+  return std::nullopt;
+}
+
+bool Mmu::DebugRead(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, size_t len,
+                    uint8_t* dst) const {
+  if (len == 0U) {
+    return true;
+  }
+  if (dst == nullptr) {
+    return false;
+  }
+
+  size_t done = 0;
+  while (done < len) {
+    const uint64_t cur_va = vaddr + done;
+    const size_t page_rem = static_cast<size_t>(kPageSize - (cur_va & kPageMask));
+    const size_t chunk = std::min(len - done, page_rem);
+
+    const auto paddr = TranslateDebug(cpu, csrs, cur_va);
+    if (!paddr.has_value()) {
+      return false;
+    }
+
+    if (const uint8_t* dram_ptr = bus_.DramHostPtr(*paddr, chunk)) {
+      std::memcpy(dst + done, dram_ptr, chunk);
+    } else if (bus_.IsPhysMapped(*paddr, chunk)) {
+      size_t sub = 0;
+      while (sub < chunk) {
+        const uint8_t width = MaxBusChunk(chunk - sub);
+        uint64_t val = 0;
+        if (!bus_.ReadPhys(*paddr + sub, width, val)) {
+          return false;
+        }
+        std::memcpy(dst + done + sub, &val, width);
+        sub += width;
+      }
+    } else {
+      return false;
+    }
+
+    done += chunk;
+  }
+
+  return true;
+}
+
+bool Mmu::DebugWrite(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, size_t len,
+                     const uint8_t* src) {
+  if (len == 0U) {
+    return true;
+  }
+  if (src == nullptr) {
+    return false;
+  }
+
+  struct DebugWriteSlice {
+    uint64_t paddr = 0;
+    size_t src_offset = 0;
+    size_t chunk_len = 0;
+    bool is_dram = false;
+  };
+
+  // Phase 1: Validate every 4 KiB page translation and physical mapping up front
+  // so a fault on a later page never leaves partial bytes committed.
+  std::vector<DebugWriteSlice> slices;
+  size_t done = 0;
+  while (done < len) {
+    const uint64_t cur_va = vaddr + done;
+    const size_t page_rem = static_cast<size_t>(kPageSize - (cur_va & kPageMask));
+    const size_t chunk = std::min(len - done, page_rem);
+
+    const auto paddr = TranslateDebug(cpu, csrs, cur_va);
+    if (!paddr.has_value()) {
+      return false;
+    }
+
+    const bool is_dram = (bus_.DramHostPtr(*paddr, chunk) != nullptr);
+    if (!is_dram && !bus_.IsPhysMapped(*paddr, chunk)) {
+      return false;
+    }
+
+    slices.push_back(DebugWriteSlice{*paddr, done, chunk, is_dram});
+    done += chunk;
+  }
+
+  // Phase 2: Commit validated slices and invalidate any touched JIT code pages.
+  for (const DebugWriteSlice& slice : slices) {
+    if (slice.is_dram) {
+      uint8_t* dram_ptr = bus_.DramHostPtr(slice.paddr, slice.chunk_len);
+      std::memcpy(dram_ptr, src + slice.src_offset, slice.chunk_len);
+
+      if (bus_.IsCodePage(slice.paddr) && on_code_page_write_) {
+        on_code_page_write_(slice.paddr & ~kPageMask);
+      }
+    } else {
+      size_t sub = 0;
+      while (sub < slice.chunk_len) {
+        const uint8_t width = MaxBusChunk(slice.chunk_len - sub);
+        uint64_t val = 0;
+        std::memcpy(&val, src + slice.src_offset + sub, width);
+        if (!bus_.WritePhys(slice.paddr + sub, width, val)) {
+          return false;
+        }
+        sub += width;
+      }
+    }
+  }
+
+  return true;
 }
 
 bool Mmu::Store(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size, uint64_t val) {

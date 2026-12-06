@@ -39,6 +39,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 
 #include "core/cpu_state.hpp"
 #include "core/csr.hpp"
@@ -81,6 +82,25 @@ class Mmu {
   bool Load(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size, uint64_t& out);
   bool Store(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size, uint64_t val);
   bool Fetch(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size, uint64_t& out);
+
+  // Side-effect-free Sv39 debugger translation: bypasses `R/W/X/U/SUM/MXR`
+  // permission traps, never mutates PTE `A`/`D` bits, never populates `SoftTlb`,
+  // and never sets `cpu.trap_pending`.
+  std::optional<uint64_t> TranslateDebug(const CpuState& cpu, const CsrBank& csrs,
+                                         uint64_t vaddr) const noexcept;
+
+  // Side-effect-free debugger memory read spanning arbitrary 4 KiB Sv39 pages.
+  // Returns `false` if any byte in `[vaddr, vaddr + len)` fails translation or
+  // maps to an unmapped physical region.
+  bool DebugRead(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, size_t len,
+                 uint8_t* dst) const;
+
+  // Side-effect-free debugger memory write spanning arbitrary 4 KiB Sv39 pages.
+  // Validates every page translation and physical mapping atomically before
+  // committing any byte, and invokes `on_code_page_write_` for touched DRAM
+  // code pages so JIT caches stay coherent.
+  bool DebugWrite(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, size_t len,
+                  const uint8_t* src);
 
  private:
   struct TlbContext {

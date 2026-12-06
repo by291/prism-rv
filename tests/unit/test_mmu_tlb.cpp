@@ -665,4 +665,80 @@ TEST(MmuTlbTest, UnmarkCodePageClearsSinglePageAndRestoresWriteFastPath) {
   EXPECT_EQ(invalidated_pages[0], page_b);
 }
 
+TEST(MmuTlbTest, DebugReadWriteIsSideEffectFreeAndAtomicAcrossPages) {
+  AddressSpace bus(kDramBase, kDramSize);
+  SoftTlb tlb;
+  std::vector<uint64_t> invalidated_pages;
+  Mmu mmu(bus, tlb, [&invalidated_pages](uint64_t paddr) { invalidated_pages.push_back(paddr); });
+  CsrBank csrs(MakePhase1Isa());
+  CpuState cpu{};
+  cpu.priv = PrivMode::MACHINE;
+  bool ctx_changed = false;
+
+  const uint64_t l2_pt = kDramBase + 0x1000;
+  const uint64_t l1_pt = kDramBase + 0x2000;
+  const uint64_t l0_pt = kDramBase + 0x3000;
+  const uint64_t phys_p0 = kDramBase + 0x4000;
+  const uint64_t phys_p1 = kDramBase + 0x6000;
+  const uint64_t va_p0 = 0x1000ULL;
+  const uint64_t va_p1 = 0x2000ULL;
+
+  ASSERT_TRUE(csrs.Write(prism::csr::kSatp, cpu, MakeSv39Satp(l2_pt), ctx_changed));
+
+  // Page 0: U-mode read/exec-only (`W=0, A=0, D=0, U=1`); Page 1: S-mode RW (`A=0, D=0, U=0`).
+  const uint64_t pte0_flags = kPteV | kPteR | kPteX | kPteU;
+  const uint64_t pte1_flags = kPteV | kPteR | kPteW;
+  MapSv394k(bus, l2_pt, l1_pt, l0_pt, va_p0, phys_p0, pte0_flags);
+  MapSv394k(bus, l2_pt, l1_pt, l0_pt, va_p1, phys_p1, pte1_flags);
+
+  // Seed discontiguous bytes across the page boundary (`0x1FFE..0x2003`).
+  ASSERT_TRUE(bus.WritePhys(phys_p0 + 0xFFEULL, 2, 0x2211ULL));
+  ASSERT_TRUE(bus.WritePhys(phys_p1 + 0x000ULL, 4, 0x6655'4433ULL));
+
+  bus.MarkCodePage(phys_p0);
+  cpu.priv = PrivMode::SUPERVISOR;  // `sstatus.SUM == 0`: normal load/store to `va_p0` would fault.
+
+  // 1. `DebugRead` spans both pages without flipping `A`/`D`, populating `SoftTlb`, or trapping.
+  uint8_t read_buf[6]{};
+  ASSERT_TRUE(mmu.DebugRead(cpu, csrs, va_p0 + 0xFFEULL, sizeof(read_buf), read_buf));
+  const uint8_t expected_init[6] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66};
+  EXPECT_EQ(std::memcmp(read_buf, expected_init, sizeof(read_buf)), 0);
+  EXPECT_FALSE(cpu.trap_pending);
+  EXPECT_EQ(tlb.EntryFor(va_p0).read_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(va_p1).read_tag, prism::kInvalidTlbTag);
+
+  uint64_t pte0_after = 0;
+  uint64_t pte1_after = 0;
+  ASSERT_TRUE(bus.ReadPhys(l0_pt + 1 * 8, 8, pte0_after));
+  ASSERT_TRUE(bus.ReadPhys(l0_pt + 2 * 8, 8, pte1_after));
+  EXPECT_EQ(pte0_after & (kPteA | kPteD), 0ULL);
+  EXPECT_EQ(pte1_after & (kPteA | kPteD), 0ULL);
+
+  // 2. `DebugWrite` writes across `W=0, U=1` page 0 and page 1, fires SMC callback on `phys_p0`,
+  //    and still leaves PTE `A`/`D` untouched.
+  const uint8_t new_bytes[6] = {0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF};
+  ASSERT_TRUE(mmu.DebugWrite(cpu, csrs, va_p0 + 0xFFEULL, sizeof(new_bytes), new_bytes));
+  ASSERT_TRUE(mmu.DebugRead(cpu, csrs, va_p0 + 0xFFEULL, sizeof(read_buf), read_buf));
+  EXPECT_EQ(std::memcmp(read_buf, new_bytes, sizeof(read_buf)), 0);
+  EXPECT_FALSE(cpu.trap_pending);
+  ASSERT_EQ(invalidated_pages.size(), 1U);
+  EXPECT_EQ(invalidated_pages[0], phys_p0);
+
+  ASSERT_TRUE(bus.ReadPhys(l0_pt + 1 * 8, 8, pte0_after));
+  ASSERT_TRUE(bus.ReadPhys(l0_pt + 2 * 8, 8, pte1_after));
+  EXPECT_EQ(pte0_after & (kPteA | kPteD), 0ULL);
+  EXPECT_EQ(pte1_after & (kPteA | kPteD), 0ULL);
+
+  // 3. `DebugWrite` straddling into unmapped page 2 (`0x3000`) must fail atomically without
+  //    clobbering page 1's tail bytes.
+  ASSERT_TRUE(bus.WritePhys(phys_p1 + 0xFFEULL, 2, 0x9988ULL));
+  const uint8_t sentinel[6] = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06};
+  EXPECT_FALSE(mmu.DebugWrite(cpu, csrs, va_p1 + 0xFFEULL, sizeof(sentinel), sentinel));
+  EXPECT_FALSE(cpu.trap_pending);
+
+  uint64_t p1_tail = 0;
+  ASSERT_TRUE(bus.ReadPhys(phys_p1 + 0xFFEULL, 2, p1_tail));
+  EXPECT_EQ(p1_tail, 0x9988ULL);
+}
+
 }  // namespace

@@ -204,6 +204,15 @@ class CsrBank {
   // `sstatus`, `menvcfg`, `stimecmp`) and `false` otherwise.
   bool Write(uint16_t addr, CpuState& cpu, uint64_t val, bool& context_changed);
 
+  // Debugger CSR read bypassing privilege checks and dynamic gates (`FS == Off`,
+  // `mcounteren`/`scounteren`, `TVM`), enforcing only ISA extension presence.
+  CsrResult DebugRead(uint16_t addr, const CpuState& cpu) const;
+
+  // Debugger CSR write bypassing privilege and dynamic gates while honoring
+  // ISA extension presence and read-only CSR descriptors. Sets `context_changed`
+  // identically to `Write` so callers can flush SoftTLB / vaddr JIT caches.
+  bool DebugWrite(uint16_t addr, CpuState& cpu, uint64_t val, bool& context_changed);
+
   // Binds the CLINT `mtime` callback used by `time` (`Zicntr`) and `stimecmp` (`Sstc`).
   void SetMtimeSource(std::function<uint64_t()> fn);
 
