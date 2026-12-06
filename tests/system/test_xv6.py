@@ -21,6 +21,7 @@ def test_xv6_boot_shell_and_usertests(
         "--drive",
         str(xv6_disk_copy),
         "--stats",
+        "--inline-stats",
     ]
 
     with PtyConsole(cmd) as console:
@@ -46,4 +47,7 @@ def test_xv6_boot_shell_and_usertests(
     assert stats.get("guest_insns", 0) > 0, f"Expected --stats output in stderr:\n{console.stderr_text}"
     assert stats.get("tlb_hit_rate", 0.0) >= 0.90, (
         f"Unexpectedly low SoftTLB hit rate ({stats.get('tlb_hit_rate'):.2%}): {stats}"
+    )
+    assert stats.get("code_cache_flushes", 0) <= 2, (
+        f"Unexpected CodeCache flush storm under page-granular invalidation: {stats}"
     )

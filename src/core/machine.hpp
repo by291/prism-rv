@@ -43,6 +43,7 @@
 #include "core/types.hpp"
 #include "devices/clint.hpp"
 #include "devices/plic.hpp"
+#include "devices/sifive_test.hpp"
 #include "devices/uart16550.hpp"
 #include "devices/virtio_blk.hpp"
 #include "frontend/translator.hpp"
@@ -169,6 +170,7 @@ class Machine {
 
     Clint clint_{};
     Plic plic_{};
+    SifiveTest sifive_test_;
     Uart16550 uart_;
     VirtioBlk virtio_blk_;
     Mmu mmu_;
@@ -182,6 +184,8 @@ class Machine {
     uint64_t insns_per_tick_ = 1;
     double wall_seconds_ = 0.0;
 
+    bool poweroff_requested_ = false;  // Set by `SifiveTest` MMIO poweroff write.
+    int poweroff_exit_code_ = 0;       // Exit status decoded from `SifiveTest` command.
     bool stdin_eof_ = false;
     bool ctrl_a_pending_ = false;
     bool trace_tb_ = false;

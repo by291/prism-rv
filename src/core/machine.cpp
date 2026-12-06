@@ -162,6 +162,11 @@ Machine::Machine(const MachineConfig& cfg, const IsaConfig& isa, AddressSpace bu
       csrs_(isa_),
       helpers_(MakeDefaultRuntimeHelpers()),
       translator_(isa_, helpers_),
+      sifive_test_([this](int exit_code) {
+          poweroff_requested_ = true;
+          poweroff_exit_code_ = exit_code;
+          cpu_.exec_budget = 0;
+      }),
       uart_(plic_, Uart16550::kDefaultIrq),
       virtio_blk_(bus_, plic_, VirtioBlk::kDefaultIrq,
                   [this](uint64_t paddr) { InvalidateCodePage(paddr); }),
@@ -195,7 +200,9 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
     machine->ConfigureTracing();
 
     // Wire QEMU `virt` MMIO topology.
-    const std::array<Status, 4> mmio_statuses = {
+    const std::array<Status, 5> mmio_statuses = {
+        machine->bus_.RegisterMmio(SifiveTest::kBaseAddr, SifiveTest::kSize,
+                                   &machine->sifive_test_),
         machine->bus_.RegisterMmio(Clint::kBaseAddr, Clint::kSize, &machine->clint_),
         machine->bus_.RegisterMmio(Plic::kBaseAddr, Plic::kSize, &machine->plic_),
         machine->bus_.RegisterMmio(Uart16550::kBaseAddr, Uart16550::kSize, &machine->uart_),
@@ -755,6 +762,11 @@ bool Machine::SyncAfterSlice(uint64_t max_expected_delta, int& exit_code) {
     stats_.tlb_hits = cpu_.tlb_hits;
     stats_.indirect_cache_hits = cpu_.indirect_cache_hits;
     AdvanceClintFromRetired(max_expected_delta);
+
+    if (poweroff_requested_) {
+        exit_code = poweroff_exit_code_;
+        return true;
+    }
 
     if (cfg_.enable_htif && tohost_addr_.has_value()) {
         if (const uint8_t* ptr = bus_.DramHostPtr(*tohost_addr_, sizeof(uint64_t))) {

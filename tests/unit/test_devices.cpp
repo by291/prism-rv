@@ -15,6 +15,7 @@
 #include "core/types.hpp"
 #include "devices/clint.hpp"
 #include "devices/plic.hpp"
+#include "devices/sifive_test.hpp"
 #include "devices/uart16550.hpp"
 #include "devices/virtio_blk.hpp"
 #include "mmu/address_space.hpp"
@@ -672,6 +673,39 @@ TEST(DevicesTest, CrossPageDmaCodePageInvalidationAndAddressSpaceMmioDispatch) {
     EXPECT_EQ(std::memcmp(read_back + 512U, part2, 512U), 0);
     ASSERT_EQ(invalidated_pages.size(), 1U);
     EXPECT_EQ(invalidated_pages[0], kDramBase + 0x6000ULL);
+}
+
+TEST(DevicesTest, SifiveTestPoweroffPassFailResetAndRead) {
+    std::vector<int> exit_codes;
+    prism::SifiveTest finisher([&](int code) { exit_codes.push_back(code); });
+
+    // Reads always return 0 (QEMU `sifive_test` behavior).
+    EXPECT_EQ(finisher.Read(0, 4), 0ULL);
+    EXPECT_EQ(finisher.Read(8, 4), 0ULL);
+
+    // Non-zero offset writes are ignored.
+    finisher.Write(4, 4, prism::SifiveTest::kFinisherPass);
+    EXPECT_TRUE(exit_codes.empty());
+
+    // PASS (`0x5555`) -> exit code 0.
+    finisher.Write(0, 4, prism::SifiveTest::kFinisherPass);
+    ASSERT_EQ(exit_codes.size(), 1U);
+    EXPECT_EQ(exit_codes[0], 0);
+
+    // FAIL (`(7 << 16) | 0x3333`) -> exit code 7.
+    finisher.Write(0, 4, (7ULL << 16) | prism::SifiveTest::kFinisherFail);
+    ASSERT_EQ(exit_codes.size(), 2U);
+    EXPECT_EQ(exit_codes[1], 7);
+
+    // FAIL with upper 16 bits zero (`0x3333`) -> non-zero exit code 1.
+    finisher.Write(0, 4, prism::SifiveTest::kFinisherFail);
+    ASSERT_EQ(exit_codes.size(), 3U);
+    EXPECT_EQ(exit_codes[2], 1);
+
+    // RESET (`0x7777`) -> exit code 0.
+    finisher.Write(0, 4, prism::SifiveTest::kFinisherReset);
+    ASSERT_EQ(exit_codes.size(), 4U);
+    EXPECT_EQ(exit_codes[3], 0);
 }
 
 }  // namespace

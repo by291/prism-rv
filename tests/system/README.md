@@ -77,11 +77,20 @@ XV6_DIR=/tmp/prism-rv-workloads/xv6-riscv .venv/bin/pytest tests/system/test_xv6
 
 ## 4. Benchmarking vs. `qemu-system-riscv64`
 
+Run the freestanding compute microbenchmark (sieve + matmul + CRC32 + indirect dispatch; requires `riscv64-elf-gcc`):
+
+```bash
+.venv/bin/python tests/system/benchmark_qemu.py --workload compute
+```
+
+Run full-system `xv6-riscv` benchmarks:
+
 ```bash
 XV6_DIR=/tmp/prism-rv-workloads/xv6-riscv .venv/bin/python tests/system/benchmark_qemu.py
 ```
 
 Options:
-- `--workload {usertests,usertests-q,boot}` (default: `usertests`)
+- `--workload {compute,usertests,usertests-q,boot}` (default: `usertests`)
+- `--inline-stats` to opt into emitting inline JIT SoftTLB / `JumpCache` hit counters (off by default for un-instrumented timing)
 - `--elf <path>` to benchmark a standalone HTIF ELF under `prism-rv --stats`
 - `--timeout <seconds>` (default: `900`)

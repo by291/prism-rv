@@ -36,6 +36,7 @@ _STATS_INT_FIELDS = {
     "direct_chain_hits",
     "indirect_cache_hits",
     "code_cache_flushes",
+    "page_invalidations",
 }
 _STATS_FLOAT_FIELDS = {"wall_sec", "mips"}
 _STATS_LINE_RE = re.compile(r"^([a-z_]+)=([0-9]+(?:\.[0-9]+)?)$")

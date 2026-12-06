@@ -85,10 +85,11 @@ target_link_libraries(prism_mmu
     prism_warnings
 )
 
-# QEMU `virt` memory-mapped I/O peripherals (CLINT, PLIC, NS16550A UART, VirtIO-blk).
+# QEMU `virt` memory-mapped I/O peripherals (SiFive Test, CLINT, PLIC, UART, VirtIO-blk).
 add_library(prism_devices STATIC
   src/devices/clint.cpp
   src/devices/plic.cpp
+  src/devices/sifive_test.cpp
   src/devices/uart16550.cpp
   src/devices/virtio_blk.cpp
 )
