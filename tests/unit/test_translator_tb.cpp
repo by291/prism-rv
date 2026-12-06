@@ -4,7 +4,10 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <cstdint>
+#include <mutex>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
@@ -1053,6 +1056,95 @@ TEST(TranslatorTbTest, TruncatesBeforeBreakpointAndRespectsMaxInsnsOverride) {
   ASSERT_FALSE(single_step.insts.empty());
   EXPECT_EQ(single_step.insts.back().op, IrOp::EXIT_DIRECT);
   EXPECT_EQ(single_step.insts.back().imm, kDramBase + 4ULL);
+}
+
+TEST(TranslatorTbTest, LrScCasDetectsExternalMemoryModificationAndAmoUsesHostAtomics) {
+  // 1. LR.D followed by an external DRAM modification (simulating a remote hart)
+  //    must cause SC.D to fail (`rd == 1`) and preserve the external write.
+  {
+    TestHarness h;
+    h.env.bus = &h.bus;
+    const uint64_t target_addr = kDramBase + 0x4000ULL;
+    ASSERT_TRUE(h.bus.WritePhys(target_addr, 8, 100ULL));
+
+    const uint64_t lr_arg =
+        prism::PackAmoArg(prism::AmoOp::LR, MemWidth::U64, /*aq=*/true, /*rl=*/false, 0);
+    const uint64_t sc_arg =
+        prism::PackAmoArg(prism::AmoOp::SC, MemWidth::U64, /*aq=*/false, /*rl=*/true, 1);
+
+    const uint64_t loaded = prism::HelperLr(&h.cpu, lr_arg, target_addr, kDramBase, 0ULL);
+    ASSERT_FALSE(h.cpu.trap_pending);
+    EXPECT_EQ(loaded, 100ULL);
+    EXPECT_TRUE(h.cpu.reservation_valid);
+
+    // Remote hart mutates the reserved word behind our back.
+    ASSERT_TRUE(h.bus.WritePhys(target_addr, 8, 250ULL));
+
+    // SC.D must detect the changed word via hardware CAS, return 1, and preserve 250.
+    const uint64_t sc_status =
+        prism::HelperSc(&h.cpu, sc_arg, target_addr, 999ULL, kDramBase + 4ULL);
+    ASSERT_FALSE(h.cpu.trap_pending);
+    EXPECT_EQ(sc_status, 1ULL);
+    EXPECT_FALSE(h.cpu.reservation_valid);
+
+    uint64_t final_val = 0;
+    ASSERT_TRUE(h.bus.ReadPhys(target_addr, 8, final_val));
+    EXPECT_EQ(final_val, 250ULL);
+  }
+
+  // 2. Concurrent 4-thread `HelperAmo(ADD)` on shared DRAM must produce exact sum.
+  {
+    AddressSpace bus(kDramBase, kDramSize);
+    const uint64_t counter_addr = kDramBase + 0x4080ULL;
+    ASSERT_TRUE(bus.WritePhys(counter_addr, 8, 0ULL));
+
+    constexpr size_t kNumThreads = 4U;
+    constexpr uint64_t kItersPerThread = 10000ULL;
+    std::atomic<bool> start{false};
+    std::atomic<bool> any_trap{false};
+    std::vector<std::thread> threads;
+    threads.reserve(kNumThreads);
+
+    for (size_t t = 0; t < kNumThreads; ++t) {
+      threads.emplace_back([&]() {
+        SoftTlb tlb;
+        Mmu mmu(bus, tlb, {}, /*smp_mode=*/true);
+        CsrBank csrs(MakePhase1Isa());
+        CpuState cpu{};
+        cpu.priv = PrivMode::MACHINE;
+        RuntimeEnv env{};
+        env.csrs = &csrs;
+        env.mmu = &mmu;
+        env.tlb = &tlb;
+        env.bus = &bus;
+        cpu.machine_ptr = &env;
+
+        const uint64_t add_arg =
+            prism::PackAmoArg(prism::AmoOp::ADD, MemWidth::U64, /*aq=*/true, /*rl=*/true, 0);
+
+        while (!start.load(std::memory_order_acquire)) {
+        }
+
+        for (uint64_t i = 0; i < kItersPerThread; ++i) {
+          (void)prism::HelperAmo(&cpu, add_arg, counter_addr, 1ULL, kDramBase);
+          if (cpu.trap_pending) {
+            any_trap.store(true);
+            return;
+          }
+        }
+      });
+    }
+
+    start.store(true, std::memory_order_release);
+    for (std::thread& th : threads) {
+      th.join();
+    }
+
+    EXPECT_FALSE(any_trap.load());
+    uint64_t final_sum = 0;
+    ASSERT_TRUE(bus.ReadPhys(counter_addr, 8, final_sum));
+    EXPECT_EQ(final_sum, kNumThreads * kItersPerThread);
+  }
 }
 
 }  // namespace

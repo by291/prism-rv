@@ -23,11 +23,13 @@
 
 #include <cstdint>
 #include <functional>
+#include <mutex>
 
 #include "core/types.hpp"
 
 namespace prism {
 
+class AddressSpace;
 struct CpuState;
 class CsrBank;
 class Mmu;
@@ -36,15 +38,20 @@ struct ExecStats;
 enum class MemWidth : uint8_t;
 
 // Runtime execution environment bound to `CpuState::machine_ptr`, providing
-// C-ABI helpers uniform access to CSRs, Sv39 MMU, SoftTLB, stats, and cache
-// invalidation hooks across both `IrInterpreter` and compiled ARM64 JIT code.
+// C-ABI helpers uniform access to CSRs, Sv39 MMU, SoftTLB, shared physical bus,
+// stats, and cache invalidation hooks across both `IrInterpreter` and compiled
+// ARM64 JIT code.
 struct RuntimeEnv {
   CsrBank* csrs = nullptr;
   Mmu* mmu = nullptr;
   SoftTlb* tlb = nullptr;
+  AddressSpace* bus = nullptr;
+  std::mutex* mmio_amo_mutex = nullptr;
   ExecStats* stats = nullptr;
   std::function<void()> on_flush_vaddr_cache;
   std::function<void()> on_flush_all_tbs;
+  std::function<void(uint64_t paddr)> on_code_page_write;
+  std::function<void()> on_drain_smc;
   bool wfi_requested = false;
 };
 

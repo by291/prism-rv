@@ -22,8 +22,10 @@
 #include "core/runtime_helpers.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 
 #include "core/cpu_state.hpp"
 #include "core/csr.hpp"
@@ -31,6 +33,7 @@
 #include "core/trap.hpp"
 #include "core/types.hpp"
 #include "ir/ir_op.hpp"
+#include "mmu/address_space.hpp"
 #include "mmu/mmu.hpp"
 #include "mmu/soft_tlb.hpp"
 
@@ -50,6 +53,8 @@ uint64_t RaiseTrap(CpuState* cpu, const TrapCause& trap, uint64_t pc,
     cpu->instret += insns_so_far;
     cpu->reservation_valid = false;
     cpu->reservation_paddr = 0;
+    cpu->reservation_value = 0;
+    cpu->reservation_size = 0;
   }
   return 0;
 }
@@ -72,6 +77,8 @@ void InvalidateReservationIfOverlapping(CpuState& cpu, uint64_t paddr, uint64_t 
   if (RangesOverlap(paddr, len, res_base, 8ULL)) {
     cpu.reservation_valid = false;
     cpu.reservation_paddr = 0;
+    cpu.reservation_value = 0;
+    cpu.reservation_size = 0;
   }
 }
 
@@ -134,6 +141,49 @@ bool EvalAmoOp(AmoOp op, UInt old_val, UInt src_val, UInt& out_val) noexcept {
     case AmoOp::MAX_U:
       out_val = std::max(old_val, src_val);
       return true;
+    default:
+      return false;
+  }
+}
+
+// Executes a true host hardware atomic RMW directly on naturally aligned guest
+// DRAM using C++20 `std::atomic_ref<UInt>` (ARM64 LSE `swpal`/`ldaddal`/CAS).
+template <typename UInt, typename SInt>
+bool ExecDramAtomicAmo(AmoOp op, uint8_t* dram_ptr, UInt src_val, std::memory_order order,
+                       UInt& old_out) noexcept {
+  std::atomic_ref<UInt> atom(*reinterpret_cast<UInt*>(dram_ptr));
+  switch (op) {
+    case AmoOp::SWAP:
+      old_out = atom.exchange(src_val, order);
+      return true;
+    case AmoOp::ADD:
+      old_out = atom.fetch_add(src_val, order);
+      return true;
+    case AmoOp::XOR:
+      old_out = atom.fetch_xor(src_val, order);
+      return true;
+    case AmoOp::AND:
+      old_out = atom.fetch_and(src_val, order);
+      return true;
+    case AmoOp::OR:
+      old_out = atom.fetch_or(src_val, order);
+      return true;
+    case AmoOp::MIN:
+    case AmoOp::MAX:
+    case AmoOp::MIN_U:
+    case AmoOp::MAX_U: {
+      UInt cur = atom.load(std::memory_order_acquire);
+      while (true) {
+        UInt next = 0;
+        if (!EvalAmoOp<UInt, SInt>(op, cur, src_val, next)) {
+          return false;
+        }
+        if (atom.compare_exchange_weak(cur, next, order, std::memory_order_acquire)) {
+          old_out = cur;
+          return true;
+        }
+      }
+    }
     default:
       return false;
   }
@@ -315,6 +365,8 @@ uint64_t HelperCsr(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
 uint64_t HelperAmo(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
   const AmoOp op = UnpackAmoOp(a0);
   const MemWidth width = UnpackAmoWidth(a0);
+  const bool aq = UnpackAmoAq(a0);
+  const bool rl = UnpackAmoRl(a0);
   const uint16_t insns = UnpackAmoInsns(a0);
   const uint64_t vaddr = a1;
   const uint64_t src_val = a2;
@@ -341,6 +393,46 @@ uint64_t HelperAmo(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
   const TranslateResult tr = env->mmu->Translate(*cpu, *env->csrs, vaddr, AccessType::STORE);
   if (!tr.ok) {
     return RaiseTrap(cpu, tr.fault, pc, insns);
+  }
+
+  // Fast SMP-safe hardware atomic path directly on naturally aligned guest DRAM.
+  if (env->bus != nullptr) {
+    if (uint8_t* dram_ptr = env->bus->DramHostPtr(tr.paddr, size)) {
+      if ((reinterpret_cast<uintptr_t>(dram_ptr) & (static_cast<uintptr_t>(size) - 1U)) == 0U) {
+        const std::memory_order order =
+            (aq && rl) ? std::memory_order_seq_cst : std::memory_order_acq_rel;
+
+        uint64_t ret_val = 0;
+        if (size == 4U) {
+          uint32_t old32 = 0;
+          if (!ExecDramAtomicAmo<uint32_t, int32_t>(op, dram_ptr, static_cast<uint32_t>(src_val),
+                                                    order, old32)) {
+            return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::ILLEGAL_INSTRUCTION, 0), pc,
+                             insns);
+          }
+          ret_val = Sext32(old32);
+        } else {
+          uint64_t old64 = 0;
+          if (!ExecDramAtomicAmo<uint64_t, int64_t>(op, dram_ptr, src_val, order, old64)) {
+            return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::ILLEGAL_INSTRUCTION, 0), pc,
+                             insns);
+          }
+          ret_val = old64;
+        }
+
+        InvalidateReservationIfOverlapping(*cpu, tr.paddr, size);
+        if (env->bus->IsCodePage(tr.paddr) && env->on_code_page_write) {
+          env->on_code_page_write(tr.paddr & ~kPageMask);
+        }
+        return ret_val;
+      }
+    }
+  }
+
+  // Fallback path for MMIO atomics or standalone unit harnesses without `env->bus`.
+  std::unique_lock<std::mutex> mmio_lock;
+  if (env->mmio_amo_mutex != nullptr) {
+    mmio_lock = std::unique_lock<std::mutex>(*env->mmio_amo_mutex);
   }
 
   uint64_t raw_old = 0;
@@ -382,6 +474,8 @@ uint64_t HelperAmo(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
 uint64_t HelperLr(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
   (void)a3;
   const MemWidth width = UnpackAmoWidth(a0);
+  const bool aq = UnpackAmoAq(a0);
+  const bool rl = UnpackAmoRl(a0);
   const uint16_t insns = UnpackAmoInsns(a0);
   const uint64_t vaddr = a1;
   const uint64_t pc = a2;
@@ -407,17 +501,39 @@ uint64_t HelperLr(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t
   }
 
   uint64_t raw = 0;
-  if (!env->mmu->Load(*cpu, *env->csrs, vaddr, size, raw)) {
-    return RaiseTrap(cpu, cpu->pending_trap, pc, insns);
+  bool loaded_dram = false;
+  if (env->bus != nullptr) {
+    if (uint8_t* dram_ptr = env->bus->DramHostPtr(tr.paddr, size)) {
+      if ((reinterpret_cast<uintptr_t>(dram_ptr) & (static_cast<uintptr_t>(size) - 1U)) == 0U) {
+        const std::memory_order order =
+            (aq || rl) ? std::memory_order_seq_cst : std::memory_order_acquire;
+        if (size == 4U) {
+          raw = std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(dram_ptr)).load(order);
+        } else {
+          raw = std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(dram_ptr)).load(order);
+        }
+        loaded_dram = true;
+      }
+    }
+  }
+
+  if (!loaded_dram) {
+    if (!env->mmu->Load(*cpu, *env->csrs, vaddr, size, raw)) {
+      return RaiseTrap(cpu, cpu->pending_trap, pc, insns);
+    }
   }
 
   cpu->reservation_valid = true;
   cpu->reservation_paddr = tr.paddr;
+  cpu->reservation_value = raw;
+  cpu->reservation_size = size;
   return NormalizeLoadValue(width, raw);
 }
 
 uint64_t HelperSc(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
   const MemWidth width = UnpackAmoWidth(a0);
+  const bool aq = UnpackAmoAq(a0);
+  const bool rl = UnpackAmoRl(a0);
   const uint16_t insns = UnpackAmoInsns(a0);
   const uint64_t vaddr = a1;
   const uint64_t src_val = a2;
@@ -445,12 +561,48 @@ uint64_t HelperSc(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t
     return RaiseTrap(cpu, tr.fault, pc, insns);
   }
 
-  const bool reserved = cpu->reservation_valid && (cpu->reservation_paddr == tr.paddr);
+  const bool reserved = cpu->reservation_valid && (cpu->reservation_paddr == tr.paddr) &&
+                        (cpu->reservation_size == size);
+  const uint64_t expected_val = cpu->reservation_value;
   cpu->reservation_valid = false;
   cpu->reservation_paddr = 0;
+  cpu->reservation_value = 0;
+  cpu->reservation_size = 0;
 
   if (!reserved) {
     return 1ULL;
+  }
+
+  // QEMU MTTCG-style hardware CAS on guest DRAM: succeeds iff no other hart
+  // mutated the reserved word since `lr.w`/`lr.d`.
+  if (env->bus != nullptr) {
+    if (uint8_t* dram_ptr = env->bus->DramHostPtr(tr.paddr, size)) {
+      if ((reinterpret_cast<uintptr_t>(dram_ptr) & (static_cast<uintptr_t>(size) - 1U)) == 0U) {
+        const std::memory_order succ =
+            (aq || rl) ? std::memory_order_seq_cst : std::memory_order_acq_rel;
+        bool cas_ok = false;
+        if (size == 4U) {
+          uint32_t expected32 = static_cast<uint32_t>(expected_val);
+          cas_ok = std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(dram_ptr))
+                       .compare_exchange_strong(expected32, static_cast<uint32_t>(src_val), succ,
+                                                std::memory_order_acquire);
+        } else {
+          uint64_t expected64 = expected_val;
+          cas_ok =
+              std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(dram_ptr))
+                  .compare_exchange_strong(expected64, src_val, succ, std::memory_order_acquire);
+        }
+
+        if (!cas_ok) {
+          return 1ULL;
+        }
+
+        if (env->bus->IsCodePage(tr.paddr) && env->on_code_page_write) {
+          env->on_code_page_write(tr.paddr & ~kPageMask);
+        }
+        return 0ULL;
+      }
+    }
   }
 
   if (!env->mmu->Store(*cpu, *env->csrs, vaddr, size, src_val)) {
@@ -561,6 +713,12 @@ uint64_t HelperFenceI(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint
     return 0;
   }
 
+  // Ensure prior remote instruction stores are globally visible before
+  // re-translating any instruction block on this hart.
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  if (env->on_drain_smc) {
+    env->on_drain_smc();
+  }
   if (env->on_flush_all_tbs) {
     env->on_flush_all_tbs();
   }
