@@ -144,6 +144,10 @@ class Mmu {
     bool needs_ad_write = false;
   };
 
+  // Shared 3-level Sv39 page-table walker backing both architectural `WalkSv39`
+  // (`debug_mode == false`) and side-effect-free `TranslateDebug` (`debug_mode == true`).
+  WalkResult WalkSv39Core(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, AccessType type,
+                          bool debug_mode) const;
   WalkResult WalkSv39(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr,
                       AccessType type) const;
   bool CommitAdUpdate(const WalkResult& walk, bool& retry_walk);
@@ -169,7 +173,9 @@ class Mmu {
                                AccessType type, uint8_t* dst, TrapCause& fault_out,
                                CpuState* mutable_cpu);
 
-  bool ReadPhysBytes(uint64_t paddr, size_t len, uint8_t* dst);
+  // Reads `len` physical bytes from DRAM or MMIO (`peek == true` dispatches
+  // side-effect-free `AddressSpace::PeekPhys` for debugger reads).
+  bool ReadPhysBytes(uint64_t paddr, size_t len, uint8_t* dst, bool peek = false) const;
   bool WritePhysBytes(uint64_t paddr, size_t len, const uint8_t* src);
   void HandleStoreTlbAndSmc(uint64_t vaddr, uint64_t paddr, bool use_tlb);
 

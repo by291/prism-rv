@@ -116,9 +116,11 @@ Mmu::Mmu(AddressSpace& bus, SoftTlb& tlb, std::function<void(uint64_t paddr)> on
       on_code_page_write_(std::move(on_code_page_write)),
       smp_mode_(smp_mode) {}
 
-Mmu::WalkResult Mmu::WalkSv39(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr,
-                              AccessType type) const {
-  const PrivMode eff_priv = ResolveEffectivePriv(cpu, csrs, type);
+Mmu::WalkResult Mmu::WalkSv39Core(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr,
+                                  AccessType type, bool debug_mode) const {
+  // Debugger translations (`debug_mode == true`) inspect `cpu.priv` directly
+  // without applying `mstatus.MPRV` data-privilege overrides.
+  const PrivMode eff_priv = debug_mode ? cpu.priv : ResolveEffectivePriv(cpu, csrs, type);
   const uint64_t satp = csrs.Satp();
   const uint64_t mode = satp >> csr::kSatpModeShift;
 
@@ -146,7 +148,7 @@ Mmu::WalkResult Mmu::WalkSv39(const CpuState& cpu, const CsrBank& csrs, uint64_t
     }
 
     // Invalid PTE (`V == 0`), reserved `R=0 && W=1`, or non-zero reserved bits
-    // `[63:54]` immediately raise a page fault.
+    // `[63:54]` immediately raise a page fault (for both architectural and debug walks).
     if ((pte & kPteV) == 0ULL || ((pte & kPteR) == 0ULL && (pte & kPteW) != 0ULL) ||
         (pte & kPteReservedMask) != 0ULL) {
       return WalkResult{TranslateResult{false, 0, PageFaultFor(type, vaddr)}, 0, 0, 0, false};
@@ -162,33 +164,32 @@ Mmu::WalkResult Mmu::WalkSv39(const CpuState& cpu, const CsrBank& csrs, uint64_t
       continue;
     }
 
-    // Privilege check against `PTE.U` and `sstatus.SUM`:
-    // - U-mode requires `U == 1`.
-    // - S-mode can never fetch from a `U == 1` page, and can only load/store
-    //   a `U == 1` page when `sstatus.SUM == 1`.
-    const bool user_page = (pte & kPteU) != 0ULL;
-    if (eff_priv == PrivMode::USER && !user_page) {
-      return WalkResult{TranslateResult{false, 0, PageFaultFor(type, vaddr)}, 0, 0, 0, false};
-    }
-    if (eff_priv == PrivMode::SUPERVISOR && user_page && (type == AccessType::FETCH || !sum)) {
-      return WalkResult{TranslateResult{false, 0, PageFaultFor(type, vaddr)}, 0, 0, 0, false};
-    }
+    // Architectural walks enforce `PTE.U` / `sstatus.SUM` / `sstatus.MXR` and
+    // `R`/`W`/`X` permissions; debugger walks bypass permission traps.
+    if (!debug_mode) {
+      const bool user_page = (pte & kPteU) != 0ULL;
+      if (eff_priv == PrivMode::USER && !user_page) {
+        return WalkResult{TranslateResult{false, 0, PageFaultFor(type, vaddr)}, 0, 0, 0, false};
+      }
+      if (eff_priv == PrivMode::SUPERVISOR && user_page && (type == AccessType::FETCH || !sum)) {
+        return WalkResult{TranslateResult{false, 0, PageFaultFor(type, vaddr)}, 0, 0, 0, false};
+      }
 
-    // Operation permission check (`R`, `W`, `X`, and `sstatus.MXR` for X->R).
-    bool perm_ok = false;
-    switch (type) {
-      case AccessType::FETCH:
-        perm_ok = (pte & kPteX) != 0ULL;
-        break;
-      case AccessType::LOAD:
-        perm_ok = (pte & kPteR) != 0ULL || (mxr && (pte & kPteX) != 0ULL);
-        break;
-      case AccessType::STORE:
-        perm_ok = (pte & kPteW) != 0ULL;
-        break;
-    }
-    if (!perm_ok) {
-      return WalkResult{TranslateResult{false, 0, PageFaultFor(type, vaddr)}, 0, 0, 0, false};
+      bool perm_ok = false;
+      switch (type) {
+        case AccessType::FETCH:
+          perm_ok = (pte & kPteX) != 0ULL;
+          break;
+        case AccessType::LOAD:
+          perm_ok = (pte & kPteR) != 0ULL || (mxr && (pte & kPteX) != 0ULL);
+          break;
+        case AccessType::STORE:
+          perm_ok = (pte & kPteW) != 0ULL;
+          break;
+      }
+      if (!perm_ok) {
+        return WalkResult{TranslateResult{false, 0, PageFaultFor(type, vaddr)}, 0, 0, 0, false};
+      }
     }
 
     // Misaligned superpage check: `ppn[0]` must be 0 at level 1 (2 MiB), and
@@ -202,14 +203,23 @@ Mmu::WalkResult Mmu::WalkSv39(const CpuState& cpu, const CsrBank& csrs, uint64_t
     const uint64_t page_offset_mask = (uint64_t{1} << (kPageShift + low_ppn_bits)) - 1ULL;
     const uint64_t paddr = ((ppn << kPageShift) & ~page_offset_mask) | (vaddr & page_offset_mask);
 
-    // Hardware A/D update plan (applied atomically only after all permission
-    // and alignment checks pass).
+    // Hardware A/D update plan (disabled in `debug_mode` so debuggers never
+    // mutate guest page tables).
+    if (debug_mode) {
+      return WalkResult{TranslateResult{true, paddr, {}}, pte_addr, pte, 0ULL, false};
+    }
+
     const uint64_t required_ad = kPteA | ((type == AccessType::STORE) ? kPteD : 0ULL);
     const bool needs_ad_write = (pte & required_ad) != required_ad;
     return WalkResult{TranslateResult{true, paddr, {}}, pte_addr, pte, required_ad, needs_ad_write};
   }
 
   return WalkResult{TranslateResult{false, 0, PageFaultFor(type, vaddr)}, 0, 0, 0, false};
+}
+
+Mmu::WalkResult Mmu::WalkSv39(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr,
+                              AccessType type) const {
+  return WalkSv39Core(cpu, csrs, vaddr, type, /*debug_mode=*/false);
 }
 
 bool Mmu::CommitAdUpdate(const WalkResult& walk, bool& retry_walk) {
@@ -345,7 +355,7 @@ bool Mmu::SyncTlbContext(CpuState& cpu, const CsrBank& csrs, AccessType type) no
   return true;
 }
 
-bool Mmu::ReadPhysBytes(uint64_t paddr, size_t len, uint8_t* dst) {
+bool Mmu::ReadPhysBytes(uint64_t paddr, size_t len, uint8_t* dst, bool peek) const {
   if (const uint8_t* dram_ptr = bus_.DramHostPtr(paddr, len)) {
     std::memcpy(dst, dram_ptr, len);
     return true;
@@ -359,7 +369,9 @@ bool Mmu::ReadPhysBytes(uint64_t paddr, size_t len, uint8_t* dst) {
   while (done < len) {
     const uint8_t chunk = MaxBusChunk(len - done);
     uint64_t val = 0;
-    if (!bus_.ReadPhys(paddr + done, chunk, val)) {
+    const bool ok =
+        peek ? bus_.PeekPhys(paddr + done, chunk, val) : bus_.ReadPhys(paddr + done, chunk, val);
+    if (!ok) {
       return false;
     }
     std::memcpy(dst + done, &val, chunk);
@@ -550,57 +562,12 @@ FetchResult Mmu::FetchNoTrap(const CpuState& cpu, const CsrBank& csrs, uint64_t 
 
 std::optional<uint64_t> Mmu::TranslateDebug(const CpuState& cpu, const CsrBank& csrs,
                                             uint64_t vaddr) const noexcept {
-  const uint64_t satp = csrs.Satp();
-  const uint64_t mode = satp >> csr::kSatpModeShift;
-
-  // In M-mode or Bare mode, virtual addresses map 1-to-1 to physical addresses.
-  if (cpu.priv == PrivMode::MACHINE || mode == csr::kSatpModeBare) {
-    return vaddr;
-  }
-
-  if (mode != csr::kSatpModeSv39 || !IsCanonicalSv39Vaddr(vaddr)) {
+  const WalkResult walk = WalkSv39Core(cpu, csrs, vaddr, AccessType::LOAD, /*debug_mode=*/true);
+  if (!walk.translate.ok) {
     return std::nullopt;
   }
 
-  uint64_t table_paddr = (satp & kSatpPpnMask) << kPageShift;
-
-  for (int level = 2; level >= 0; --level) {
-    const uint64_t vpn = (vaddr >> (kPageShift + (static_cast<uint64_t>(level) * 9ULL))) & 0x1FFULL;
-    const uint64_t pte_addr = table_paddr + (vpn * 8ULL);
-
-    uint64_t pte = 0;
-    if (!ReadPteAtomic(bus_, pte_addr, pte)) {
-      return std::nullopt;
-    }
-
-    // Reject invalid PTEs, reserved `R=0 && W=1`, and non-zero reserved bits `[63:54]`.
-    if ((pte & kPteV) == 0ULL || ((pte & kPteR) == 0ULL && (pte & kPteW) != 0ULL) ||
-        (pte & kPteReservedMask) != 0ULL) {
-      return std::nullopt;
-    }
-
-    const uint64_t ppn = (pte >> kPtePpnShift) & kPtePpnMask;
-    const bool is_leaf = (pte & (kPteR | kPteX)) != 0ULL;
-    if (!is_leaf) {
-      if (level == 0) {
-        return std::nullopt;
-      }
-      table_paddr = ppn << kPageShift;
-      continue;
-    }
-
-    // Verify superpage PPN alignment without enforcing `U/SUM/MXR/R/W/X` or mutating `A/D`.
-    const uint64_t low_ppn_bits = static_cast<uint64_t>(level) * 9ULL;
-    const uint64_t ppn_align_mask = (uint64_t{1} << low_ppn_bits) - 1ULL;
-    if ((ppn & ppn_align_mask) != 0ULL) {
-      return std::nullopt;
-    }
-
-    const uint64_t page_offset_mask = (uint64_t{1} << (kPageShift + low_ppn_bits)) - 1ULL;
-    return ((ppn << kPageShift) & ~page_offset_mask) | (vaddr & page_offset_mask);
-  }
-
-  return std::nullopt;
+  return walk.translate.paddr;
 }
 
 bool Mmu::DebugRead(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, size_t len,
@@ -623,20 +590,7 @@ bool Mmu::DebugRead(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, si
       return false;
     }
 
-    if (const uint8_t* dram_ptr = bus_.DramHostPtr(*paddr, chunk)) {
-      std::memcpy(dst + done, dram_ptr, chunk);
-    } else if (bus_.IsPhysMapped(*paddr, chunk)) {
-      size_t sub = 0;
-      while (sub < chunk) {
-        const uint8_t width = MaxBusChunk(chunk - sub);
-        uint64_t val = 0;
-        if (!bus_.PeekPhys(*paddr + sub, width, val)) {
-          return false;
-        }
-        std::memcpy(dst + done + sub, &val, width);
-        sub += width;
-      }
-    } else {
+    if (!ReadPhysBytes(*paddr, chunk, dst + done, /*peek=*/true)) {
       return false;
     }
 
@@ -685,26 +639,15 @@ bool Mmu::DebugWrite(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, s
     done += chunk;
   }
 
-  // Phase 2: Commit validated slices and invalidate any touched JIT code pages.
+  // Phase 2: Commit validated slices via `WritePhysBytes` and invalidate any
+  // touched JIT code pages.
   for (const DebugWriteSlice& slice : slices) {
-    if (slice.is_dram) {
-      uint8_t* dram_ptr = bus_.DramHostPtr(slice.paddr, slice.chunk_len);
-      std::memcpy(dram_ptr, src + slice.src_offset, slice.chunk_len);
+    if (!WritePhysBytes(slice.paddr, slice.chunk_len, src + slice.src_offset)) {
+      return false;
+    }
 
-      if (bus_.IsCodePage(slice.paddr) && on_code_page_write_) {
-        on_code_page_write_(slice.paddr & ~kPageMask);
-      }
-    } else {
-      size_t sub = 0;
-      while (sub < slice.chunk_len) {
-        const uint8_t width = MaxBusChunk(slice.chunk_len - sub);
-        uint64_t val = 0;
-        std::memcpy(&val, src + slice.src_offset + sub, width);
-        if (!bus_.WritePhys(slice.paddr + sub, width, val)) {
-          return false;
-        }
-        sub += width;
-      }
+    if (slice.is_dram && bus_.IsCodePage(slice.paddr) && on_code_page_write_) {
+      on_code_page_write_(slice.paddr & ~kPageMask);
     }
   }
 

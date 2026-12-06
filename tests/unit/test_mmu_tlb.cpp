@@ -1031,4 +1031,68 @@ TEST(MmuTlbTest, FetchNoTrapReturnsFaultWithoutMutatingCpuState) {
   EXPECT_EQ(cpu.pending_trap.code, 0ULL);
 }
 
+TEST(MmuTlbTest, TranslateDebugMatchesWalkSv39GeometryAndBypassesPermissionsAndAd) {
+  AddressSpace bus(kDramBase, kDramSize);
+  SoftTlb tlb;
+  Mmu mmu(bus, tlb, {});
+  CsrBank csrs(MakePhase1Isa());
+  CpuState cpu{};
+  cpu.priv = PrivMode::SUPERVISOR;
+
+  const uint64_t l2_pt = kDramBase + 0x4000ULL;
+  const uint64_t l1_pt = kDramBase + 0x5000ULL;
+  const uint64_t l0_pt = kDramBase + 0x6000ULL;
+
+  // 1. 4 KiB user-only execute-only leaf (`U=1, X=1, R=0, W=0, A=0, D=0`) at `0x1000_2000`.
+  const uint64_t va_4k = 0x0000'0000'1000'2000ULL;
+  const uint64_t pa_4k = kDramBase + 0x7000ULL;
+  MapSv394k(bus, l2_pt, l1_pt, l0_pt, va_4k, pa_4k, kPteV | kPteX | kPteU);
+  const uint64_t l0_pte_addr = l0_pt + (((va_4k >> 12) & 0x1FFULL) * 8ULL);
+  const uint64_t initial_l0_pte = ReadU64Dram(bus, l0_pte_addr);
+
+  // 2. 2 MiB megapage at `0x8000_0000` (`vpn2 = 2`) -> `0x8020_0000` (aligned PPN[0] == 0).
+  const uint64_t va_2m = 0x0000'0000'8000'0000ULL;
+  const uint64_t pa_2m = 0x0000'0000'8020'0000ULL;
+  const uint64_t l1_2m_pt = kDramBase + 0x8000ULL;
+  WriteU64Dram(bus, l2_pt + (((va_2m >> 30) & 0x1FFULL) * 8ULL), MakePte(l1_2m_pt, kPteV));
+  WriteU64Dram(bus, l1_2m_pt + (((va_2m >> 21) & 0x1FFULL) * 8ULL), MakePte(pa_2m, kPteV | kPteR));
+
+  // 3. 1 GiB gigapage at `0x4000_0000` (`vpn2 = 1`) -> `0x8000_0000` (aligned PPN[1:0] == 0).
+  const uint64_t va_1g = 0x0000'0000'4000'0000ULL;
+  const uint64_t pa_1g = 0x0000'0000'8000'0000ULL;
+  WriteU64Dram(bus, l2_pt + (((va_1g >> 30) & 0x1FFULL) * 8ULL), MakePte(pa_1g, kPteV | kPteR));
+
+  // 4. Misaligned 2 MiB megapage (`PPN[0] != 0`) and reserved-bit PTE (`bit 54 == 1`).
+  const uint64_t va_bad_align = 0x0000'0000'8020'0000ULL;
+  WriteU64Dram(bus, l1_2m_pt + (((va_bad_align >> 21) & 0x1FFULL) * 8ULL),
+               MakePte(0x8020'1000ULL, kPteV | kPteR));
+  const uint64_t va_bad_rsv = 0x0000'0000'8040'0000ULL;
+  WriteU64Dram(bus, l1_2m_pt + (((va_bad_rsv >> 21) & 0x1FFULL) * 8ULL),
+               MakePte(0x8040'0000ULL, kPteV | kPteR) | (uint64_t{1} << 54));
+
+  bool ctx_changed = false;
+  ASSERT_TRUE(csrs.Write(prism::csr::kSatp, cpu, MakeSv39Satp(l2_pt), ctx_changed));
+
+  // `TranslateDebug` resolves 4 KiB (`U=1, X=1, A=0`) in S-mode with `SUM=0`,
+  // never mutating `A`/`D` bits on the PTE.
+  EXPECT_EQ(mmu.TranslateDebug(cpu, csrs, va_4k + 0x345ULL), pa_4k + 0x345ULL);
+  EXPECT_EQ(ReadU64Dram(bus, l0_pte_addr), initial_l0_pte);
+
+  // Megapage & gigapage physical offsets match architectural Sv39 geometry.
+  EXPECT_EQ(mmu.TranslateDebug(cpu, csrs, va_2m + 0x12'3456ULL), pa_2m + 0x12'3456ULL);
+  EXPECT_EQ(mmu.TranslateDebug(cpu, csrs, va_1g + 0x0123'4567ULL), pa_1g + 0x0123'4567ULL);
+
+  // Misaligned superpage, reserved bits, and non-canonical VA are rejected.
+  EXPECT_EQ(mmu.TranslateDebug(cpu, csrs, va_bad_align), std::nullopt);
+  EXPECT_EQ(mmu.TranslateDebug(cpu, csrs, va_bad_rsv), std::nullopt);
+  EXPECT_EQ(mmu.TranslateDebug(cpu, csrs, 0x0000'0040'0000'0000ULL), std::nullopt);
+
+  // In M-mode even with `mstatus.MPRV == 1` (`MPP = S`), `TranslateDebug`
+  // uses `cpu.priv == MACHINE` (1:1 bare identity).
+  cpu.priv = PrivMode::MACHINE;
+  const uint64_t mprv_s = prism::csr::kMstatusMprv | (uint64_t{1} << prism::csr::kMstatusMppShift);
+  ASSERT_TRUE(csrs.Write(prism::csr::kMstatus, cpu, mprv_s, ctx_changed));
+  EXPECT_EQ(mmu.TranslateDebug(cpu, csrs, va_4k), va_4k);
+}
+
 }  // namespace
