@@ -2424,6 +2424,11 @@ TEST(JitRuntimeTest, X86_64BackendSpilledSoftTlbFastPathAndEdgeMisses) {
   for (prism::IrTemp a : anchors) {
     acc = b.EmitAlu(prism::IrOp::XOR, acc, a);
   }
+  // Keep `vaddr` and `store_val` live strictly past `anchors` so linear scan's
+  // farthest-end spill heuristic deterministically keeps early anchors in
+  // `rbx`/`r15` and spills BOTH `vaddr` and `store_val` across `GUEST_STORE`/`LOAD`.
+  acc = b.EmitAlu(prism::IrOp::XOR, acc, vaddr);
+  acc = b.EmitAlu(prism::IrOp::XOR, acc, store_val);
   b.EmitWriteGpr(20, acc);
   b.EmitWriteGpr(21, loaded);
   b.EmitExitDirect(0, 0x8000'4504ULL, 1);
