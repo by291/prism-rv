@@ -285,13 +285,16 @@ WfiOutcome SmpCoordinator::HandleWfiSingleHart(HartContext& hart, uint64_t next_
     const ConsolePollResult poll_res = console_.PollWithExtraFd(
         gdb_fd, timeout_ms, [this](uint8_t b) { board_.Uart().PushRxByte(b); });
 
+    // Check `exit_requested` before `extra_fd_ready`: `PollWithExtraFd` has
+    // already consumed `Ctrl-A x` from stdin, so returning early on GDB
+    // activity would silently discard the interactive exit request.
+    if (poll_res.exit_requested) {
+      return {.keep_running = false, .gdb_interrupted = false};
+    }
+
     if (poll_res.extra_fd_ready && gdb_stub != nullptr && gdb_stub->PollRunning()) {
       hart.env.wfi_requested = false;
       return {.keep_running = true, .gdb_interrupted = true};
-    }
-
-    if (poll_res.exit_requested) {
-      return {.keep_running = false, .gdb_interrupted = false};
     }
 
     board_.SyncHartIrqLines(hart.hart_id, hart.csrs);
