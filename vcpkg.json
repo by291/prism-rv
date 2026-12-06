@@ -5,6 +5,7 @@
   "description": "QEMU-inspired RV64 full-system JIT emulator on macOS Apple Silicon",
   "dependencies": [
     "asmjit",
+    "berkeley-softfloat-riscv",
     {
       "name": "capstone",
       "default-features": false,

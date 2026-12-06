@@ -1,0 +1,17 @@
+{
+  "name": "berkeley-softfloat-riscv",
+  "version-string": "3e-riscv.1",
+  "description": "Berkeley SoftFloat Release 3e compiled with RISC-V specialization (source/RISCV/specialize.h) for RV64F and RV64D emulation.",
+  "homepage": "https://github.com/ucb-bar/berkeley-softfloat-3",
+  "license": "BSD-3-Clause",
+  "dependencies": [
+    {
+      "name": "vcpkg-cmake",
+      "host": true
+    },
+    {
+      "name": "vcpkg-cmake-config",
+      "host": true
+    }
+  ]
+}

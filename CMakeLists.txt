@@ -9,6 +9,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 # Locate all Phase 1 dependencies provisioned by vcpkg manifest mode.
 find_package(asmjit CONFIG REQUIRED)
+find_package(berkeley-softfloat-riscv CONFIG REQUIRED)
 find_package(capstone CONFIG REQUIRED)
 find_package(CLI11 CONFIG REQUIRED)
 find_package(elfio CONFIG REQUIRED)
@@ -20,6 +21,7 @@ find_package(spdlog CONFIG REQUIRED)
 # subsystems can link them directly without target-name mismatches.
 foreach(_prism_dep IN ITEMS
     asmjit::asmjit
+    berkeley-softfloat-riscv::softfloat
     capstone::capstone
     CLI11::CLI11
     elfio::elfio
@@ -130,6 +132,7 @@ target_link_libraries(prism_runtime
   PUBLIC
     prism_core
   PRIVATE
+    berkeley-softfloat-riscv::softfloat
     prism_ir
     prism_mmu
     prism_warnings
