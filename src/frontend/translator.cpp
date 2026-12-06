@@ -62,7 +62,9 @@ Translator::Translator(const IsaConfig& isa, const RuntimeHelperTable& helpers,
 
 IrBlock Translator::TranslateBlock(CpuState& cpu, const CsrBank& csrs, Mmu& mmu, Addr start_pc) {
     IrBuilder builder(start_pc);
-    TransContext ctx{builder, helpers_, start_pc, 0};
+    const uint8_t fs_state = csrs.FsState();
+    const bool frm_invalid = (((cpu.fcsr >> csr::kFrmShift) & csr::kFrmMask) >= 5ULL);
+    TransContext ctx{builder, helpers_, start_pc, 0, fs_state, frm_invalid};
     Addr pc = start_pc;
     uint16_t insns = 0;
 

@@ -998,4 +998,90 @@ TEST(MachineElfTest, RejectsInvalidMachineConfigWithoutExceptions) {
     }
 }
 
+TEST(MachineElfTest, DefaultIsaRv64gcExecutesFpAndDynamicFrmTbCacheInvalidation) {
+    // Program layout at `kDramBase`:
+    //   0x00: `li t0, 0x2000` (mstatus.FS = Initial) -> `csrs mstatus, t0`
+    //   0x08: `addi t1, x0, 3` -> `fcvt.d.w f0, t1` (`f0 = 3.0`)
+    //   0x10: `addi t2, x0, 2` -> `fcvt.d.w f1, t2` (`f1 = 2.0`)
+    //   0x18: `fadd.d f2, f0, f1` (rm = DYN = 7; with `frm = 0` -> `5.0`)
+    //   0x1C: `fcvt.w.d a0, f2` (rm = RNE -> `a0 = 5`)
+    //   0x20: `csrrwi x0, frm, 5` (reserved dynamic rounding mode!)
+    //   0x24: `la t3, trap_handler` + `csrw mtvec, t3` (placed before `csrrwi frm, 5`)
+    //   ... re-executes `fadd.d` at same PC via loop -> MUST trap `IllegalInstruction` (not hit
+    //       stale TB compiled under `frm = 0`!), trap handler restores `frm = 0` and writes
+    //       tohost=1!
+    auto encode_r = [](uint32_t funct7, RegIdx rs2, RegIdx rs1, uint32_t funct3, RegIdx rd,
+                       uint32_t opcode) -> uint32_t {
+        return ((funct7 & 0x7FU) << 25) | (uint32_t{rs2 & 0x1FU} << 20) |
+               (uint32_t{rs1 & 0x1FU} << 15) | ((funct3 & 0x7U) << 12) |
+               (uint32_t{rd & 0x1FU} << 7) | (opcode & 0x7FU);
+    };
+
+    TempElfFile elf_file("rv64gc_fp_frm_cache");
+    std::vector<uint8_t> code;
+    // Trap handler sits at `kDramBase + 0x80`: records `mcause` in `a1`, clears `frm = 0`,
+    // writes `1` to `tohost` (`kTohostAddr`), and spins.
+    // Main code starts at `kDramBase`:
+    // 0x00: auipc t0, 0; addi t0, t0, 0x80; csrw mtvec, t0 (`mtvec = kDramBase + 0x80`)
+    PushU32(code, EncodeU(0U, 5, 0x17U));
+    PushU32(code, EncodeAddi(0x80, 5, 5));
+    PushU32(code, EncodeCsrrw(0, prism::csr::kMtvec, 5));
+    // 0x0C: lui t0, 2 (0x2000 = FS Initial); csrs mstatus, t0
+    PushU32(code, EncodeLui(2U, 5));
+    PushU32(code, EncodeCsrrs(0, prism::csr::kMstatus, 5));
+    // 0x14: addi t1, x0, 3; addi t2, x0, 2; addi s0, x0, 0
+    PushU32(code, EncodeAddi(3, 0, 6));
+    PushU32(code, EncodeAddi(2, 0, 7));
+    PushU32(code, EncodeAddi(0, 0, 8));
+    // 0x20: fcvt.d.w f0, t1 (rm=0); fcvt.d.w f1, t2 (rm=0)
+    PushU32(code, encode_r(0x69U, 0, 6, 0U, 0, 0x53U));
+    PushU32(code, encode_r(0x69U, 0, 7, 0U, 1, 0x53U));
+    // 0x28 (loop_head): fadd.d f2, f0, f1 (rm = 7 = DYN!)
+    PushU32(code, encode_r(0x01U, 1, 0, 7U, 2, 0x53U));
+    // 0x2C: fcvt.w.d a0, f2 (rm = 0 = RNE) -> a0 == 5
+    PushU32(code, encode_r(0x61U, 0, 2, 0U, 10, 0x53U));
+    // 0x30: csrrwi x0, frm, 5 (set reserved frm = 5!)
+    PushU32(code, EncodeI(static_cast<int32_t>(prism::csr::kFrm), 5, 5U, 0, 0x73U));
+    // 0x34: jal x0, -12 (jump back to `loop_head` at 0x28 -> MUST trap!)
+    PushU32(code, EncodeJal(-12, 0));
+
+    while (code.size() < 0x80U) {
+        PushU32(code, EncodeAddi(0, 0, 0));
+    }
+    // 0x80 (trap_handler): csrr a1, mcause; csrrwi x0, frm, 0; store 1 to tohost; j .
+    PushU32(code, EncodeCsrrs(11, prism::csr::kMcause, 0));
+    PushU32(code, EncodeI(static_cast<int32_t>(prism::csr::kFrm), 0, 5U, 0, 0x73U));
+    // `a2 = 0x0000'0000'8000'1000` (zero-extended `kTohostAddr`).
+    PushU32(code, EncodeLui(0x80001U, 12));
+    PushU32(code, EncodeSlli(32, 12, 12));
+    PushU32(code, EncodeSrli(32, 12, 12));
+    PushU32(code, EncodeAddi(1, 0, 13));
+    PushU32(code, EncodeSd(0, 13, 12));
+    PushU32(code, EncodeJal(0, 0));
+
+    WriteRv64Elf(elf_file.path, kDramBase, kDramBase, kTohostAddr, code);
+
+    for (const auto mode : {MachineConfig::ExecMode::IR_INTERP, MachineConfig::ExecMode::JIT}) {
+        MachineConfig cfg;
+        cfg.kernel_path = elf_file.path.string();
+        cfg.ram_mb = 4;
+        cfg.exec_mode = mode;
+        cfg.enable_htif = true;
+        cfg.enable_stdin = false;
+        cfg.max_insns = 10000;
+
+        EXPECT_EQ(cfg.isa_str, "rv64gc_zicntr_sstc");
+        auto machine_res = Machine::Create(cfg);
+        ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
+        Machine& machine = *machine_res.Value();
+        const auto run_res = machine.Run();
+        ASSERT_TRUE(run_res.IsOk()) << run_res.GetStatus().Message();
+        EXPECT_EQ(run_res.Value(), 0);
+        EXPECT_EQ(machine.Cpu().gpr[10], 5ULL);
+        EXPECT_EQ(machine.Cpu().gpr[11],
+                  static_cast<uint64_t>(prism::ExceptionCode::ILLEGAL_INSTRUCTION));
+        EXPECT_EQ(machine.Csrs().FsState(), 2U);
+    }
+}
+
 }  // namespace

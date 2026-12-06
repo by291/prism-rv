@@ -61,7 +61,7 @@ namespace prism {
 struct MachineConfig {
     std::string kernel_path;
     std::string disk_path;
-    std::string isa_str = "rv64imac_zicsr_zifencei_zicntr_sstc";
+    std::string isa_str = "rv64gc_zicntr_sstc";
     size_t ram_mb = 128;
 
     enum class ExecMode {

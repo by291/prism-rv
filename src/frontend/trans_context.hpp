@@ -42,12 +42,16 @@ struct TransContext {
     const RuntimeHelperTable& helpers;
     Addr pc = 0;
     uint16_t insns_so_far = 0;
+    uint8_t fs_state = 0;      // `CsrBank::FsState()`: 0=Off, 1=Initial/Clean, 2=Dirty
+    bool frm_invalid = false;  // True when `fcsr.frm >= 5` (reserved dynamic rounding mode)
 };
 
 // Per-extension translator entry points partitioned by `DecodedInst::group`.
 TransStatus TranslateRvi(TransContext& ctx, const DecodedInst& inst);
 TransStatus TranslateRvm(TransContext& ctx, const DecodedInst& inst);
 TransStatus TranslateRva(TransContext& ctx, const DecodedInst& inst);
+TransStatus TranslateRvf(TransContext& ctx, const DecodedInst& inst);
+TransStatus TranslateRvd(TransContext& ctx, const DecodedInst& inst);
 TransStatus TranslateZicsr(TransContext& ctx, const DecodedInst& inst);
 TransStatus TranslatePriv(TransContext& ctx, const DecodedInst& inst);
 
@@ -92,9 +96,9 @@ inline TransStatus TranslateInstruction(TransContext& ctx, const DecodedInst& in
         case InstGroup::RVA:
             return TranslateRva(ctx, inst);
         case InstGroup::RVF:
+            return TranslateRvf(ctx, inst);
         case InstGroup::RVD:
-            return EmitTrapExit(ctx, static_cast<uint64_t>(ExceptionCode::ILLEGAL_INSTRUCTION),
-                                inst.raw);
+            return TranslateRvd(ctx, inst);
         case InstGroup::ZICSR:
             return TranslateZicsr(ctx, inst);
         case InstGroup::PRIV:

@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "core/cpu_state.hpp"
+#include "core/csr.hpp"
 #include "core/isa_config.hpp"
 #include "core/runtime_helpers.hpp"
 #include "core/trap.hpp"
@@ -1216,6 +1217,144 @@ TEST(TranslatorExtTest, PrivilegedAndIllegalInstructions) {
     }
 
     g_helper_log = nullptr;
+}
+
+TEST(TranslatorExtTest, Rv64fdNativeLoadStoreFmvFsgnjUnboxAndFsLifecycle) {
+    const IsaConfig gc_isa = IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+    const RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
+
+    auto translate_run = [&](uint32_t word, CpuState& cpu, uint8_t fs_state, bool frm_invalid,
+                             const IrRuntimeHooks& hooks, IrBlock* out_block = nullptr) {
+        const DecodedInst inst = prism::DecodeInstruction(word, gc_isa);
+        IrBuilder b(0x8000'1000ULL);
+        TransContext ctx{b, helpers, 0x8000'1000ULL, 0, fs_state, frm_invalid};
+        const TransStatus st = prism::TranslateInstruction(ctx, inst);
+        if (st == TransStatus::CONTINUE) {
+            b.EmitExitDirect(0, 0x8000'1000ULL + inst.len, 1);
+        }
+        IrBlock blk = b.TakeBlock();
+        std::string err;
+        EXPECT_TRUE(prism::VerifyIr(blk, &err)) << err;
+        prism::RunIrBlock(blk, cpu, hooks);
+        if (out_block != nullptr) {
+            *out_block = std::move(blk);
+        }
+        return st;
+    };
+
+    // 1. `FS == Off` traps `IllegalInstruction` on ALL FP ops (including `FLW`, `FSW`, `FMV.X.W`).
+    {
+        CpuState cpu{};
+        const uint32_t flw_word = EncodeI(0, 10, 2U, 0, 0x07U);
+        EXPECT_EQ(translate_run(flw_word, cpu, /*fs_state=*/0U, false, IrRuntimeHooks{}),
+                  TransStatus::END_BLOCK);
+        EXPECT_TRUE(cpu.trap_pending);
+        EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::ILLEGAL_INSTRUCTION));
+        EXPECT_EQ(cpu.pending_trap.tval, flw_word);
+    }
+
+    // 2. Static reserved `rm = 5` and dynamic `rm = 7` with `frm_invalid == true` trap.
+    {
+        CpuState cpu{};
+        const uint32_t fadd_rm5 = EncodeR(0x00U, 2, 1, 5U, 0, 0x53U);
+        EXPECT_EQ(translate_run(fadd_rm5, cpu, /*fs_state=*/2U, false, IrRuntimeHooks{}),
+                  TransStatus::END_BLOCK);
+        EXPECT_TRUE(cpu.trap_pending);
+        EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::ILLEGAL_INSTRUCTION));
+
+        CpuState cpu2{};
+        const uint32_t fadd_dyn = EncodeR(0x00U, 2, 1, 7U, 0, 0x53U);
+        EXPECT_EQ(
+            translate_run(fadd_dyn, cpu2, /*fs_state=*/2U, /*frm_invalid=*/true, IrRuntimeHooks{}),
+            TransStatus::END_BLOCK);
+        EXPECT_TRUE(cpu2.trap_pending);
+        EXPECT_EQ(cpu2.pending_trap.code,
+                  static_cast<uint64_t>(ExceptionCode::ILLEGAL_INSTRUCTION));
+    }
+
+    // 3. Under `fs_state == 2 (Dirty)`: `FLW` NaN-boxes, `FSW`/`FMV.X.W` pass raw low 32 bits
+    //    without NaN-box check, `FSGNJ*.S` unboxes unboxed inputs to `0x7FC00000`, all with zero
+    //    `CALL_HELPER` ops!
+    {
+        uint32_t stored_word = 0;
+        IrRuntimeHooks mem_hooks{};
+        mem_hooks.guest_load = [](CpuState&, Addr, MemWidth, Addr, uint16_t,
+                                  uint64_t& out) -> bool {
+            out = 0x3F80'0000ULL;
+            return true;
+        };
+        mem_hooks.guest_store = [&](CpuState&, Addr, uint64_t val, MemWidth, Addr,
+                                    uint16_t) -> bool {
+            stored_word = static_cast<uint32_t>(val);
+            return true;
+        };
+
+        CpuState cpu{};
+        IrBlock flw_blk{};
+        // `flw f0, 0(x10)` -> writes NaN-boxed `0xFFFFFFFF3F800000` into `f0`.
+        EXPECT_EQ(translate_run(EncodeI(0, 10, 2U, 0, 0x07U), cpu, 2U, false, mem_hooks, &flw_blk),
+                  TransStatus::CONTINUE);
+        EXPECT_EQ(cpu.fpr[0], 0xFFFF'FFFF'3F80'0000ULL);
+        for (const auto& inst : flw_blk.insts) {
+            EXPECT_NE(inst.op, IrOp::CALL_HELPER);
+        }
+
+        // Unboxed `f1 = 0x12345678_80001234`: `FSW` stores raw `0x80001234`, `FMV.X.W` sign-extends
+        // raw `0xFFFFFFFF_80001234`, while `FSGNJ.S f2, f1, f1` unboxes `f1` -> canonical qNaN
+        // `0xFFFFFFFF_7FC00000`!
+        cpu.fpr[1] = 0x1234'5678'8000'1234ULL;
+        EXPECT_EQ(translate_run(EncodeS(0, 1, 10, 2U, 0x27U), cpu, 2U, false, mem_hooks),
+                  TransStatus::CONTINUE);
+        EXPECT_EQ(stored_word, 0x8000'1234U);
+
+        EXPECT_EQ(translate_run(EncodeR(0x70U, 0, 1, 0U, 11, 0x53U), cpu, 2U, false, mem_hooks),
+                  TransStatus::CONTINUE);
+        EXPECT_EQ(cpu.gpr[11], 0xFFFF'FFFF'8000'1234ULL);
+
+        IrBlock fsgnj_blk{};
+        EXPECT_EQ(translate_run(EncodeR(0x10U, 1, 1, 0U, 2, 0x53U), cpu, 2U, false, mem_hooks,
+                                &fsgnj_blk),
+                  TransStatus::CONTINUE);
+        EXPECT_EQ(cpu.fpr[2], 0xFFFF'FFFF'7FC0'0000ULL);
+        for (const auto& inst : fsgnj_blk.insts) {
+            EXPECT_NE(inst.op, IrOp::CALL_HELPER);
+        }
+    }
+
+    // 4. Under `fs_state == 1 (Clean)`: a faulting `FLW` must NOT mark `mstatus.FS` Dirty,
+    //    whereas a succeeding `FLW` marks `mstatus.FS = Dirty` and ends the TB cleanly.
+    {
+        prism::CsrBank csrs(gc_isa);
+        CpuState cpu{};
+        cpu.priv = prism::PrivMode::MACHINE;
+        bool ctx_changed = false;
+        ASSERT_TRUE(
+            csrs.Write(prism::csr::kMstatus, cpu, prism::csr::kMstatusFsClean, ctx_changed));
+        prism::RuntimeEnv env{};
+        env.csrs = &csrs;
+        cpu.machine_ptr = &env;
+
+        // Faulting `FLW` (no guest_load hook -> raises `LOAD_ACCESS_FAULT`): `FS` stays `Clean`.
+        EXPECT_EQ(translate_run(EncodeI(0, 10, 2U, 0, 0x07U), cpu, 1U, false, IrRuntimeHooks{}),
+                  TransStatus::END_BLOCK);
+        EXPECT_TRUE(cpu.trap_pending);
+        EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::LOAD_ACCESS_FAULT));
+        EXPECT_EQ(csrs.FsState(), 1U);
+
+        // Succeeding `FLW`: transitions `FS -> Dirty` (`FsState() == 2`).
+        cpu.trap_pending = false;
+        cpu.pending_trap = {};
+        IrRuntimeHooks ok_load{};
+        ok_load.guest_load = [](CpuState&, Addr, MemWidth, Addr, uint16_t, uint64_t& out) -> bool {
+            out = 0x4040'0000ULL;
+            return true;
+        };
+        EXPECT_EQ(translate_run(EncodeI(0, 10, 2U, 0, 0x07U), cpu, 1U, false, ok_load),
+                  TransStatus::END_BLOCK);
+        EXPECT_FALSE(cpu.trap_pending);
+        EXPECT_EQ(cpu.fpr[0], 0xFFFF'FFFF'4040'0000ULL);
+        EXPECT_EQ(csrs.FsState(), 2U);
+    }
 }
 
 }  // namespace

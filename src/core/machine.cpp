@@ -121,10 +121,13 @@ Result<size_t> ComputeDramBytes(size_t ram_mb) {
     return ram_mb * kBytesPerMb;
 }
 
-uint32_t BuildTbFlags(const CsrBank& csrs, Addr pc) noexcept {
+uint32_t BuildTbFlags(const CsrBank& csrs, const CpuState& cpu, Addr pc) noexcept {
     const uint32_t satp_active = ((csrs.Satp() >> csr::kSatpModeShift) != 0ULL) ? 1U : 0U;
     const uint32_t straddle = ((pc & kPageMask) == kStraddlePageOffset) ? 2U : 0U;
-    return satp_active | straddle;
+    const uint32_t fs_state = static_cast<uint32_t>(csrs.FsState()) << 2;
+    const uint32_t frm_invalid =
+        ((((cpu.fcsr >> csr::kFrmShift) & csr::kFrmMask) >= 5ULL) ? 1U : 0U) << 4;
+    return satp_active | straddle | fs_state | frm_invalid;
 }
 
 }  // namespace
@@ -565,7 +568,7 @@ Result<CompiledTb*> Machine::ResolveTb(Addr pc) {
         return static_cast<CompiledTb*>(nullptr);
     }
 
-    const TbKey key{tr.paddr, cpu_.priv, BuildTbFlags(csrs_, pc)};
+    const TbKey key{tr.paddr, cpu_.priv, BuildTbFlags(csrs_, cpu_, pc)};
     if (CompiledTb* phys_hit = jit_->tb_cache.LookupPhys(key)) {
         if (phys_hit->start_pc == pc) {
             jit_->tb_cache.BindVaddr(pc, *phys_hit);

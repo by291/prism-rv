@@ -25,8 +25,7 @@ int main(int argc, char** argv) {
     app.add_option("--ram-mb", cfg.ram_mb, "Guest DRAM size in MiB (default: 128)")
         ->default_val(128)
         ->check(CLI::PositiveNumber);
-    app.add_option("--isa", cfg.isa_str, "RV64 ISA string")
-        ->default_val("rv64imac_zicsr_zifencei_zicntr_sstc");
+    app.add_option("--isa", cfg.isa_str, "RV64 ISA string")->default_val("rv64gc_zicntr_sstc");
     app.add_option("--exec", exec_mode, "Execution mode: jit or ir-interp")
         ->default_val("jit")
         ->check(CLI::IsMember({"jit", "ir-interp"}));
