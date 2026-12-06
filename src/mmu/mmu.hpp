@@ -67,7 +67,8 @@ struct TranslateResult {
 // RISC-V Sv39 MMU coordinating `AddressSpace`, `SoftTlb`, and SMC callbacks.
 class Mmu {
  public:
-  Mmu(AddressSpace& bus, SoftTlb& tlb, std::function<void(uint64_t paddr)> on_code_page_write = {});
+  Mmu(AddressSpace& bus, SoftTlb& tlb, std::function<void(uint64_t paddr)> on_code_page_write = {},
+      bool smp_mode = false);
 
   // Translates `vaddr` under current architectural state (`cpu.priv`, `satp`,
   // `mstatus.MPRV`/`MPP`, `sstatus.SUM`/`MXR`), performing hardware `A`/`D`
@@ -116,13 +117,14 @@ class Mmu {
   struct WalkResult {
     TranslateResult translate;
     uint64_t pte_addr = 0;
-    uint64_t updated_pte = 0;
+    uint64_t original_pte = 0;
+    uint64_t required_ad = 0;
     bool needs_ad_write = false;
   };
 
   WalkResult WalkSv39(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr,
                       AccessType type) const;
-  bool CommitAdUpdate(const WalkResult& walk);
+  bool CommitAdUpdate(const WalkResult& walk, bool& retry_walk);
 
   // Returns `true` when `SoftTlb` applies to this access, flushing `tlb_` if
   // `(satp, effective_data_priv, SUM, MXR)` changed since the prior access.
@@ -140,6 +142,7 @@ class Mmu {
   AddressSpace& bus_;
   SoftTlb& tlb_;
   std::function<void(uint64_t paddr)> on_code_page_write_;
+  bool smp_mode_ = false;
   TlbContext cached_context_{};
 };
 

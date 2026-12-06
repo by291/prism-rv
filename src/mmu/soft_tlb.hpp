@@ -80,9 +80,18 @@ class SoftTlb {
   // preserving `read_tag` and `exec_tag` (used when marking a code page).
   void InvalidateWriteTag(uint64_t vaddr) noexcept;
 
-  // Clears `write_tag` across all 1024 entries (safe against virtual aliases
-  // when a physical page is marked as JIT-compiled code).
+  // Unconditionally stores `kInvalidTlbTag` into the `write_tag` slot indexed
+  // by `vaddr` using `std::atomic_ref<uint64_t>` (`release`), preserving
+  // `read_tag`, `exec_tag`, and `host_addend`.
+  void ClearWriteTagAtomic(uint64_t vaddr) noexcept;
+
+  // Clears `write_tag` across all 1024 entries atomically via `std::atomic_ref`
+  // (safe to call from another hart during wait-free SMP SMC shootdown without
+  // touching `read_tag`, `exec_tag`, `host_addend`, or `dirty_`).
   void InvalidateAllWriteTags() noexcept;
+
+  // Atomically loads `write_tag` for the slot indexed by `vaddr` (`relaxed`).
+  uint64_t LoadWriteTagAtomic(uint64_t vaddr) noexcept;
 
   // Installs `read_tag`, `write_tag`, or `exec_tag` for the 4 KiB virtual page
   // containing `vaddr`, backed by byte 0 of the host RAM page `page_host_ptr`.

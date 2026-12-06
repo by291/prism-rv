@@ -53,7 +53,10 @@ AddressSpace::AddressSpace(uint64_t dram_base, size_t dram_size) : dram_base_(dr
     base_page_ = dram_base_ >> kPageShift;
     const uint64_t last_page = (dram_base_ + span_minus_one) >> kPageShift;
     num_pages_ = static_cast<size_t>(last_page - base_page_ + 1ULL);
-    code_page_words_.assign((num_pages_ + 63U) / 64U, 0ULL);
+    code_page_harts_ = std::make_unique<std::atomic<uint32_t>[]>(num_pages_);
+    for (size_t i = 0; i < num_pages_; ++i) {
+      code_page_harts_[i].store(0U, std::memory_order_relaxed);
+    }
   }
 }
 
@@ -155,9 +158,8 @@ bool AddressSpace::WritePhys(uint64_t paddr, uint8_t size, uint64_t val) {
   return false;
 }
 
-bool AddressSpace::CodePageSlot(uint64_t paddr, size_t& word_idx,
-                                uint64_t& bit_mask) const noexcept {
-  if (num_pages_ == 0) {
+bool AddressSpace::CodePageIndex(uint64_t paddr, size_t& page_idx) const noexcept {
+  if (num_pages_ == 0 || !code_page_harts_) {
     return false;
   }
 
@@ -171,40 +173,56 @@ bool AddressSpace::CodePageSlot(uint64_t paddr, size_t& word_idx,
     return false;
   }
 
-  const size_t idx = static_cast<size_t>(rel_page);
-  word_idx = idx / 64U;
-  bit_mask = uint64_t{1} << (idx % 64U);
+  page_idx = static_cast<size_t>(rel_page);
   return true;
 }
 
-void AddressSpace::MarkCodePage(uint64_t paddr) {
-  size_t word_idx = 0;
-  uint64_t bit_mask = 0;
-  if (CodePageSlot(paddr, word_idx, bit_mask)) {
-    code_page_words_[word_idx] |= bit_mask;
-  }
-}
-
-void AddressSpace::UnmarkCodePage(uint64_t paddr) noexcept {
-  size_t word_idx = 0;
-  uint64_t bit_mask = 0;
-  if (CodePageSlot(paddr, word_idx, bit_mask)) {
-    code_page_words_[word_idx] &= ~bit_mask;
-  }
-}
-
-bool AddressSpace::IsCodePage(uint64_t paddr) const {
-  size_t word_idx = 0;
-  uint64_t bit_mask = 0;
-  if (!CodePageSlot(paddr, word_idx, bit_mask)) {
+bool AddressSpace::MarkCodePage(uint64_t paddr, uint32_t hart_id) {
+  size_t page_idx = 0;
+  if (hart_id >= 32U || !CodePageIndex(paddr, page_idx)) {
     return false;
   }
 
-  return (code_page_words_[word_idx] & bit_mask) != 0ULL;
+  const uint32_t bit = uint32_t{1} << hart_id;
+  const uint32_t prev = code_page_harts_[page_idx].fetch_or(bit, std::memory_order_acq_rel);
+  return prev == 0U;
 }
 
-void AddressSpace::ClearAllCodePages() {
-  std::fill(code_page_words_.begin(), code_page_words_.end(), 0ULL);
+void AddressSpace::UnmarkCodePage(uint64_t paddr, uint32_t hart_id) noexcept {
+  size_t page_idx = 0;
+  if (hart_id >= 32U || !CodePageIndex(paddr, page_idx)) {
+    return;
+  }
+
+  const uint32_t bit = uint32_t{1} << hart_id;
+  code_page_harts_[page_idx].fetch_and(~bit, std::memory_order_acq_rel);
+}
+
+uint32_t AddressSpace::CodePageHartMask(uint64_t paddr) const noexcept {
+  size_t page_idx = 0;
+  if (!CodePageIndex(paddr, page_idx)) {
+    return 0U;
+  }
+
+  return code_page_harts_[page_idx].load(std::memory_order_acquire);
+}
+
+bool AddressSpace::IsCodePage(uint64_t paddr) const {
+  return CodePageHartMask(paddr) != 0U;
+}
+
+void AddressSpace::ClearAllCodePages(uint32_t hart_id) {
+  if (hart_id >= 32U || !code_page_harts_) {
+    return;
+  }
+
+  const uint32_t bit = uint32_t{1} << hart_id;
+  for (size_t i = 0; i < num_pages_; ++i) {
+    // Avoid dirtying clean cache lines on unmarked DRAM pages.
+    if ((code_page_harts_[i].load(std::memory_order_relaxed) & bit) != 0U) {
+      code_page_harts_[i].fetch_and(~bit, std::memory_order_acq_rel);
+    }
+  }
 }
 
 }  // namespace prism

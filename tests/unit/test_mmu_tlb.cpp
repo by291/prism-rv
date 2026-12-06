@@ -4,9 +4,11 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <thread>
 #include <type_traits>
 #include <vector>
 
@@ -743,6 +745,112 @@ TEST(MmuTlbTest, DebugReadWriteIsSideEffectFreeAndAtomicAcrossPages) {
   // 4. 64-bit VA wraparound (`UINT64_MAX - 2` with length 8) must be rejected cleanly.
   EXPECT_FALSE(mmu.DebugRead(cpu, csrs, UINT64_MAX - 2ULL, sizeof(read_buf), read_buf));
   EXPECT_FALSE(mmu.DebugWrite(cpu, csrs, UINT64_MAX - 2ULL, sizeof(sentinel), sentinel));
+}
+
+TEST(MmuTlbTest, PerHartCodePageBitmaskTracksAndClearsHartsIndependently) {
+  AddressSpace bus(kDramBase, kDramSize);
+  const uint64_t page_a = kDramBase + 0x1000ULL;
+  const uint64_t page_b = kDramBase + 0x2000ULL;
+
+  // First hart marking `page_a` transitions `0 -> nonzero` (returns `true`).
+  EXPECT_TRUE(bus.MarkCodePage(page_a, 0U));
+  EXPECT_EQ(bus.CodePageHartMask(page_a), 0b0001U);
+  EXPECT_TRUE(bus.IsCodePage(page_a));
+
+  // Second hart marking the same page transitions `nonzero -> nonzero` (returns `false`).
+  EXPECT_FALSE(bus.MarkCodePage(page_a, 2U));
+  EXPECT_EQ(bus.CodePageHartMask(page_a), 0b0101U);
+  EXPECT_TRUE(bus.IsCodePage(page_a));
+
+  // Hart 2 also marks `page_b`.
+  EXPECT_TRUE(bus.MarkCodePage(page_b, 2U));
+  EXPECT_EQ(bus.CodePageHartMask(page_b), 0b0100U);
+
+  // Unmarking Hart 0 on `page_a` must keep Hart 2's bit intact.
+  bus.UnmarkCodePage(page_a + 0x40ULL, 0U);
+  EXPECT_EQ(bus.CodePageHartMask(page_a), 0b0100U);
+  EXPECT_TRUE(bus.IsCodePage(page_a));
+
+  // Clearing all code pages for Hart 2 clears Hart 2 on both `page_a` and `page_b`.
+  bus.ClearAllCodePages(2U);
+  EXPECT_EQ(bus.CodePageHartMask(page_a), 0U);
+  EXPECT_EQ(bus.CodePageHartMask(page_b), 0U);
+  EXPECT_FALSE(bus.IsCodePage(page_a));
+  EXPECT_FALSE(bus.IsCodePage(page_b));
+
+  // Re-marking `page_a` from Hart 1 transitions `0 -> nonzero` again.
+  EXPECT_TRUE(bus.MarkCodePage(page_a, 1U));
+  EXPECT_EQ(bus.CodePageHartMask(page_a), 0b0010U);
+}
+
+TEST(MmuTlbTest, ConcurrentMultiThreadTranslateAtomicAdUpdatesNeverLoseBits) {
+  AddressSpace bus(kDramBase, kDramSize);
+  const uint64_t l2_pt = kDramBase + 0x1000ULL;
+  const uint64_t l1_pt = kDramBase + 0x2000ULL;
+  const uint64_t l0_pt = kDramBase + 0x3000ULL;
+  const uint64_t data_base = kDramBase + 0x10000ULL;
+
+  // Map 128 distinct 4 KiB pages with `A=0, D=0` initially.
+  constexpr size_t kNumPages = 128U;
+  for (size_t i = 0; i < kNumPages; ++i) {
+    const uint64_t va = 0x10000ULL + (static_cast<uint64_t>(i) << 12);
+    const uint64_t pa = data_base + (static_cast<uint64_t>(i) << 12);
+    MapSv394k(bus, l2_pt, l1_pt, l0_pt, va, pa, kPteV | kPteR | kPteW | kPteX);
+  }
+
+  // Run 4 threads concurrently translating all 128 pages (2 threads LOAD, 2 threads STORE)
+  // while asserting every translation succeeds and every PTE ends up with both `A` and `D` set.
+  constexpr size_t kNumThreads = 4U;
+  std::atomic<bool> start{false};
+  std::atomic<bool> any_failed{false};
+  std::vector<std::thread> threads;
+  threads.reserve(kNumThreads);
+
+  for (size_t t = 0; t < kNumThreads; ++t) {
+    threads.emplace_back([&, t]() {
+      SoftTlb tlb;
+      Mmu mmu(bus, tlb, {}, /*smp_mode=*/true);
+      CsrBank csrs(MakePhase1Isa());
+      CpuState cpu{};
+      cpu.priv = PrivMode::MACHINE;
+      bool ctx_changed = false;
+      if (!csrs.Write(prism::csr::kSatp, cpu, MakeSv39Satp(l2_pt), ctx_changed)) {
+        any_failed.store(true);
+        return;
+      }
+      cpu.priv = PrivMode::SUPERVISOR;
+
+      while (!start.load(std::memory_order_acquire)) {
+      }
+
+      const AccessType access = (t % 2U == 0U) ? AccessType::LOAD : AccessType::STORE;
+      for (size_t round = 0; round < 4U; ++round) {
+        for (size_t i = 0; i < kNumPages; ++i) {
+          const uint64_t va = 0x10000ULL + (static_cast<uint64_t>(i) << 12);
+          const uint64_t expected_pa = data_base + (static_cast<uint64_t>(i) << 12);
+          const prism::TranslateResult res = mmu.Translate(cpu, csrs, va, access);
+          if (!res.ok || res.paddr != expected_pa) {
+            any_failed.store(true);
+            return;
+          }
+        }
+      }
+    });
+  }
+
+  start.store(true, std::memory_order_release);
+  for (std::thread& th : threads) {
+    th.join();
+  }
+
+  EXPECT_FALSE(any_failed.load());
+  for (size_t i = 0; i < kNumPages; ++i) {
+    const uint64_t va = 0x10000ULL + (static_cast<uint64_t>(i) << 12);
+    const uint64_t vpn0 = (va >> 12) & 0x1FFULL;
+    uint64_t pte = 0;
+    ASSERT_TRUE(bus.ReadPhys(l0_pt + vpn0 * 8ULL, 8, pte));
+    EXPECT_EQ(pte & (kPteA | kPteD), kPteA | kPteD) << "Lost A/D bit on page " << i;
+  }
 }
 
 }  // namespace
