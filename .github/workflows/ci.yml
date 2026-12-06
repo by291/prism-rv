@@ -8,8 +8,8 @@
 #   - `macos-arm64`  : Apple Silicon Release + Debug CTest (ARM64 MAP_JIT).
 #   - `linux-arm64`  : Ubuntu ARM64 GCC Release + Debug + ASan/UBSan CTest
 #                      (dual-mapped `memfd_create` ARM64 JIT + `prism_diff_tests`).
-#   - `linux-x86_64` : Ubuntu x86_64 GCC Release build + non-JIT/`IR_INTERP`
-#                      CTest (ready to unlock full x86_64 JIT in Phase 6B).
+#   - `linux-x86_64` : Ubuntu x86_64 GCC Release + Debug + ASan/UBSan CTest
+#                      (dual-mapped `memfd_create` x86_64 JIT + `prism_diff_tests`).
 # =============================================================================
 
 name: CI
@@ -153,7 +153,7 @@ jobs:
           ctest --preset asan-ubsan --output-on-failure -j "$(nproc)"
 
   linux-x86_64:
-    name: Linux x86_64 (Release Build + Non-JIT CTest)
+    name: Linux x86_64 (Release + Debug + ASan/UBSan)
     runs-on: ubuntu-26.04
     env:
       VCPKG_DEFAULT_BINARY_CACHE: ${{ runner.temp }}/vcpkg-cache
@@ -198,3 +198,15 @@ jobs:
           cmake --preset default
           cmake --build --preset default --parallel
           ctest --preset default --output-on-failure -j "$(nproc)"
+
+      - name: Configure, build, and test (Debug)
+        run: |
+          cmake --preset debug
+          cmake --build --preset debug --parallel
+          ctest --preset debug --output-on-failure -j "$(nproc)"
+
+      - name: Configure, build, and test (ASan + UBSan)
+        run: |
+          cmake --preset asan-ubsan
+          cmake --build --preset asan-ubsan --parallel
+          ctest --preset asan-ubsan --output-on-failure -j "$(nproc)"
