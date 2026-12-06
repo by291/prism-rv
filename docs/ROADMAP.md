@@ -11,7 +11,7 @@ flowchart LR
     P3A["Phase 3A ✅<br/>Full RV64F/D &<br/>RV64GC Floating-Point"]
     P3B["Phase 3B ✅<br/>GDB Remote Stub"]
     P4["Phase 4 ✅<br/>Multi-Hart SMP<br/>(xv6 CPUS=3 / MTTCG)"]
-    P5["Phase 5<br/>Linux + BusyBox<br/>Full-System Boot"]
+    P5["Phase 5 ✅<br/>Linux + BusyBox<br/>Full-System Boot"]
     P6["Phase 6<br/>x86_64 Backend, Linux Host<br/>& Zbb/RVV Extensions"]
 
     P1 --> P2
@@ -110,24 +110,32 @@ flowchart LR
 
 ---
 
-## Phase 5 — Full Linux + BusyBox Boot *(Recommended Next)*
+## Phase 5 — Full Linux + BusyBox Boot *(Completed ✅)*
 
-**Why here:** Combines `RV64GC`, high-speed JIT, GDB debugging, and SMP into booting a real production OS kernel.
+**Why here:** Combines `RV64GC`, high-speed JIT, GDB debugging, and SMP into booting a real production OS kernel (`OpenSBI v1.8.1` + upstream `Linux 6.12.120 LTS` + `BusyBox 1.37.0` + ext4 `VirtIO-blk`).
 
-- **Learning Focus:** RISC-V boot ABI, Flattened Device Tree (FDT/DTB), OpenSBI firmware handoff, and Linux kernel driver expectations.
-- **Key Deliverables:**
-  1. **FDT / Device Tree Generator**
-     - Programmatically emit a valid `virt`-compatible DTB describing harts, ISA strings, RAM, CLINT, PLIC, UART0, VirtIO-MMIO, and `chosen` bootargs (passed via `a0 = hartid`, `a1 = dtb_addr`).
-  2. **OpenSBI + Linux Kernel Boot Flow**
-     - Support `--bios fw_jump.bin` + `--kernel Image` + `--initrd` / rootfs `--drive`, plus `sifive_test` (`0x100000`) poweroff/reboot MMIO device for clean shutdown.
-  3. **Linux Kernel Compatibility Gaps**
-     - Address any remaining CSR, Sv39/Sv48, `VirtioBlk` multi-request, or interrupt edge cases surfaced by Linux bring-up.
-- **Exit Criteria:**
-  - Boot upstream RISC-V Linux + BusyBox to an interactive `# ` shell, run standard commands (`uname -a`, `cat /proc/cpuinfo`, `ls`, file I/O on ext4 `VirtioBlk`), and exit cleanly via `poweroff`.
+- **Delivered:**
+  1. **Zero-Dependency FDT v17 Binary Generator (`src/loader/fdt_builder.{hpp,cpp}`)**
+     - Implemented `FdtBuilder` (FDT v17 big-endian header, structure/string blocks, 4-byte alignment) and `BuildVirtFdt` emitting a complete QEMU `virt`-compatible DTB (`/cpus` with `riscv,isa` & `mmu-type = "riscv,sv39"`, `/memory`, `/chosen` with `bootargs` and optional `linux,initrd-{start,end}`, `/soc` with `clint`, `plic` across `2 * N` contexts, `ns16550a` UART0, conditional `virtio,mmio` block slot, and `sifive,test0` + `syscon-poweroff` / `syscon-reboot`). Validated against host `dtc` with zero warnings for `--smp 1` and `--smp 3`.
+  2. **OpenSBI `fw_dynamic` v2 / `fw_jump` & Raw Linux Image Loader (`src/loader/boot_loader.{hpp,cpp}`)**
+     - Added firmware-mode boot orchestration (`--bios`, `--kernel`, `--initrd`, `--cmdline`, `--dtb-dump`): loads OpenSBI at `0x8000_0000`, raw Linux `Image` at `0x8020_0000` (2 MiB aligned), optional `initramfs` after the kernel (4 KiB aligned), generated DTB (2 MiB aligned), and a 48-byte `FwDynamicInfo` v2 struct (`a0 = hartid`, `a1 = dtb_paddr`, `a2 = fw_dynamic_info_paddr`) with strict overlap/bounds checks.
+  3. **Linux Driver & Architectural Bring-Up Hardening**
+     - `Uart16550`: Added `MCR_LOOP` loopback mode and `MSR` reflection for Linux `serial8250` autoconfig probing.
+     - `VirtioBlk`: Reported `DeviceID == 0` when no disk image is attached (VirtIO 1.2 §4.2.2) and advertised `VIRTIO_BLK_F_FLUSH` (bit 9) for ext4 barriers.
+     - `Clint`: Added 10 MHz host monotonic wall-clock mode (`EnableWallClock`) in firmware mode so Linux `HZ`, `udelay`, and RCU grace periods match DTB `timebase-frequency` without timer-interrupt storms.
+     - `CsrBank` / `HelperCsr`: Fixed RISC-V Privileged Spec §3.1.9 `mip`/`sip` `CSRRS`/`CSRRC` read-modify-write semantics (`SoftwareMip()`) so M-mode OpenSBI IPI delivery (`csrsi mip, MIP_SSIP`) never latches an active external PLIC `SEIP` line into software `mip`.
+     - Raised SMP per-hart `CodeCache` (`kSmpCodeCacheBytes`) from `16 MiB` to `32 MiB` to accommodate Linux + BusyBox working sets cleanly.
+- **Verified Results (Apple Silicon ARM64):**
+  - C++ `gtest` unit + differential tests (including `dtc`-validated FDT v17, `FwDynamicInfo` v2 boot loader, UART loopback, VirtIO-blk flush/unattached, CLINT wall-clock, and `mip` RMW `SEIP` regression): **100% pass** (0 warnings, `clang-format` clean, 0 C++ exceptions in `src/`).
+  - Official `riscv-tests`: **427 / 427 pass**; GDB stub regression (`test_gdb_stub.py`): **pass**; `xv6-riscv --smp 3` (`test_xv6_smp.py`): **pass**.
+  - Upstream OpenSBI v1.8.1 + Linux 6.12.120 LTS + BusyBox 1.37.0 + ext4 `VirtIO-blk` (`tests/system/test_linux_boot.py`, both `--smp 1` and `--smp 3`): boots to `# `, verifies `uname -a`, exact `/proc/cpuinfo` CPU count (`1` / `3`), `/dev/vda`, `e2fsck -fn` + ext4 read/write/unmount persistence loops (50 consecutive SMP ext4 cycles stress-tested with zero stalls/panics), and clean `poweroff -f` (`exit_code == 0`) in **3.70 s** total for both tests.
+  - Head-to-head cold Linux boot time to `# ` (3-trial median, vs. `qemu-system-riscv64` TCG):
+    - `--smp 1`: `prism-rv` **0.981 s** vs. QEMU **0.650 s**.
+    - `--smp 3`: `prism-rv` **1.267 s** vs. QEMU **0.691 s**.
 
 ---
 
-## Phase 6 — Cross-Platform Portability & Modern RISC-V Extensions
+## Phase 6 — Cross-Platform Portability & Modern RISC-V Extensions *(Recommended Next)*
 
 **Why here:** Validates the platform-independent architecture end-to-end across host architectures, host OSes, and modern RISC-V ISA extensions.
 

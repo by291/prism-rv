@@ -74,6 +74,39 @@ def resolve_xv6_dir() -> Optional[Path]:
     return Path(raw).expanduser() if raw else None
 
 
+def resolve_linux_workload_dir() -> Optional[Path]:
+    """Return configured LINUX_WORKLOAD_DIR (or /tmp/prism-rv-workloads/linux if present)."""
+    raw = os.environ.get("LINUX_WORKLOAD_DIR", "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    default_dir = Path("/tmp/prism-rv-workloads/linux")
+    return default_dir if default_dir.is_dir() else None
+
+
+def resolve_opensbi_bios(linux_dir: Optional[Path] = None) -> Optional[Path]:
+    """Locate an OpenSBI fw_dynamic/fw_jump binary from OPENSBI_BIOS or standard paths."""
+    raw = os.environ.get("OPENSBI_BIOS", "").strip()
+    if raw:
+        return Path(raw).expanduser()
+
+    candidates = []
+    if linux_dir is not None:
+        candidates.append(linux_dir / "opensbi-riscv64-generic-fw_dynamic.bin")
+        candidates.append(linux_dir / "fw_dynamic.bin")
+        candidates.append(linux_dir / "fw_jump.bin")
+    candidates.extend(
+        [
+            Path("/opt/homebrew/share/qemu/opensbi-riscv64-generic-fw_dynamic.bin"),
+            Path("/usr/local/share/qemu/opensbi-riscv64-generic-fw_dynamic.bin"),
+            Path("/usr/share/qemu/opensbi-riscv64-generic-fw_dynamic.bin"),
+        ]
+    )
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def parse_prism_stats(stderr_text: str) -> dict[str, float | int]:
     """Parse `prism-rv --stats` output from stderr into a typed dictionary."""
     stats: dict[str, float | int] = {}
@@ -226,6 +259,31 @@ class PtyConsole:
     def send_line(self, line: str) -> None:
         self.send_bytes((line + "\n").encode("utf-8"))
 
+    def wait_exit(self, timeout: float = 15.0) -> int:
+        """Drain PTY output until the guest process exits cleanly on its own (e.g. poweroff)."""
+        if self.proc is None:
+            return 0
+        deadline = time.monotonic() + timeout
+        while self.proc.poll() is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self.proc.terminate()
+                try:
+                    self.proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    self.proc.kill()
+                    self.proc.wait(timeout=3.0)
+                self._collect_stderr()
+                raise TimeoutError(
+                    f"Process did not exit within {timeout:.1f}s.\n"
+                    f"--- Console tail ---\n{self._buffer[-2000:]}"
+                )
+            self._drain_available(min(0.05, remaining))
+        while self._drain_available(0.01):
+            pass
+        self._collect_stderr()
+        return self.proc.returncode if self.proc.returncode is not None else -1
+
     def shutdown_ctrl_a_x(self, timeout: float = 10.0) -> int:
         """Send QEMU-compatible Ctrl-A x exit sequence and wait for clean process exit."""
         if self.proc is None:
@@ -328,3 +386,35 @@ def xv6_disk_copy(xv6_dir: Path, tmp_path: Path) -> Path:
     dst = tmp_path / "fs.img"
     shutil.copyfile(xv6_dir / "fs.img", dst)
     return dst
+
+
+@pytest.fixture(scope="session")
+def linux_artifacts() -> dict[str, Path]:
+    """Resolve OpenSBI, Linux Image, BusyBox initramfs, and ext4 disk image, or skip cleanly."""
+    linux_dir = resolve_linux_workload_dir()
+    if linux_dir is None:
+        pytest.skip(
+            "LINUX_WORKLOAD_DIR is not set and /tmp/prism-rv-workloads/linux does not exist."
+        )
+    if not linux_dir.is_dir():
+        pytest.fail(f"LINUX_WORKLOAD_DIR points to a non-existent directory: {linux_dir}")
+
+    bios = resolve_opensbi_bios(linux_dir)
+    if bios is None or not bios.is_file():
+        pytest.skip(
+            "OpenSBI firmware binary not found (set OPENSBI_BIOS or install QEMU OpenSBI)."
+        )
+
+    kernel = linux_dir / "Image"
+    initrd = linux_dir / "initramfs.cpio.gz"
+    disk = linux_dir / "disk.ext4"
+    for label, path in (("Linux Image", kernel), ("initramfs", initrd), ("ext4 disk", disk)):
+        if not path.is_file():
+            pytest.skip(f"Missing {label} artifact at {path}")
+
+    return {
+        "bios": bios,
+        "kernel": kernel,
+        "initrd": initrd,
+        "disk": disk,
+    }
