@@ -28,7 +28,9 @@
 namespace prism {
 namespace {
 
-constexpr size_t kMaxMemoryReadBytes = 2048U;
+// Caps `m` reads so the hex-encoded payload plus `$...#xx` (4 framing bytes)
+// strictly fits within the advertised `PacketSize=4096` (`2046 * 2 + 4 = 4096`).
+constexpr size_t kMaxMemoryReadBytes = 2046U;
 constexpr int kPollSliceMs = 20;
 
 // Parses `<port>`, `:<port>`, or `<ipv4>:<port>` into host string + TCP port.
@@ -348,7 +350,7 @@ bool GdbStub::ReadClientNonBlocking() {
   }
 }
 
-bool GdbStub::SendAll(std::string_view data) {
+bool GdbStub::SendAll(std::string_view data, const std::function<bool()>& should_abort) {
   if (client_fd_ < 0) {
     return false;
   }
@@ -360,6 +362,9 @@ bool GdbStub::SendAll(std::string_view data) {
 
   size_t sent = 0;
   while (sent < data.size()) {
+    if (should_abort && should_abort()) {
+      return false;
+    }
     const ssize_t n = ::send(client_fd_, data.data() + sent, data.size() - sent, send_flags);
     if (n > 0) {
       sent += static_cast<size_t>(n);
@@ -382,9 +387,9 @@ bool GdbStub::SendAll(std::string_view data) {
   return true;
 }
 
-bool GdbStub::SendPacket(std::string_view payload) {
+bool GdbStub::SendPacket(std::string_view payload, const std::function<bool()>& should_abort) {
   last_sent_frame_ = gdb::EncodePacket(payload);
-  return SendAll(last_sent_frame_);
+  return SendAll(last_sent_frame_, should_abort);
 }
 
 std::string GdbStub::FormatStopReply(GdbStopReason reason, int exit_code) const {
@@ -473,8 +478,8 @@ GdbAction GdbStub::ServeUntilResume(GdbStopReason stop_reason, int exit_code,
   if (fresh_connect_) {
     fresh_connect_ = false;
   } else if (stop_reason != GdbStopReason::NONE) {
-    if (!SendPacket(FormatStopReply(stop_reason, exit_code))) {
-      return GdbAction::DETACH;
+    if (!SendPacket(FormatStopReply(stop_reason, exit_code), should_abort)) {
+      return (should_abort && should_abort()) ? GdbAction::KILL : GdbAction::DETACH;
     }
   }
 
@@ -490,27 +495,27 @@ GdbAction GdbStub::ServeUntilResume(GdbStopReason stop_reason, int exit_code,
           break;
 
         case gdb::RspEventKind::NACK:
-          if (!last_sent_frame_.empty() && !SendAll(last_sent_frame_)) {
-            return GdbAction::DETACH;
+          if (!last_sent_frame_.empty() && !SendAll(last_sent_frame_, should_abort)) {
+            return (should_abort && should_abort()) ? GdbAction::KILL : GdbAction::DETACH;
           }
           break;
 
         case gdb::RspEventKind::BAD_CHECKSUM:
-          if (!no_ack_mode_ && !SendAll("-")) {
-            return GdbAction::DETACH;
+          if (!no_ack_mode_ && !SendAll("-", should_abort)) {
+            return (should_abort && should_abort()) ? GdbAction::KILL : GdbAction::DETACH;
           }
           break;
 
         case gdb::RspEventKind::INTERRUPT:
           // Already stopped: report `S02` so client stays synchronized.
-          if (!SendPacket("S02")) {
-            return GdbAction::DETACH;
+          if (!SendPacket("S02", should_abort)) {
+            return (should_abort && should_abort()) ? GdbAction::KILL : GdbAction::DETACH;
           }
           break;
 
         case gdb::RspEventKind::PACKET: {
-          if (!no_ack_mode_ && !SendAll("+")) {
-            return GdbAction::DETACH;
+          if (!no_ack_mode_ && !SendAll("+", should_abort)) {
+            return (should_abort && should_abort()) ? GdbAction::KILL : GdbAction::DETACH;
           }
 
           GdbAction action = GdbAction::NONE;
@@ -518,8 +523,8 @@ GdbAction GdbStub::ServeUntilResume(GdbStopReason stop_reason, int exit_code,
           const std::string reply =
               DispatchPacket(ev->payload, stop_reason, exit_code, action, send_reply);
 
-          if (send_reply && !SendPacket(reply)) {
-            return GdbAction::DETACH;
+          if (send_reply && !SendPacket(reply, should_abort)) {
+            return (should_abort && should_abort()) ? GdbAction::KILL : GdbAction::DETACH;
           }
 
           if (action == GdbAction::DETACH) {
@@ -738,7 +743,7 @@ std::string GdbStub::HandleReadAllRegs() {
 
 std::string GdbStub::HandleWriteAllRegs(std::string_view hex) {
   std::vector<uint8_t> bytes;
-  if (!gdb::HexToBytes(hex, bytes) || bytes.size() < kGdbRegCountCore * 8U) {
+  if (!gdb::HexToBytes(hex, bytes) || bytes.size() != kGdbRegCountCore * 8U) {
     return "E01";
   }
 
@@ -852,8 +857,8 @@ std::string GdbStub::HandleWriteMemoryBinary(std::string_view args) {
     return "OK";
   }
 
-  const std::string unescaped = gdb::UnescapeBinary(raw_escaped);
-  if (unescaped.size() != len) {
+  std::string unescaped;
+  if (!gdb::UnescapeBinary(raw_escaped, unescaped) || unescaped.size() != len) {
     return "E01";
   }
 

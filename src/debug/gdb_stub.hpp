@@ -87,8 +87,8 @@ class GdbStub {
   void CloseClient(bool clear_breakpoints);
   bool ReadClientNonBlocking();
   bool DrainRunningEvents();
-  bool SendAll(std::string_view data);
-  bool SendPacket(std::string_view payload);
+  bool SendAll(std::string_view data, const std::function<bool()>& should_abort = {});
+  bool SendPacket(std::string_view payload, const std::function<bool()>& should_abort = {});
   std::string FormatStopReply(GdbStopReason reason, int exit_code) const;
   std::string DispatchPacket(std::string_view payload, GdbStopReason stop_reason, int exit_code,
                              GdbAction& out_action, bool& send_reply);

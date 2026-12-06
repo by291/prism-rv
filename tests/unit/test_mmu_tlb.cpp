@@ -739,6 +739,10 @@ TEST(MmuTlbTest, DebugReadWriteIsSideEffectFreeAndAtomicAcrossPages) {
   uint64_t p1_tail = 0;
   ASSERT_TRUE(bus.ReadPhys(phys_p1 + 0xFFEULL, 2, p1_tail));
   EXPECT_EQ(p1_tail, 0x9988ULL);
+
+  // 4. 64-bit VA wraparound (`UINT64_MAX - 2` with length 8) must be rejected cleanly.
+  EXPECT_FALSE(mmu.DebugRead(cpu, csrs, UINT64_MAX - 2ULL, sizeof(read_buf), read_buf));
+  EXPECT_FALSE(mmu.DebugWrite(cpu, csrs, UINT64_MAX - 2ULL, sizeof(sentinel), sentinel));
 }
 
 }  // namespace

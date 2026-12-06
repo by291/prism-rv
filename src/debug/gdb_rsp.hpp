@@ -38,8 +38,9 @@ std::string EncodePacket(std::string_view payload);
 // `}` prefix (`byte ^ 0x20`) required by `qXfer` and `X` packets.
 std::string EscapeBinary(std::string_view raw);
 
-// Reverses RSP binary escaping (`}` + `(byte ^ 0x20)` -> `byte`).
-std::string UnescapeBinary(std::string_view escaped);
+// Reverses RSP binary escaping (`}` + `(byte ^ 0x20)` -> `byte`) into `out`.
+// Returns `false` if `escaped` ends with a dangling escape prefix `}`.
+bool UnescapeBinary(std::string_view escaped, std::string& out);
 
 // Encodes raw bytes into lowercase hexadecimal ASCII (`2 * bytes.size()` chars).
 std::string BytesToHex(std::span<const uint8_t> bytes);

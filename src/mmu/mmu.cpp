@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -459,7 +460,7 @@ bool Mmu::DebugRead(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, si
   if (len == 0U) {
     return true;
   }
-  if (dst == nullptr) {
+  if (dst == nullptr || vaddr > std::numeric_limits<uint64_t>::max() - (len - 1U)) {
     return false;
   }
 
@@ -502,7 +503,7 @@ bool Mmu::DebugWrite(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, s
   if (len == 0U) {
     return true;
   }
-  if (src == nullptr) {
+  if (src == nullptr || vaddr > std::numeric_limits<uint64_t>::max() - (len - 1U)) {
     return false;
   }
 

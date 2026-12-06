@@ -63,7 +63,10 @@ TEST(GdbRspTest, EncodeDecodeHexAndEndianness) {
   EXPECT_EQ(escaped.find('#'), std::string::npos);
   EXPECT_EQ(escaped.find('$'), std::string::npos);
   EXPECT_EQ(escaped.find('*'), std::string::npos);
-  EXPECT_EQ(UnescapeBinary(escaped), raw);
+  std::string unescaped;
+  ASSERT_TRUE(UnescapeBinary(escaped, unescaped));
+  EXPECT_EQ(unescaped, raw);
+  EXPECT_FALSE(UnescapeBinary("abc}", unescaped));  // Dangling escape prefix rejected.
 
   // Hex byte encoding & decoding (rejecting odd length or non-hex digits).
   const std::vector<uint8_t> sample{0x00U, 0x0AU, 0x7FU, 0xFFU};
@@ -138,12 +141,21 @@ TEST(GdbRspTest, IncrementalParserHandlesFragmentedPacketsInterruptsAndBadChecks
 
   EXPECT_FALSE(parser.PopEvent().has_value());
 
-  // Stray `$` mid-frame restarts parsing cleanly for the subsequent valid frame.
-  parser.Feed(AsBytes("$partial$OK#9a"));
+  // Stray `$` mid-frame or during checksum restarts parsing cleanly for the subsequent valid frame.
+  parser.Feed(AsBytes("$partial$OK#9a$bad#$OK#9a"));
   const auto e6 = parser.PopEvent();
   ASSERT_TRUE(e6.has_value());
   EXPECT_EQ(e6->kind, RspEventKind::PACKET);
   EXPECT_EQ(e6->payload, "OK");
+
+  const auto e7 = parser.PopEvent();
+  ASSERT_TRUE(e7.has_value());
+  EXPECT_EQ(e7->kind, RspEventKind::BAD_CHECKSUM);
+
+  const auto e8 = parser.PopEvent();
+  ASSERT_TRUE(e8.has_value());
+  EXPECT_EQ(e8->kind, RspEventKind::PACKET);
+  EXPECT_EQ(e8->payload, "OK");
 }
 
 class MockGdbTarget : public prism::GdbTarget {
@@ -361,6 +373,8 @@ TEST(GdbStubTest, ProtocolDispatchCoversXmlRegsMemoryBreakpointsAndControl) {
   EXPECT_EQ(g_reply.size(), 33U * 16U);
   EXPECT_EQ(g_reply.substr(10U * 16U, 16U), EncodeRegLe64(0x1122'3344'5566'7788ULL));
   EXPECT_EQ(g_reply.substr(32U * 16U, 16U), EncodeRegLe64(0x8000'0000ULL));
+  EXPECT_EQ(stub->HandlePacketForTest("G" + g_reply + "00", prism::GdbStopReason::TRAP, action),
+            "E01");  // Oversized `G` payload rejected.
 
   EXPECT_EQ(stub->HandlePacketForTest("p20", prism::GdbStopReason::TRAP, action),
             EncodeRegLe64(0x8000'0000ULL));
@@ -381,10 +395,11 @@ TEST(GdbStubTest, ProtocolDispatchCoversXmlRegsMemoryBreakpointsAndControl) {
             "OK");
   EXPECT_EQ(target.csr_values_[prism::csr::kSatp], 0x8000'0000'0008'0009ULL);
 
-  // Memory read/write (`m`, `M`, `X`) and unmapped fault (`E14`).
+  // Memory read/write (`m`, `M`, `X`), max packet size guard, and unmapped fault (`E14`).
   EXPECT_EQ(stub->HandlePacketForTest("M1000,4:deadbeef", prism::GdbStopReason::TRAP, action),
             "OK");
   EXPECT_EQ(stub->HandlePacketForTest("m1000,4", prism::GdbStopReason::TRAP, action), "deadbeef");
+  EXPECT_EQ(stub->HandlePacketForTest("m1000,7ff", prism::GdbStopReason::TRAP, action), "E01");
   EXPECT_EQ(stub->HandlePacketForTest("m5000,4", prism::GdbStopReason::TRAP, action), "E14");
 
   // Breakpoints (`Z0`/`z0`, `Z1`/`z1`) and unsupported watchpoints (`Z2` -> `""`).

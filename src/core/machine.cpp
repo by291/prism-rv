@@ -275,6 +275,9 @@ class Machine::GdbAdapter final : public GdbTarget {
       if (val == static_cast<uint64_t>(PrivMode::SUPERVISOR) && !machine_.isa_.HasSupervisor()) {
         return false;
       }
+      if (val == static_cast<uint64_t>(PrivMode::USER) && !machine_.isa_.HasUser()) {
+        return false;
+      }
       machine_.cpu_.priv = static_cast<PrivMode>(val);
       machine_.tlb_.FlushAll();
       machine_.FlushVaddrJit();
@@ -515,7 +518,7 @@ uint16_t Machine::GdbBoundPort() const noexcept {
 }
 
 void Machine::InitGdbCsrList() {
-  static constexpr std::array<GdbCsrEntry, 37> kCandidateCsrs{{
+  static constexpr std::array<GdbCsrEntry, 61> kCandidateCsrs{{
       {csr::kFflags, "fflags"},
       {csr::kFrm, "frm"},
       {csr::kFcsr, "fcsr"},
@@ -548,11 +551,35 @@ void Machine::InitGdbCsrList() {
       {csr::kMcause, "mcause"},
       {csr::kMtval, "mtval"},
       {csr::kMip, "mip"},
-      {csr::kMcycle, "mcycle"},
-      {csr::kMinstret, "minstret"},
-      {csr::kMhartid, "mhartid"},
       {csr::kPmpcfg0, "pmpcfg0"},
       {csr::kPmpcfg2, "pmpcfg2"},
+      {static_cast<uint16_t>(csr::kPmpaddr0 + 0U), "pmpaddr0"},
+      {static_cast<uint16_t>(csr::kPmpaddr0 + 1U), "pmpaddr1"},
+      {static_cast<uint16_t>(csr::kPmpaddr0 + 2U), "pmpaddr2"},
+      {static_cast<uint16_t>(csr::kPmpaddr0 + 3U), "pmpaddr3"},
+      {static_cast<uint16_t>(csr::kPmpaddr0 + 4U), "pmpaddr4"},
+      {static_cast<uint16_t>(csr::kPmpaddr0 + 5U), "pmpaddr5"},
+      {static_cast<uint16_t>(csr::kPmpaddr0 + 6U), "pmpaddr6"},
+      {static_cast<uint16_t>(csr::kPmpaddr0 + 7U), "pmpaddr7"},
+      {static_cast<uint16_t>(csr::kPmpaddr0 + 8U), "pmpaddr8"},
+      {static_cast<uint16_t>(csr::kPmpaddr0 + 9U), "pmpaddr9"},
+      {static_cast<uint16_t>(csr::kPmpaddr0 + 10U), "pmpaddr10"},
+      {static_cast<uint16_t>(csr::kPmpaddr0 + 11U), "pmpaddr11"},
+      {static_cast<uint16_t>(csr::kPmpaddr0 + 12U), "pmpaddr12"},
+      {static_cast<uint16_t>(csr::kPmpaddr0 + 13U), "pmpaddr13"},
+      {static_cast<uint16_t>(csr::kPmpaddr0 + 14U), "pmpaddr14"},
+      {static_cast<uint16_t>(csr::kPmpaddr0 + 15U), "pmpaddr15"},
+      {csr::kTselect, "tselect"},
+      {csr::kTdata1, "tdata1"},
+      {csr::kTdata2, "tdata2"},
+      {csr::kTdata3, "tdata3"},
+      {csr::kMcycle, "mcycle"},
+      {csr::kMinstret, "minstret"},
+      {csr::kMvendorid, "mvendorid"},
+      {csr::kMarchid, "marchid"},
+      {csr::kMimpid, "mimpid"},
+      {csr::kMhartid, "mhartid"},
+      {csr::kMconfigptr, "mconfigptr"},
   }};
 
   gdb_csr_list_.clear();

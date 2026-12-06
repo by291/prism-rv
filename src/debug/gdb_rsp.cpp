@@ -69,20 +69,24 @@ std::string EscapeBinary(std::string_view raw) {
   return out;
 }
 
-std::string UnescapeBinary(std::string_view escaped) {
-  std::string out;
-  out.reserve(escaped.size());
+bool UnescapeBinary(std::string_view escaped, std::string& out) {
+  std::string decoded;
+  decoded.reserve(escaped.size());
 
   for (size_t i = 0; i < escaped.size(); ++i) {
-    if (escaped[i] == '}' && (i + 1U) < escaped.size()) {
+    if (escaped[i] == '}') {
+      if ((i + 1U) >= escaped.size()) {
+        return false;  // Reject dangling escape prefix at end of buffer.
+      }
       const auto b = static_cast<uint8_t>(escaped[++i]);
-      out.push_back(static_cast<char>(b ^ 0x20U));
+      decoded.push_back(static_cast<char>(b ^ 0x20U));
     } else {
-      out.push_back(escaped[i]);
+      decoded.push_back(escaped[i]);
     }
   }
 
-  return out;
+  out = std::move(decoded);
+  return true;
 }
 
 std::string BytesToHex(std::span<const uint8_t> bytes) {
@@ -232,7 +236,9 @@ void RspParser::Feed(std::span<const uint8_t> bytes) {
         if (hi < 0) {
           events_.push_back(RspEvent{RspEventKind::BAD_CHECKSUM, {}});
           body_.clear();
-          state_ = State::IDLE;
+          running_sum_ = 0;
+          // Preserve a stray `$` as the start of the next frame instead of dropping it.
+          state_ = (b == '$') ? State::IN_BODY : State::IDLE;
         } else {
           recv_hi_ = static_cast<uint8_t>(hi);
           state_ = State::CSUM_LO;
@@ -244,6 +250,9 @@ void RspParser::Feed(std::span<const uint8_t> bytes) {
         const int lo = HexNibble(static_cast<char>(b));
         if (lo < 0) {
           events_.push_back(RspEvent{RspEventKind::BAD_CHECKSUM, {}});
+          body_.clear();
+          running_sum_ = 0;
+          state_ = (b == '$') ? State::IN_BODY : State::IDLE;
         } else {
           const uint8_t expected = static_cast<uint8_t>((recv_hi_ << 4) | static_cast<uint8_t>(lo));
           if (expected == running_sum_) {
@@ -251,10 +260,10 @@ void RspParser::Feed(std::span<const uint8_t> bytes) {
           } else {
             events_.push_back(RspEvent{RspEventKind::BAD_CHECKSUM, {}});
           }
+          body_.clear();
+          running_sum_ = 0;
+          state_ = State::IDLE;
         }
-        body_.clear();
-        running_sum_ = 0;
-        state_ = State::IDLE;
         break;
       }
     }
