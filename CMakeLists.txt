@@ -174,9 +174,10 @@ target_link_libraries(prism_debug
     prism_warnings
 )
 
-# RV64 ELF64 binary loader backed by elfio.
+# RV64 ELF64 / raw firmware binary loader and zero-dependency FDT v17 builder.
 add_library(prism_loader STATIC
   src/loader/elf_loader.cpp
+  src/loader/fdt_builder.cpp
 )
 target_link_libraries(prism_loader
   PUBLIC
@@ -224,6 +225,7 @@ add_executable(prism_unit_tests
   tests/unit/test_csr_trap.cpp
   tests/unit/test_decoder.cpp
   tests/unit/test_devices.cpp
+  tests/unit/test_fdt_boot.cpp
   tests/unit/test_fp_helpers.cpp
   tests/unit/test_gdb_stub.cpp
   tests/unit/test_ir.cpp
