@@ -998,18 +998,16 @@ TEST(MachineElfTest, RejectsInvalidMachineConfigWithoutExceptions) {
     }
 }
 
-TEST(MachineElfTest, DefaultIsaRv64gcExecutesFpAndDynamicFrmTbCacheInvalidation) {
-    // Program layout at `kDramBase`:
-    //   0x00: `li t0, 0x2000` (mstatus.FS = Initial) -> `csrs mstatus, t0`
-    //   0x08: `addi t1, x0, 3` -> `fcvt.d.w f0, t1` (`f0 = 3.0`)
-    //   0x10: `addi t2, x0, 2` -> `fcvt.d.w f1, t2` (`f1 = 2.0`)
-    //   0x18: `fadd.d f2, f0, f1` (rm = DYN = 7; with `frm = 0` -> `5.0`)
-    //   0x1C: `fcvt.w.d a0, f2` (rm = RNE -> `a0 = 5`)
-    //   0x20: `csrrwi x0, frm, 5` (reserved dynamic rounding mode!)
-    //   0x24: `la t3, trap_handler` + `csrw mtvec, t3` (placed before `csrrwi frm, 5`)
-    //   ... re-executes `fadd.d` at same PC via loop -> MUST trap `IllegalInstruction` (not hit
-    //       stale TB compiled under `frm = 0`!), trap handler restores `frm = 0` and writes
-    //       tohost=1!
+TEST(MachineElfTest, DefaultIsaRv64gcExecutesFpAndDynamicFrmAndFsTbCacheInvalidation) {
+    // End-to-end `Machine` verification (both `IR_INTERP` and `JIT`) covering:
+    //   1. Default `--isa` == `rv64gc_zicntr_sstc`.
+    //   2. Dynamic `frm` TB-cache round-trip at `loop_head` (`0x28`):
+    //      `frm=0` (succeeds, `s0: 0->1`) -> `frm=5` (traps `IllegalInstruction`,
+    //      `s1: 0->1`, handler restores `frm=0` and `mret`s to `loop_head`) ->
+    //      `frm=0` resumes cleanly without hitting a stale trap TB (`s0: 1->2`).
+    //   3. `mstatus.FS` TB-cache round-trip at `fs_probe` (`0x50`):
+    //      `Dirty -> Off` (traps `IllegalInstruction`, `s1: 1->2`, handler sets
+    //      `FS=Clean` and `mret`s to `fs_probe`) -> `Clean -> Dirty` succeeds!
     auto encode_r = [](uint32_t funct7, RegIdx rs2, RegIdx rs1, uint32_t funct3, RegIdx rd,
                        uint32_t opcode) -> uint32_t {
         return ((funct7 & 0x7FU) << 25) | (uint32_t{rs2 & 0x1FU} << 20) |
@@ -1017,47 +1015,72 @@ TEST(MachineElfTest, DefaultIsaRv64gcExecutesFpAndDynamicFrmTbCacheInvalidation)
                (uint32_t{rd & 0x1FU} << 7) | (opcode & 0x7FU);
     };
 
-    TempElfFile elf_file("rv64gc_fp_frm_cache");
+    TempElfFile elf_file("rv64gc_fp_frm_fs_cache");
     std::vector<uint8_t> code;
-    // Trap handler sits at `kDramBase + 0x80`: records `mcause` in `a1`, clears `frm = 0`,
-    // writes `1` to `tohost` (`kTohostAddr`), and spins.
-    // Main code starts at `kDramBase`:
-    // 0x00: auipc t0, 0; addi t0, t0, 0x80; csrw mtvec, t0 (`mtvec = kDramBase + 0x80`)
+
+    // 0x00: `mtvec = kDramBase + 0x80` (`auipc t0, 0; addi t0, t0, 0x80; csrw mtvec, t0`).
     PushU32(code, EncodeU(0U, 5, 0x17U));
     PushU32(code, EncodeAddi(0x80, 5, 5));
     PushU32(code, EncodeCsrrw(0, prism::csr::kMtvec, 5));
-    // 0x0C: lui t0, 2 (0x2000 = FS Initial); csrs mstatus, t0
+    // 0x0C: enable `mstatus.FS = Initial` (`0x2000`).
     PushU32(code, EncodeLui(2U, 5));
     PushU32(code, EncodeCsrrs(0, prism::csr::kMstatus, 5));
-    // 0x14: addi t1, x0, 3; addi t2, x0, 2; addi s0, x0, 0
+    // 0x14: `t1 = 3`, `t2 = 2`, `s0 = 0` (loop_head success count), `s1 = 0` (trap count).
     PushU32(code, EncodeAddi(3, 0, 6));
     PushU32(code, EncodeAddi(2, 0, 7));
     PushU32(code, EncodeAddi(0, 0, 8));
-    // 0x20: fcvt.d.w f0, t1 (rm=0); fcvt.d.w f1, t2 (rm=0)
-    PushU32(code, encode_r(0x69U, 0, 6, 0U, 0, 0x53U));
-    PushU32(code, encode_r(0x69U, 0, 7, 0U, 1, 0x53U));
-    // 0x28 (loop_head): fadd.d f2, f0, f1 (rm = 7 = DYN!)
-    PushU32(code, encode_r(0x01U, 1, 0, 7U, 2, 0x53U));
-    // 0x2C: fcvt.w.d a0, f2 (rm = 0 = RNE) -> a0 == 5
-    PushU32(code, encode_r(0x61U, 0, 2, 0U, 10, 0x53U));
-    // 0x30: csrrwi x0, frm, 5 (set reserved frm = 5!)
-    PushU32(code, EncodeI(static_cast<int32_t>(prism::csr::kFrm), 5, 5U, 0, 0x73U));
-    // 0x34: jal x0, -12 (jump back to `loop_head` at 0x28 -> MUST trap!)
-    PushU32(code, EncodeJal(-12, 0));
+    PushU32(code, EncodeAddi(0, 0, 9));
+    // 0x24: `f0 = 3.0`, `f1 = 2.0`.
+    PushU32(code, encode_r(0x69U, 0, 6, 0U, 0, 0x53U));  // fcvt.d.w f0, t1
+    PushU32(code, encode_r(0x69U, 0, 7, 0U, 1, 0x53U));  // fcvt.d.w f1, t2
 
-    while (code.size() < 0x80U) {
-        PushU32(code, EncodeAddi(0, 0, 0));
-    }
-    // 0x80 (trap_handler): csrr a1, mcause; csrrwi x0, frm, 0; store 1 to tohost; j .
-    PushU32(code, EncodeCsrrs(11, prism::csr::kMcause, 0));
-    PushU32(code, EncodeI(static_cast<int32_t>(prism::csr::kFrm), 0, 5U, 0, 0x73U));
-    // `a2 = 0x0000'0000'8000'1000` (zero-extended `kTohostAddr`).
+    // 0x2C (`loop_head`): `fadd.d f2, f0, f1` (rm = 7 = DYN) + `fcvt.w.d a0, f2`.
+    const size_t loop_head = code.size();
+    PushU32(code, encode_r(0x01U, 1, 0, 7U, 2, 0x53U));   // fadd.d   f2, f0, f1 (DYN)
+    PushU32(code, encode_r(0x61U, 0, 2, 0U, 10, 0x53U));  // fcvt.w.d a0, f2 -> 5
+    PushU32(code, EncodeAddi(1, 8, 8));                   // s0 += 1
+    // If `s0 == 2` (resumed cleanly after `frm=5->0` `mret`), skip to `fs_test`.
+    PushU32(code, EncodeAddi(2, 0, 14));  // a4 = 2
+    PushU32(code, EncodeBeq(12, 14, 8));  // beq s0, a4, +12 -> fs_test
+    // First pass (`s0 == 1`): write reserved `frm = 5` and jump back to `loop_head`.
+    PushU32(code, EncodeI(static_cast<int32_t>(prism::csr::kFrm), 5, 5U, 0, 0x73U));
+    PushU32(code,
+            EncodeJal(static_cast<int32_t>(loop_head) - static_cast<int32_t>(code.size()), 0));
+
+    // `fs_test`: clear `mstatus.FS` (`Dirty -> Off` via `csrrc mstatus, 0x6000`).
+    PushU32(code, EncodeLui(6U, 5));  // t0 = 0x6000
+    PushU32(code, EncodeI(static_cast<int32_t>(prism::csr::kMstatus), 5, 3U, 0, 0x73U));  // csrrc
+    // `fs_probe`: traps while `FS == Off`; handler sets `FS = Clean` and `mret`s here,
+    // after which `fadd.d` succeeds and transitions `FS -> Dirty`.
+    PushU32(code, encode_r(0x01U, 1, 0, 0U, 3, 0x53U));   // fadd.d   f3, f0, f1 (RNE)
+    PushU32(code, encode_r(0x61U, 0, 3, 0U, 15, 0x53U));  // fcvt.w.d a5, f3 -> 5
+    // Signal `tohost = 1` and halt.
     PushU32(code, EncodeLui(0x80001U, 12));
     PushU32(code, EncodeSlli(32, 12, 12));
     PushU32(code, EncodeSrli(32, 12, 12));
     PushU32(code, EncodeAddi(1, 0, 13));
     PushU32(code, EncodeSd(0, 13, 12));
     PushU32(code, EncodeJal(0, 0));
+
+    ASSERT_LE(code.size(), 0x80U);
+    while (code.size() < 0x80U) {
+        PushU32(code, EncodeAddi(0, 0, 0));
+    }
+
+    // 0x80 (`trap_handler`): records `mcause` in `a1`, increments `s1`:
+    //   - Trap #1 (`s1 == 1`): restore `frm = 0` and `mret` back to `loop_head`.
+    //   - Trap #2 (`s1 == 2`): set `mstatus.FS = Clean` (`0x4000`) and `mret` back to `fs_probe`.
+    PushU32(code, EncodeCsrrs(11, prism::csr::kMcause, 0));
+    PushU32(code, EncodeAddi(1, 9, 9));   // s1 += 1
+    PushU32(code, EncodeAddi(1, 0, 14));
+    PushU32(code, EncodeBeq(16, 14, 9));  // if s1 == 1 -> restore_frm
+    // Trap #2: set `mstatus.FS = Clean` (`0x4000`) and `mret`.
+    PushU32(code, EncodeLui(4U, 5));
+    PushU32(code, EncodeCsrrs(0, prism::csr::kMstatus, 5));
+    PushU32(code, EncodeMret());
+    // Trap #1 (`restore_frm`): restore `frm = 0` and `mret`.
+    PushU32(code, EncodeI(static_cast<int32_t>(prism::csr::kFrm), 0, 5U, 0, 0x73U));
+    PushU32(code, EncodeMret());
 
     WriteRv64Elf(elf_file.path, kDramBase, kDramBase, kTohostAddr, code);
 
@@ -1077,10 +1100,61 @@ TEST(MachineElfTest, DefaultIsaRv64gcExecutesFpAndDynamicFrmTbCacheInvalidation)
         const auto run_res = machine.Run();
         ASSERT_TRUE(run_res.IsOk()) << run_res.GetStatus().Message();
         EXPECT_EQ(run_res.Value(), 0);
-        EXPECT_EQ(machine.Cpu().gpr[10], 5ULL);
+        EXPECT_EQ(machine.Cpu().gpr[10], 5ULL);  // `a0`: result of `loop_head` after `mret`
+        EXPECT_EQ(machine.Cpu().gpr[15], 5ULL);  // `a5`: result of `fs_probe` after `Clean->Dirty`
+        EXPECT_EQ(machine.Cpu().gpr[8], 2ULL);   // `s0`: `loop_head` succeeded before & after trap
+        EXPECT_EQ(machine.Cpu().gpr[9], 2ULL);   // `s1`: exact 2 traps (`frm=5` and `FS=Off`)
         EXPECT_EQ(machine.Cpu().gpr[11],
                   static_cast<uint64_t>(prism::ExceptionCode::ILLEGAL_INSTRUCTION));
         EXPECT_EQ(machine.Csrs().FsState(), 2U);
+        EXPECT_NE(machine.Csrs().Mstatus() & prism::csr::kMstatusSd, 0ULL);
+    }
+}
+
+TEST(MachineElfTest, Rv64imacIsaStrictlyTrapsFpInstructionsEndToEnd) {
+    TempElfFile elf_file("rv64imac_traps_fp");
+    std::vector<uint8_t> code;
+
+    // 0x00: `mtvec = kDramBase + 0x40`, then execute `flw f0, 0(x0)` which MUST trap
+    // `IllegalInstruction` under `--isa rv64imac_zicsr_zifencei_zicntr_sstc`.
+    PushU32(code, EncodeU(0U, 5, 0x17U));
+    PushU32(code, EncodeAddi(0x40, 5, 5));
+    PushU32(code, EncodeCsrrw(0, prism::csr::kMtvec, 5));
+    PushU32(code, EncodeI(0, 0, 2U, 0, 0x07U));  // flw f0, 0(x0) -> IllegalInstruction
+    PushU32(code, EncodeJal(0, 0));
+
+    while (code.size() < 0x40U) {
+        PushU32(code, EncodeAddi(0, 0, 0));
+    }
+    // 0x40 (`trap_handler`): capture `mcause` in `a0`, write `tohost = 1`, spin.
+    PushU32(code, EncodeCsrrs(10, prism::csr::kMcause, 0));
+    PushU32(code, EncodeLui(0x80001U, 12));
+    PushU32(code, EncodeSlli(32, 12, 12));
+    PushU32(code, EncodeSrli(32, 12, 12));
+    PushU32(code, EncodeAddi(1, 0, 13));
+    PushU32(code, EncodeSd(0, 13, 12));
+    PushU32(code, EncodeJal(0, 0));
+
+    WriteRv64Elf(elf_file.path, kDramBase, kDramBase, kTohostAddr, code);
+
+    for (const auto mode : {MachineConfig::ExecMode::IR_INTERP, MachineConfig::ExecMode::JIT}) {
+        MachineConfig cfg;
+        cfg.kernel_path = elf_file.path.string();
+        cfg.isa_str = "rv64imac_zicsr_zifencei_zicntr_sstc";
+        cfg.ram_mb = 4;
+        cfg.exec_mode = mode;
+        cfg.enable_htif = true;
+        cfg.enable_stdin = false;
+        cfg.max_insns = 10000;
+
+        auto machine_res = Machine::Create(cfg);
+        ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
+        Machine& machine = *machine_res.Value();
+        const auto run_res = machine.Run();
+        ASSERT_TRUE(run_res.IsOk()) << run_res.GetStatus().Message();
+        EXPECT_EQ(run_res.Value(), 0);
+        EXPECT_EQ(machine.Cpu().gpr[10],
+                  static_cast<uint64_t>(prism::ExceptionCode::ILLEGAL_INSTRUCTION));
     }
 }
 
