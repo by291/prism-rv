@@ -22,6 +22,62 @@ constexpr std::array<std::span<const DecodeEntry>, 7> kExtensionTables = {{
     kPrivTable,
 }};
 
+constexpr size_t kNumMajorOpcodes = 32;
+constexpr size_t kTotalDecodeEntries = kRviTable.size() + kRvmTable.size() + kRvaTable.size() +
+                                       kRvfTable.size() + kRvdTable.size() + kZicsrTable.size() +
+                                       kPrivTable.size();
+
+// Compile-time 32-bucket major-opcode index over all declarative decode tables.
+// Every 32-bit RISC-V instruction fixes bits `[6:0]` (`(mask & 0x7F) == 0x7F`
+// with low two bits `0b11`), so bits `[6:2]` partition all 160 entries into
+// 32 contiguous slices while preserving exact declaration order within each
+// bucket. Copying `DecodeEntry` by value keeps each bucket L1-contiguous.
+struct MajorOpBuckets {
+  std::array<DecodeEntry, kTotalDecodeEntries> entries{};
+  std::array<uint16_t, kNumMajorOpcodes> offsets{};
+  std::array<uint16_t, kNumMajorOpcodes> counts{};
+  bool valid = true;
+};
+
+constexpr MajorOpBuckets BuildMajorOpBuckets() noexcept {
+  MajorOpBuckets buckets{};
+
+  // Pass 1: Validate every entry fixes bits [6:0] with `0b11` and count per bucket.
+  for (const auto table : kExtensionTables) {
+    for (const DecodeEntry& entry : table) {
+      if ((entry.mask & 0x7FU) != 0x7FU || (entry.match & 0x3U) != 0x3U) {
+        buckets.valid = false;
+        return buckets;
+      }
+      const size_t major = (entry.match >> 2) & 0x1FU;
+      ++buckets.counts[major];
+    }
+  }
+
+  // Compute prefix-sum bucket offsets in the flat contiguous array.
+  std::array<uint16_t, kNumMajorOpcodes> cursor{};
+  uint16_t next_offset = 0;
+  for (size_t major = 0; major < kNumMajorOpcodes; ++major) {
+    buckets.offsets[major] = next_offset;
+    cursor[major] = next_offset;
+    next_offset = static_cast<uint16_t>(next_offset + buckets.counts[major]);
+  }
+
+  // Pass 2: Populate each bucket in exact `kExtensionTables` declaration order.
+  for (const auto table : kExtensionTables) {
+    for (const DecodeEntry& entry : table) {
+      const size_t major = (entry.match >> 2) & 0x1FU;
+      buckets.entries[cursor[major]++] = entry;
+    }
+  }
+
+  return buckets;
+}
+
+constexpr MajorOpBuckets kMajorOpBuckets = BuildMajorOpBuckets();
+static_assert(kMajorOpBuckets.valid,
+              "Every DecodeEntry must fix opcode bits [6:0] with low two bits == 0b11");
+
 constexpr RegIdx ExtractRd(uint32_t word) noexcept {
   return static_cast<RegIdx>((word >> 7) & 0x1FU);
 }
@@ -161,11 +217,16 @@ DecodedInst DecodeRv32(uint32_t word) noexcept {
     return MakeIllegal(4, word);
   }
 
-  for (const auto table : kExtensionTables) {
-    for (const DecodeEntry& entry : table) {
-      if ((word & entry.mask) == entry.match) {
-        return DecodeMatchedEntry(word, entry);
-      }
+  // O(1) dispatch to the 5-bit major-opcode bucket (`word[6:2]`), then scan
+  // only the small contiguous slice matching that major opcode.
+  const size_t major = (word >> 2) & 0x1FU;
+  const size_t begin = kMajorOpBuckets.offsets[major];
+  const size_t end = begin + kMajorOpBuckets.counts[major];
+
+  for (size_t i = begin; i < end; ++i) {
+    const DecodeEntry& entry = kMajorOpBuckets.entries[i];
+    if ((word & entry.mask) == entry.match) {
+      return DecodeMatchedEntry(word, entry);
     }
   }
 

@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <span>
 #include <vector>
 
 #include "core/isa_config.hpp"
@@ -1086,6 +1087,76 @@ TEST(DecoderTest, DecodeRvdAll32InstructionsAndRvcFpGating) {
   // All 4 compressed FP ops MUST decode as `ILLEGAL` under `rv64imafc` (`C+F` without `D`).
   for (const uint16_t hw : {0x3D64U, 0xBD64U, 0x307EU, 0xBFFEU}) {
     EXPECT_EQ(prism::DecodeInstruction(hw, only_f_isa).op, RvOpcode::ILLEGAL);
+  }
+}
+
+TEST(DecoderTest, MajorOpcodeBucketsMatchEveryTableEntryAndPriority) {
+  const std::array<std::span<const DecodeEntry>, 7> all_tables = {{
+      prism::kRviTable,
+      prism::kRvmTable,
+      prism::kRvaTable,
+      prism::kRvfTable,
+      prism::kRvdTable,
+      prism::kZicsrTable,
+      prism::kPrivTable,
+  }};
+
+  // 1. Every entry across all 7 extension tables must fix bits [6:0] with
+  //    `(match & 0x3) == 0x3` and resolve identically via `DecodeRv32`.
+  size_t total_entries = 0;
+  for (const auto table : all_tables) {
+    for (const DecodeEntry& entry : table) {
+      ++total_entries;
+      EXPECT_EQ(entry.mask & 0x7FU, 0x7FU);
+      EXPECT_EQ(entry.match & 0x3U, 0x3U);
+
+      // Canonical word with all unmasked operand bits zeroed (`entry.match`)
+      // and a second word with unmasked bits set to alternating 1s must both
+      // resolve to `entry.op` (checking priority / non-overlap).
+      const DecodedInst lo = prism::DecodeRv32(entry.match);
+      EXPECT_EQ(lo.op, entry.op);
+      EXPECT_EQ(lo.group, entry.group);
+      EXPECT_EQ(lo.ext, entry.ext);
+
+      const uint32_t hi_word = entry.match | (~entry.mask & 0xAAAA'AAAAU);
+      const DecodedInst hi = prism::DecodeRv32(hi_word);
+      EXPECT_EQ(hi.op, entry.op);
+    }
+  }
+  EXPECT_EQ(total_entries, 160U);
+
+  // 2. Illegal words across all 32 5-bit major opcodes (`(word >> 2) & 0x1F`)
+  //    must match a reference linear scan over `all_tables` (including all
+  //    completely unallocated major opcodes and reserved funct3/funct7 combos).
+  auto reference_decode = [&](uint32_t word) -> RvOpcode {
+    if ((word & 0x3U) != 0x3U) {
+      return RvOpcode::ILLEGAL;
+    }
+    for (const auto table : all_tables) {
+      for (const DecodeEntry& entry : table) {
+        if ((word & entry.mask) == entry.match) {
+          return entry.op;
+        }
+      }
+    }
+    return RvOpcode::ILLEGAL;
+  };
+
+  for (uint32_t major = 0; major < 32U; ++major) {
+    const uint32_t opcode7 = (major << 2) | 0x3U;
+    // Probe all 8 funct3 values combined with 4 diverse upper-bit patterns.
+    for (uint32_t funct3 = 0; funct3 < 8U; ++funct3) {
+      for (const uint32_t upper : {0x0000'0000U, 0xFE00'0000U, 0xFFFF'8000U, 0x5555'0000U}) {
+        const uint32_t word = upper | (funct3 << 12) | opcode7;
+        EXPECT_EQ(prism::DecodeRv32(word).op, reference_decode(word))
+            << "Mismatch for word=0x" << std::hex << word;
+      }
+    }
+  }
+
+  // Non-32-bit low bits (`(word & 0x3) != 0x3`) always decode as ILLEGAL.
+  for (uint32_t low = 0; low < 3U; ++low) {
+    EXPECT_EQ(prism::DecodeRv32(0x0000'0010U | low).op, RvOpcode::ILLEGAL);
   }
 }
 
