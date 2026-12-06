@@ -13,6 +13,8 @@
 
 #if defined(PRISM_HOST_ARM64)
 #include <asmjit/a64.h>
+#elif defined(PRISM_HOST_X86_64)
+#include <asmjit/x86.h>
 #endif
 
 #include "core/cpu_state.hpp"
@@ -25,6 +27,9 @@
 #if defined(PRISM_HOST_ARM64)
 #include "jit/arm64/arm64_backend.hpp"
 #include "jit/arm64/trampoline.hpp"
+#elif defined(PRISM_HOST_X86_64)
+#include "jit/x86_64/trampoline.hpp"
+#include "jit/x86_64/x86_64_backend.hpp"
 #endif
 #include "jit/code_cache.hpp"
 #include "jit/jit_backend.hpp"
@@ -194,6 +199,34 @@ TEST(JitRuntimeTest, JitMemoryAllocationNestedWriteScopeAndMoveSemantics) {
     }
     // Outer scope is STILL open: writing the second instruction must succeed.
     std::memcpy(mem.WritableBase() + 4, fn_bytes.data() + 4, 4);
+  }
+  prism::JitMemory::InvalidateIcache(mem.ExecBase(), fn_bytes.size());
+
+  using Fn = uint64_t (*)();
+  Fn fn = reinterpret_cast<Fn>(mem.ExecBase());
+  EXPECT_EQ(fn(), 42ULL);
+#elif defined(PRISM_HOST_X86_64)
+  asmjit::CodeHolder code;
+  ASSERT_EQ(code.init(asmjit::Environment(asmjit::Arch::kX64)), asmjit::kErrorOk);
+  asmjit::x86::Assembler a(&code);
+  a.mov(asmjit::x86::eax, 42);
+  a.ret();
+  ASSERT_EQ(code.flatten(), asmjit::kErrorOk);
+  ASSERT_EQ(code.resolveUnresolvedLinks(), asmjit::kErrorOk);
+  const size_t fn_size = code.codeSize();
+  ASSERT_GE(fn_size, 2U);
+  std::vector<uint8_t> fn_bytes(fn_size);
+  ASSERT_EQ(code.copyFlattenedData(fn_bytes.data(), fn_size), asmjit::kErrorOk);
+
+  const size_t split = fn_size / 2U;
+  {
+    prism::JitMemory::WriteScope outer(mem);
+    {
+      prism::JitMemory::WriteScope inner(mem);
+      std::memcpy(mem.WritableBase(), fn_bytes.data(), split);
+    }
+    // Outer scope is STILL open: writing the remaining bytes must succeed.
+    std::memcpy(mem.WritableBase() + split, fn_bytes.data() + split, fn_size - split);
   }
   prism::JitMemory::InvalidateIcache(mem.ExecBase(), fn_bytes.size());
 
@@ -1722,7 +1755,771 @@ TEST(JitRuntimeTest, Arm64BackendDynamicSpillFrameExceeds512BytesAndChainsCleanl
   }
 }
 
-#else  // !defined(PRISM_HOST_ARM64)
+#elif defined(PRISM_HOST_X86_64)
+
+namespace {
+
+// Assembles `code` cleanly into a contiguous byte vector ready for `CodeCache::Emit`.
+std::vector<uint8_t> FinalizeX86Bytes(asmjit::CodeHolder& code) {
+  EXPECT_EQ(code.flatten(), asmjit::kErrorOk);
+  EXPECT_EQ(code.resolveUnresolvedLinks(), asmjit::kErrorOk);
+  const size_t size = code.codeSize();
+  std::vector<uint8_t> bytes(size);
+  EXPECT_EQ(code.copyFlattenedData(bytes.data(), size), asmjit::kErrorOk);
+  return bytes;
+}
+
+void EmitX86JumpToExit(asmjit::x86::Assembler& a, const prism::X86_64Trampoline& trampoline) {
+  const uint64_t exit_addr = reinterpret_cast<uint64_t>(trampoline.ExitEpilogueAddr());
+  a.mov(asmjit::x86::r10, exit_addr);
+  a.jmp(asmjit::x86::r10);
+}
+
+struct X86AbiCallbackLog {
+  uint32_t call_count = 0;
+  prism::CpuState* seen_cpu = nullptr;
+  uint64_t seen_arg1 = 0;
+  uintptr_t seen_rsp = 0;
+  bool rsp_aligned_16 = false;
+};
+
+X86AbiCallbackLog g_x86_abi_log{};
+
+extern "C" uint64_t VerifyX86AbiAndAlignmentCb(prism::CpuState* cpu, uint64_t arg1) {
+  uintptr_t rsp_val = 0;
+#if defined(__x86_64__)
+  // Inside a standard C++ function prologue (`push rbp; mov rbp, rsp; sub rsp, N`),
+  // SysV AMD64 guarantees `rsp` is 16-byte aligned if the caller entered `call`
+  // with `rsp % 16 == 0` (so `call` pushed 8 B and `push rbp` pushed 8 B).
+  asm volatile("mov %%rsp, %0" : "=r"(rsp_val));
+#endif
+
+  volatile uint64_t scratch_locals[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+  uint64_t mix = 0;
+  for (uint64_t v : scratch_locals) {
+    mix ^= v * 0x9E3779B97F4A7C15ULL;
+  }
+
+  g_x86_abi_log.call_count += 1;
+  g_x86_abi_log.seen_cpu = cpu;
+  g_x86_abi_log.seen_arg1 = arg1;
+  g_x86_abi_log.seen_rsp = rsp_val;
+  g_x86_abi_log.rsp_aligned_16 = (rsp_val % 16U) == 0U;
+
+  return arg1 + 0x100ULL + (mix & 0ULL);
+}
+
+// Aggressively poisons SysV x86_64 caller-saved GPRs (`rcx`, `rdx`, `rsi`,
+// `rdi`, `r8`, `r9`, `r10`, `r11`) to verify cold `MemSlowStub` save/restore.
+[[gnu::noinline]] void ClobberX86CallerSavedRegs(uint64_t poison) noexcept {
+#if defined(__x86_64__)
+  asm volatile(
+      "mov %0, %%rcx\n"
+      "mov %0, %%rdx\n"
+      "mov %0, %%rsi\n"
+      "mov %0, %%rdi\n"
+      "mov %0, %%r8\n"
+      "mov %0, %%r9\n"
+      "mov %0, %%r10\n"
+      "mov %0, %%r11\n"
+      :
+      : "r"(poison)
+      : "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11");
+#else
+  (void)poison;
+#endif
+}
+
+struct X86ColdStubState {
+  uint64_t load_calls = 0;
+  uint64_t store_calls = 0;
+  uint64_t last_store_vaddr = 0;
+  uint64_t last_store_val = 0;
+  bool trap_on_load = false;
+  uint64_t load_ret_val = 0x5555'AAAA'1234'5678ULL;
+};
+
+X86ColdStubState g_x86_cold_state{};
+
+uint64_t X86ClobberingLoadSlow(prism::CpuState* cpu, uint64_t vaddr, uint64_t /*packed*/,
+                               uint64_t /*pc*/, uint64_t /*unused*/) {
+  ++g_x86_cold_state.load_calls;
+  ClobberX86CallerSavedRegs(0xBAD0'1111'2222'3333ULL);
+  if (g_x86_cold_state.trap_on_load) {
+    cpu->trap_pending = true;
+    cpu->pc = 0x8000'DEADULL;
+    return 0ULL;
+  }
+  return g_x86_cold_state.load_ret_val ^ vaddr;
+}
+
+uint64_t X86ClobberingStoreSlow(prism::CpuState* /*cpu*/, uint64_t vaddr, uint64_t val,
+                                uint64_t /*packed*/, uint64_t /*pc*/) {
+  ++g_x86_cold_state.store_calls;
+  g_x86_cold_state.last_store_vaddr = vaddr;
+  g_x86_cold_state.last_store_val = val;
+  ClobberX86CallerSavedRegs(0xBAD1'4444'5555'6666ULL);
+  return 0ULL;
+}
+
+uint64_t CheckX86RspAlignmentHelper(prism::CpuState* cpu, uint64_t arg0, uint64_t /*a1*/,
+                                    uint64_t /*a2*/, uint64_t /*a3*/) {
+  uintptr_t rsp_val = 0;
+#if defined(__x86_64__)
+  asm volatile("mov %%rsp, %0" : "=r"(rsp_val));
+#endif
+  cpu->gpr[31] = ((rsp_val % 16U) == 0U) ? 1ULL : 0ULL;
+  return arg0 + 7ULL;
+}
+
+}  // namespace
+
+TEST(JitRuntimeTest, X86_64TrampolineAbiAlignmentSpillSlotsAndCalleeSaved) {
+  auto trampoline_res = prism::X86_64Trampoline::Create();
+  ASSERT_TRUE(trampoline_res.IsOk()) << trampoline_res.GetStatus().Message();
+  prism::X86_64Trampoline trampoline = std::move(trampoline_res).Value();
+  auto cache_res = prism::CodeCache::Create(1024 * 1024);
+  ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
+  prism::CodeCache cache = std::move(cache_res).Value();
+
+  g_x86_abi_log = X86AbiCallbackLog{};
+
+  prism::CpuState cpu{};
+  cpu.gpr[1] = 0x1000ULL;
+  cpu.exec_budget = 50;
+
+  // 1. Verify SysV 16-byte stack alignment at C++ call sites, bottom/top
+  //    512-byte spill slots `[rsp + 0]` & `[rsp + 504]`, and callee-saved
+  //    `rbx`/`r15` preservation across a C++ callback.
+  asmjit::CodeHolder code;
+  ASSERT_EQ(code.init(asmjit::Environment(asmjit::Arch::kX64)), asmjit::kErrorOk);
+  asmjit::x86::Assembler a(&code);
+
+  constexpr uint64_t kRbxMagic = 0xAA00'0000'0000'0011ULL;
+  constexpr uint64_t kR15Magic = 0xAA00'0000'0000'0022ULL;
+  constexpr uint64_t kSpillLowMagic = 0x1122'3344'5566'7788ULL;
+  constexpr uint64_t kSpillHighMagic = 0x8877'6655'4433'2211ULL;
+  constexpr int32_t kMaxSpillOffset =
+      static_cast<int32_t>(prism::X86_64Trampoline::kSpillFrameBytes) - 8;
+  static_assert(kMaxSpillOffset == 504, "Expected 512-byte spill frame top slot at +504");
+
+  a.mov(asmjit::x86::rbx, kRbxMagic);
+  a.mov(asmjit::x86::r15, kR15Magic);
+  a.mov(asmjit::x86::r10, kSpillLowMagic);
+  a.mov(asmjit::x86::qword_ptr(asmjit::x86::rsp, 0), asmjit::x86::r10);
+  a.mov(asmjit::x86::r11, kSpillHighMagic);
+  a.mov(asmjit::x86::qword_ptr(asmjit::x86::rsp, kMaxSpillOffset), asmjit::x86::r11);
+
+  a.mov(asmjit::x86::rsi, asmjit::x86::qword_ptr(asmjit::x86::r12, 8));
+  a.add(asmjit::x86::rsi, 0x23);
+  a.mov(asmjit::x86::rdi, asmjit::x86::r12);
+  a.mov(asmjit::x86::r10, reinterpret_cast<uint64_t>(&VerifyX86AbiAndAlignmentCb));
+  a.call(asmjit::x86::r10);
+
+  a.mov(asmjit::x86::qword_ptr(asmjit::x86::r12, 8), asmjit::x86::rax);
+  a.mov(asmjit::x86::r10, asmjit::x86::qword_ptr(asmjit::x86::rsp, 0));
+  a.xor_(asmjit::x86::r10, asmjit::x86::qword_ptr(asmjit::x86::rsp, kMaxSpillOffset));
+  a.mov(asmjit::x86::qword_ptr(asmjit::x86::r12, 16), asmjit::x86::r10);
+  a.mov(asmjit::x86::r11, asmjit::x86::rbx);
+  a.xor_(asmjit::x86::r11, asmjit::x86::r15);
+  a.mov(asmjit::x86::qword_ptr(asmjit::x86::r12, 24), asmjit::x86::r11);
+  a.sub(asmjit::x86::r13, 7);
+  EmitX86JumpToExit(a, trampoline);
+
+  const std::vector<uint8_t> bytes = FinalizeX86Bytes(code);
+  uint8_t* const entry = cache.Emit(bytes.data(), bytes.size(), 16);
+  ASSERT_NE(entry, nullptr);
+
+  EXPECT_EQ(trampoline.Enter(cpu, nullptr).Code(), prism::ErrorCode::INVALID_ARGUMENT);
+  ASSERT_TRUE(trampoline.Enter(cpu, entry).IsOk());
+
+  EXPECT_EQ(g_x86_abi_log.call_count, 1U);
+  EXPECT_EQ(g_x86_abi_log.seen_cpu, &cpu);
+  EXPECT_EQ(g_x86_abi_log.seen_arg1, 0x1023ULL);
+  EXPECT_TRUE(g_x86_abi_log.rsp_aligned_16)
+      << "rsp 0x" << std::hex << g_x86_abi_log.seen_rsp << " is not 16-byte aligned";
+  EXPECT_EQ(cpu.gpr[1], 0x1123ULL);
+  EXPECT_EQ(cpu.gpr[2], kSpillLowMagic ^ kSpillHighMagic);
+  EXPECT_EQ(cpu.gpr[3], kRbxMagic ^ kR15Magic);
+  EXPECT_EQ(cpu.exec_budget, 43);
+
+  // 2. Outer caller harness verifying `enter_jit` preserves ALL SysV callee-saved
+  //    registers (`rbx`, `rbp`, `r12`..`r15`) when a TB clobbers `rax..r15`.
+  asmjit::CodeHolder clobber_tb;
+  ASSERT_EQ(clobber_tb.init(asmjit::Environment(asmjit::Arch::kX64)), asmjit::kErrorOk);
+  asmjit::x86::Assembler tb_a(&clobber_tb);
+  tb_a.mov(asmjit::x86::rbx, uint64_t{0xDEAD'0001ULL});
+  tb_a.mov(asmjit::x86::r14, uint64_t{0xDEAD'0002ULL});
+  tb_a.mov(asmjit::x86::r15, uint64_t{0xDEAD'0003ULL});
+  tb_a.sub(asmjit::x86::r13, 1);
+  EmitX86JumpToExit(tb_a, trampoline);
+  const std::vector<uint8_t> clobber_bytes = FinalizeX86Bytes(clobber_tb);
+  uint8_t* const clobber_entry = cache.Emit(clobber_bytes.data(), clobber_bytes.size(), 16);
+  ASSERT_NE(clobber_entry, nullptr);
+
+  asmjit::CodeHolder caller_code;
+  ASSERT_EQ(caller_code.init(asmjit::Environment(asmjit::Arch::kX64)), asmjit::kErrorOk);
+  asmjit::x86::Assembler ca(&caller_code);
+  ca.push(asmjit::x86::rbp);
+  ca.mov(asmjit::x86::rbp, asmjit::x86::rsp);
+  ca.push(asmjit::x86::rbx);
+  ca.push(asmjit::x86::r12);
+  ca.push(asmjit::x86::r13);
+  ca.push(asmjit::x86::r14);
+  ca.push(asmjit::x86::r15);
+  ca.sub(asmjit::x86::rsp, 8);  // Maintain 16-byte alignment before `call`.
+
+  const std::array<asmjit::x86::Gpq, 5> saved_regs = {
+      asmjit::x86::rbx, asmjit::x86::r12, asmjit::x86::r13, asmjit::x86::r14, asmjit::x86::r15,
+  };
+  for (size_t i = 0; i < saved_regs.size(); ++i) {
+    ca.mov(saved_regs[i], uint64_t{0xCA11'EE00'0000'0000ULL} + i);
+  }
+  ca.mov(asmjit::x86::r10, reinterpret_cast<uint64_t>(trampoline.EnterEntryAddr()));
+  ca.call(asmjit::x86::r10);
+
+  ca.xor_(asmjit::x86::eax, asmjit::x86::eax);
+  for (size_t i = 0; i < saved_regs.size(); ++i) {
+    const asmjit::Label ok = ca.newLabel();
+    ca.mov(asmjit::x86::r11, uint64_t{0xCA11'EE00'0000'0000ULL} + i);
+    ca.cmp(saved_regs[i], asmjit::x86::r11);
+    ca.je(ok);
+    ca.or_(asmjit::x86::rax, static_cast<int32_t>(1U << i));
+    ca.bind(ok);
+  }
+
+  ca.add(asmjit::x86::rsp, 8);
+  ca.pop(asmjit::x86::r15);
+  ca.pop(asmjit::x86::r14);
+  ca.pop(asmjit::x86::r13);
+  ca.pop(asmjit::x86::r12);
+  ca.pop(asmjit::x86::rbx);
+  ca.pop(asmjit::x86::rbp);
+  ca.ret();
+
+  const std::vector<uint8_t> caller_bytes = FinalizeX86Bytes(caller_code);
+  uint8_t* const caller_fn_addr = cache.Emit(caller_bytes.data(), caller_bytes.size(), 16);
+  ASSERT_NE(caller_fn_addr, nullptr);
+
+  prism::CpuState cpu2{};
+  cpu2.exec_budget = 10;
+  using HarnessFn = uint64_t (*)(prism::CpuState*, void*);
+  const auto harness = reinterpret_cast<HarnessFn>(caller_fn_addr);
+  EXPECT_EQ(harness(&cpu2, clobber_entry), 0ULL);
+  EXPECT_EQ(cpu2.exec_budget, 9);
+}
+
+TEST(JitRuntimeTest, X86_64TrampolinePinsR14TlbPtrWithNullFallbackAndLazyInstretOvershoot) {
+  auto trampoline_res = prism::X86_64Trampoline::Create();
+  ASSERT_TRUE(trampoline_res.IsOk()) << trampoline_res.GetStatus().Message();
+  prism::X86_64Trampoline trampoline = std::move(trampoline_res).Value();
+  auto cache_res = prism::CodeCache::Create(1024 * 1024);
+  ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
+  prism::CodeCache cache = std::move(cache_res).Value();
+
+  asmjit::CodeHolder code;
+  ASSERT_EQ(code.init(asmjit::Environment(asmjit::Arch::kX64)), asmjit::kErrorOk);
+  asmjit::x86::Assembler a(&code);
+  a.mov(asmjit::x86::qword_ptr(asmjit::x86::r12, 40), asmjit::x86::r14);
+  a.sub(asmjit::x86::r13, 4);
+  EmitX86JumpToExit(a, trampoline);
+
+  const std::vector<uint8_t> bytes = FinalizeX86Bytes(code);
+  uint8_t* const entry = cache.Emit(bytes.data(), bytes.size(), 16);
+  ASSERT_NE(entry, nullptr);
+
+  alignas(32) std::array<uint8_t, 64> fake_tlb{};
+  prism::CpuState cpu{};
+  cpu.tlb_ptr = fake_tlb.data();
+  cpu.exec_budget = 1;
+  cpu.instret = 100;
+
+  ASSERT_TRUE(trampoline.Enter(cpu, entry).IsOk());
+  EXPECT_EQ(cpu.gpr[5], reinterpret_cast<uint64_t>(fake_tlb.data()));
+  EXPECT_EQ(cpu.instret, 104ULL);
+  EXPECT_EQ(cpu.exec_budget, 0);
+  EXPECT_EQ(cpu.slice_start_budget, 0);
+
+  cpu.tlb_ptr = nullptr;
+  cpu.gpr[5] = 0;
+  cpu.exec_budget = 10;
+  ASSERT_TRUE(trampoline.Enter(cpu, entry).IsOk());
+  EXPECT_EQ(cpu.tlb_ptr, nullptr);
+  ASSERT_NE(cpu.gpr[5], 0ULL);
+  const auto* fallback_words = reinterpret_cast<const uint64_t*>(cpu.gpr[5]);
+  EXPECT_EQ(fallback_words[0], ~uint64_t{0});
+  EXPECT_EQ(fallback_words[1], ~uint64_t{0});
+  EXPECT_EQ(cpu.instret, 108ULL);
+  EXPECT_EQ(cpu.exec_budget, 6);
+}
+
+TEST(JitRuntimeTest, SharedHostTrampolineAndBackendFactoryCompileAndRun) {
+  EXPECT_TRUE(prism::HostHasJitBackend());
+  EXPECT_EQ(prism::CurrentHostArch(), prism::HostArch::X86_64);
+
+  const auto tramp_res1 = prism::GetSharedHostTrampoline();
+  const auto tramp_res2 = prism::GetSharedHostTrampoline();
+  ASSERT_TRUE(tramp_res1.IsOk()) << tramp_res1.GetStatus().Message();
+  ASSERT_TRUE(tramp_res2.IsOk()) << tramp_res2.GetStatus().Message();
+  ASSERT_NE(tramp_res1.Value(), nullptr);
+  EXPECT_EQ(tramp_res1.Value(), tramp_res2.Value());
+  EXPECT_EQ(tramp_res1.Value()->Arch(), prism::HostArch::X86_64);
+
+  const prism::JitTrampoline& trampoline = *tramp_res1.Value();
+  const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
+  auto backend_res = prism::CreateHostJitBackend(trampoline, helpers);
+  ASSERT_TRUE(backend_res.IsOk()) << backend_res.GetStatus().Message();
+  std::unique_ptr<prism::JitBackend> backend = std::move(backend_res).Value();
+  ASSERT_NE(backend, nullptr);
+  EXPECT_EQ(backend->Arch(), prism::HostArch::X86_64);
+
+  auto cache_res = prism::CodeCache::Create(64 * 1024);
+  ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
+  prism::CodeCache cache = std::move(cache_res).Value();
+
+  prism::IrBuilder b1(0x8000'3000ULL);
+  const prism::IrTemp a = b1.EmitReadGpr(1);
+  const prism::IrTemp c = b1.EmitConst(41ULL);
+  const prism::IrTemp sum = b1.EmitAlu(prism::IrOp::ADD, a, c);
+  b1.EmitWriteGpr(2, sum);
+  b1.EmitExitDirect(0, 0x8000'3004ULL, 1);
+
+  prism::IrBuilder b2(0x8000'3004ULL);
+  const prism::IrTemp k99 = b2.EmitConst(99ULL);
+  b2.EmitWriteGpr(3, k99);
+  b2.EmitExitDirect(0, 0x8000'3008ULL, 1);
+
+  auto tb1_res = backend->Compile(b1.Block(), cache);
+  auto tb2_res = backend->Compile(b2.Block(), cache);
+  ASSERT_TRUE(tb1_res.IsOk()) << tb1_res.GetStatus().Message();
+  ASSERT_TRUE(tb2_res.IsOk()) << tb2_res.GetStatus().Message();
+  const prism::CompiledTb tb1 = tb1_res.Value();
+  const prism::CompiledTb tb2 = tb2_res.Value();
+
+  // Verify the patch slot starts with a forced 5-byte `0xE9` opcode.
+  ASSERT_NE(tb1.exit_patch_addrs[0], nullptr);
+  uint8_t opcode = 0;
+  ASSERT_TRUE(cache.ReadBytes(tb1.exit_patch_addrs[0], &opcode, 1).IsOk());
+  EXPECT_EQ(opcode, 0xE9U);
+
+  // `PatchDirectJump` error atomicity: out-of-range (> +-2 GiB) leaves `backup` empty.
+  prism::PatchBackup backup{};
+  void* const far_target = reinterpret_cast<void*>(
+      reinterpret_cast<uintptr_t>(tb1.exit_patch_addrs[0]) + (uintptr_t{1} << 33));
+  EXPECT_EQ(backend->PatchDirectJump(cache, tb1.exit_patch_addrs[0], far_target, &backup).Code(),
+            prism::ErrorCode::OUT_OF_RANGE);
+  EXPECT_TRUE(backup.Empty());
+
+  // Patch TB1 -> TB2, verify chained execution, then unpatch and verify unchained exit!
+  ASSERT_TRUE(backend->PatchDirectJump(cache, tb1.exit_patch_addrs[0], tb2.entry, &backup).IsOk());
+  EXPECT_EQ(backup.size, 5U);
+
+  prism::CpuState cpu{};
+  cpu.gpr[1] = 1ULL;
+  cpu.exec_budget = 10;
+  ASSERT_TRUE(trampoline.Enter(cpu, tb1.entry).IsOk());
+  EXPECT_EQ(cpu.gpr[2], 42ULL);
+  EXPECT_EQ(cpu.gpr[3], 99ULL);
+  EXPECT_EQ(cpu.pc, 0x8000'3008ULL);
+
+  ASSERT_TRUE(backend->UnpatchDirectJump(cache, tb1.exit_patch_addrs[0], backup).IsOk());
+  cpu.gpr[2] = 0ULL;
+  cpu.gpr[3] = 0ULL;
+  cpu.exec_budget = 10;
+  ASSERT_TRUE(trampoline.Enter(cpu, tb1.entry).IsOk());
+  EXPECT_EQ(cpu.gpr[2], 42ULL);
+  EXPECT_EQ(cpu.gpr[3], 0ULL);
+  EXPECT_EQ(cpu.exit_reason, static_cast<uint64_t>(prism::JitExitReason::DIRECT_UNCHAINED));
+  EXPECT_EQ(cpu.exit_slot_addr, reinterpret_cast<uint64_t>(tb1.exit_patch_addrs[0]));
+
+  // Moved-from `X86_64Trampoline::Enter` returns `JIT_ERROR`.
+  auto owned_res = prism::X86_64Trampoline::Create();
+  ASSERT_TRUE(owned_res.IsOk());
+  prism::X86_64Trampoline src_tramp = std::move(owned_res).Value();
+  prism::X86_64Trampoline dst_tramp(std::move(src_tramp));
+  EXPECT_EQ(src_tramp.Enter(cpu, tb1.entry).Code(), prism::ErrorCode::JIT_ERROR);
+  EXPECT_NE(dst_tramp.EnterEntryAddr(), nullptr);
+}
+
+TEST(JitRuntimeTest, X86_64BackendFenceMfenceFprLiveFlagsAndEdgeCases) {
+  auto trampoline_res = prism::X86_64Trampoline::Create();
+  ASSERT_TRUE(trampoline_res.IsOk()) << trampoline_res.GetStatus().Message();
+  prism::X86_64Trampoline trampoline = std::move(trampoline_res).Value();
+  auto cache_res = prism::CodeCache::Create(1024 * 1024);
+  ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
+  prism::CodeCache cache = std::move(cache_res).Value();
+
+  const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
+  prism::X86_64Backend backend(trampoline, helpers);
+
+  // 1. `FENCE` lowers to x86_64 `mfence` (`0F AE F0`).
+  {
+    prism::IrBuilder b(0x8000'0000ULL);
+    const prism::IrTemp v = b.EmitConst(77ULL);
+    b.EmitWriteGpr(5, v);
+    b.EmitFence();
+    b.EmitExitDirect(0, 0x8000'0008ULL, 2);
+
+    auto tb_res = backend.Compile(b.Block(), cache);
+    ASSERT_TRUE(tb_res.IsOk()) << tb_res.GetStatus().Message();
+    const prism::CompiledTb tb = tb_res.Value();
+
+    const auto* raw = static_cast<const uint8_t*>(tb.entry);
+    bool found_mfence = false;
+    for (size_t i = 0; i + 2U < tb.code_size; ++i) {
+      if (raw[i] == 0x0FU && raw[i + 1U] == 0xAEU && raw[i + 2U] == 0xF0U) {
+        found_mfence = true;
+        break;
+      }
+    }
+    EXPECT_TRUE(found_mfence);
+
+    prism::CpuState cpu{};
+    cpu.exec_budget = 10;
+    ASSERT_TRUE(trampoline.Enter(cpu, tb.entry).IsOk());
+    EXPECT_EQ(cpu.gpr[5], 77ULL);
+    EXPECT_EQ(cpu.pc, 0x8000'0008ULL);
+  }
+
+  // 2. `READ_FPR`/`WRITE_FPR` + `LiveFlags` preservation across `WRITE_FPR`
+  //    and invalidation across non-whitelisted `DIV`.
+  {
+    prism::IrBuilder b(0x8000'0100ULL);
+    const prism::IrTemp f0 = b.EmitReadFpr(0);
+    b.EmitWriteFpr(31, f0);
+    const prism::IrTemp lhs = b.EmitReadGpr(1);
+    const prism::IrTemp rhs = b.EmitReadGpr(2);
+    const prism::IrTemp cmp = b.EmitSetCond(prism::CondCode::LT, lhs, rhs);
+    b.EmitWriteFpr(0, f0);  // Preserves live EFLAGS!
+    const prism::IrTemp zero = b.EmitConst(0ULL);
+    const size_t br = b.EmitBranchCond(prism::CondCode::NE, cmp, zero, 0);
+    b.EmitExitDirect(0, 0x8000'0110ULL, 1);
+    const size_t taken = b.NextInstIndex();
+    b.EmitExitDirect(1, 0x8000'0120ULL, 1);
+    b.PatchBranchTarget(br, taken);
+
+    auto tb_res = backend.Compile(b.Block(), cache);
+    ASSERT_TRUE(tb_res.IsOk()) << tb_res.GetStatus().Message();
+
+    prism::CpuState cpu{};
+    cpu.fpr[0] = 0x4009'21FB'5444'2D18ULL;
+    cpu.gpr[1] = 10ULL;
+    cpu.gpr[2] = 20ULL;
+    cpu.exec_budget = 10;
+    ASSERT_TRUE(trampoline.Enter(cpu, tb_res.Value().entry).IsOk());
+    EXPECT_EQ(cpu.fpr[31], 0x4009'21FB'5444'2D18ULL);
+    EXPECT_EQ(cpu.pc, 0x8000'0120ULL);
+
+    // Non-whitelisted `DIV` between `SET_COND` and `BRANCH_COND` clears `LiveFlags`.
+    prism::IrBuilder b_div(0x8000'0200ULL);
+    const prism::IrTemp a1 = b_div.EmitReadGpr(1);
+    const prism::IrTemp a2 = b_div.EmitReadGpr(2);
+    const prism::IrTemp c = b_div.EmitSetCond(prism::CondCode::LT, a1, a2);
+    const prism::IrTemp q = b_div.EmitAlu(prism::IrOp::DIV, a1, a2);
+    b_div.EmitWriteGpr(5, q);
+    const prism::IrTemp z = b_div.EmitConst(0ULL);
+    const size_t br2 = b_div.EmitBranchCond(prism::CondCode::NE, c, z, 0);
+    b_div.EmitExitDirect(0, 0x8000'0210ULL, 1);
+    const size_t taken2 = b_div.NextInstIndex();
+    b_div.EmitExitDirect(1, 0x8000'0220ULL, 1);
+    b_div.PatchBranchTarget(br2, taken2);
+
+    auto tb_div_res = backend.Compile(b_div.Block(), cache);
+    ASSERT_TRUE(tb_div_res.IsOk()) << tb_div_res.GetStatus().Message();
+
+    prism::CpuState cpu2{};
+    cpu2.gpr[1] = 3ULL;
+    cpu2.gpr[2] = 8ULL;
+    cpu2.exec_budget = 10;
+    ASSERT_TRUE(trampoline.Enter(cpu2, tb_div_res.Value().entry).IsOk());
+    EXPECT_EQ(cpu2.pc, 0x8000'0220ULL);
+
+    prism::CpuState cpu3{};
+    cpu3.gpr[1] = 8ULL;
+    cpu3.gpr[2] = 3ULL;
+    cpu3.exec_budget = 10;
+    ASSERT_TRUE(trampoline.Enter(cpu3, tb_div_res.Value().entry).IsOk());
+    EXPECT_EQ(cpu3.gpr[5], 2ULL);
+    EXPECT_EQ(cpu3.pc, 0x8000'0210ULL);
+  }
+
+  // 3. `EXIT_TRAP` emits zero direct patch slots; `temp_overflow` rejected even
+  //    when `verify_ir == false`; `pcrel` backward cross-page `EXIT_DIRECT`
+  //    routes through `JumpCache` / `INDIRECT_MISS` cleanly.
+  {
+    prism::IrBuilder b_trap(0x8000'0300ULL);
+    b_trap.EmitExitTrap(2);
+    auto trap_res = backend.Compile(b_trap.Block(), cache);
+    ASSERT_TRUE(trap_res.IsOk()) << trap_res.GetStatus().Message();
+    EXPECT_EQ(trap_res.Value().exit_patch_addrs[0], nullptr);
+    EXPECT_EQ(trap_res.Value().exit_patch_addrs[1], nullptr);
+
+    prism::X86_64Backend fast_backend(trampoline, helpers,
+                                      prism::X86_64BackendConfig{.verify_ir = false});
+    prism::IrBlock overflow{};
+    overflow.start_pc = 0x8000'0400ULL;
+    overflow.temp_overflow = true;
+    EXPECT_EQ(fast_backend.Compile(overflow, cache).GetStatus().Code(),
+              prism::ErrorCode::INVALID_ARGUMENT);
+
+    prism::IrBuilder b_pcrel(0x2000'0000ULL);
+    b_pcrel.EmitExitDirect(0, static_cast<uint64_t>(-4LL), 1);  // Backward cross-page!
+    prism::IrBlock pcrel_blk = b_pcrel.TakeBlock();
+    pcrel_blk.pcrel = true;
+    auto pcrel_res = backend.Compile(pcrel_blk, cache);
+    ASSERT_TRUE(pcrel_res.IsOk()) << pcrel_res.GetStatus().Message();
+    EXPECT_EQ(pcrel_res.Value().exit_patch_addrs[0], nullptr);
+
+    prism::CpuState cpu{};
+    cpu.pc_page_base = 0x5000'0000ULL;
+    cpu.exec_budget = 10;
+    ASSERT_TRUE(trampoline.Enter(cpu, pcrel_res.Value().entry).IsOk());
+    EXPECT_EQ(cpu.next_pc, 0x4FFF'FFFCULL);
+    EXPECT_EQ(cpu.exit_reason, static_cast<uint64_t>(prism::JitExitReason::INDIRECT_MISS));
+  }
+}
+
+TEST(JitRuntimeTest, X86_64BackendColdMemSlowStubPreservesLiveCallerSavedIncludingRax) {
+  auto trampoline_res = prism::X86_64Trampoline::Create();
+  ASSERT_TRUE(trampoline_res.IsOk()) << trampoline_res.GetStatus().Message();
+  prism::X86_64Trampoline trampoline = std::move(trampoline_res).Value();
+  auto cache_res = prism::CodeCache::Create(1024 * 1024);
+  ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
+  prism::CodeCache cache = std::move(cache_res).Value();
+
+  prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
+  helpers.load_slow = &X86ClobberingLoadSlow;
+  helpers.store_slow = &X86ClobberingStoreSlow;
+  prism::X86_64Backend backend(trampoline, helpers);
+
+  // Build 7 live temps (2 callee-saved `rbx`/`r15` + 5 caller-saved including
+  // `rax`, `rcx`, `rdx`, `rsi`, `rdi`) crossing BOTH a cold `GUEST_LOAD` and a
+  // cold `GUEST_STORE`. `RAX` is assigned first in `caller_saved`, exercising
+  // `mov r10, rax` staging before restoring `RAX` on `GUEST_LOAD`!
+  prism::IrBuilder b(0x8000'4000ULL);
+  const prism::IrTemp addr = b.EmitReadGpr(1);
+  const prism::IrTemp store_val = b.EmitReadGpr(2);
+  std::array<prism::IrTemp, 7> live{};
+  for (size_t i = 0; i < live.size(); ++i) {
+    live[i] = b.EmitReadGpr(static_cast<prism::RegIdx>(3 + i));
+  }
+
+  const prism::IrTemp loaded = b.EmitGuestLoad(prism::MemWidth::U64, addr);
+  b.EmitGuestStore(prism::MemWidth::U64, addr, store_val);
+
+  prism::IrTemp sum = loaded;
+  for (prism::IrTemp t : live) {
+    sum = b.EmitAlu(prism::IrOp::ADD, sum, t);
+  }
+  b.EmitWriteGpr(20, sum);
+  b.EmitExitDirect(0, 0x8000'4004ULL, 1);
+
+  const prism::RegAllocResult ra =
+      prism::AllocateRegisters(b.Block(), prism::MakeX86_64TargetRegInfo());
+  bool saw_rax_live_on_load = false;
+  for (size_t i = 0; i < b.Block().insts.size(); ++i) {
+    if (b.Block().insts[i].op == prism::IrOp::GUEST_LOAD &&
+        (ra.mem_slow_live_caller_masks[i] & 1ULL) != 0ULL) {
+      saw_rax_live_on_load = true;
+    }
+  }
+  EXPECT_TRUE(saw_rax_live_on_load);
+
+  auto tb_res = backend.Compile(b.Block(), cache);
+  ASSERT_TRUE(tb_res.IsOk()) << tb_res.GetStatus().Message();
+
+  g_x86_cold_state = X86ColdStubState{};
+  prism::CpuState cpu{};
+  cpu.gpr[1] = 0x1000'0080ULL;
+  cpu.gpr[2] = 0xCAFE'BABE'0000'1234ULL;
+  uint64_t expected_sum = g_x86_cold_state.load_ret_val ^ cpu.gpr[1];
+  for (size_t i = 0; i < live.size(); ++i) {
+    cpu.gpr[3 + i] = 0x1000ULL * (i + 1U) + 0x55ULL;
+    expected_sum += cpu.gpr[3 + i];
+  }
+  cpu.exec_budget = 10;
+
+  ASSERT_TRUE(trampoline.Enter(cpu, tb_res.Value().entry).IsOk());
+  EXPECT_EQ(g_x86_cold_state.load_calls, 1ULL);
+  EXPECT_EQ(g_x86_cold_state.store_calls, 1ULL);
+  EXPECT_EQ(g_x86_cold_state.last_store_vaddr, 0x1000'0080ULL);
+  EXPECT_EQ(g_x86_cold_state.last_store_val, 0xCAFE'BABE'0000'1234ULL);
+  EXPECT_EQ(cpu.gpr[20], expected_sum);
+
+  // Dead-destination `GUEST_LOAD` still executes slow path and traps cleanly!
+  prism::IrBuilder b_dead(0x8000'4100ULL);
+  const prism::IrTemp d_addr = b_dead.EmitReadGpr(1);
+  (void)b_dead.EmitGuestLoad(prism::MemWidth::U64, d_addr);
+  b_dead.EmitExitDirect(0, 0x8000'4104ULL, 1);
+
+  auto dead_tb = backend.Compile(b_dead.Block(), cache);
+  ASSERT_TRUE(dead_tb.IsOk()) << dead_tb.GetStatus().Message();
+
+  g_x86_cold_state = X86ColdStubState{};
+  g_x86_cold_state.trap_on_load = true;
+  prism::CpuState trap_cpu{};
+  trap_cpu.gpr[1] = 0xDEAD'0000ULL;
+  trap_cpu.exec_budget = 10;
+  ASSERT_TRUE(trampoline.Enter(trap_cpu, dead_tb.Value().entry).IsOk());
+  EXPECT_TRUE(trap_cpu.trap_pending);
+  EXPECT_EQ(trap_cpu.pc, 0x8000'DEADULL);
+  EXPECT_EQ(trap_cpu.exit_reason, static_cast<uint64_t>(prism::JitExitReason::TRAP));
+}
+
+TEST(JitRuntimeTest, X86_64BackendDynamicSpillFrameExceeds512BytesAndChainsCleanly) {
+  auto trampoline_res = prism::X86_64Trampoline::Create();
+  ASSERT_TRUE(trampoline_res.IsOk()) << trampoline_res.GetStatus().Message();
+  prism::X86_64Trampoline trampoline = std::move(trampoline_res).Value();
+  auto cache_res = prism::CodeCache::Create(2 * 1024 * 1024);
+  ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
+  prism::CodeCache cache = std::move(cache_res).Value();
+
+  prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
+  helpers.load_slow = &X86ClobberingLoadSlow;
+  prism::X86_64Backend backend(trampoline, helpers);
+
+  // Normal successor TB (uses default 512B frame) that verifies `rsp % 16 == 0`
+  // after being reached via direct 5-byte `0xE9` or indirect `JumpCache` chain.
+  prism::IrBuilder b_succ(0x8000'6000ULL);
+  const prism::IrTemp s_arg = b_succ.EmitReadGpr(29);
+  const prism::IrTemp s_ret =
+      b_succ.EmitCallHelper(reinterpret_cast<void*>(&CheckX86RspAlignmentHelper), {s_arg}, true);
+  b_succ.EmitWriteGpr(28, s_ret);
+  b_succ.EmitExitDirect(0, 0x8000'6004ULL, 1);
+
+  auto succ_res = backend.Compile(b_succ.Block(), cache);
+  ASSERT_TRUE(succ_res.IsOk()) << succ_res.GetStatus().Message();
+  const prism::CompiledTb succ_tb = succ_res.Value();
+
+  // 1. Test BOTH `> 512 B` (72 live temps) and `> 4096 B` (520 live temps)
+  //    dynamic spill frames chained directly into `succ_tb`!
+  for (size_t num_live : {size_t{72}, size_t{520}}) {
+    prism::IrBuilder b(0x8000'5000ULL + num_live * 16ULL);
+    const prism::IrTemp base = b.EmitReadGpr(1);
+    std::vector<prism::IrTemp> live;
+    live.reserve(num_live);
+    for (size_t i = 0; i < num_live; ++i) {
+      const prism::IrTemp k = b.EmitConst(static_cast<uint64_t>(i + 1U));
+      live.push_back(b.EmitAlu(prism::IrOp::ADD, base, k));
+    }
+
+    // Call helper mid-TB to force all `num_live` temps into callee-saved + spills
+    // and check `rsp % 16 == 0` inside the dynamically expanded frame.
+    const prism::IrTemp h_ret =
+        b.EmitCallHelper(reinterpret_cast<void*>(&CheckX86RspAlignmentHelper), {live[0]}, true);
+    prism::IrTemp acc = h_ret;
+    for (prism::IrTemp t : live) {
+      acc = b.EmitAlu(prism::IrOp::ADD, acc, t);
+    }
+    b.EmitWriteGpr(29, acc);
+    b.EmitExitDirect(0, 0x8000'6000ULL, 1);
+
+    const prism::RegAllocResult ra =
+        prism::AllocateRegisters(b.Block(), prism::MakeX86_64TargetRegInfo());
+    EXPECT_GT(ra.spill_bytes_needed, prism::X86_64Trampoline::kSpillFrameBytes);
+
+    auto mega_res = backend.Compile(b.Block(), cache);
+    ASSERT_TRUE(mega_res.IsOk()) << mega_res.GetStatus().Message();
+    const prism::CompiledTb mega_tb = mega_res.Value();
+    ASSERT_NE(mega_tb.exit_patch_addrs[0], nullptr);
+    ASSERT_TRUE(backend.PatchDirectJump(cache, mega_tb.exit_patch_addrs[0], succ_tb.entry).IsOk());
+
+    prism::CpuState cpu{};
+    cpu.gpr[1] = 10ULL;
+    cpu.exec_budget = 10;
+    ASSERT_TRUE(trampoline.Enter(cpu, mega_tb.entry).IsOk());
+
+    const uint64_t expected_acc = (10ULL + 1ULL + 7ULL) + static_cast<uint64_t>(num_live) * 10ULL +
+                                  static_cast<uint64_t>(num_live * (num_live + 1U) / 2U);
+    EXPECT_EQ(cpu.gpr[29], expected_acc);
+    EXPECT_EQ(cpu.gpr[28], expected_acc + 7ULL);
+    EXPECT_EQ(cpu.gpr[31], 1ULL);
+    EXPECT_EQ(cpu.pc, 0x8000'6004ULL);
+  }
+
+  // 2. Dynamic frame with indirect `JumpCache` tail-chain + mid-TB trap + entry
+  //    budget == 0 + `> 32 KiB` overflow rejection.
+  {
+    prism::IrBuilder b_ind(0x8000'7000ULL);
+    const prism::IrTemp base = b_ind.EmitReadGpr(1);
+    const prism::IrTemp target = b_ind.EmitReadGpr(2);
+    std::vector<prism::IrTemp> live;
+    for (size_t i = 0; i < 72U; ++i) {
+      const prism::IrTemp k = b_ind.EmitConst(static_cast<uint64_t>(i + 1U));
+      live.push_back(b_ind.EmitAlu(prism::IrOp::ADD, base, k));
+    }
+    (void)b_ind.EmitGuestLoad(prism::MemWidth::U64, base);
+    prism::IrTemp acc = live[0];
+    for (size_t i = 1; i < live.size(); ++i) {
+      acc = b_ind.EmitAlu(prism::IrOp::ADD, acc, live[i]);
+    }
+    b_ind.EmitWriteGpr(29, acc);
+    b_ind.EmitExitIndirect(target, 1);
+
+    auto ind_res = backend.Compile(b_ind.Block(), cache);
+    ASSERT_TRUE(ind_res.IsOk()) << ind_res.GetStatus().Message();
+
+    std::array<prism::JumpCacheEntry, prism::kJumpCacheSize> jc{};
+    jc[(0x8000'6000ULL >> 1) & (prism::kJumpCacheSize - 1U)] =
+        prism::JumpCacheEntry{0x8000'6000ULL, succ_tb.entry};
+
+    // 2a. Indirect JumpCache tail-chain from mega-TB restores default `rsp`.
+    g_x86_cold_state = X86ColdStubState{};
+    prism::CpuState cpu_ind{};
+    cpu_ind.gpr[1] = 5ULL;
+    cpu_ind.gpr[2] = 0x8000'6000ULL;
+    cpu_ind.jump_cache_ptr = jc.data();
+    cpu_ind.exec_budget = 10;
+    ASSERT_TRUE(trampoline.Enter(cpu_ind, ind_res.Value().entry).IsOk());
+    EXPECT_EQ(cpu_ind.gpr[31], 1ULL);
+    EXPECT_EQ(cpu_ind.pc, 0x8000'6004ULL);
+
+    // 2b. Mid-TB synchronous trap unwinds cleanly via `mov rsp, rbp`.
+    g_x86_cold_state = X86ColdStubState{};
+    g_x86_cold_state.trap_on_load = true;
+    prism::CpuState cpu_trap{};
+    cpu_trap.gpr[1] = 5ULL;
+    cpu_trap.gpr[2] = 0x8000'6000ULL;
+    cpu_trap.exec_budget = 10;
+    ASSERT_TRUE(trampoline.Enter(cpu_trap, ind_res.Value().entry).IsOk());
+    EXPECT_TRUE(cpu_trap.trap_pending);
+    EXPECT_EQ(cpu_trap.exit_reason, static_cast<uint64_t>(prism::JitExitReason::TRAP));
+
+    // 2c. Entry `exec_budget == 0` exits cleanly before touching dynamic frame.
+    g_x86_cold_state = X86ColdStubState{};
+    prism::CpuState cpu_budget{};
+    cpu_budget.exec_budget = 0;
+    ASSERT_TRUE(trampoline.Enter(cpu_budget, ind_res.Value().entry).IsOk());
+    EXPECT_EQ(cpu_budget.exit_reason, static_cast<uint64_t>(prism::JitExitReason::BUDGET_EXPIRED));
+    EXPECT_EQ(cpu_budget.pc, 0x8000'7000ULL);
+    EXPECT_EQ(g_x86_cold_state.load_calls, 0ULL);
+
+    // 2d. Frame exceeding `kMaxDynamicSpillFrameBytes` (`32768 B`) returns `JIT_ERROR`.
+    constexpr size_t kNumOverflow = 4110;
+    prism::IrBuilder b_over(0x8000'8000ULL);
+    const prism::IrTemp over_base = b_over.EmitReadGpr(1);
+    std::vector<prism::IrTemp> over_live;
+    over_live.reserve(kNumOverflow);
+    for (size_t i = 0; i < kNumOverflow; ++i) {
+      const prism::IrTemp k = b_over.EmitConst(static_cast<uint64_t>(i + 1U));
+      over_live.push_back(b_over.EmitAlu(prism::IrOp::ADD, over_base, k));
+    }
+    (void)b_over.EmitCallHelper(reinterpret_cast<void*>(&CheckX86RspAlignmentHelper),
+                                {over_live[0]}, false);
+    prism::IrTemp over_acc = over_live[0];
+    for (size_t i = 1; i < over_live.size(); ++i) {
+      over_acc = b_over.EmitAlu(prism::IrOp::ADD, over_acc, over_live[i]);
+    }
+    b_over.EmitWriteGpr(30, over_acc);
+    b_over.EmitExitDirect(0, 0x8000'8004ULL, 1);
+
+    const auto over_res = backend.Compile(b_over.Block(), cache);
+    ASSERT_FALSE(over_res.IsOk());
+    EXPECT_EQ(over_res.GetStatus().Code(), prism::ErrorCode::JIT_ERROR);
+  }
+}
+
+#else  // !defined(PRISM_HOST_ARM64) && !defined(PRISM_HOST_X86_64)
 
 TEST(JitRuntimeTest, UnimplementedHostJitReportsUnimplementedStatus) {
   EXPECT_FALSE(prism::HostHasJitBackend());
