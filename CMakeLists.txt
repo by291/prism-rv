@@ -200,6 +200,7 @@ target_link_libraries(prism_loader
 # Full-system QEMU `virt` machine orchestration, JIT/IR loop, and interrupts.
 add_library(prism_machine STATIC
   src/core/machine.cpp
+  src/machine/host_console.cpp
 )
 target_link_libraries(prism_machine
   PUBLIC
@@ -242,6 +243,7 @@ add_executable(prism_unit_tests
   tests/unit/test_gdb_stub.cpp
   tests/unit/test_ir.cpp
   tests/unit/test_jit_runtime.cpp
+  tests/unit/test_machine_components.cpp
   tests/unit/test_machine_elf.cpp
   tests/unit/test_mmu_tlb.cpp
   tests/unit/test_reg_alloc.cpp
