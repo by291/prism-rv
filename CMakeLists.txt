@@ -92,13 +92,14 @@ target_link_libraries(prism_mmu
 # `uint8_t`-backed guest DRAM.
 target_compile_options(prism_mmu PRIVATE -fno-strict-aliasing)
 
-# QEMU `virt` memory-mapped I/O peripherals (SiFive Test, CLINT, PLIC, UART, VirtIO-blk).
+# QEMU `virt` memory-mapped I/O peripherals (SiFive Test, CLINT, PLIC, UART, VirtIO-MMIO).
 add_library(prism_devices STATIC
   src/devices/clint.cpp
   src/devices/plic.cpp
   src/devices/sifive_test.cpp
   src/devices/uart16550.cpp
   src/devices/virtio_blk.cpp
+  src/devices/virtio_mmio.cpp
 )
 target_link_libraries(prism_devices
   PUBLIC

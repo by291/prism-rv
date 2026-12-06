@@ -35,6 +35,7 @@
 #include "devices/uart16550.hpp"
 #include "devices/virt_map.hpp"
 #include "devices/virtio_blk.hpp"
+#include "devices/virtio_mmio.hpp"
 #include "mmu/address_space.hpp"
 
 namespace prism {
@@ -94,8 +95,11 @@ class VirtBoard {
   Uart16550& Uart() noexcept { return uart_; }
   const Uart16550& Uart() const noexcept { return uart_; }
 
-  VirtioBlk& VirtioBlkDev() noexcept { return virtio_blk_; }
-  const VirtioBlk& VirtioBlkDev() const noexcept { return virtio_blk_; }
+  VirtioMmioDevice& VirtioBlkDev() noexcept { return *virtio_blk_dev_; }
+  const VirtioMmioDevice& VirtioBlkDev() const noexcept { return *virtio_blk_dev_; }
+
+  VirtioBlkBackend& VirtioBlk() noexcept { return *virtio_blk_backend_; }
+  const VirtioBlkBackend& VirtioBlk() const noexcept { return *virtio_blk_backend_; }
 
   const VirtBootInfo& BootInfo() const noexcept { return boot_info_; }
 
@@ -107,7 +111,8 @@ class VirtBoard {
   Plic plic_;
   SifiveTest sifive_test_;
   Uart16550 uart_;
-  VirtioBlk virtio_blk_;
+  VirtioBlkBackend* virtio_blk_backend_ = nullptr;
+  std::unique_ptr<VirtioMmioDevice> virtio_blk_dev_;
   VirtBootInfo boot_info_{};
 };
 

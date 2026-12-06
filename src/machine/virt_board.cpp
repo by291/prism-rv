@@ -40,8 +40,12 @@ VirtBoard::VirtBoard(AddressSpace bus, const VirtBoardConfig& cfg)
       clint_(cfg.num_harts),
       plic_(cfg.num_harts, {}, virt_map::kPlicNumSources),
       sifive_test_(cfg.on_poweroff),
-      uart_(plic_, virt_map::kUartIrq),
-      virtio_blk_(bus_, plic_, virt_map::kVirtioBlkIrq, cfg.on_dma_code_page_write) {}
+      uart_(plic_, virt_map::kUartIrq) {
+  auto blk_backend = std::make_unique<VirtioBlkBackend>();
+  virtio_blk_backend_ = blk_backend.get();
+  virtio_blk_dev_ = std::make_unique<VirtioMmioDevice>(
+      bus_, plic_, virt_map::kVirtioBlkIrq, std::move(blk_backend), cfg.on_dma_code_page_write);
+}
 
 Result<std::unique_ptr<VirtBoard>> VirtBoard::Create(const VirtBoardConfig& cfg) {
   if (cfg.num_harts == 0U || cfg.num_harts > virt_map::kMaxHarts) {
@@ -76,7 +80,7 @@ Result<std::unique_ptr<VirtBoard>> VirtBoard::Create(const VirtBoardConfig& cfg)
       board->bus_.RegisterMmio(virt_map::kPlicBase, virt_map::kPlicSize, &board->plic_),
       board->bus_.RegisterMmio(virt_map::kUartBase, virt_map::kUartSize, &board->uart_),
       board->bus_.RegisterMmio(virt_map::kVirtioBlkBase, virt_map::kVirtioBlkSize,
-                               &board->virtio_blk_),
+                               board->virtio_blk_dev_.get()),
   };
   for (const Status& st : mmio_statuses) {
     if (!st.IsOk()) {
@@ -90,7 +94,7 @@ Result<std::unique_ptr<VirtBoard>> VirtBoard::Create(const VirtBoardConfig& cfg)
     board->uart_.SetTxCallback(&HostConsole::WriteStdoutByte);
   }
 
-  if (!cfg.disk_path.empty() && !board->virtio_blk_.AttachImage(cfg.disk_path)) {
+  if (!cfg.disk_path.empty() && !board->virtio_blk_backend_->AttachImage(cfg.disk_path)) {
     return Status::Errorf(ErrorCode::IO_ERROR, "VirtBoard: failed to attach VirtIO disk image '{}'",
                           cfg.disk_path);
   }
@@ -115,7 +119,7 @@ Result<std::unique_ptr<VirtBoard>> VirtBoard::Create(const VirtBoardConfig& cfg)
       boot_req.dtb_dump_path = cfg.dtb_dump_path;
       boot_req.num_harts = cfg.num_harts;
       boot_req.isa = cfg.isa;
-      boot_req.has_virtio_blk = board->virtio_blk_.HasImage();
+      boot_req.has_virtio_blk = board->virtio_blk_backend_->HasImage();
 
       auto boot_res = LoadFirmwareBootImages(boot_req, board->bus_);
       if (!boot_res.IsOk()) {

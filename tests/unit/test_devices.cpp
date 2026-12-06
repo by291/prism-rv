@@ -20,6 +20,7 @@
 #include "devices/sifive_test.hpp"
 #include "devices/uart16550.hpp"
 #include "devices/virtio_blk.hpp"
+#include "devices/virtio_mmio.hpp"
 #include "mmu/address_space.hpp"
 
 namespace {
@@ -30,7 +31,13 @@ using prism::kPageMask;
 using prism::kPageSize;
 using prism::Plic;
 using prism::Uart16550;
-using prism::VirtioBlk;
+using prism::VirtioBlkBackend;
+using prism::VirtioDeviceBackend;
+using prism::VirtioMmioDevice;
+using prism::VirtioTransportAccess;
+using prism::VirtqChain;
+using prism::VirtqDesc;
+using prism::VirtqueueConfig;
 
 // QEMU `virt` PLIC register offsets used by `xv6-riscv` (`kernel/plic.c`).
 constexpr uint64_t kPlicPendingBase = 0x001000ULL;
@@ -74,6 +81,7 @@ constexpr uint32_t kVirtioStatusFeaturesOk = 8U;
 
 constexpr uint16_t kVirtqDescFlagNext = 1U;
 constexpr uint16_t kVirtqDescFlagWrite = 2U;
+constexpr uint16_t kVirtqDescFlagIndirect = 4U;
 
 constexpr uint32_t kVirtioBlkTIn = 0U;
 constexpr uint32_t kVirtioBlkTOut = 1U;
@@ -128,28 +136,41 @@ void WriteVirtioBlkReq(AddressSpace& bus, uint64_t paddr, uint32_t type, uint64_
   WriteDramU64(bus, paddr + 8ULL, sector);
 }
 
-void SetupVirtioV2Queue(VirtioBlk& dev, uint32_t queue_num, uint64_t desc_paddr,
-                        uint64_t avail_paddr, uint64_t used_paddr) {
-  dev.Write(kVirtioStatus, 4, 0U);
-  uint32_t status = kVirtioStatusAcknowledge | kVirtioStatusDriver;
-  dev.Write(kVirtioStatus, 4, status);
+struct VirtioBlkTestRig {
+  VirtioBlkBackend* backend = nullptr;
+  VirtioMmioDevice dev;
 
-  dev.Write(kVirtioDeviceFeaturesSel, 4, 0U);
-  const uint32_t feat_lo = static_cast<uint32_t>(dev.Read(kVirtioDeviceFeatures, 4));
-  dev.Write(kVirtioDriverFeaturesSel, 4, 0U);
-  dev.Write(kVirtioDriverFeatures, 4, feat_lo);
+  VirtioBlkTestRig(AddressSpace& bus, Plic& plic, uint32_t irq = prism::virt_map::kVirtioBlkIrq,
+                   std::function<void(uint64_t paddr)> on_code_page_write = {})
+      : dev(bus, plic, irq, std::make_unique<VirtioBlkBackend>(), std::move(on_code_page_write)) {
+    backend = static_cast<VirtioBlkBackend*>(dev.Backend());
+  }
+};
 
-  dev.Write(kVirtioDeviceFeaturesSel, 4, 1U);
-  const uint32_t feat_hi = static_cast<uint32_t>(dev.Read(kVirtioDeviceFeatures, 4));
-  EXPECT_NE(feat_hi & 1U, 0U);
-  dev.Write(kVirtioDriverFeaturesSel, 4, 1U);
-  dev.Write(kVirtioDriverFeatures, 4, feat_hi & 1U);
+void SetupVirtioV2Queue(VirtioMmioDevice& dev, uint32_t queue_num, uint64_t desc_paddr,
+                        uint64_t avail_paddr, uint64_t used_paddr, uint32_t queue_idx = 0U) {
+  if (queue_idx == 0U) {
+    dev.Write(kVirtioStatus, 4, 0U);
+    uint32_t status = kVirtioStatusAcknowledge | kVirtioStatusDriver;
+    dev.Write(kVirtioStatus, 4, status);
 
-  status |= kVirtioStatusFeaturesOk;
-  dev.Write(kVirtioStatus, 4, status);
-  ASSERT_NE(dev.Read(kVirtioStatus, 4) & kVirtioStatusFeaturesOk, 0ULL);
+    dev.Write(kVirtioDeviceFeaturesSel, 4, 0U);
+    const uint32_t feat_lo = static_cast<uint32_t>(dev.Read(kVirtioDeviceFeatures, 4));
+    dev.Write(kVirtioDriverFeaturesSel, 4, 0U);
+    dev.Write(kVirtioDriverFeatures, 4, feat_lo);
 
-  dev.Write(kVirtioQueueSel, 4, 0U);
+    dev.Write(kVirtioDeviceFeaturesSel, 4, 1U);
+    const uint32_t feat_hi = static_cast<uint32_t>(dev.Read(kVirtioDeviceFeatures, 4));
+    EXPECT_NE(feat_hi & 1U, 0U);
+    dev.Write(kVirtioDriverFeaturesSel, 4, 1U);
+    dev.Write(kVirtioDriverFeatures, 4, feat_hi & 1U);
+
+    status |= kVirtioStatusFeaturesOk;
+    dev.Write(kVirtioStatus, 4, status);
+    ASSERT_NE(dev.Read(kVirtioStatus, 4) & kVirtioStatusFeaturesOk, 0ULL);
+  }
+
+  dev.Write(kVirtioQueueSel, 4, queue_idx);
   ASSERT_GE(dev.Read(kVirtioQueueNumMax, 4), queue_num);
   dev.Write(kVirtioQueueNum, 4, queue_num);
 
@@ -161,8 +182,10 @@ void SetupVirtioV2Queue(VirtioBlk& dev, uint32_t queue_num, uint64_t desc_paddr,
   dev.Write(kVirtioQueueDeviceHigh, 4, static_cast<uint32_t>(used_paddr >> 32));
   dev.Write(kVirtioQueueReady, 4, 1U);
 
-  status |= kVirtioStatusDriverOk;
-  dev.Write(kVirtioStatus, 4, status);
+  if (queue_idx == 0U) {
+    const uint32_t cur_status = static_cast<uint32_t>(dev.Read(kVirtioStatus, 4));
+    dev.Write(kVirtioStatus, 4, cur_status | kVirtioStatusDriverOk);
+  }
 }
 
 TEST(DevicesTest, ClintTimerAndSoftwareInterrupts) {
@@ -378,9 +401,10 @@ TEST(DevicesTest, VirtioBlkMmioV2HandshakeSectorRoundTripAndCodePageHook) {
   plic.Write(kPlicSThreshold, 4, 0ULL);
 
   std::vector<uint64_t> invalidated_code_pages;
-  VirtioBlk blk(bus, plic, 1U,
-                [&](uint64_t page_paddr) { invalidated_code_pages.push_back(page_paddr); });
-  blk.AttachMemoryImage(std::vector<uint8_t>(64ULL * 1024ULL, 0U));
+  VirtioBlkTestRig rig(bus, plic, 1U,
+                       [&](uint64_t page_paddr) { invalidated_code_pages.push_back(page_paddr); });
+  rig.backend->AttachMemoryImage(std::vector<uint8_t>(64ULL * 1024ULL, 0U));
+  VirtioMmioDevice& blk = rig.dev;
 
   // Verify VirtIO-MMIO v2 identity and disk capacity registers.
   EXPECT_EQ(blk.Read(kVirtioMagicValue, 4), 0x74726976ULL);
@@ -535,10 +559,11 @@ TEST(DevicesTest, VirtioBlkFileBackedImagePersistence) {
 
   // Phase 1: write 512 bytes to sector 3 on file-backed disk.
   {
-    VirtioBlk blk(bus, plic);
-    EXPECT_FALSE(
-        blk.AttachImage((fs::temp_directory_path() / "nonexistent_prism_img.bin").string()));
-    ASSERT_TRUE(blk.AttachImage(temp_path.string()));
+    VirtioBlkTestRig rig(bus, plic);
+    EXPECT_FALSE(rig.backend->AttachImage(
+        (fs::temp_directory_path() / "nonexistent_prism_img.bin").string()));
+    ASSERT_TRUE(rig.backend->AttachImage(temp_path.string()));
+    VirtioMmioDevice& blk = rig.dev;
     EXPECT_EQ(blk.Read(kVirtioConfigCapacity, 8), 16ULL);
 
     SetupVirtioV2Queue(blk, 8U, kDescPaddr, kAvailPaddr, kUsedPaddr);
@@ -559,12 +584,13 @@ TEST(DevicesTest, VirtioBlkFileBackedImagePersistence) {
     EXPECT_EQ(ReadDramU8(bus, kStatusPaddr), kVirtioBlkSOk);
   }
 
-  // Phase 2: re-open the same file in a fresh VirtioBlk and verify persisted bytes.
+  // Phase 2: re-open the same file in a fresh VirtioBlkBackend and verify persisted bytes.
   {
     AddressSpace bus2(kDramBase, 64ULL * 1024ULL);
     Plic plic2;
-    VirtioBlk blk2(bus2, plic2);
-    ASSERT_TRUE(blk2.AttachImage(temp_path.string()));
+    VirtioBlkTestRig rig2(bus2, plic2);
+    ASSERT_TRUE(rig2.backend->AttachImage(temp_path.string()));
+    VirtioMmioDevice& blk2 = rig2.dev;
 
     SetupVirtioV2Queue(blk2, 8U, kDescPaddr, kAvailPaddr, kUsedPaddr);
     WriteVirtioBlkReq(bus2, kReqPaddr, kVirtioBlkTIn, 3ULL);
@@ -596,14 +622,16 @@ TEST(DevicesTest, CrossPageDmaCodePageInvalidationAndAddressSpaceMmioDispatch) {
   Uart16550 uart(plic, Uart16550::kDefaultIrq);
 
   std::vector<uint64_t> invalidated_pages;
-  VirtioBlk blk(bus, plic, VirtioBlk::kDefaultIrq,
-                [&](uint64_t page) { invalidated_pages.push_back(page); });
-  blk.AttachMemoryImage(std::vector<uint8_t>(16ULL * 1024ULL, 0U));
+  VirtioBlkTestRig rig(bus, plic, prism::virt_map::kVirtioBlkIrq,
+                       [&](uint64_t page) { invalidated_pages.push_back(page); });
+  rig.backend->AttachMemoryImage(std::vector<uint8_t>(16ULL * 1024ULL, 0U));
+  VirtioMmioDevice& blk = rig.dev;
 
   ASSERT_TRUE(bus.RegisterMmio(Clint::kBaseAddr, Clint::kSize, &clint).IsOk());
   ASSERT_TRUE(bus.RegisterMmio(Plic::kBaseAddr, Plic::kSize, &plic).IsOk());
   ASSERT_TRUE(bus.RegisterMmio(Uart16550::kBaseAddr, Uart16550::kSize, &uart).IsOk());
-  ASSERT_TRUE(bus.RegisterMmio(VirtioBlk::kBaseAddr, VirtioBlk::kSize, &blk).IsOk());
+  ASSERT_TRUE(
+      bus.RegisterMmio(prism::virt_map::kVirtioBlkBase, VirtioMmioDevice::kSize, &blk).IsOk());
 
   // Verify bus MMIO dispatch across all 4 QEMU `virt` devices.
   uint64_t val = 0;
@@ -621,8 +649,9 @@ TEST(DevicesTest, CrossPageDmaCodePageInvalidationAndAddressSpaceMmioDispatch) {
   ASSERT_TRUE(bus.WritePhys(Uart16550::kBaseAddr + Uart16550::kRegRbrThrDll, 1, 'K'));
   EXPECT_EQ(uart_out, "OK");
 
-  ASSERT_TRUE(bus.ReadPhys(VirtioBlk::kBaseAddr + VirtioBlk::kRegMagicValue, 4, val));
-  EXPECT_EQ(val, VirtioBlk::kMagicValue);
+  ASSERT_TRUE(
+      bus.ReadPhys(prism::virt_map::kVirtioBlkBase + VirtioMmioDevice::kRegMagicValue, 4, val));
+  EXPECT_EQ(val, VirtioMmioDevice::kMagicValue);
 
   // Scatter-gather write (2 x 512 B) + cross-page DMA read spanning `[0x80005E00, 0x80006200)`.
   constexpr uint64_t kDescPaddr = kDramBase + 0x0000ULL;
@@ -653,7 +682,8 @@ TEST(DevicesTest, CrossPageDmaCodePageInvalidationAndAddressSpaceMmioDispatch) {
   WriteVirtqDesc(bus, kDescPaddr, 3U, kStatusPaddr, 1U, kVirtqDescFlagWrite, 0U);
   WriteDramU16(bus, kAvailPaddr + 4ULL, 0U);
   WriteDramU16(bus, kAvailPaddr + 2ULL, 1U);
-  ASSERT_TRUE(bus.WritePhys(VirtioBlk::kBaseAddr + VirtioBlk::kRegQueueNotify, 4, 0ULL));
+  ASSERT_TRUE(
+      bus.WritePhys(prism::virt_map::kVirtioBlkBase + VirtioMmioDevice::kRegQueueNotify, 4, 0ULL));
   EXPECT_EQ(ReadDramU8(bus, kStatusPaddr), kVirtioBlkSOk);
 
   // Mark only the second page (`0x8000_6000`) as a code page; first page (`0x8000_5000`) is data.
@@ -666,7 +696,8 @@ TEST(DevicesTest, CrossPageDmaCodePageInvalidationAndAddressSpaceMmioDispatch) {
   WriteVirtqDesc(bus, kDescPaddr, 2U, kStatusPaddr, 1U, kVirtqDescFlagWrite, 0U);
   WriteDramU16(bus, kAvailPaddr + 6ULL, 0U);
   WriteDramU16(bus, kAvailPaddr + 2ULL, 2U);
-  ASSERT_TRUE(bus.WritePhys(VirtioBlk::kBaseAddr + VirtioBlk::kRegQueueNotify, 4, 0ULL));
+  ASSERT_TRUE(
+      bus.WritePhys(prism::virt_map::kVirtioBlkBase + VirtioMmioDevice::kRegQueueNotify, 4, 0ULL));
   EXPECT_EQ(ReadDramU8(bus, kStatusPaddr), kVirtioBlkSOk);
 
   const uint8_t* read_back = bus.DramHostPtr(kCrossPageReadPaddr, 1024U);
@@ -815,21 +846,25 @@ TEST(DevicesTest, Uart16550LoopbackModeAndMsrReflection) {
 TEST(DevicesTest, VirtioBlkUnattachedDeviceIdZeroAndFlushFeatureBit) {
   AddressSpace bus(0x8000'0000ULL, 64ULL * 1024ULL);
   Plic plic;
-  VirtioBlk blk(bus, plic);
+  VirtioBlkTestRig rig(bus, plic);
+  VirtioMmioDevice& blk = rig.dev;
 
   // Unattached VirtIO-MMIO slot must advertise `DeviceID == 0` per VirtIO 1.2 §4.2.2.
-  EXPECT_FALSE(blk.HasImage());
-  EXPECT_EQ(blk.Read(VirtioBlk::kRegDeviceId, 4), 0ULL);
+  EXPECT_FALSE(rig.backend->HasImage());
+  EXPECT_EQ(blk.Read(VirtioMmioDevice::kRegDeviceId, 4), 0ULL);
 
-  // Attaching an image restores `DeviceID == 2` and advertises `VIRTIO_BLK_F_FLUSH` (bit 9).
-  blk.AttachMemoryImage(std::vector<uint8_t>(4096U, 0U));
-  EXPECT_TRUE(blk.HasImage());
-  EXPECT_EQ(blk.Read(VirtioBlk::kRegDeviceId, 4), VirtioBlk::kDeviceIdBlk);
+  // Attaching an image restores `DeviceID == 2` and advertises `VIRTIO_BLK_F_FLUSH` (bit 9)
+  // plus transport-level `VIRTIO_F_INDIRECT_DESC` (bit 28) and `VIRTIO_F_VERSION_1` (bit 32).
+  rig.backend->AttachMemoryImage(std::vector<uint8_t>(4096U, 0U));
+  EXPECT_TRUE(rig.backend->HasImage());
+  EXPECT_EQ(blk.Read(VirtioMmioDevice::kRegDeviceId, 4), VirtioBlkBackend::kDeviceIdBlk);
 
-  blk.Write(VirtioBlk::kRegDeviceFeaturesSel, 4, 0U);
-  EXPECT_EQ(blk.Read(VirtioBlk::kRegDeviceFeatures, 4) & (1ULL << 9), 1ULL << 9);
-  blk.Write(VirtioBlk::kRegDeviceFeaturesSel, 4, 1U);
-  EXPECT_EQ(blk.Read(VirtioBlk::kRegDeviceFeatures, 4) & 1ULL, 1ULL);  // VIRTIO_F_VERSION_1
+  blk.Write(VirtioMmioDevice::kRegDeviceFeaturesSel, 4, 0U);
+  const uint64_t feat0 = blk.Read(VirtioMmioDevice::kRegDeviceFeatures, 4);
+  EXPECT_EQ(feat0 & (1ULL << 9), 1ULL << 9);    // VIRTIO_BLK_F_FLUSH
+  EXPECT_EQ(feat0 & (1ULL << 28), 1ULL << 28);  // VIRTIO_F_INDIRECT_DESC
+  blk.Write(VirtioMmioDevice::kRegDeviceFeaturesSel, 4, 1U);
+  EXPECT_EQ(blk.Read(VirtioMmioDevice::kRegDeviceFeatures, 4) & 1ULL, 1ULL);  // VIRTIO_F_VERSION_1
 }
 
 TEST(DevicesTest, ClintWallClockModeTracksMonotonicTimebaseAndIgnoresManualAdvance) {
@@ -915,12 +950,13 @@ TEST(DevicesTest, VirtioBlkUnalignedRingAddressesFallbackCleanly) {
   constexpr uint64_t kDramBase = 0x8000'0000ULL;
   AddressSpace bus(kDramBase, 64ULL * 1024ULL);
   Plic plic;
-  VirtioBlk blk(bus, plic);
+  VirtioBlkTestRig rig(bus, plic);
+  VirtioMmioDevice& blk = rig.dev;
 
   std::vector<uint8_t> image(4096U, 0U);
   image[0] = 0x5AU;
   image[511] = 0xA5U;
-  blk.AttachMemoryImage(std::move(image));
+  rig.backend->AttachMemoryImage(std::move(image));
 
   // Place `avail` and `used` rings at odd physical addresses to exercise the
   // non-`atomic_ref` unaligned fallback path without alignment UB.
@@ -941,7 +977,7 @@ TEST(DevicesTest, VirtioBlkUnalignedRingAddressesFallbackCleanly) {
 
   WriteDramU16(bus, kAvailPaddr + 4ULL, 0U);
   WriteDramU16(bus, kAvailPaddr + 2ULL, 1U);
-  blk.Write(VirtioBlk::kRegQueueNotify, 4, 0ULL);
+  blk.Write(VirtioMmioDevice::kRegQueueNotify, 4, 0ULL);
 
   EXPECT_EQ(ReadDramU8(bus, kStatusPaddr), kVirtioBlkSOk);
   EXPECT_EQ(ReadDramU8(bus, kDataPaddr + 0ULL), 0x5AU);
@@ -1053,6 +1089,191 @@ TEST(DevicesTest, PlatformPeripheralsResetClearsGuestStateAndIrqs) {
   finisher_dev.Reset();
   finisher.Write(0ULL, 4, prism::SifiveTest::kFinisherPass);
   EXPECT_EQ(poweroff_code, 0);
+}
+
+TEST(DevicesTest, VirtioMmioMultiQueueIndirectDescriptorsAsyncPushAndReset) {
+  // Minimal 2-queue fake backend (Queue 0 = RX, Queue 1 = TX) exercising all
+  // VirtioMmioDevice transport capabilities independently of VirtioBlkBackend.
+  class FakeDualQueueBackend final : public VirtioDeviceBackend {
+   public:
+    uint32_t DeviceId() const noexcept override { return 99U; }
+    uint64_t DeviceFeatures() const noexcept override { return 1ULL << 5; }
+    std::span<const VirtqueueConfig> QueueConfigs() const noexcept override { return queues_; }
+
+    uint64_t ReadConfig(uint64_t offset, uint8_t size) const override {
+      if (offset == 0ULL && size == 4U) {
+        return config_reg;
+      }
+      return 0ULL;
+    }
+
+    void WriteConfig(uint64_t offset, uint8_t size, uint64_t value) override {
+      if (offset == 0ULL && size == 4U) {
+        config_reg = static_cast<uint32_t>(value);
+      }
+    }
+
+    void OnQueueNotify(uint32_t queue_idx, VirtioTransportAccess& transport) override {
+      if (queue_idx != 1U) {
+        return;
+      }
+
+      VirtqChain chain;
+      bool handled = false;
+      while (transport.PopAvail(1U, chain)) {
+        std::string payload;
+        for (const VirtqDesc& d : chain.descs) {
+          std::string chunk(d.len, '\0');
+          if (transport.DmaRead(d.addr, chunk.data(), d.len)) {
+            payload.append(chunk);
+          }
+        }
+        tx_messages.push_back(std::move(payload));
+        ASSERT_TRUE(transport.PushUsed(1U, chain.head_idx, 0U));
+        handled = true;
+      }
+
+      if (handled) {
+        transport.RaiseUsedIrq();
+      }
+    }
+
+    void OnReset() override { ++reset_count; }
+
+    std::array<VirtqueueConfig, 2> queues_ = {{
+        VirtqueueConfig{.max_size = 64U},
+        VirtqueueConfig{.max_size = 32U},
+    }};
+    uint32_t config_reg = 0x1234'5678U;
+    std::vector<std::string> tx_messages;
+    uint32_t reset_count = 0U;
+  };
+
+  constexpr uint64_t kDramBase = 0x8000'0000ULL;
+  AddressSpace bus(kDramBase, 128ULL * 1024ULL);
+  Plic plic;
+  plic.Write(2ULL * 4ULL, 4, 1ULL);
+  plic.Write(kPlicSEnableBase, 4, 1ULL << 2);
+  plic.Write(kPlicSThreshold, 4, 0ULL);
+
+  std::vector<uint64_t> invalidated_pages;
+  auto backend_ptr = std::make_unique<FakeDualQueueBackend>();
+  FakeDualQueueBackend* backend = backend_ptr.get();
+  VirtioMmioDevice dev(bus, plic, 2U, std::move(backend_ptr),
+                       [&](uint64_t page) { invalidated_pages.push_back(page); });
+
+  // 1. Multi-queue selection & out-of-range QueueSel behavior.
+  dev.Write(kVirtioQueueSel, 4, 0U);
+  EXPECT_EQ(dev.Read(kVirtioQueueNumMax, 4), 64ULL);
+  dev.Write(kVirtioQueueSel, 4, 1U);
+  EXPECT_EQ(dev.Read(kVirtioQueueNumMax, 4), 32ULL);
+  dev.Write(kVirtioQueueSel, 4, 2U);
+  EXPECT_EQ(dev.Read(kVirtioQueueNumMax, 4), 0ULL);
+
+  // Config-space read/write + Peek parity.
+  EXPECT_EQ(dev.Read(VirtioMmioDevice::kRegConfigBase, 4), 0x1234'5678ULL);
+  dev.Write(VirtioMmioDevice::kRegConfigBase, 4, 0xCAFE'BABEULL);
+  EXPECT_EQ(dev.Peek(VirtioMmioDevice::kRegConfigBase, 4), 0xCAFE'BABEULL);
+
+  // Configure Queue 0 (RX) and Queue 1 (TX).
+  constexpr uint64_t kRxDesc = kDramBase + 0x0000ULL;
+  constexpr uint64_t kRxAvail = kDramBase + 0x1000ULL;
+  constexpr uint64_t kRxUsed = kDramBase + 0x2000ULL;
+  constexpr uint64_t kTxDesc = kDramBase + 0x3000ULL;
+  constexpr uint64_t kTxAvail = kDramBase + 0x4000ULL;
+  constexpr uint64_t kTxUsed = kDramBase + 0x5000ULL;
+  constexpr uint64_t kIndirectTbl = kDramBase + 0x6000ULL;
+  constexpr uint64_t kPayloadA = kDramBase + 0x7000ULL;
+  constexpr uint64_t kPayloadB = kDramBase + 0x7100ULL;
+  constexpr uint64_t kRxBuf = kDramBase + 0x8000ULL;
+
+  SetupVirtioV2Queue(dev, 8U, kRxDesc, kRxAvail, kRxUsed, /*queue_idx=*/0U);
+  SetupVirtioV2Queue(dev, 8U, kTxDesc, kTxAvail, kTxUsed, /*queue_idx=*/1U);
+
+  // 2. Valid VIRTQ_DESC_F_INDIRECT chain on TX queue (2 chained indirect entries).
+  std::memcpy(bus.DramHostPtr(kPayloadA, 5), "hello", 5);
+  std::memcpy(bus.DramHostPtr(kPayloadB, 6), "_virt!", 6);
+  WriteVirtqDesc(bus, kIndirectTbl, 0U, kPayloadA, 5U, kVirtqDescFlagNext, 1U);
+  WriteVirtqDesc(bus, kIndirectTbl, 1U, kPayloadB, 6U, 0U, 0U);
+  WriteVirtqDesc(bus, kTxDesc, 0U, kIndirectTbl, 32U, kVirtqDescFlagIndirect, 0U);
+  WriteDramU16(bus, kTxAvail + 4ULL, 0U);
+  WriteDramU16(bus, kTxAvail + 2ULL, 1U);
+  dev.Write(kVirtioQueueNotify, 4, 1U);
+
+  ASSERT_EQ(backend->tx_messages.size(), 1U);
+  EXPECT_EQ(backend->tx_messages[0], "hello_virt!");
+  EXPECT_EQ(ReadDramU16(bus, kTxUsed + 2ULL), 1U);
+  EXPECT_EQ(dev.Read(kVirtioInterruptStatus, 4), VirtioMmioDevice::kIrqUsedRing);
+  dev.Write(kVirtioInterruptAck, 4, VirtioMmioDevice::kIrqUsedRing);
+
+  // 3. Reject malformed indirect descriptors cleanly (unaligned len, NEXT|INDIRECT,
+  //    nested INDIRECT, and cyclic indirect `next`).
+  uint16_t tx_avail_idx = 1U;
+  auto submit_bad_tx = [&](uint16_t slot, uint64_t addr, uint32_t len, uint16_t flags) {
+    WriteVirtqDesc(bus, kTxDesc, slot, addr, len, flags, 0U);
+    WriteDramU16(bus, kTxAvail + 4ULL + static_cast<uint64_t>(tx_avail_idx % 8U) * 2ULL, slot);
+    ++tx_avail_idx;
+    WriteDramU16(bus, kTxAvail + 2ULL, tx_avail_idx);
+    dev.Write(kVirtioQueueNotify, 4, 1U);
+  };
+
+  submit_bad_tx(1U, kIndirectTbl, 10U, kVirtqDescFlagIndirect);                       // len % 16
+  submit_bad_tx(2U, kIndirectTbl, 32U, kVirtqDescFlagIndirect | kVirtqDescFlagNext);  // NEXT+IND
+  WriteVirtqDesc(bus, kIndirectTbl, 0U, kIndirectTbl, 16U, kVirtqDescFlagIndirect, 0U);
+  submit_bad_tx(3U, kIndirectTbl, 16U, kVirtqDescFlagIndirect);                       // nested
+  WriteVirtqDesc(bus, kIndirectTbl, 0U, kPayloadA, 4U, kVirtqDescFlagNext, 1U);
+  WriteVirtqDesc(bus, kIndirectTbl, 1U, kPayloadB, 4U, kVirtqDescFlagNext, 0U);
+  submit_bad_tx(4U, kIndirectTbl, 32U, kVirtqDescFlagIndirect);  // cycle
+
+  EXPECT_EQ(backend->tx_messages.size(), 1U);
+  EXPECT_EQ(ReadDramU16(bus, kTxUsed + 2ULL), 1U);
+
+  // 4. Async host RX push via `WithLockedAccess` + SMC code-page notification.
+  bus.MarkCodePage(kRxBuf);
+  WriteVirtqDesc(bus, kRxDesc, 0U, kRxBuf, 64U, kVirtqDescFlagWrite, 0U);
+  WriteDramU16(bus, kRxAvail + 4ULL, 0U);
+  WriteDramU16(bus, kRxAvail + 2ULL, 1U);
+
+  bool rx_pushed = false;
+  dev.WithLockedAccess([&](VirtioTransportAccess& access) {
+    VirtqChain rx_chain;
+    ASSERT_TRUE(access.PopAvail(0U, rx_chain));
+    ASSERT_EQ(rx_chain.descs.size(), 1U);
+    const char msg[] = "async_rx";
+    ASSERT_TRUE(access.DmaWrite(rx_chain.descs[0].addr, msg, sizeof(msg) - 1U));
+    ASSERT_TRUE(access.PushUsed(0U, rx_chain.head_idx, sizeof(msg) - 1U));
+    access.RaiseUsedIrq();
+    rx_pushed = true;
+  });
+
+  EXPECT_TRUE(rx_pushed);
+  EXPECT_EQ(std::memcmp(bus.DramHostPtr(kRxBuf, 8), "async_rx", 8), 0);
+  EXPECT_EQ(ReadDramU16(bus, kRxUsed + 2ULL), 1U);
+  EXPECT_EQ(ReadDramU32(bus, kRxUsed + 8ULL), 8U);
+  ASSERT_EQ(invalidated_pages.size(), 1U);
+  EXPECT_EQ(invalidated_pages[0], kRxBuf);
+  EXPECT_TRUE(plic.SeipPending());
+  dev.Write(kVirtioInterruptAck, 4, VirtioMmioDevice::kIrqUsedRing);
+
+  // 5. Config-change IRQ increments `ConfigGeneration` and asserts bit 1.
+  dev.WithLockedAccess([](VirtioTransportAccess& access) { access.NotifyConfigChange(); });
+  EXPECT_EQ(dev.Read(kVirtioConfigGen, 4), 1ULL);
+  EXPECT_EQ(dev.Read(kVirtioInterruptStatus, 4), VirtioMmioDevice::kIrqConfigChange);
+  EXPECT_TRUE(plic.SeipPending());
+
+  // 6. `Device::Reset()` clears all queues, generation, status, and PLIC IRQ.
+  const uint32_t resets_before = backend->reset_count;
+  prism::Device& dev_iface = dev;
+  dev_iface.Reset();
+  EXPECT_EQ(backend->reset_count, resets_before + 1U);
+  EXPECT_EQ(dev.Read(kVirtioStatus, 4), 0ULL);
+  EXPECT_EQ(dev.Read(kVirtioConfigGen, 4), 0ULL);
+  EXPECT_EQ(dev.Read(kVirtioInterruptStatus, 4), 0ULL);
+  EXPECT_FALSE(plic.SeipPending());
+  dev.Write(kVirtioQueueSel, 4, 0U);
+  EXPECT_EQ(dev.Read(kVirtioQueueReady, 4), 0ULL);
+  dev.Write(kVirtioQueueSel, 4, 1U);
+  EXPECT_EQ(dev.Read(kVirtioQueueReady, 4), 0ULL);
 }
 
 }  // namespace

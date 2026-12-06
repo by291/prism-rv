@@ -1,0 +1,597 @@
+// =============================================================================
+// devices/virtio_mmio.cpp — Generic VirtIO-MMIO v2 Transport Implementation
+// =============================================================================
+
+#include "devices/virtio_mmio.hpp"
+
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <utility>
+#include <vector>
+
+#include "core/types.hpp"
+
+namespace prism {
+namespace {
+
+constexpr uint64_t kDescBytes = 16ULL;
+
+void SetLowU32(uint64_t& reg, uint32_t lo) noexcept {
+  reg = (reg & 0xFFFF'FFFF'0000'0000ULL) | static_cast<uint64_t>(lo);
+}
+
+void SetHighU32(uint64_t& reg, uint32_t hi) noexcept {
+  reg = (reg & 0x0000'0000'FFFF'FFFFULL) | (static_cast<uint64_t>(hi) << 32);
+}
+
+// Atomically loads a 16-bit virtqueue ring index (`avail->idx`) with acquire
+// semantics so subsequent descriptor and payload reads observe guest writes
+// published before the index update (VirtIO 1.2 §2.7). Falls back to `memcpy`
+// plus an acquire fence when a malformed guest passes an unaligned ring base.
+bool AtomicLoadRingU16Acquire(const AddressSpace& bus, uint64_t paddr, uint16_t& out) noexcept {
+  uint8_t* ptr = bus.DramHostPtr(paddr, sizeof(uint16_t));
+  if (ptr == nullptr) {
+    return false;
+  }
+
+  if ((reinterpret_cast<uintptr_t>(ptr) % alignof(uint16_t)) == 0U) {
+    out = std::atomic_ref<uint16_t>(*reinterpret_cast<uint16_t*>(ptr))
+              .load(std::memory_order_acquire);
+    return true;
+  }
+
+  std::memcpy(&out, ptr, sizeof(out));
+  std::atomic_thread_fence(std::memory_order_acquire);
+  return true;
+}
+
+// Atomically publishes a 16-bit virtqueue ring index (`used->idx`) with release
+// semantics so remote harts observing the new index are guaranteed to see the
+// preceding DMA payload and `used.ring` entry writes.
+bool AtomicStoreRingU16Release(AddressSpace& bus, uint64_t paddr, uint16_t val) noexcept {
+  uint8_t* ptr = bus.DramHostPtr(paddr, sizeof(uint16_t));
+  if (ptr == nullptr) {
+    return false;
+  }
+
+  if ((reinterpret_cast<uintptr_t>(ptr) % alignof(uint16_t)) == 0U) {
+    std::atomic_ref<uint16_t>(*reinterpret_cast<uint16_t*>(ptr))
+        .store(val, std::memory_order_release);
+    return true;
+  }
+
+  std::atomic_thread_fence(std::memory_order_release);
+  std::memcpy(ptr, &val, sizeof(val));
+  return true;
+}
+
+}  // namespace
+
+// =============================================================================
+// VirtioTransportAccess
+// =============================================================================
+
+bool VirtioTransportAccess::QueueReady(uint32_t queue_idx) const noexcept {
+  return dev_.QueueReadyLocked(queue_idx);
+}
+
+uint32_t VirtioTransportAccess::QueueSize(uint32_t queue_idx) const noexcept {
+  return dev_.QueueSizeLocked(queue_idx);
+}
+
+uint64_t VirtioTransportAccess::DriverFeatures() const noexcept {
+  return dev_.driver_features_;
+}
+
+bool VirtioTransportAccess::PopAvail(uint32_t queue_idx, VirtqChain& out_chain) {
+  return dev_.PopAvailLocked(queue_idx, out_chain);
+}
+
+bool VirtioTransportAccess::PushUsed(uint32_t queue_idx, uint16_t head_idx,
+                                     uint32_t bytes_written) {
+  return dev_.PushUsedLocked(queue_idx, head_idx, bytes_written);
+}
+
+void VirtioTransportAccess::RaiseUsedIrq() {
+  dev_.RaiseUsedIrqLocked();
+}
+
+void VirtioTransportAccess::NotifyConfigChange() {
+  dev_.NotifyConfigChangeLocked();
+}
+
+bool VirtioTransportAccess::DmaRead(uint64_t paddr, void* dst, size_t len) const {
+  return dev_.DmaReadLocked(paddr, dst, len);
+}
+
+bool VirtioTransportAccess::DmaWrite(uint64_t paddr, const void* src, size_t len) {
+  return dev_.DmaWriteLocked(paddr, src, len);
+}
+
+uint8_t* VirtioTransportAccess::DramHostPtr(uint64_t paddr, size_t len) const {
+  return dev_.bus_.DramHostPtr(paddr, len);
+}
+
+void VirtioTransportAccess::NotifyCodePages(uint64_t paddr, size_t len) const {
+  dev_.NotifyCodePagesLocked(paddr, len);
+}
+
+// =============================================================================
+// VirtioMmioDevice
+// =============================================================================
+
+VirtioMmioDevice::VirtioMmioDevice(AddressSpace& bus, Plic& plic, uint32_t irq,
+                                   std::unique_ptr<VirtioDeviceBackend> backend,
+                                   std::function<void(uint64_t paddr)> on_code_page_write)
+    : bus_(bus),
+      plic_(plic),
+      irq_(irq),
+      backend_(std::move(backend)),
+      on_code_page_write_(std::move(on_code_page_write)) {
+  if (backend_ != nullptr) {
+    const auto configs = backend_->QueueConfigs();
+    queues_.reserve(configs.size());
+    for (const VirtqueueConfig& cfg : configs) {
+      QueueState q{};
+      q.max_size = cfg.max_size;
+      queues_.push_back(q);
+    }
+  }
+}
+
+uint32_t VirtioMmioDevice::DeviceId() const noexcept {
+  std::lock_guard<std::mutex> lock(mu_);
+  return (backend_ != nullptr) ? backend_->DeviceId() : 0U;
+}
+
+void VirtioMmioDevice::Reset() {
+  std::lock_guard<std::mutex> lock(mu_);
+  ResetLocked();
+}
+
+void VirtioMmioDevice::ResetLocked() {
+  status_ = 0U;
+  device_features_sel_ = 0U;
+  driver_features_sel_ = 0U;
+  driver_features_ = 0ULL;
+  queue_sel_ = 0U;
+  interrupt_status_ = 0U;
+  config_generation_ = 0U;
+
+  for (QueueState& q : queues_) {
+    q.Reset();
+  }
+
+  if (backend_ != nullptr) {
+    backend_->OnReset();
+  }
+
+  // Strict lock hierarchy: `VirtioMmioDevice::mu_` -> `Plic::mu_`.
+  plic_.SetIrq(irq_, false);
+}
+
+void VirtioMmioDevice::NotifyCodePagesLocked(uint64_t paddr, size_t len) const {
+  if (len == 0U || !on_code_page_write_) {
+    return;
+  }
+
+  uint64_t page = paddr & ~kPageMask;
+  const uint64_t last_page = (paddr + static_cast<uint64_t>(len) - 1ULL) & ~kPageMask;
+  while (true) {
+    if (bus_.IsCodePage(page)) {
+      on_code_page_write_(page);
+    }
+    if (page == last_page) {
+      break;
+    }
+    page += kPageSize;
+  }
+}
+
+bool VirtioMmioDevice::DmaReadLocked(uint64_t paddr, void* dst, size_t len) const {
+  if (len == 0U) {
+    return true;
+  }
+
+  const uint8_t* src = bus_.DramHostPtr(paddr, len);
+  if (src == nullptr) {
+    return false;
+  }
+
+  std::memcpy(dst, src, len);
+  return true;
+}
+
+bool VirtioMmioDevice::DmaWriteLocked(uint64_t paddr, const void* src, size_t len) {
+  if (len == 0U) {
+    return true;
+  }
+
+  uint8_t* dst = bus_.DramHostPtr(paddr, len);
+  if (dst == nullptr) {
+    return false;
+  }
+
+  std::memcpy(dst, src, len);
+  NotifyCodePagesLocked(paddr, len);
+  return true;
+}
+
+bool VirtioMmioDevice::ReadDescAt(uint64_t table_paddr, uint16_t idx, VirtqDesc& out) const {
+  std::array<uint8_t, kDescBytes> raw{};
+  const uint64_t offset = static_cast<uint64_t>(idx) * kDescBytes;
+  if (table_paddr > ~uint64_t{0} - offset) {
+    return false;
+  }
+
+  if (!DmaReadLocked(table_paddr + offset, raw.data(), raw.size())) {
+    return false;
+  }
+
+  std::memcpy(&out.addr, raw.data() + 0U, sizeof(out.addr));
+  std::memcpy(&out.len, raw.data() + 8U, sizeof(out.len));
+  std::memcpy(&out.flags, raw.data() + 12U, sizeof(out.flags));
+  std::memcpy(&out.next, raw.data() + 14U, sizeof(out.next));
+  return true;
+}
+
+bool VirtioMmioDevice::ExpandIndirectTable(const VirtqDesc& indirect_desc,
+                                           std::vector<VirtqDesc>& out_descs) const {
+  // VirtIO 1.2 §2.7.5.3: indirect descriptor must not chain further in the main
+  // table and must size an exact, non-empty, bounded array of 16-byte descriptors.
+  if ((indirect_desc.flags & kDescFlagNext) != 0U || indirect_desc.len == 0U ||
+      (indirect_desc.len % kDescBytes) != 0U) {
+    return false;
+  }
+
+  const uint32_t entry_count = static_cast<uint32_t>(indirect_desc.len / kDescBytes);
+  if (entry_count == 0U || entry_count > kMaxIndirectDescriptors) {
+    return false;
+  }
+
+  uint16_t cur = 0U;
+  for (uint32_t step = 0U; step < entry_count; ++step) {
+    VirtqDesc desc{};
+    if (!ReadDescAt(indirect_desc.addr, cur, desc)) {
+      return false;
+    }
+
+    // Nested indirect tables are explicitly forbidden by VirtIO 1.2 §2.7.5.3.
+    if ((desc.flags & kDescFlagIndirect) != 0U) {
+      return false;
+    }
+
+    out_descs.push_back(desc);
+    if ((desc.flags & kDescFlagNext) == 0U) {
+      return true;
+    }
+
+    // Reject out-of-range links and descriptor cycles inside the indirect table.
+    if (desc.next >= entry_count || step + 1U == entry_count) {
+      return false;
+    }
+    cur = desc.next;
+  }
+
+  return false;
+}
+
+bool VirtioMmioDevice::CollectChainLocked(const QueueState& q, uint16_t head_idx,
+                                          std::vector<VirtqDesc>& out_descs) const {
+  out_descs.clear();
+  uint16_t cur = head_idx;
+
+  for (uint32_t step = 0U; step < q.num; ++step) {
+    if (cur >= q.num) {
+      out_descs.clear();
+      return false;
+    }
+
+    VirtqDesc desc{};
+    if (!ReadDescAt(q.desc, cur, desc)) {
+      out_descs.clear();
+      return false;
+    }
+
+    if ((desc.flags & kDescFlagIndirect) != 0U) {
+      if (!ExpandIndirectTable(desc, out_descs)) {
+        out_descs.clear();
+        return false;
+      }
+      return !out_descs.empty();
+    }
+
+    out_descs.push_back(desc);
+    if ((desc.flags & kDescFlagNext) == 0U) {
+      return !out_descs.empty();
+    }
+
+    if (step + 1U == q.num) {
+      out_descs.clear();
+      return false;
+    }
+    cur = desc.next;
+  }
+
+  out_descs.clear();
+  return false;
+}
+
+bool VirtioMmioDevice::QueueReadyLocked(uint32_t queue_idx) const noexcept {
+  return queue_idx < queues_.size() && queues_[queue_idx].ready && queues_[queue_idx].num > 0U;
+}
+
+uint32_t VirtioMmioDevice::QueueSizeLocked(uint32_t queue_idx) const noexcept {
+  return (queue_idx < queues_.size()) ? queues_[queue_idx].num : 0U;
+}
+
+bool VirtioMmioDevice::PopAvailLocked(uint32_t queue_idx, VirtqChain& out_chain) {
+  out_chain.descs.clear();
+  if (!QueueReadyLocked(queue_idx)) {
+    return false;
+  }
+
+  QueueState& q = queues_[queue_idx];
+
+  // `avail->idx` lives at offset +2 in the Driver Area (`QueueDriver`).
+  uint16_t avail_idx = 0U;
+  if (!AtomicLoadRingU16Acquire(bus_, q.driver + 2ULL, avail_idx)) {
+    return false;
+  }
+
+  if (q.last_avail_idx == avail_idx) {
+    return false;
+  }
+
+  const uint16_t avail_slot =
+      static_cast<uint16_t>(q.last_avail_idx % static_cast<uint16_t>(q.num));
+  uint16_t head_idx = 0U;
+  if (!DmaReadLocked(q.driver + 4ULL + static_cast<uint64_t>(avail_slot) * 2ULL, &head_idx,
+                     sizeof(head_idx))) {
+    return false;
+  }
+  ++q.last_avail_idx;
+
+  out_chain.head_idx = head_idx;
+  if (!CollectChainLocked(q, head_idx, out_chain.descs)) {
+    out_chain.descs.clear();
+    return false;
+  }
+
+  return true;
+}
+
+bool VirtioMmioDevice::PushUsedLocked(uint32_t queue_idx, uint16_t head_idx,
+                                      uint32_t bytes_written) {
+  if (!QueueReadyLocked(queue_idx)) {
+    return false;
+  }
+
+  const QueueState& q = queues_[queue_idx];
+  uint16_t used_idx = 0U;
+  if (!DmaReadLocked(q.device + 2ULL, &used_idx, sizeof(used_idx))) {
+    return false;
+  }
+
+  const uint16_t used_slot = static_cast<uint16_t>(used_idx % static_cast<uint16_t>(q.num));
+  const uint64_t elem_paddr = q.device + 4ULL + static_cast<uint64_t>(used_slot) * 8ULL;
+  const uint32_t elem_id = static_cast<uint32_t>(head_idx);
+  if (!DmaWriteLocked(elem_paddr + 0ULL, &elem_id, sizeof(elem_id)) ||
+      !DmaWriteLocked(elem_paddr + 4ULL, &bytes_written, sizeof(bytes_written))) {
+    return false;
+  }
+
+  // Publish `used->idx` with release semantics so DMA payload and `used.ring`
+  // writes (plus any SMC invalidations) are visible before `used->idx` advances.
+  const uint16_t next_used_idx = static_cast<uint16_t>(used_idx + 1U);
+  if (!AtomicStoreRingU16Release(bus_, q.device + 2ULL, next_used_idx)) {
+    return false;
+  }
+
+  NotifyCodePagesLocked(q.device + 2ULL, sizeof(next_used_idx));
+  return true;
+}
+
+void VirtioMmioDevice::RaiseUsedIrqLocked() {
+  interrupt_status_ |= kIrqUsedRing;
+  plic_.SetIrq(irq_, true);
+}
+
+void VirtioMmioDevice::NotifyConfigChangeLocked() {
+  ++config_generation_;
+  interrupt_status_ |= kIrqConfigChange;
+  plic_.SetIrq(irq_, true);
+}
+
+uint64_t VirtioMmioDevice::ReadLocked(uint64_t offset, uint8_t size) const {
+  if (!IsValidAccessSize(size) || offset >= kSize) {
+    return 0ULL;
+  }
+
+  // Device-specific config space (`0x100..0xFFF`) supports 1/2/4/8-byte reads.
+  if (offset >= kRegConfigBase) {
+    return (backend_ != nullptr) ? backend_->ReadConfig(offset - kRegConfigBase, size) : 0ULL;
+  }
+
+  // Standard VirtIO-MMIO v2 control registers require aligned 32-bit accesses.
+  if (size != 4U || (offset & 3ULL) != 0ULL) {
+    return 0ULL;
+  }
+
+  switch (offset) {
+    case kRegMagicValue:
+      return static_cast<uint64_t>(kMagicValue);
+
+    case kRegVersion:
+      return static_cast<uint64_t>(kVersion);
+
+    case kRegDeviceId:
+      return (backend_ != nullptr) ? static_cast<uint64_t>(backend_->DeviceId()) : 0ULL;
+
+    case kRegVendorId:
+      return static_cast<uint64_t>(kVendorIdQemu);
+
+    case kRegDeviceFeatures: {
+      if (backend_ == nullptr) {
+        return 0ULL;
+      }
+      const uint64_t features =
+          backend_->DeviceFeatures() | kFeatureVersion1 | kFeatureIndirectDesc;
+      if (device_features_sel_ == 0U) {
+        return static_cast<uint64_t>(static_cast<uint32_t>(features & 0xFFFF'FFFFULL));
+      }
+      if (device_features_sel_ == 1U) {
+        return static_cast<uint64_t>(static_cast<uint32_t>(features >> 32));
+      }
+      return 0ULL;
+    }
+
+    case kRegQueueNumMax:
+      return (queue_sel_ < queues_.size()) ? static_cast<uint64_t>(queues_[queue_sel_].max_size)
+                                           : 0ULL;
+
+    case kRegQueueReady:
+      return (queue_sel_ < queues_.size() && queues_[queue_sel_].ready) ? 1ULL : 0ULL;
+
+    case kRegInterruptStatus:
+      return static_cast<uint64_t>(interrupt_status_);
+
+    case kRegStatus:
+      return static_cast<uint64_t>(status_);
+
+    case kRegConfigGeneration:
+      return static_cast<uint64_t>(config_generation_);
+
+    default:
+      return 0ULL;
+  }
+}
+
+uint64_t VirtioMmioDevice::Read(uint64_t offset, uint8_t size) {
+  std::lock_guard<std::mutex> lock(mu_);
+  return ReadLocked(offset, size);
+}
+
+uint64_t VirtioMmioDevice::Peek(uint64_t offset, uint8_t size) {
+  std::lock_guard<std::mutex> lock(mu_);
+  return ReadLocked(offset, size);
+}
+
+void VirtioMmioDevice::Write(uint64_t offset, uint8_t size, uint64_t value) {
+  if (!IsValidAccessSize(size) || offset >= kSize) {
+    return;
+  }
+
+  std::lock_guard<std::mutex> lock(mu_);
+
+  if (offset >= kRegConfigBase) {
+    if (backend_ != nullptr) {
+      backend_->WriteConfig(offset - kRegConfigBase, size, value);
+    }
+    return;
+  }
+
+  if (size != 4U || (offset & 3ULL) != 0ULL) {
+    return;
+  }
+
+  const uint32_t val32 = static_cast<uint32_t>(value);
+
+  switch (offset) {
+    case kRegDeviceFeaturesSel:
+      device_features_sel_ = val32;
+      return;
+
+    case kRegDriverFeatures:
+      if (driver_features_sel_ == 0U) {
+        SetLowU32(driver_features_, val32);
+      } else if (driver_features_sel_ == 1U) {
+        SetHighU32(driver_features_, val32);
+      }
+      return;
+
+    case kRegDriverFeaturesSel:
+      driver_features_sel_ = val32;
+      return;
+
+    case kRegQueueSel:
+      queue_sel_ = val32;
+      return;
+
+    case kRegQueueNum:
+      if (queue_sel_ < queues_.size() && val32 > 0U && val32 <= queues_[queue_sel_].max_size) {
+        queues_[queue_sel_].num = val32;
+      }
+      return;
+
+    case kRegQueueReady:
+      if (queue_sel_ < queues_.size()) {
+        queues_[queue_sel_].ready = (val32 & 1U) != 0U;
+      }
+      return;
+
+    case kRegQueueNotify:
+      if (backend_ != nullptr && QueueReadyLocked(val32)) {
+        VirtioTransportAccess access(*this);
+        backend_->OnQueueNotify(val32, access);
+      }
+      return;
+
+    case kRegInterruptAck:
+      interrupt_status_ &= ~val32;
+      plic_.SetIrq(irq_, interrupt_status_ != 0U);
+      return;
+
+    case kRegStatus:
+      if (val32 == 0U) {
+        ResetLocked();
+        return;
+      }
+      status_ = val32 & 0xFFU;
+      return;
+
+    case kRegQueueDescLow:
+      if (queue_sel_ < queues_.size()) {
+        SetLowU32(queues_[queue_sel_].desc, val32);
+      }
+      return;
+
+    case kRegQueueDescHigh:
+      if (queue_sel_ < queues_.size()) {
+        SetHighU32(queues_[queue_sel_].desc, val32);
+      }
+      return;
+
+    case kRegQueueDriverLow:
+      if (queue_sel_ < queues_.size()) {
+        SetLowU32(queues_[queue_sel_].driver, val32);
+      }
+      return;
+
+    case kRegQueueDriverHigh:
+      if (queue_sel_ < queues_.size()) {
+        SetHighU32(queues_[queue_sel_].driver, val32);
+      }
+      return;
+
+    case kRegQueueDeviceLow:
+      if (queue_sel_ < queues_.size()) {
+        SetLowU32(queues_[queue_sel_].device, val32);
+      }
+      return;
+
+    case kRegQueueDeviceHigh:
+      if (queue_sel_ < queues_.size()) {
+        SetHighU32(queues_[queue_sel_].device, val32);
+      }
+      return;
+
+    default:
+      return;
+  }
+}
+
+}  // namespace prism
