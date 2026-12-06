@@ -37,10 +37,10 @@ struct JitBackendOptions {
 HostArch CurrentHostArch() noexcept;
 
 // Returns true iff this build includes a native JIT backend for the active
-// host architecture (`ARM64` today; `X86_64` once Phase 6B lands). Hosts
-// returning `false` remain fully functional in `IR_INTERP` mode.
+// host architecture (`ARM64` and `X86_64`). Hosts returning `false` remain
+// fully functional in `IR_INTERP` mode.
 inline constexpr bool HostHasJitBackend() noexcept {
-#if defined(PRISM_HOST_ARM64)
+#if defined(PRISM_HOST_ARM64) || defined(PRISM_HOST_X86_64)
   return true;
 #else
   return false;

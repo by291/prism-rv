@@ -178,7 +178,13 @@ if(_prism_host_arch MATCHES "^(arm64|aarch64)$")
   )
 elseif(_prism_host_arch MATCHES "^(x86_64|amd64)$")
   set(PRISM_HOST_ARCH_DEFINE PRISM_HOST_X86_64=1)
-  set(PRISM_JIT_BACKEND_SRCS)
+  set(PRISM_JIT_BACKEND_SRCS
+    src/jit/x86_64/trampoline.cpp
+    src/jit/x86_64/x86_64_backend.cpp
+    src/jit/x86_64/x86_64_folding.cpp
+    src/jit/x86_64/x86_64_lower.cpp
+    src/jit/x86_64/x86_64_stubs.cpp
+  )
 else()
   message(FATAL_ERROR "Unsupported host architecture '${CMAKE_SYSTEM_PROCESSOR}' for prism_jit.")
 endif()
@@ -310,7 +316,7 @@ target_link_libraries(prism_unit_tests PRIVATE
 
 gtest_discover_tests(prism_unit_tests)
 
-if(_prism_host_arch MATCHES "^(arm64|aarch64)$")
+if(_prism_host_arch MATCHES "^(arm64|aarch64|x86_64|amd64)$")
   add_executable(prism_diff_tests
     tests/diff/test_ir_vs_jit.cpp
   )
