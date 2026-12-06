@@ -340,8 +340,8 @@ Let `total_frame_bytes = AlignUp16(regalloc.spill_bytes_needed + regalloc.max_me
   - Pure `CompiledTb` vs `CachedTb` isolation.
 - **`test_core.cpp`**:
   - `Disassembler::DisassembleX86_64` and `Disassembler::DisassembleHost(HostArch::ARM64 / X86_64)` repeated + multi-threaded tests.
-- **Linux Native Verification via Temporary Lima VM**:
-  - Spin up a fresh, isolated temporary Lima Linux VM (e.g. `prism-linux-test` — never touching existing user VMs), natively compile & execute a Linux verification harness covering `jit_memory_linux.cpp` (`memfd_create` dual `RX`+`RW` mapping, `ExecBase() != WritableBase()`, `ToWritable()`, `WriteScope` no-op, I-cache flush, executable code invocation, `CodeCache::Emit`/`PatchBytes`/`ReadBytes`), and stop + delete the temporary VM cleanly afterward.
+- **Linux Native Verification via Dedicated Lima VM**:
+  - Create a fresh, dedicated Lima Linux VM (`prism-linux`, never touching existing user VMs), natively compile & execute a Linux verification harness covering `jit_memory_linux.cpp` (`memfd_create` dual `RX`+`RW` mapping, `ExecBase() != WritableBase()`, `ToWritable()`, `WriteScope` no-op, I-cache flush, executable code invocation, `CodeCache::Emit`/`PatchBytes`/`ReadBytes`), and stop (keep, do not delete) `prism-linux` afterward so future Linux / Phase 6 testing can reuse it.
 
 ### Track 7 Tests
 - **`test_reg_alloc.cpp`**:
@@ -363,5 +363,5 @@ Let `total_frame_bytes = AlignUp16(regalloc.spill_bytes_needed + regalloc.max_me
 
 1. **Two Tracks (Track 6 → Track 7)**: Implement, verify, and review Track 6 first, then Track 7 (matching our proven Tier 1 cadence).
 2. **`CodeCache::PatchU32` removal**: Fully replace with `CodeCache::PatchBytes` (and update the 2 unit test call sites + `Arm64Backend::PatchDirectJump`) so no 4-byte assumption survives anywhere in `CodeCache`.
-3. **Linux `jit_memory_linux.cpp` verification**: Spin up a dedicated temporary Lima Linux VM (`prism-linux-test`, leaving all existing user VMs untouched) during Track 6 verification to natively compile and execute `jit_memory_linux.cpp` + `code_cache.cpp` (dual-mapped `RX`/`RW` allocation, patching, and execution), then stop and delete the temporary VM cleanly afterward.
+3. **Linux `jit_memory_linux.cpp` verification**: Create a dedicated Lima Linux VM (`prism-linux`, leaving all existing user VMs untouched) during Track 6 verification to natively compile and execute `jit_memory_linux.cpp` + `code_cache.cpp` (dual-mapped `RX`/`RW` allocation, patching, and execution), then stop and retain `prism-linux` for future Linux / Phase 6 testing.
 4. **Spill-frame dynamic strategy**: Keep `kDefaultSpillFrameBytes = 512` in `enter_jit` (0% overhead on normal TBs), switch `exit_jit` to `mov sp, x29`, and emit `sub sp, x29, #total_frame_bytes` / restore `sub sp, x29, #512` only on rare mega-TBs (`512 < total_frame_bytes <= 32768`).
