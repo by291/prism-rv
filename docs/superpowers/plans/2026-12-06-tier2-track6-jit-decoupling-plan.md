@@ -54,6 +54,6 @@
 
 ## Task 4 — Native Linux Lima VM Verification (`jit_memory_linux.cpp`) + Full macOS Verification + Fresh `pro` Code Review
 
-1. Start local Lima VM `coro-http`, natively compile & run a Linux verification test against `src/jit/jit_memory_linux.cpp` + `src/jit/code_cache.cpp` (verifying `memfd_create` dual `RX`/`RW` mapping, `ExecBase() != WritableBase()`, `ToWritable()`, `PatchBytes`/`ReadBytes`, I-cache flush, and direct execution of emitted Linux host code), then stop `coro-http` cleanly.
+1. Spin up a dedicated temporary Lima Linux VM (`prism-linux-test`, leaving existing user VMs untouched), natively compile & run a Linux verification test against `src/jit/jit_memory_linux.cpp` + `src/jit/code_cache.cpp` (verifying `memfd_create` dual `RX`/`RW` mapping, `ExecBase() != WritableBase()`, `ToWritable()`, `PatchBytes`/`ReadBytes`, I-cache flush, and direct execution of emitted Linux host code), then stop and delete `prism-linux-test` cleanly.
 2. Run `clang-format --dry-run --Werror`, Release CTest, Debug CTest, ASan+UBSan CTest, 430 fast system tests, and `test_xv6_smp.py`.
 3. Dispatch a fresh `pro` whole-branch code reviewer across Track 6 commits against `docs/superpowers/specs/2026-12-06-tier2-cross-platform-jit-design.md`, fix any Critical/Important issues immediately, re-verify, report completion + any Minor items to the user, and **STOP** awaiting explicit confirmation before Track 7.
