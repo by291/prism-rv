@@ -1,3 +1,5 @@
+#pragma once
+
 // =============================================================================
 // core/runtime_helpers.hpp — Unified 4-Arg C-ABI Runtime Helpers & Packing
 // =============================================================================
@@ -18,8 +20,6 @@
 // 3. HEADER HYGIENE: forward-declares `CpuState` and `MemWidth` so `prism_core`
 //    remains strictly decoupled from `ir/`.
 // =============================================================================
-
-#pragma once
 
 #include <cstdint>
 #include <functional>

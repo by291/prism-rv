@@ -1,3 +1,5 @@
+#pragma once
+
 // =============================================================================
 // frontend/trans_context.hpp — Per-Extension Translator Context & Dispatch
 // =============================================================================
@@ -17,8 +19,6 @@
 //    through `emit_trap_exit(ctx, ExceptionCode::IllegalInstruction, inst.raw)`
 //    so every resulting `IrBlock` remains structurally valid under `verify_ir`.
 // =============================================================================
-
-#pragma once
 
 #include <cstdint>
 

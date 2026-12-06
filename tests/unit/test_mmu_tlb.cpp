@@ -83,7 +83,7 @@ void MapSv394k(AddressSpace& bus, uint64_t l2_pt, uint64_t l1_pt, uint64_t l0_pt
 
 // Simple mock MMIO device recording every access for verification.
 class MockMmioDevice final : public Device {
-public:
+  public:
     struct Access {
         bool is_write = false;
         uint64_t offset = 0;

@@ -1,3 +1,5 @@
+#pragma once
+
 // =============================================================================
 // devices/clint.hpp — Core Local Interruptor (CLINT) for Timer & Software IRQs
 // =============================================================================
@@ -19,8 +21,6 @@
 //    (unsigned 64-bit comparison).
 // =============================================================================
 
-#pragma once
-
 #include <cstdint>
 #include <limits>
 
@@ -30,7 +30,7 @@ namespace prism {
 
 // QEMU `virt` Core Local Interruptor driving `MSIP` and `MTIP` for hart 0.
 class Clint final : public Device {
-public:
+  public:
     static constexpr uint64_t kBaseAddr = 0x0200'0000ULL;
     static constexpr uint64_t kSize = 0x10000ULL;
 
@@ -51,7 +51,7 @@ public:
     uint64_t Read(uint64_t offset, uint8_t size) override;
     void Write(uint64_t offset, uint8_t size, uint64_t value) override;
 
-private:
+  private:
     uint32_t msip_ = 0U;
     uint64_t mtimecmp_ = std::numeric_limits<uint64_t>::max();
     uint64_t mtime_ = 0ULL;

@@ -1,3 +1,5 @@
+#pragma once
+
 // =============================================================================
 // jit/jit_backend.hpp — Abstract JIT Compilation Backend & Compiled TB Metadata
 // =============================================================================
@@ -10,8 +12,6 @@
 //   - `JitBackend` compiles a verified/optimized `IrBlock` into a `CodeCache`
 //     and patches direct exit branches in place for zero-dispatcher chaining.
 // =============================================================================
-
-#pragma once
 
 #include <cstddef>
 #include <cstdint>
@@ -44,7 +44,7 @@ struct CompiledTb {
 
 // Target-specific JIT compiler backend interface.
 class JitBackend {
-public:
+  public:
     virtual ~JitBackend() = default;
 
     // Lowers `block` into executable host machine code inside `cache`.

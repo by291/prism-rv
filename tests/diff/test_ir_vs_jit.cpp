@@ -275,7 +275,7 @@ void MapSv394k(AddressSpace& bus, uint64_t l2_pt, uint64_t l1_pt, uint64_t l0_pt
 }
 
 class MockMmioDevice final : public Device {
-public:
+  public:
     uint64_t Read(uint64_t offset, uint8_t size) override {
         reads.push_back({offset, size});
         uint64_t val = 0;

@@ -49,7 +49,7 @@ void HandleSigint(int /*signum*/) noexcept {
 // RAII terminal guard disabling canonical line buffering & host echo ONLY when
 // stdin is an interactive TTY, ensuring piped headless runs never fail ioctls.
 class RawTerminalGuard {
-public:
+  public:
     explicit RawTerminalGuard(bool enable_stdin) {
         if (!enable_stdin || ::isatty(STDIN_FILENO) != 1) {
             return;
@@ -93,7 +93,7 @@ public:
 
     bool Active() const noexcept { return active_; }
 
-private:
+  private:
     struct termios orig_termios_{};
     struct sigaction prev_sigint_{};
     bool active_ = false;

@@ -93,7 +93,7 @@ extern "C" uint64_t VerifyAbiAndAlignmentCb(prism::CpuState* cpu, uint64_t arg1)
 }
 
 class MockJitBackend final : public prism::JitBackend {
-public:
+  public:
     prism::CompiledTb Compile(const prism::IrBlock& block, prism::CodeCache& cache) override {
         prism::CompiledTb tb{};
         const uint32_t nop_insn = 0xD503201FU;

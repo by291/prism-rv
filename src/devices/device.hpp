@@ -1,3 +1,5 @@
+#pragma once
+
 // =============================================================================
 // devices/device.hpp — Abstract Memory-Mapped I/O (MMIO) Device Interface
 // =============================================================================
@@ -11,15 +13,13 @@
 //     write relative to the device's registered base address.
 // =============================================================================
 
-#pragma once
-
 #include <cstdint>
 
 namespace prism {
 
 // Abstract interface for memory-mapped I/O peripherals attached to `AddressSpace`.
 class Device {
-public:
+  public:
     virtual ~Device() = default;
 
     // Reads `size` bytes (`1`, `2`, `4`, or `8`) at byte `offset` within the device.

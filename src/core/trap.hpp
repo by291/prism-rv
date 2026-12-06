@@ -1,3 +1,5 @@
+#pragma once
+
 // =============================================================================
 // core/trap.hpp — RISC-V Trap Causes & Privilege Transition Declarations
 // =============================================================================
@@ -11,8 +13,7 @@
 // - `cpu_state.hpp` includes `trap.hpp`, so `trap.hpp` forward-declares
 //   `CpuState` and `CsrBank` rather than including `cpu_state.hpp` or
 //   `csr.hpp`.
-
-#pragma once
+// =============================================================================
 
 #include <cstdint>
 #include <optional>
@@ -59,9 +60,9 @@ enum class InterruptCode : uint64_t {
 // Kept strictly standard-layout and trivially copyable because `TrapCause` is
 // embedded directly inside `CpuState` for offset-based ARM64 JIT inspection.
 struct TrapCause {
-    bool is_interrupt = false;
-    uint64_t code = 0;
-    uint64_t tval = 0;
+    bool is_interrupt = false;  // True for asynchronous interrupt (mcause[63] = 1)
+    uint64_t code = 0;          // Architectural exception or interrupt code
+    uint64_t tval = 0;          // Faulting address, raw instruction, or 0
 
     static constexpr TrapCause Exception(ExceptionCode exc, uint64_t trap_val = 0) noexcept {
         return TrapCause{false, static_cast<uint64_t>(exc), trap_val};

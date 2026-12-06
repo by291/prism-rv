@@ -343,7 +343,7 @@ TEST(CsrTrapTest, NonDelegatedTrapMretAndPendingInterruptPriority) {
     ASSERT_TRUE(csrs.Write(prism::csr::kStimecmp, cpu, 100ULL, context_changed));
 
     EXPECT_FALSE(
-        prism::CheckPendingInterrupt(cpu, csrs).has_value());  // Delegated to S, in M-mode.
+        prism::CheckPendingInterrupt(cpu, csrs).has_value());    // Delegated to S, in M-mode.
     cpu.priv = PrivMode::User;
     const auto u_irq = prism::CheckPendingInterrupt(cpu, csrs);  // Enabled in U even if SIE==0.
     ASSERT_TRUE(u_irq.has_value());

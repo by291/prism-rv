@@ -41,7 +41,7 @@ enum class IsaExt : uint32_t {
 // Parsed RISC-V ISA configuration controlling instruction decoding, CSR access
 // gating, and the read-only `misa` CSR value.
 class IsaConfig {
-public:
+  public:
     IsaConfig() = default;
 
     // Parses a canonical RV64 ISA string such as:
@@ -66,7 +66,7 @@ public:
     bool HasUser() const noexcept { return has_user_; }
     uint64_t ExtensionMask() const noexcept { return ext_mask_; }
 
-private:
+  private:
     uint64_t ext_mask_ = 0;
     bool has_supervisor_ = true;
     bool has_user_ = true;

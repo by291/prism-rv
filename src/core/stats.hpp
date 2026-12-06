@@ -16,13 +16,13 @@ namespace prism {
 // Runtime execution counters reported via `--stats` and used to verify
 // SoftTLB hit rate and direct/indirect block-chaining behavior.
 struct ExecStats {
-    uint64_t guest_insns = 0;
-    uint64_t tbs_compiled = 0;
-    uint64_t tlb_hits = 0;
-    uint64_t tlb_misses = 0;
-    uint64_t direct_chain_hits = 0;
-    uint64_t indirect_cache_hits = 0;
-    uint64_t code_cache_flushes = 0;
+    uint64_t guest_insns = 0;          // Total retired RISC-V guest instructions
+    uint64_t tbs_compiled = 0;         // Total Translation Blocks compiled into CodeCache
+    uint64_t tlb_hits = 0;             // Inline SoftTLB fast-path hits
+    uint64_t tlb_misses = 0;           // SoftTLB slow-path misses (page walk / MMIO / cross-page)
+    uint64_t direct_chain_hits = 0;    // Patched direct block-chaining edges installed
+    uint64_t indirect_cache_hits = 0;  // Inline ARM64 JumpCache hits on ExitIndirect
+    uint64_t code_cache_flushes = 0;   // Full CodeCache flushes (SMC / exhaustion)
 
     double TlbHitRate() const noexcept {
         const uint64_t total = tlb_hits + tlb_misses;

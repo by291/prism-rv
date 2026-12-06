@@ -1,3 +1,5 @@
+#pragma once
+
 // =============================================================================
 // ir/ir_verifier.hpp — Structural & Dataflow Verifier for Flat IR
 // =============================================================================
@@ -12,8 +14,6 @@
 //     with no unreachable instructions trailing a mid-block `Exit*` op.
 //   - Every referenced source/argument temporary defined strictly before use.
 // =============================================================================
-
-#pragma once
 
 #include <string>
 

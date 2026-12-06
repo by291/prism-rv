@@ -1,3 +1,5 @@
+#pragma once
+
 // =============================================================================
 // mmu/address_space.hpp — Physical Memory Map, DRAM Backing, and Code-Page Set
 // =============================================================================
@@ -24,8 +26,6 @@
 //    any write inside a marked page triggers `is_code_page(paddr) == true`.
 // =============================================================================
 
-#pragma once
-
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -44,7 +44,7 @@ struct MmioRegion {
 // Guest physical bus owning main DRAM, MMIO device windows, and the compiled
 // code-page bitmap.
 class AddressSpace {
-public:
+  public:
     explicit AddressSpace(uint64_t dram_base, size_t dram_size);
 
     // Attaches a non-null MMIO `Device` covering `[base, base + size)`.
@@ -84,7 +84,7 @@ public:
     uint64_t DramBase() const noexcept { return dram_base_; }
     size_t DramSize() const noexcept { return dram_.size(); }
 
-private:
+  private:
     const MmioRegion* FindMmioRegion(uint64_t paddr, size_t len) const noexcept;
     bool CodePageSlot(uint64_t paddr, size_t& word_idx, uint64_t& bit_mask) const noexcept;
 

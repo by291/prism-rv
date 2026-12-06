@@ -1,3 +1,5 @@
+#pragma once
+
 // =============================================================================
 // jit/reg_alloc.hpp — Target-Agnostic Linear-Scan Register Allocator
 // =============================================================================
@@ -28,8 +30,6 @@
 //    `target.caller_saved` first and fall back to `target.callee_saved` before
 //    spilling.
 // =============================================================================
-
-#pragma once
 
 #include <cstdint>
 #include <vector>

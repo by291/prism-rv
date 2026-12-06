@@ -781,7 +781,7 @@ TEST(MachineElfTest, FenceIWithoutSmcPreservesCodeCacheAndTracksTlbHits) {
 }
 
 class ScopedStdinRedirect {
-public:
+  public:
     ScopedStdinRedirect() : saved_stdin_(::dup(STDIN_FILENO)) {}
 
     ~ScopedStdinRedirect() {
@@ -818,7 +818,7 @@ public:
         return true;
     }
 
-private:
+  private:
     int saved_stdin_ = -1;
     int pipe_write_fd_ = -1;
 };

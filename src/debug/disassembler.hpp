@@ -1,3 +1,5 @@
+#pragma once
+
 // =============================================================================
 // debug/disassembler.hpp — Capstone RV64 & ARM64 Disassembler Wrapper
 // =============================================================================
@@ -7,8 +9,6 @@
 //   - `disassemble_rv64`: decodes little-endian RV64GC/RVC guest machine bytes.
 //   - `disassemble_arm64`: decodes emitted AArch64 host JIT machine code.
 // =============================================================================
-
-#pragma once
 
 #include <cstddef>
 #include <cstdint>
@@ -20,7 +20,7 @@ namespace prism {
 
 // Stateless `capstone`-backed disassembler for guest RV64 and host ARM64 code.
 class Disassembler {
-public:
+  public:
     // Disassembles `size` bytes of RV64 + RVC guest machine code starting at `start_pc`.
     static std::string DisassembleRv64(const uint8_t* code, size_t size, Addr start_pc);
 

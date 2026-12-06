@@ -1,3 +1,5 @@
+#pragma once
+
 // =============================================================================
 // jit/tb_cache.hpp — Translation Block Cache, Direct Chaining, & JumpCache
 // =============================================================================
@@ -24,8 +26,6 @@
 //       * `flush_all()`: resets `CodeCache`, clears `phys_map_`, `vaddr_slots_`,
 //         and `jump_cache_` (called on `fence.i`, SMC, or cache exhaustion).
 // =============================================================================
-
-#pragma once
 
 #include <array>
 #include <cstddef>
@@ -93,7 +93,7 @@ struct TbKeyHash {
 
 // Manages compiled Translation Blocks, direct branch chaining, and `JumpCache`.
 class TbCache {
-public:
+  public:
     explicit TbCache(CodeCache& code_cache, JitBackend& backend, ExecStats* stats = nullptr);
 
     TbCache(const TbCache&) = delete;
@@ -136,7 +136,7 @@ public:
         return static_cast<size_t>((vaddr >> 1) & kJumpCacheIndexMask);
     }
 
-private:
+  private:
     struct VaddrSlot {
         uint64_t vaddr = 0;
         uint64_t gen = 0;

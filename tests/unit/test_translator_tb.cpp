@@ -165,7 +165,7 @@ constexpr uint32_t EncodeSfenceVma(RegIdx rs1, RegIdx rs2) {
 }
 
 class CodeStreamWriter {
-public:
+  public:
     CodeStreamWriter(AddressSpace& bus, uint64_t start_paddr) : bus_(bus), cursor_(start_paddr) {}
 
     void Emit16(uint16_t hw) {
@@ -180,7 +180,7 @@ public:
 
     uint64_t Cursor() const noexcept { return cursor_; }
 
-private:
+  private:
     AddressSpace& bus_;
     uint64_t cursor_;
 };
@@ -213,7 +213,7 @@ IrRuntimeHooks MakeRealIrHooks() {
 }
 
 class MockMmioDevice final : public Device {
-public:
+  public:
     uint64_t Read(uint64_t offset, uint8_t size) override {
         last_read_offset = offset;
         last_read_size = size;
@@ -515,7 +515,7 @@ TEST(TranslatorTbTest, Rv64aLrScSuccessFailureAndAmoExecution) {
         code.Emit32(EncodeAmo(0x02U, false, false, 0, 11, 3U, 10));  // +0x200: lr.d x10, (x11)
         code.Emit32(0x00000073U);                                    // +0x204: ecall
         code.Emit32(
-            EncodeAmo(0x03U, false, false, 13, 11, 3U, 12));  // +0x208: sc.d x12, x13, (x11)
+            EncodeAmo(0x03U, false, false, 13, 11, 3U, 12));         // +0x208: sc.d x12, x13, (x11)
 
         // Trap handler at +0x300: mepc += 4, mret.
         CodeStreamWriter handler(h.bus, kDramBase + 0x300ULL);

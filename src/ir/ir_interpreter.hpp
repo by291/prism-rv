@@ -1,3 +1,5 @@
+#pragma once
+
 // =============================================================================
 // ir/ir_interpreter.hpp — Reference Platform-Independent Flat IR Interpreter
 // =============================================================================
@@ -7,8 +9,6 @@
 // clean reference oracle (`--exec=ir-interp` and IR-vs-ARM64-JIT differential
 // tests); all guest ISA semantics reside solely in `src/frontend/`.
 // =============================================================================
-
-#pragma once
 
 #include <cstdint>
 #include <functional>

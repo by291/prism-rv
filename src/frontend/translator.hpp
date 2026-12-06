@@ -1,3 +1,5 @@
+#pragma once
+
 // =============================================================================
 // frontend/translator.hpp — Translation Block (TB) Driver
 // =============================================================================
@@ -16,8 +18,6 @@
 //     reports exact second-page `tval` (`pc + 2`) if page 2 faults on fetch.
 // =============================================================================
 
-#pragma once
-
 #include <cstdint>
 
 #include "core/cpu_state.hpp"
@@ -32,7 +32,7 @@ namespace prism {
 
 // Frontend Translation Block driver producing verified, optimized `IrBlock`s.
 class Translator {
-public:
+  public:
     Translator(const IsaConfig& isa, const RuntimeHelperTable& helpers, uint32_t max_tb_insns = 64);
 
     // Translates one guest Translation Block starting at `start_pc`.
@@ -44,7 +44,7 @@ public:
 
     uint32_t MaxTbInsns() const noexcept { return max_tb_insns_; }
 
-private:
+  private:
     IsaConfig isa_;
     RuntimeHelperTable helpers_;
     uint32_t max_tb_insns_;

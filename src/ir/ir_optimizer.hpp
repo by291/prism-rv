@@ -1,3 +1,5 @@
+#pragma once
+
 // =============================================================================
 // ir/ir_optimizer.hpp — Intra-TB Flat IR Optimizer
 // =============================================================================
@@ -14,8 +16,6 @@
 //   4. Dead code elimination (DCE) preserving all side-effecting ops (including
 //      unused `GuestLoad`s for trap/MMIO fidelity) and compacting live temps.
 // =============================================================================
-
-#pragma once
 
 #include "ir/ir_block.hpp"
 

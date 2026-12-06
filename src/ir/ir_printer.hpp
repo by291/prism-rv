@@ -1,3 +1,5 @@
+#pragma once
+
 // =============================================================================
 // ir/ir_printer.hpp — Deterministic Human-Readable IR Disassembly Printer
 // =============================================================================
@@ -6,8 +8,6 @@
 // and the `--dump-ir` diagnostic flag. Gracefully handles invalid/unverified
 // temporary IDs or enum values so callers can inspect broken IR during testing.
 // =============================================================================
-
-#pragma once
 
 #include <string>
 

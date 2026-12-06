@@ -1,3 +1,5 @@
+#pragma once
+
 // =============================================================================
 // ir/ir_block.hpp — Flat IR Instruction & Translation Block Representation
 // =============================================================================
@@ -31,8 +33,6 @@
 //                   All C-ABI helpers follow:
 //                   `uint64_t fn(CpuState*, uint64_t a0, a1, a2, a3)`.
 // =============================================================================
-
-#pragma once
 
 #include <cstdint>
 #include <vector>

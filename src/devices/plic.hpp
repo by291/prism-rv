@@ -1,3 +1,5 @@
+#pragma once
+
 // =============================================================================
 // devices/plic.hpp — RISC-V Platform-Level Interrupt Controller (PLIC)
 // =============================================================================
@@ -24,8 +26,6 @@
 //    return `0` / no-op to prevent accidental multi-register claim side effects.
 // =============================================================================
 
-#pragma once
-
 #include <array>
 #include <cstdint>
 
@@ -35,7 +35,7 @@ namespace prism {
 
 // QEMU `virt` Platform-Level Interrupt Controller driving `MEIP` and `SEIP`.
 class Plic final : public Device {
-public:
+  public:
     static constexpr uint64_t kBaseAddr = 0x0C00'0000ULL;
     static constexpr uint64_t kSize = 0x0400'0000ULL;
 
@@ -64,7 +64,7 @@ public:
     uint64_t Read(uint64_t offset, uint8_t size) override;
     void Write(uint64_t offset, uint8_t size, uint64_t value) override;
 
-private:
+  private:
     uint32_t HighestPendingIrq(uint32_t ctx) const noexcept;
     uint32_t ClaimIrq(uint32_t ctx) noexcept;
     void CompleteIrq(uint32_t ctx, uint32_t irq) noexcept;

@@ -1,3 +1,5 @@
+#pragma once
+
 // =============================================================================
 // ir/ir_op.hpp — Platform-Independent Flat IR Opcode Definitions & Semantics
 // =============================================================================
@@ -20,8 +22,6 @@
 //    control-flow/exit barriers (`BranchCond`, `ExitDirect`, `ExitIndirect`)
 //    act as strict flush boundaries for intra-TB guest GPR caching.
 // =============================================================================
-
-#pragma once
 
 #include <cstdint>
 #include <limits>

@@ -1,3 +1,5 @@
+#pragma once
+
 // =============================================================================
 // jit/code_cache.hpp — Bump-Allocated Executable JIT Code Cache
 // =============================================================================
@@ -13,8 +15,6 @@
 //     `Arm64Trampoline` owns separate `JitMemory` and is never affected.
 // =============================================================================
 
-#pragma once
-
 #include <cstddef>
 #include <cstdint>
 
@@ -24,7 +24,7 @@ namespace prism {
 
 // Contiguous bump-allocated executable code buffer for compiled TBs.
 class CodeCache {
-public:
+  public:
     static constexpr size_t kDefaultCapacityBytes = 64ULL * 1024ULL * 1024ULL;
 
     explicit CodeCache(size_t capacity_bytes = kDefaultCapacityBytes);
@@ -51,7 +51,7 @@ public:
     // Returns `true` iff `addr` falls within `[base(), base() + capacity_bytes())`.
     bool Contains(const void* addr) const noexcept;
 
-private:
+  private:
     JitMemory memory_;     // Underlying `MAP_JIT` executable buffer.
     size_t capacity_ = 0;  // Requested logical capacity in bytes (`<= memory_.size()`).
     size_t used_ = 0;      // Current bump offset in bytes.

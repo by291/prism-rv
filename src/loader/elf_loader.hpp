@@ -1,3 +1,5 @@
+#pragma once
+
 // =============================================================================
 // loader/elf_loader.hpp — RV64 ELF64 Executable Loader (`elfio`)
 // =============================================================================
@@ -7,8 +9,6 @@
 // the `tohost` symbol address from `.symtab` for `riscv-tests` HTIF exit
 // detection.
 // =============================================================================
-
-#pragma once
 
 #include <optional>
 #include <string>

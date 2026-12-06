@@ -171,7 +171,7 @@ std::vector<LiveInterval> BuildLiveIntervals(const IrBlock& block) {
 
 // Encapsulates free-register tracking and Poletto & Sarkar active-list state.
 class LinearScanState {
-public:
+  public:
     explicit LinearScanState(const TargetRegInfo& target)
         : target_(target),
           caller_in_use_(target.caller_saved.size(), false),
@@ -233,7 +233,7 @@ public:
         });
     }
 
-private:
+  private:
     bool TryTakeFromPool(bool use_callee, size_t interval_idx, size_t end,
                          IntervalAssignment& out) {
         const std::vector<PhysReg>& pool = use_callee ? target_.callee_saved : target_.caller_saved;

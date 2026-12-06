@@ -1,3 +1,5 @@
+#pragma once
+
 // =============================================================================
 // frontend/decode_table.hpp — Declarative 32-Bit RISC-V Decode Tables
 // =============================================================================
@@ -13,8 +15,6 @@
 // Adding Phase 2+ extensions (`F`/`D`, `Zbb`, `V`) only requires appending a new
 // `constexpr` table without modifying existing extension tables or decoder loops.
 // =============================================================================
-
-#pragma once
 
 #include <array>
 #include <cstdint>

@@ -1,3 +1,5 @@
+#pragma once
+
 // =============================================================================
 // mmu/soft_tlb.hpp — Direct-Mapped Software TLB for ARM64 JIT & Sv39 MMU
 // =============================================================================
@@ -27,8 +29,6 @@
 //    therefore MUST belong to the exact same `page_vaddr -> page_host_ptr`
 //    mapping; installing a colliding page evicts all prior tags in that slot.
 // =============================================================================
-
-#pragma once
 
 #include <array>
 #include <cstddef>
@@ -64,7 +64,7 @@ static_assert(offsetof(SoftTlbEntry, host_addend) == 24);
 
 // Fixed 1024-entry direct-mapped software TLB caching 4 KiB guest RAM pages.
 class SoftTlb {
-public:
+  public:
     static constexpr size_t kSize = 1024;
     static constexpr size_t kIndexMask = kSize - 1U;
 
@@ -102,7 +102,7 @@ public:
         return static_cast<size_t>((vaddr >> kPageShift) & kIndexMask);
     }
 
-private:
+  private:
     void InstallTag(uint64_t vaddr, uint8_t* page_host_ptr,
                     uint64_t SoftTlbEntry::* tag_field) noexcept;
 

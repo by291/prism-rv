@@ -1,3 +1,5 @@
+#pragma once
+
 // =============================================================================
 // ir/ir_builder.hpp — Typed Builder for Flat Translation Block IR
 // =============================================================================
@@ -8,8 +10,6 @@
 // `guest_pc` and `insns_so_far` onto every emitted instruction for precise
 // mid-TB traps and maintains `IrBlock::temp_count` and `guest_insn_count`.
 // =============================================================================
-
-#pragma once
 
 #include <cstddef>
 #include <cstdint>
@@ -23,7 +23,7 @@ namespace prism {
 
 // Stateful flat-IR builder producing a single `IrBlock`.
 class IrBuilder {
-public:
+  public:
     explicit IrBuilder(Addr start_pc = 0);
 
     // Updates the guest PC and completed instruction count stamped onto all
@@ -74,7 +74,7 @@ public:
     IrBlock& MutableBlock() noexcept { return block_; }
     IrBlock TakeBlock() noexcept;
 
-private:
+  private:
     IrInst MakeBaseInst(IrOp op) const noexcept;
 
     IrBlock block_{};

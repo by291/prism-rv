@@ -1,3 +1,5 @@
+#pragma once
+
 // =============================================================================
 // mmu/mmu.hpp — RISC-V Sv39 Virtual Memory MMU & Cross-Page Access Engine
 // =============================================================================
@@ -35,8 +37,6 @@
 //    SoftTLB `write_tag`; stores into them invoke `on_code_page_write(page)`.
 // =============================================================================
 
-#pragma once
-
 #include <cstdint>
 #include <functional>
 
@@ -65,7 +65,7 @@ struct TranslateResult {
 
 // RISC-V Sv39 MMU coordinating `AddressSpace`, `SoftTlb`, and SMC callbacks.
 class Mmu {
-public:
+  public:
     Mmu(AddressSpace& bus, SoftTlb& tlb,
         std::function<void(uint64_t paddr)> on_code_page_write = {});
 
@@ -83,7 +83,7 @@ public:
     bool Store(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size, uint64_t val);
     bool Fetch(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size, uint64_t& out);
 
-private:
+  private:
     struct TlbContext {
         uint64_t satp = 0;
         PrivMode data_priv = PrivMode::Machine;

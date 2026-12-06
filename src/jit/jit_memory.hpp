@@ -1,3 +1,5 @@
+#pragma once
+
 // =============================================================================
 // jit/jit_memory.hpp — Executable MAP_JIT Memory & W^X Scope Abstraction
 // =============================================================================
@@ -13,8 +15,6 @@
 //     instructions become visible to instruction fetch immediately.
 // =============================================================================
 
-#pragma once
-
 #include <cstddef>
 #include <cstdint>
 
@@ -22,11 +22,11 @@ namespace prism {
 
 // Owns a page-aligned `MAP_JIT` executable memory region.
 class JitMemory {
-public:
+  public:
     // RAII guard disabling per-thread JIT write protection while in scope and
     // restoring execute-only protection when the outermost scope exits.
     class WriteScope {
-    public:
+      public:
         WriteScope() noexcept;
         ~WriteScope() noexcept;
 
@@ -52,7 +52,7 @@ public:
     // Synchronizes D-cache and invalidates I-cache over `[ptr, ptr + len)`.
     static void InvalidateIcache(void* ptr, size_t len) noexcept;
 
-private:
+  private:
     uint8_t* base_ = nullptr;  // Base virtual address of the `MAP_JIT` mapping.
     size_t size_ = 0;          // Page-aligned byte size of the mapping.
 };

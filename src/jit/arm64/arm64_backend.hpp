@@ -1,3 +1,5 @@
+#pragma once
+
 // =============================================================================
 // jit/arm64/arm64_backend.hpp — ARM64 JIT Compilation Backend (AsmJit)
 // =============================================================================
@@ -16,8 +18,6 @@
 //     `patch_direct_jump` for zero-dispatcher direct block chaining.
 // =============================================================================
 
-#pragma once
-
 #include "core/runtime_helpers.hpp"
 #include "ir/ir_block.hpp"
 #include "jit/arm64/trampoline.hpp"
@@ -28,7 +28,7 @@ namespace prism {
 
 // Apple Silicon / Darwin AAPCS64 JIT compilation backend.
 class Arm64Backend final : public JitBackend {
-public:
+  public:
     Arm64Backend(const Arm64Trampoline& trampoline, const RuntimeHelperTable& helpers);
 
     // Compiles `block` into executable ARM64 machine code inside `cache`.
@@ -39,7 +39,7 @@ public:
     // an unconditional direct branch to `target_entry` (validating +-128 MiB).
     void PatchDirectJump(CodeCache& cache, void* patch_addr, void* target_entry) override;
 
-private:
+  private:
     const Arm64Trampoline& trampoline_;
     RuntimeHelperTable helpers_;
 };

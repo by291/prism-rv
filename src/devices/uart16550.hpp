@@ -1,3 +1,5 @@
+#pragma once
+
 // =============================================================================
 // devices/uart16550.hpp — NS16550A Serial UART with RX FIFO & THRE Interrupts
 // =============================================================================
@@ -24,8 +26,6 @@
 // 3. `update_irq()` drives `plic_.set_irq(irq_, rx_irq || tx_irq)`.
 // =============================================================================
 
-#pragma once
-
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -37,7 +37,7 @@ namespace prism {
 
 // QEMU `virt` NS16550A-compatible serial controller attached to a `Plic` IRQ.
 class Uart16550 final : public Device {
-public:
+  public:
     static constexpr uint64_t kBaseAddr = 0x1000'0000ULL;
     static constexpr uint64_t kSize = 0x100ULL;
     static constexpr uint32_t kDefaultIrq = 10U;
@@ -73,7 +73,7 @@ public:
     uint64_t Read(uint64_t offset, uint8_t size) override;
     void Write(uint64_t offset, uint8_t size, uint64_t value) override;
 
-private:
+  private:
     bool DlabEnabled() const noexcept { return (lcr_ & kLcrDlab) != 0U; }
     bool RxIrqPending() const noexcept { return (ier_ & kIerRxEnable) != 0U && !rx_fifo_.empty(); }
     bool TxIrqPending() const noexcept { return (ier_ & kIerTxEnable) != 0U && thre_ip_; }

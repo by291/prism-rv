@@ -1,3 +1,5 @@
+#pragma once
+
 // =============================================================================
 // frontend/rvc_decoder.hpp — RV64C 16-Bit Compressed Instruction Expander
 // =============================================================================
@@ -7,8 +9,6 @@
 // `is_compressed = true`, `raw = halfword`) targeted at the base `I` / `Priv`
 // execution translators (`InstGroup::Rvi` / `InstGroup::Priv`, `IsaExt::I`).
 // =============================================================================
-
-#pragma once
 
 #include <cstdint>
 #include <optional>

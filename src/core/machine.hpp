@@ -1,3 +1,5 @@
+#pragma once
+
 // =============================================================================
 // core/machine.hpp — Full-System RISC-V Machine & Dispatcher Execution Loop
 // =============================================================================
@@ -19,8 +21,6 @@
 //     RAII raw-tty guard, SMC / `fence.i` / `sfence.vma` coherence, and HTIF
 //     `tohost` exit support for `riscv-tests`.
 // =============================================================================
-
-#pragma once
 
 #include <array>
 #include <cstddef>
@@ -83,7 +83,7 @@ struct MachineConfig {
 
 // Full-system RV64 machine owning CPU, CSRs, Sv39 MMU, devices, and JIT/IR runtime.
 class Machine {
-public:
+  public:
     static constexpr uint64_t kDramBase = 0x8000'0000ULL;
 
     explicit Machine(const MachineConfig& cfg);
@@ -105,7 +105,7 @@ public:
     const AddressSpace& Bus() const noexcept { return bus_; }
     AddressSpace& Bus() noexcept { return bus_; }
 
-private:
+  private:
     struct JitState {
         struct CrossPageHotEntry {
             uintptr_t slot_addr = 0;

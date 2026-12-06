@@ -1,3 +1,5 @@
+#pragma once
+
 // =============================================================================
 // jit/target_reg_info.hpp — Target Physical Register Pool Description
 // =============================================================================
@@ -21,8 +23,6 @@
 //     `x29`, `x30` : AAPCS64 frame pointer (`fp`) and link register (`lr`)
 //     `31`         : `sp` / `xzr`
 // =============================================================================
-
-#pragma once
 
 #include <cstdint>
 #include <vector>

@@ -1,3 +1,5 @@
+#pragma once
+
 // =============================================================================
 // frontend/decoded_inst.hpp — Canonical Decoded RISC-V Instruction Metadata
 // =============================================================================
@@ -11,8 +13,6 @@
 //     flag, atomic ordering bits (`aq`/`rl`), raw bits for trap `mtval`/`stval`,
 //     and required `IsaExt` for `IsaConfig` gating.
 // =============================================================================
-
-#pragma once
 
 #include <cstdint>
 #include <string_view>
@@ -40,22 +40,19 @@ enum class InstGroup : uint8_t {
 enum class RvOpcode : uint16_t {
     Illegal = 0,
 
-    // RV64I upper immediates & jumps.
-    Lui,
+    Lui,  // RV64I upper immediates & jumps.
     Auipc,
     Jal,
     Jalr,
 
-    // RV64I conditional branches.
-    Beq,
+    Beq,  // RV64I conditional branches.
     Bne,
     Blt,
     Bge,
     Bltu,
     Bgeu,
 
-    // RV64I loads & stores.
-    Lb,
+    Lb,  // RV64I loads & stores.
     Lh,
     Lw,
     Ld,
@@ -67,8 +64,7 @@ enum class RvOpcode : uint16_t {
     Sw,
     Sd,
 
-    // RV64I 64-bit integer ALU (immediate & register).
-    Addi,
+    Addi,  // RV64I 64-bit integer ALU (immediate & register).
     Slti,
     Sltiu,
     Xori,
@@ -88,8 +84,7 @@ enum class RvOpcode : uint16_t {
     Or,
     And,
 
-    // RV64I 32-bit `W` ALU (immediate & register).
-    Addiw,
+    Addiw,  // RV64I 32-bit `W` ALU (immediate & register).
     Slliw,
     Srliw,
     Sraiw,
@@ -99,12 +94,10 @@ enum class RvOpcode : uint16_t {
     Srlw,
     Sraw,
 
-    // Memory ordering.
-    Fence,
+    Fence,  // Memory ordering.
     FenceI,
 
-    // RV64M multiply/divide (64-bit & 32-bit `W`).
-    Mul,
+    Mul,  // RV64M multiply/divide (64-bit & 32-bit `W`).
     Mulh,
     Mulhsu,
     Mulhu,
@@ -118,8 +111,7 @@ enum class RvOpcode : uint16_t {
     Remw,
     Remuw,
 
-    // RV64A atomic memory operations (32-bit `.W` & 64-bit `.D`).
-    LrW,
+    LrW,  // RV64A atomic memory operations (32-bit `.W` & 64-bit `.D`).
     ScW,
     AmoswapW,
     AmoaddW,
@@ -142,16 +134,14 @@ enum class RvOpcode : uint16_t {
     AmominuD,
     AmomaxuD,
 
-    // Zicsr CSR read/modify/write instructions.
-    Csrrw,
+    Csrrw,  // Zicsr CSR read/modify/write instructions.
     Csrrs,
     Csrrc,
     Csrrwi,
     Csrrsi,
     Csrrci,
 
-    // Privileged / system instructions.
-    Ecall,
+    Ecall,  // Privileged / system instructions.
     Ebreak,
     Mret,
     Sret,

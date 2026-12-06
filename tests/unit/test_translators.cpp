@@ -627,13 +627,13 @@ TEST(TranslatorExtTest, Rv64iLoadsStoresAluWOpsAndFence) {
     {
         CpuState cpu{};
         cpu.gpr[5] = 0xDEADBEEF80000002ULL;
-        cpu.gpr[6] = 33ULL;  // Masked to 1!
+        cpu.gpr[6] = 33ULL;            // Masked to 1!
         TranslateAndRunSingle(EncodeR(0x00U, 6, 5, 1U, 7, 0x3BU), 0x80000000ULL, 0, cpu, helpers,
                               hooks);  // sllw x7, x5, x6
         EXPECT_EQ(cpu.gpr[7], 0x0000000000000004ULL);
 
         cpu.gpr[5] = 0xFFFFFFFF80000002ULL;
-        cpu.gpr[6] = 33ULL;  // Masked to 1!
+        cpu.gpr[6] = 33ULL;            // Masked to 1!
         TranslateAndRunSingle(EncodeR(0x00U, 6, 5, 5U, 7, 0x3BU), 0x80000000ULL, 0, cpu, helpers,
                               hooks);  // srlw x7, x5, x6
         EXPECT_EQ(cpu.gpr[7], 0x0000000040000001ULL);

@@ -1,3 +1,5 @@
+#pragma once
+
 // =============================================================================
 // devices/virtio_blk.hpp — VirtIO-MMIO v2 Block Device (VirtIO 1.2 & `xv6`)
 // =============================================================================
@@ -25,8 +27,6 @@
 //    (`attach_memory_image`) raw 512-byte-sectored disk images.
 // =============================================================================
 
-#pragma once
-
 #include <array>
 #include <cstdint>
 #include <fstream>
@@ -42,7 +42,7 @@ namespace prism {
 
 // VirtIO-MMIO v2 (modern) block device with synchronous split-virtqueue DMA.
 class VirtioBlk final : public Device {
-public:
+  public:
     static constexpr uint64_t kBaseAddr = 0x1000'1000ULL;
     static constexpr uint64_t kSize = 0x1000ULL;
     static constexpr uint32_t kDefaultIrq = 1U;
@@ -110,7 +110,7 @@ public:
     uint64_t Read(uint64_t offset, uint8_t size) override;
     void Write(uint64_t offset, uint8_t size, uint64_t value) override;
 
-private:
+  private:
     // Split virtqueue descriptor entry (16 bytes, VirtIO 1.2 §2.7.5).
     struct VirtqDesc {
         uint64_t addr = 0;

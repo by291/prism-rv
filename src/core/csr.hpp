@@ -1,3 +1,5 @@
+#pragma once
+
 // =============================================================================
 // core/csr.hpp — Extensible RISC-V CSR Registry & Architectural CSR Bank
 // =============================================================================
@@ -21,8 +23,7 @@
 // 5. Writes to `satp`, `mstatus`, `sstatus`, `menvcfg`, and `stimecmp` set
 //    `context_changed = true` so the translator/JIT loop can end TBs and flush
 //    cached TLB/translation state cleanly.
-
-#pragma once
+// =============================================================================
 
 #include <array>
 #include <cstdint>
@@ -160,7 +161,7 @@ struct CsrDescriptor {
 
 // Architectural CSR storage and privilege-checked dispatch registry for one hart.
 class CsrBank {
-public:
+  public:
     // Total 12-bit CSR address space (`2^12 = 4096` entries).
     static constexpr std::size_t kCsrSpaceSize = 4096;
 
@@ -203,7 +204,7 @@ public:
     uint64_t Sepc() const noexcept { return sepc_; }
     const IsaConfig& Isa() const noexcept { return isa_; }
 
-private:
+  private:
     friend void TakeTrap(CpuState& cpu, CsrBank& csrs, const TrapCause& trap);
     friend bool ExecMret(CpuState& cpu, CsrBank& csrs);
     friend bool ExecSret(CpuState& cpu, CsrBank& csrs);
