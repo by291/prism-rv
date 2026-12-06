@@ -27,126 +27,126 @@ namespace prism {
 // `Mret`, `Sret`, `Wfi`, `SfenceVma`, `FenceI`) route uniformly to `translate_priv`
 // while preserving per-instruction `IsaExt` gating (`I` vs `Zifencei`).
 enum class InstGroup : uint8_t {
-    Rvi = 0,
-    Rvm,
-    Rva,
-    Zicsr,
-    Priv,
+    RVI = 0,
+    RVM,
+    RVA,
+    ZICSR,
+    PRIV,
 };
 
 // Canonical decoded RV64IMAC + Zicsr + Zifencei + Privileged opcode set.
 // Compressed RV64C instructions expand directly into their canonical base opcode
 // here with `DecodedInst::len == 2` and `DecodedInst::is_compressed == true`.
 enum class RvOpcode : uint16_t {
-    Illegal = 0,
+    ILLEGAL = 0,
 
-    Lui,  // RV64I upper immediates & jumps.
-    Auipc,
-    Jal,
-    Jalr,
+    LUI,  // RV64I upper immediates & jumps.
+    AUIPC,
+    JAL,
+    JALR,
 
-    Beq,  // RV64I conditional branches.
-    Bne,
-    Blt,
-    Bge,
-    Bltu,
-    Bgeu,
+    BEQ,  // RV64I conditional branches.
+    BNE,
+    BLT,
+    BGE,
+    BLTU,
+    BGEU,
 
-    Lb,  // RV64I loads & stores.
-    Lh,
-    Lw,
-    Ld,
-    Lbu,
-    Lhu,
-    Lwu,
-    Sb,
-    Sh,
-    Sw,
-    Sd,
+    LB,  // RV64I loads & stores.
+    LH,
+    LW,
+    LD,
+    LBU,
+    LHU,
+    LWU,
+    SB,
+    SH,
+    SW,
+    SD,
 
-    Addi,  // RV64I 64-bit integer ALU (immediate & register).
-    Slti,
-    Sltiu,
-    Xori,
-    Ori,
-    Andi,
-    Slli,
-    Srli,
-    Srai,
-    Add,
-    Sub,
-    Sll,
-    Slt,
-    Sltu,
-    Xor,
-    Srl,
-    Sra,
-    Or,
-    And,
+    ADDI,  // RV64I 64-bit integer ALU (immediate & register).
+    SLTI,
+    SLTIU,
+    XORI,
+    ORI,
+    ANDI,
+    SLLI,
+    SRLI,
+    SRAI,
+    ADD,
+    SUB,
+    SLL,
+    SLT,
+    SLTU,
+    XOR,
+    SRL,
+    SRA,
+    OR,
+    AND,
 
-    Addiw,  // RV64I 32-bit `W` ALU (immediate & register).
-    Slliw,
-    Srliw,
-    Sraiw,
-    Addw,
-    Subw,
-    Sllw,
-    Srlw,
-    Sraw,
+    ADDIW,  // RV64I 32-bit `W` ALU (immediate & register).
+    SLLIW,
+    SRLIW,
+    SRAIW,
+    ADDW,
+    SUBW,
+    SLLW,
+    SRLW,
+    SRAW,
 
-    Fence,  // Memory ordering.
-    FenceI,
+    FENCE,  // Memory ordering.
+    FENCE_I,
 
-    Mul,  // RV64M multiply/divide (64-bit & 32-bit `W`).
-    Mulh,
-    Mulhsu,
-    Mulhu,
-    Div,
-    Divu,
-    Rem,
-    Remu,
-    Mulw,
-    Divw,
-    Divuw,
-    Remw,
-    Remuw,
+    MUL,  // RV64M multiply/divide (64-bit & 32-bit `W`).
+    MULH,
+    MULHSU,
+    MULHU,
+    DIV,
+    DIVU,
+    REM,
+    REMU,
+    MULW,
+    DIVW,
+    DIVUW,
+    REMW,
+    REMUW,
 
-    LrW,  // RV64A atomic memory operations (32-bit `.W` & 64-bit `.D`).
-    ScW,
-    AmoswapW,
-    AmoaddW,
-    AmoxorW,
-    AmoandW,
-    AmoorW,
-    AmominW,
-    AmomaxW,
-    AmominuW,
-    AmomaxuW,
-    LrD,
-    ScD,
-    AmoswapD,
-    AmoaddD,
-    AmoxorD,
-    AmoandD,
-    AmoorD,
-    AmominD,
-    AmomaxD,
-    AmominuD,
-    AmomaxuD,
+    LR_W,  // RV64A atomic memory operations (32-bit `.W` & 64-bit `.D`).
+    SC_W,
+    AMOSWAP_W,
+    AMOADD_W,
+    AMOXOR_W,
+    AMOAND_W,
+    AMOOR_W,
+    AMOMIN_W,
+    AMOMAX_W,
+    AMOMINU_W,
+    AMOMAXU_W,
+    LR_D,
+    SC_D,
+    AMOSWAP_D,
+    AMOADD_D,
+    AMOXOR_D,
+    AMOAND_D,
+    AMOOR_D,
+    AMOMIN_D,
+    AMOMAX_D,
+    AMOMINU_D,
+    AMOMAXU_D,
 
-    Csrrw,  // Zicsr CSR read/modify/write instructions.
-    Csrrs,
-    Csrrc,
-    Csrrwi,
-    Csrrsi,
-    Csrrci,
+    CSRRW,  // Zicsr CSR read/modify/write instructions.
+    CSRRS,
+    CSRRC,
+    CSRRWI,
+    CSRRSI,
+    CSRRCI,
 
-    Ecall,  // Privileged / system instructions.
-    Ebreak,
-    Mret,
-    Sret,
-    Wfi,
-    SfenceVma,
+    ECALL,  // Privileged / system instructions.
+    EBREAK,
+    MRET,
+    SRET,
+    WFI,
+    SFENCE_VMA,
 };
 
 // Canonical decoded RISC-V instruction produced by `decode_rvc`, `decode_rv32`,
@@ -167,8 +167,8 @@ enum class RvOpcode : uint16_t {
 //   * Exact fetched instruction bits (`halfword` in bits [15:0] when `len == 2`,
 //     full 32-bit `word` when `len == 4`), preserved even when `op == Illegal`.
 struct DecodedInst {
-    RvOpcode op = RvOpcode::Illegal;
-    InstGroup group = InstGroup::Rvi;
+    RvOpcode op = RvOpcode::ILLEGAL;
+    InstGroup group = InstGroup::RVI;
     IsaExt ext = IsaExt::I;
     uint8_t len = 4;
     RegIdx rd = 0;
@@ -198,15 +198,15 @@ constexpr int64_t SignExtend(uint64_t value, unsigned width_bits) noexcept {
 // Returns the lowercase mnemonic for `group`.
 constexpr std::string_view InstGroupName(InstGroup group) noexcept {
     switch (group) {
-        case InstGroup::Rvi:
+        case InstGroup::RVI:
             return "rvi";
-        case InstGroup::Rvm:
+        case InstGroup::RVM:
             return "rvm";
-        case InstGroup::Rva:
+        case InstGroup::RVA:
             return "rva";
-        case InstGroup::Zicsr:
+        case InstGroup::ZICSR:
             return "zicsr";
-        case InstGroup::Priv:
+        case InstGroup::PRIV:
             return "priv";
     }
 
@@ -216,203 +216,203 @@ constexpr std::string_view InstGroupName(InstGroup group) noexcept {
 // Returns the lowercase RISC-V mnemonic for `op`.
 constexpr std::string_view RvOpcodeName(RvOpcode op) noexcept {
     switch (op) {
-        case RvOpcode::Illegal:
+        case RvOpcode::ILLEGAL:
             return "illegal";
-        case RvOpcode::Lui:
+        case RvOpcode::LUI:
             return "lui";
-        case RvOpcode::Auipc:
+        case RvOpcode::AUIPC:
             return "auipc";
-        case RvOpcode::Jal:
+        case RvOpcode::JAL:
             return "jal";
-        case RvOpcode::Jalr:
+        case RvOpcode::JALR:
             return "jalr";
-        case RvOpcode::Beq:
+        case RvOpcode::BEQ:
             return "beq";
-        case RvOpcode::Bne:
+        case RvOpcode::BNE:
             return "bne";
-        case RvOpcode::Blt:
+        case RvOpcode::BLT:
             return "blt";
-        case RvOpcode::Bge:
+        case RvOpcode::BGE:
             return "bge";
-        case RvOpcode::Bltu:
+        case RvOpcode::BLTU:
             return "bltu";
-        case RvOpcode::Bgeu:
+        case RvOpcode::BGEU:
             return "bgeu";
-        case RvOpcode::Lb:
+        case RvOpcode::LB:
             return "lb";
-        case RvOpcode::Lh:
+        case RvOpcode::LH:
             return "lh";
-        case RvOpcode::Lw:
+        case RvOpcode::LW:
             return "lw";
-        case RvOpcode::Ld:
+        case RvOpcode::LD:
             return "ld";
-        case RvOpcode::Lbu:
+        case RvOpcode::LBU:
             return "lbu";
-        case RvOpcode::Lhu:
+        case RvOpcode::LHU:
             return "lhu";
-        case RvOpcode::Lwu:
+        case RvOpcode::LWU:
             return "lwu";
-        case RvOpcode::Sb:
+        case RvOpcode::SB:
             return "sb";
-        case RvOpcode::Sh:
+        case RvOpcode::SH:
             return "sh";
-        case RvOpcode::Sw:
+        case RvOpcode::SW:
             return "sw";
-        case RvOpcode::Sd:
+        case RvOpcode::SD:
             return "sd";
-        case RvOpcode::Addi:
+        case RvOpcode::ADDI:
             return "addi";
-        case RvOpcode::Slti:
+        case RvOpcode::SLTI:
             return "slti";
-        case RvOpcode::Sltiu:
+        case RvOpcode::SLTIU:
             return "sltiu";
-        case RvOpcode::Xori:
+        case RvOpcode::XORI:
             return "xori";
-        case RvOpcode::Ori:
+        case RvOpcode::ORI:
             return "ori";
-        case RvOpcode::Andi:
+        case RvOpcode::ANDI:
             return "andi";
-        case RvOpcode::Slli:
+        case RvOpcode::SLLI:
             return "slli";
-        case RvOpcode::Srli:
+        case RvOpcode::SRLI:
             return "srli";
-        case RvOpcode::Srai:
+        case RvOpcode::SRAI:
             return "srai";
-        case RvOpcode::Add:
+        case RvOpcode::ADD:
             return "add";
-        case RvOpcode::Sub:
+        case RvOpcode::SUB:
             return "sub";
-        case RvOpcode::Sll:
+        case RvOpcode::SLL:
             return "sll";
-        case RvOpcode::Slt:
+        case RvOpcode::SLT:
             return "slt";
-        case RvOpcode::Sltu:
+        case RvOpcode::SLTU:
             return "sltu";
-        case RvOpcode::Xor:
+        case RvOpcode::XOR:
             return "xor";
-        case RvOpcode::Srl:
+        case RvOpcode::SRL:
             return "srl";
-        case RvOpcode::Sra:
+        case RvOpcode::SRA:
             return "sra";
-        case RvOpcode::Or:
+        case RvOpcode::OR:
             return "or";
-        case RvOpcode::And:
+        case RvOpcode::AND:
             return "and";
-        case RvOpcode::Addiw:
+        case RvOpcode::ADDIW:
             return "addiw";
-        case RvOpcode::Slliw:
+        case RvOpcode::SLLIW:
             return "slliw";
-        case RvOpcode::Srliw:
+        case RvOpcode::SRLIW:
             return "srliw";
-        case RvOpcode::Sraiw:
+        case RvOpcode::SRAIW:
             return "sraiw";
-        case RvOpcode::Addw:
+        case RvOpcode::ADDW:
             return "addw";
-        case RvOpcode::Subw:
+        case RvOpcode::SUBW:
             return "subw";
-        case RvOpcode::Sllw:
+        case RvOpcode::SLLW:
             return "sllw";
-        case RvOpcode::Srlw:
+        case RvOpcode::SRLW:
             return "srlw";
-        case RvOpcode::Sraw:
+        case RvOpcode::SRAW:
             return "sraw";
-        case RvOpcode::Fence:
+        case RvOpcode::FENCE:
             return "fence";
-        case RvOpcode::FenceI:
+        case RvOpcode::FENCE_I:
             return "fence.i";
-        case RvOpcode::Mul:
+        case RvOpcode::MUL:
             return "mul";
-        case RvOpcode::Mulh:
+        case RvOpcode::MULH:
             return "mulh";
-        case RvOpcode::Mulhsu:
+        case RvOpcode::MULHSU:
             return "mulhsu";
-        case RvOpcode::Mulhu:
+        case RvOpcode::MULHU:
             return "mulhu";
-        case RvOpcode::Div:
+        case RvOpcode::DIV:
             return "div";
-        case RvOpcode::Divu:
+        case RvOpcode::DIVU:
             return "divu";
-        case RvOpcode::Rem:
+        case RvOpcode::REM:
             return "rem";
-        case RvOpcode::Remu:
+        case RvOpcode::REMU:
             return "remu";
-        case RvOpcode::Mulw:
+        case RvOpcode::MULW:
             return "mulw";
-        case RvOpcode::Divw:
+        case RvOpcode::DIVW:
             return "divw";
-        case RvOpcode::Divuw:
+        case RvOpcode::DIVUW:
             return "divuw";
-        case RvOpcode::Remw:
+        case RvOpcode::REMW:
             return "remw";
-        case RvOpcode::Remuw:
+        case RvOpcode::REMUW:
             return "remuw";
-        case RvOpcode::LrW:
+        case RvOpcode::LR_W:
             return "lr.w";
-        case RvOpcode::ScW:
+        case RvOpcode::SC_W:
             return "sc.w";
-        case RvOpcode::AmoswapW:
+        case RvOpcode::AMOSWAP_W:
             return "amoswap.w";
-        case RvOpcode::AmoaddW:
+        case RvOpcode::AMOADD_W:
             return "amoadd.w";
-        case RvOpcode::AmoxorW:
+        case RvOpcode::AMOXOR_W:
             return "amoxor.w";
-        case RvOpcode::AmoandW:
+        case RvOpcode::AMOAND_W:
             return "amoand.w";
-        case RvOpcode::AmoorW:
+        case RvOpcode::AMOOR_W:
             return "amoor.w";
-        case RvOpcode::AmominW:
+        case RvOpcode::AMOMIN_W:
             return "amomin.w";
-        case RvOpcode::AmomaxW:
+        case RvOpcode::AMOMAX_W:
             return "amomax.w";
-        case RvOpcode::AmominuW:
+        case RvOpcode::AMOMINU_W:
             return "amominu.w";
-        case RvOpcode::AmomaxuW:
+        case RvOpcode::AMOMAXU_W:
             return "amomaxu.w";
-        case RvOpcode::LrD:
+        case RvOpcode::LR_D:
             return "lr.d";
-        case RvOpcode::ScD:
+        case RvOpcode::SC_D:
             return "sc.d";
-        case RvOpcode::AmoswapD:
+        case RvOpcode::AMOSWAP_D:
             return "amoswap.d";
-        case RvOpcode::AmoaddD:
+        case RvOpcode::AMOADD_D:
             return "amoadd.d";
-        case RvOpcode::AmoxorD:
+        case RvOpcode::AMOXOR_D:
             return "amoxor.d";
-        case RvOpcode::AmoandD:
+        case RvOpcode::AMOAND_D:
             return "amoand.d";
-        case RvOpcode::AmoorD:
+        case RvOpcode::AMOOR_D:
             return "amoor.d";
-        case RvOpcode::AmominD:
+        case RvOpcode::AMOMIN_D:
             return "amomin.d";
-        case RvOpcode::AmomaxD:
+        case RvOpcode::AMOMAX_D:
             return "amomax.d";
-        case RvOpcode::AmominuD:
+        case RvOpcode::AMOMINU_D:
             return "amominu.d";
-        case RvOpcode::AmomaxuD:
+        case RvOpcode::AMOMAXU_D:
             return "amomaxu.d";
-        case RvOpcode::Csrrw:
+        case RvOpcode::CSRRW:
             return "csrrw";
-        case RvOpcode::Csrrs:
+        case RvOpcode::CSRRS:
             return "csrrs";
-        case RvOpcode::Csrrc:
+        case RvOpcode::CSRRC:
             return "csrrc";
-        case RvOpcode::Csrrwi:
+        case RvOpcode::CSRRWI:
             return "csrrwi";
-        case RvOpcode::Csrrsi:
+        case RvOpcode::CSRRSI:
             return "csrrsi";
-        case RvOpcode::Csrrci:
+        case RvOpcode::CSRRCI:
             return "csrrci";
-        case RvOpcode::Ecall:
+        case RvOpcode::ECALL:
             return "ecall";
-        case RvOpcode::Ebreak:
+        case RvOpcode::EBREAK:
             return "ebreak";
-        case RvOpcode::Mret:
+        case RvOpcode::MRET:
             return "mret";
-        case RvOpcode::Sret:
+        case RvOpcode::SRET:
             return "sret";
-        case RvOpcode::Wfi:
+        case RvOpcode::WFI:
             return "wfi";
-        case RvOpcode::SfenceVma:
+        case RvOpcode::SFENCE_VMA:
             return "sfence.vma";
     }
 

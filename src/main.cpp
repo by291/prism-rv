@@ -42,8 +42,8 @@ int main(int argc, char** argv) {
 
     CLI11_PARSE(app, argc, argv);
 
-    cfg.exec_mode = (exec_mode == "ir-interp") ? prism::MachineConfig::ExecMode::IrInterp
-                                               : prism::MachineConfig::ExecMode::Jit;
+    cfg.exec_mode = (exec_mode == "ir-interp") ? prism::MachineConfig::ExecMode::IR_INTERP
+                                               : prism::MachineConfig::ExecMode::JIT;
 
     try {
         prism::Machine machine(cfg);

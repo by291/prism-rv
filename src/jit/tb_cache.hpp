@@ -71,7 +71,7 @@ static_assert(offsetof(JumpCacheEntry, tb_entry) == 8);
 // Physical Translation Block cache key identifying code independent of VA alias.
 struct TbKey {
     uint64_t phys_pc = 0;
-    PrivMode priv = PrivMode::Machine;
+    PrivMode priv = PrivMode::MACHINE;
     uint32_t flags = 0;
 
     bool operator==(const TbKey&) const noexcept = default;

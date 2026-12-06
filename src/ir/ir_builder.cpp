@@ -40,7 +40,7 @@ IrInst IrBuilder::MakeBaseInst(IrOp op) const noexcept {
 }
 
 IrTemp IrBuilder::EmitConst(uint64_t value) {
-    IrInst inst = MakeBaseInst(IrOp::ConstI64);
+    IrInst inst = MakeBaseInst(IrOp::CONST_I64);
     inst.dst = AllocTemp();
     inst.imm = value;
     block_.insts.push_back(inst);
@@ -48,7 +48,7 @@ IrTemp IrBuilder::EmitConst(uint64_t value) {
 }
 
 IrTemp IrBuilder::EmitMov(IrTemp src) {
-    IrInst inst = MakeBaseInst(IrOp::Mov);
+    IrInst inst = MakeBaseInst(IrOp::MOV);
     inst.dst = AllocTemp();
     inst.src1 = src;
     block_.insts.push_back(inst);
@@ -56,7 +56,7 @@ IrTemp IrBuilder::EmitMov(IrTemp src) {
 }
 
 IrTemp IrBuilder::EmitReadGpr(RegIdx reg) {
-    IrInst inst = MakeBaseInst(IrOp::ReadGpr);
+    IrInst inst = MakeBaseInst(IrOp::READ_GPR);
     inst.dst = AllocTemp();
     inst.subop = reg;
     block_.insts.push_back(inst);
@@ -64,7 +64,7 @@ IrTemp IrBuilder::EmitReadGpr(RegIdx reg) {
 }
 
 void IrBuilder::EmitWriteGpr(RegIdx reg, IrTemp val) {
-    IrInst inst = MakeBaseInst(IrOp::WriteGpr);
+    IrInst inst = MakeBaseInst(IrOp::WRITE_GPR);
     inst.src1 = val;
     inst.subop = reg;
     block_.insts.push_back(inst);
@@ -80,7 +80,7 @@ IrTemp IrBuilder::EmitAlu(IrOp op, IrTemp src1, IrTemp src2) {
 }
 
 IrTemp IrBuilder::EmitSetCond(CondCode cc, IrTemp src1, IrTemp src2) {
-    IrInst inst = MakeBaseInst(IrOp::SetCond);
+    IrInst inst = MakeBaseInst(IrOp::SET_COND);
     inst.dst = AllocTemp();
     inst.src1 = src1;
     inst.src2 = src2;
@@ -90,7 +90,7 @@ IrTemp IrBuilder::EmitSetCond(CondCode cc, IrTemp src1, IrTemp src2) {
 }
 
 IrTemp IrBuilder::EmitGuestLoad(MemWidth width, IrTemp vaddr) {
-    IrInst inst = MakeBaseInst(IrOp::GuestLoad);
+    IrInst inst = MakeBaseInst(IrOp::GUEST_LOAD);
     inst.dst = AllocTemp();
     inst.src1 = vaddr;
     inst.subop = static_cast<uint8_t>(width);
@@ -99,7 +99,7 @@ IrTemp IrBuilder::EmitGuestLoad(MemWidth width, IrTemp vaddr) {
 }
 
 void IrBuilder::EmitGuestStore(MemWidth width, IrTemp vaddr, IrTemp val) {
-    IrInst inst = MakeBaseInst(IrOp::GuestStore);
+    IrInst inst = MakeBaseInst(IrOp::GUEST_STORE);
     inst.src1 = vaddr;
     inst.src2 = val;
     inst.subop = static_cast<uint8_t>(width);
@@ -107,7 +107,7 @@ void IrBuilder::EmitGuestStore(MemWidth width, IrTemp vaddr, IrTemp val) {
 }
 
 size_t IrBuilder::EmitBranchCond(CondCode cc, IrTemp src1, IrTemp src2, uint64_t target_inst_idx) {
-    IrInst inst = MakeBaseInst(IrOp::BranchCond);
+    IrInst inst = MakeBaseInst(IrOp::BRANCH_COND);
     inst.src1 = src1;
     inst.src2 = src2;
     inst.subop = static_cast<uint8_t>(cc);
@@ -124,7 +124,7 @@ void IrBuilder::PatchBranchTarget(size_t branch_inst_idx, uint64_t target_inst_i
 }
 
 void IrBuilder::EmitExitDirect(uint8_t exit_slot, Addr next_pc, uint16_t insns_executed) {
-    IrInst inst = MakeBaseInst(IrOp::ExitDirect);
+    IrInst inst = MakeBaseInst(IrOp::EXIT_DIRECT);
     inst.subop = exit_slot;
     inst.imm = next_pc;
     inst.insns_so_far = insns_executed;
@@ -133,7 +133,7 @@ void IrBuilder::EmitExitDirect(uint8_t exit_slot, Addr next_pc, uint16_t insns_e
 }
 
 void IrBuilder::EmitExitIndirect(IrTemp next_pc_temp, uint16_t insns_executed) {
-    IrInst inst = MakeBaseInst(IrOp::ExitIndirect);
+    IrInst inst = MakeBaseInst(IrOp::EXIT_INDIRECT);
     inst.src1 = next_pc_temp;
     inst.insns_so_far = insns_executed;
     block_.guest_insn_count = std::max<uint32_t>(block_.guest_insn_count, insns_executed);
@@ -146,7 +146,7 @@ IrTemp IrBuilder::EmitCallHelper(void* fn, std::initializer_list<IrTemp> args, b
 }
 
 IrTemp IrBuilder::EmitCallHelper(void* fn, const IrTemp* args, uint8_t argc, bool has_ret) {
-    IrInst inst = MakeBaseInst(IrOp::CallHelper);
+    IrInst inst = MakeBaseInst(IrOp::CALL_HELPER);
     inst.imm = reinterpret_cast<uint64_t>(fn);
     inst.helper_argc = argc;
 

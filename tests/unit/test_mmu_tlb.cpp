@@ -179,7 +179,7 @@ TEST(MmuTlbTest, Sv39FourKibMegapageAndGigapageWithHardwareAdBits) {
     Mmu mmu(bus, tlb, {});
     CsrBank csrs(MakePhase1Isa());
     CpuState cpu{};
-    cpu.priv = PrivMode::Machine;
+    cpu.priv = PrivMode::MACHINE;
     bool ctx_changed = false;
 
     const uint64_t l2_pt = kDramBase + 0x1000;
@@ -194,7 +194,7 @@ TEST(MmuTlbTest, Sv39FourKibMegapageAndGigapageWithHardwareAdBits) {
     MapSv394k(bus, l2_pt, l1_pt, l0_pt, va_4k, data_paddr, kPteV | kPteR | kPteW);
     WriteU64Dram(bus, data_paddr + 0x108, 0xDEAD'BEEF'0123'4567ULL);
 
-    cpu.priv = PrivMode::Supervisor;
+    cpu.priv = PrivMode::SUPERVISOR;
     uint64_t loaded = 0;
     ASSERT_TRUE(mmu.Load(cpu, csrs, va_4k, 8, loaded));
     EXPECT_EQ(loaded, 0xDEAD'BEEF'0123'4567ULL);
@@ -222,7 +222,7 @@ TEST(MmuTlbTest, Sv39FourKibMegapageAndGigapageWithHardwareAdBits) {
     WriteU64Dram(bus, l1_pt + 0 * 8, MakePte(kDramBase, kPteV | kPteR | kPteW | kPteA | kPteD));
     WriteU64Dram(bus, kDramBase + 0x5120, 0xABCD'EF01'2345'6789ULL);
 
-    const auto mega_res = mmu.Translate(cpu, csrs, va_mega, AccessType::Load);
+    const auto mega_res = mmu.Translate(cpu, csrs, va_mega, AccessType::LOAD);
     ASSERT_TRUE(mega_res.ok);
     EXPECT_EQ(mega_res.paddr, kDramBase + 0x5120ULL);
     ASSERT_TRUE(mmu.Load(cpu, csrs, va_mega, 8, loaded));
@@ -231,9 +231,9 @@ TEST(MmuTlbTest, Sv39FourKibMegapageAndGigapageWithHardwareAdBits) {
     // Misaligned 2 MiB megapage (`ppn[0] != 0`) must raise a page fault without setting A.
     WriteU64Dram(bus, l1_pt + 1 * 8, MakePte(kDramBase + 0x1000, kPteV | kPteR));
     const uint64_t va_bad_mega = (1ULL << 30) | (1ULL << 21);
-    const auto bad_mega_res = mmu.Translate(cpu, csrs, va_bad_mega, AccessType::Load);
+    const auto bad_mega_res = mmu.Translate(cpu, csrs, va_bad_mega, AccessType::LOAD);
     EXPECT_FALSE(bad_mega_res.ok);
-    EXPECT_EQ(bad_mega_res.fault.code, static_cast<uint64_t>(ExceptionCode::LoadPageFault));
+    EXPECT_EQ(bad_mega_res.fault.code, static_cast<uint64_t>(ExceptionCode::LOAD_PAGE_FAULT));
     EXPECT_EQ(bad_mega_res.fault.tval, va_bad_mega);
     EXPECT_EQ(ReadU64Dram(bus, l1_pt + 1 * 8) & kPteA, 0ULL);
 
@@ -244,7 +244,7 @@ TEST(MmuTlbTest, Sv39FourKibMegapageAndGigapageWithHardwareAdBits) {
     WriteU64Dram(bus, l2_pt + giga_vpn2 * 8, MakePte(kDramBase, kPteV | kPteR | kPteX | kPteA));
     WriteU64Dram(bus, kDramBase + 0x6040, 0x0F1E'2D3C'4B5A'6978ULL);
 
-    const auto giga_res = mmu.Translate(cpu, csrs, va_giga, AccessType::Fetch);
+    const auto giga_res = mmu.Translate(cpu, csrs, va_giga, AccessType::FETCH);
     ASSERT_TRUE(giga_res.ok);
     EXPECT_EQ(giga_res.paddr, kDramBase + 0x6040ULL);
     ASSERT_TRUE(mmu.Fetch(cpu, csrs, va_giga, 4, loaded));
@@ -253,34 +253,34 @@ TEST(MmuTlbTest, Sv39FourKibMegapageAndGigapageWithHardwareAdBits) {
     // Misaligned 1 GiB gigapage (`ppn[1:0] != 0`) must raise LoadPageFault.
     WriteU64Dram(bus, l2_pt + 2 * 8, MakePte(kDramBase + (1ULL << 21), kPteV | kPteR));
     const uint64_t va_bad_giga = 2ULL << 30;
-    const auto bad_giga_res = mmu.Translate(cpu, csrs, va_bad_giga, AccessType::Load);
+    const auto bad_giga_res = mmu.Translate(cpu, csrs, va_bad_giga, AccessType::LOAD);
     EXPECT_FALSE(bad_giga_res.ok);
-    EXPECT_EQ(bad_giga_res.fault.code, static_cast<uint64_t>(ExceptionCode::LoadPageFault));
+    EXPECT_EQ(bad_giga_res.fault.code, static_cast<uint64_t>(ExceptionCode::LOAD_PAGE_FAULT));
 
     // 4. Non-canonical Sv39 virtual addresses (bits [63:39] != bit 38) must page-fault.
     const uint64_t non_canon_pos = 1ULL << 38;
     const uint64_t non_canon_neg = 0xFFFF'FF80'0000'0000ULL;
     EXPECT_FALSE(mmu.Load(cpu, csrs, non_canon_pos, 8, loaded));
     EXPECT_TRUE(cpu.trap_pending);
-    EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::LoadPageFault));
+    EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::LOAD_PAGE_FAULT));
     EXPECT_EQ(cpu.pending_trap.tval, non_canon_pos);
 
     cpu.trap_pending = false;
     EXPECT_FALSE(mmu.Fetch(cpu, csrs, non_canon_neg, 4, loaded));
     EXPECT_TRUE(cpu.trap_pending);
-    EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::InstructionPageFault));
+    EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::INSTRUCTION_PAGE_FAULT));
     EXPECT_EQ(cpu.pending_trap.tval, non_canon_neg);
 
     // 5. Reserved PTE encodings (`R=0, W=1` and reserved bits [63:54] non-zero) must page-fault.
     WriteU64Dram(bus, l0_pt + 10 * 8, MakePte(data_paddr, kPteV | kPteW));
-    const auto rw_bad = mmu.Translate(cpu, csrs, 0x0000'0000'0040'A000ULL, AccessType::Store);
+    const auto rw_bad = mmu.Translate(cpu, csrs, 0x0000'0000'0040'A000ULL, AccessType::STORE);
     EXPECT_FALSE(rw_bad.ok);
-    EXPECT_EQ(rw_bad.fault.code, static_cast<uint64_t>(ExceptionCode::StoreAmoPageFault));
+    EXPECT_EQ(rw_bad.fault.code, static_cast<uint64_t>(ExceptionCode::STORE_AMO_PAGE_FAULT));
 
     WriteU64Dram(bus, l0_pt + 11 * 8, MakePte(data_paddr, kPteV | kPteR) | (1ULL << 54));
-    const auto rsv_bad = mmu.Translate(cpu, csrs, 0x0000'0000'0040'B000ULL, AccessType::Load);
+    const auto rsv_bad = mmu.Translate(cpu, csrs, 0x0000'0000'0040'B000ULL, AccessType::LOAD);
     EXPECT_FALSE(rsv_bad.ok);
-    EXPECT_EQ(rsv_bad.fault.code, static_cast<uint64_t>(ExceptionCode::LoadPageFault));
+    EXPECT_EQ(rsv_bad.fault.code, static_cast<uint64_t>(ExceptionCode::LOAD_PAGE_FAULT));
 }
 
 TEST(MmuTlbTest, Sv39PermissionsSumMxrAndMprv) {
@@ -289,7 +289,7 @@ TEST(MmuTlbTest, Sv39PermissionsSumMxrAndMprv) {
     Mmu mmu(bus, tlb, {});
     CsrBank csrs(MakePhase1Isa());
     CpuState cpu{};
-    cpu.priv = PrivMode::Machine;
+    cpu.priv = PrivMode::MACHINE;
     bool ctx_changed = false;
 
     const uint64_t l2_pt = kDramBase + 0x1000;
@@ -316,9 +316,9 @@ TEST(MmuTlbTest, Sv39PermissionsSumMxrAndMprv) {
     uint64_t val = 0;
 
     // U-page accessed from S-mode fails when `sstatus.SUM == 0`.
-    cpu.priv = PrivMode::Supervisor;
+    cpu.priv = PrivMode::SUPERVISOR;
     EXPECT_FALSE(mmu.Load(cpu, csrs, va_u, 8, val));
-    EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::LoadPageFault));
+    EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::LOAD_PAGE_FAULT));
 
     // Enabling `sstatus.SUM == 1` allows S-mode load/store on U-page, NEVER instruction fetch!
     ASSERT_TRUE(csrs.Write(prism::csr::kSstatus, cpu, prism::csr::kSstatusSum, ctx_changed));
@@ -327,7 +327,7 @@ TEST(MmuTlbTest, Sv39PermissionsSumMxrAndMprv) {
     EXPECT_EQ(val, 0xAAAA'BBBB'CCCC'DDDDULL);
 
     EXPECT_FALSE(mmu.Fetch(cpu, csrs, va_u, 4, val));
-    EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::InstructionPageFault));
+    EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::INSTRUCTION_PAGE_FAULT));
 
     // Disabling `SUM` again must re-deny S-mode access (no stale SoftTLB hit!).
     ASSERT_TRUE(csrs.Write(prism::csr::kSstatus, cpu, 0ULL, ctx_changed));
@@ -339,14 +339,14 @@ TEST(MmuTlbTest, Sv39PermissionsSumMxrAndMprv) {
     ASSERT_TRUE(mmu.Fetch(cpu, csrs, va_x, 4, val));
     EXPECT_EQ(val, 0x0000'0013ULL);
     EXPECT_FALSE(mmu.Load(cpu, csrs, va_x, 8, val));
-    EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::LoadPageFault));
+    EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::LOAD_PAGE_FAULT));
 
     ASSERT_TRUE(csrs.Write(prism::csr::kSstatus, cpu, prism::csr::kSstatusMxr, ctx_changed));
     cpu.trap_pending = false;
     ASSERT_TRUE(mmu.Load(cpu, csrs, va_x, 8, val));
     EXPECT_EQ(val, 0x1234'5678'0000'0013ULL);
     EXPECT_FALSE(mmu.Store(cpu, csrs, va_x, 8, 0ULL));
-    EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::StoreAmoPageFault));
+    EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::STORE_AMO_PAGE_FAULT));
 
     // Disabling `MXR` must re-deny reading the X-only page.
     ASSERT_TRUE(csrs.Write(prism::csr::kSstatus, cpu, 0ULL, ctx_changed));
@@ -354,7 +354,7 @@ TEST(MmuTlbTest, Sv39PermissionsSumMxrAndMprv) {
     EXPECT_FALSE(mmu.Load(cpu, csrs, va_x, 8, val));
 
     // U-mode can read U-page, cannot read S-page.
-    cpu.priv = PrivMode::User;
+    cpu.priv = PrivMode::USER;
     cpu.trap_pending = false;
     ASSERT_TRUE(mmu.Load(cpu, csrs, va_u, 8, val));
     EXPECT_EQ(val, 0xAAAA'BBBB'CCCC'DDDDULL);
@@ -364,8 +364,8 @@ TEST(MmuTlbTest, Sv39PermissionsSumMxrAndMprv) {
     // - Load/store translate as Supervisor (so `va_s` translates to `s_paddr`, while `va_u`
     // faults!).
     // - Instruction fetch ALWAYS uses M-mode Bare (`paddr == vaddr`), ignoring `MPRV`.
-    cpu.priv = PrivMode::Machine;
-    const uint64_t mprv_s = prism::csr::kMstatusMprv | (static_cast<uint64_t>(PrivMode::Supervisor)
+    cpu.priv = PrivMode::MACHINE;
+    const uint64_t mprv_s = prism::csr::kMstatusMprv | (static_cast<uint64_t>(PrivMode::SUPERVISOR)
                                                         << prism::csr::kMstatusMppShift);
     ASSERT_TRUE(csrs.Write(prism::csr::kMstatus, cpu, mprv_s, ctx_changed));
 
@@ -374,7 +374,7 @@ TEST(MmuTlbTest, Sv39PermissionsSumMxrAndMprv) {
     EXPECT_EQ(val, 0x5555'6666'7777'8888ULL);
 
     EXPECT_FALSE(mmu.Load(cpu, csrs, va_u, 8, val));
-    EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::LoadPageFault));
+    EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::LOAD_PAGE_FAULT));
 
     // Bare fetch at `kDramBase + 0x8000` still succeeds physically in M-mode despite `MPRV == 1`.
     cpu.trap_pending = false;
@@ -388,7 +388,7 @@ TEST(MmuTlbTest, MmioRoutesToDeviceWithoutInstallingSoftTlbTag) {
     Mmu mmu(bus, tlb, {});
     CsrBank csrs(MakePhase1Isa());
     CpuState cpu{};
-    cpu.priv = PrivMode::Machine;
+    cpu.priv = PrivMode::MACHINE;
     bool ctx_changed = false;
 
     MockMmioDevice uart;
@@ -403,7 +403,7 @@ TEST(MmuTlbTest, MmioRoutesToDeviceWithoutInstallingSoftTlbTag) {
     ASSERT_TRUE(csrs.Write(prism::csr::kSatp, cpu, MakeSv39Satp(l2_pt), ctx_changed));
     MapSv394k(bus, l2_pt, l1_pt, l0_pt, va_mmio, kUartBase, kPteV | kPteR | kPteW | kPteA | kPteD);
 
-    cpu.priv = PrivMode::Supervisor;
+    cpu.priv = PrivMode::SUPERVISOR;
     ASSERT_TRUE(mmu.Store(cpu, csrs, va_mmio + 0x05, 1, 0x41ULL));
     ASSERT_EQ(uart.history.size(), 1U);
     EXPECT_TRUE(uart.history[0].is_write);
@@ -449,7 +449,7 @@ TEST(MmuTlbTest, MmioRoutesToDeviceWithoutInstallingSoftTlbTag) {
               kPteV | kPteR | kPteW | kPteA | kPteD);
     EXPECT_FALSE(mmu.Load(cpu, csrs, va_unmapped_phys, 4, read_val));
     EXPECT_TRUE(cpu.trap_pending);
-    EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::LoadAccessFault));
+    EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::LOAD_ACCESS_FAULT));
     EXPECT_EQ(cpu.pending_trap.tval, va_unmapped_phys);
 
     // AddressSpace edge cases: overflow-safe bounds, invalid widths, and partial MMIO overrun.
@@ -467,7 +467,7 @@ TEST(MmuTlbTest, CrossPageUnalignedLoadStoreAndSecondPageFaultTval) {
     Mmu mmu(bus, tlb, {});
     CsrBank csrs(MakePhase1Isa());
     CpuState cpu{};
-    cpu.priv = PrivMode::Machine;
+    cpu.priv = PrivMode::MACHINE;
     bool ctx_changed = false;
 
     const uint64_t l2_pt = kDramBase + 0x1000;
@@ -486,7 +486,7 @@ TEST(MmuTlbTest, CrossPageUnalignedLoadStoreAndSecondPageFaultTval) {
     MapSv394k(bus, l2_pt, l1_pt, l0_pt, 0x2000ULL, phys_page2,
               kPteV | kPteR | kPteW | kPteX | kPteA | kPteD);
 
-    cpu.priv = PrivMode::Supervisor;
+    cpu.priv = PrivMode::SUPERVISOR;
 
     // 8-byte store at 0x1ffc splits into 4 bytes at 0x8000_2ffc and 4 bytes at 0x8000_5000.
     const uint64_t pattern = 0x1122'3344'5566'7788ULL;
@@ -529,7 +529,7 @@ TEST(MmuTlbTest, CrossPageUnalignedLoadStoreAndSecondPageFaultTval) {
     // Cross-page store that faults on page 2 must NOT modify page 1 and reports `tval == 0x2000`.
     EXPECT_FALSE(mmu.Store(cpu, csrs, 0x1FFCULL, 8, 0xFFFF'FFFF'FFFF'FFFFULL));
     EXPECT_TRUE(cpu.trap_pending);
-    EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::StoreAmoPageFault));
+    EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::STORE_AMO_PAGE_FAULT));
     EXPECT_EQ(cpu.pending_trap.tval, 0x2000ULL);
     uint64_t page1_tail_after = 0;
     ASSERT_TRUE(bus.ReadPhys(phys_page1 + 0xFF8ULL, 8, page1_tail_after));
@@ -539,7 +539,7 @@ TEST(MmuTlbTest, CrossPageUnalignedLoadStoreAndSecondPageFaultTval) {
     cpu.trap_pending = false;
     EXPECT_FALSE(mmu.Load(cpu, csrs, 0x1FFCULL, 8, loaded));
     EXPECT_TRUE(cpu.trap_pending);
-    EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::LoadPageFault));
+    EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::LOAD_PAGE_FAULT));
     EXPECT_EQ(cpu.pending_trap.tval, 0x2000ULL);
 
     prism::TakeTrap(cpu, csrs, cpu.pending_trap);
@@ -554,7 +554,7 @@ TEST(MmuTlbTest, CodePageWriteTrackingNeverInstallsWriteTagAndFiresCallback) {
     Mmu mmu(bus, tlb, [&invalidated_pages](uint64_t paddr) { invalidated_pages.push_back(paddr); });
     CsrBank csrs(MakePhase1Isa());
     CpuState cpu{};
-    cpu.priv = PrivMode::Machine;
+    cpu.priv = PrivMode::MACHINE;
     bool ctx_changed = false;
 
     const uint64_t l2_pt = kDramBase + 0x7000;
@@ -567,7 +567,7 @@ TEST(MmuTlbTest, CodePageWriteTrackingNeverInstallsWriteTagAndFiresCallback) {
     MapSv394k(bus, l2_pt, l1_pt, l0_pt, code_vaddr, code_paddr,
               kPteV | kPteR | kPteW | kPteX | kPteA | kPteD);
 
-    cpu.priv = PrivMode::Supervisor;
+    cpu.priv = PrivMode::SUPERVISOR;
 
     // Mark physical page `0x8000_1000` as a code page.
     bus.MarkCodePage(code_paddr);

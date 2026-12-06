@@ -36,19 +36,19 @@ inline constexpr uint64_t kPageMask = kPageSize - 1ULL;
 // Values match the 2-bit architectural encoding stored in `mstatus.MPP` and
 // `sstatus.SPP`; encoding `2` is reserved by the specification.
 enum class PrivMode : uint8_t {
-    User = 0,
-    Supervisor = 1,
-    Machine = 3,
+    USER = 0,
+    SUPERVISOR = 1,
+    MACHINE = 3,
 };
 
 // Human-readable label for trace logs and diagnostic dumps.
 constexpr std::string_view PrivModeName(PrivMode mode) noexcept {
     switch (mode) {
-        case PrivMode::User:
+        case PrivMode::USER:
             return "U";
-        case PrivMode::Supervisor:
+        case PrivMode::SUPERVISOR:
             return "S";
-        case PrivMode::Machine:
+        case PrivMode::MACHINE:
             return "M";
     }
 

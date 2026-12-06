@@ -28,13 +28,13 @@ enum class IsaExt : uint32_t {
     M = 1,
     A = 2,
     C = 3,
-    Zicsr = 4,
-    Zifencei = 5,
-    Zicntr = 6,
-    Sstc = 7,
+    ZICSR = 4,
+    ZIFENCEI = 5,
+    ZICNTR = 6,
+    SSTC = 7,
     F = 8,
     D = 9,
-    Zbb = 10,
+    ZBB = 10,
     V = 11,
 };
 

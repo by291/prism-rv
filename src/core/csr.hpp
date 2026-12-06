@@ -152,7 +152,7 @@ struct CsrResult {
 // Declarative registration entry for a single 12-bit RISC-V CSR.
 struct CsrDescriptor {
     uint16_t addr = 0;                                  // 12-bit CSR address (`0x000..0xFFF`).
-    PrivMode min_priv = PrivMode::Machine;              // Minimum privilege required to access.
+    PrivMode min_priv = PrivMode::MACHINE;              // Minimum privilege required to access.
     bool read_only = false;                             // True for `addr[11:10] == 0b11` CSRs.
     std::optional<IsaExt> required_ext = std::nullopt;  // Optional gating ISA extension.
     std::function<uint64_t(const CsrBank&, const CpuState&)> read;  // Read callback.

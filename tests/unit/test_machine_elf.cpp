@@ -316,7 +316,7 @@ TEST(MachineElfTest, HelloUartAndHtifPassInIrInterpAndJit) {
     WriteRv64Elf(elf_file.path, kDramBase, kDramBase, kDramBase, code, /*extra_bss_bytes=*/0x2000,
                  kTohostAddr);
 
-    for (const auto mode : {MachineConfig::ExecMode::IrInterp, MachineConfig::ExecMode::Jit}) {
+    for (const auto mode : {MachineConfig::ExecMode::IR_INTERP, MachineConfig::ExecMode::JIT}) {
         std::string uart_out;
         MachineConfig cfg;
         cfg.kernel_path = elf_file.path.string();
@@ -331,7 +331,7 @@ TEST(MachineElfTest, HelloUartAndHtifPassInIrInterpAndJit) {
         EXPECT_EQ(exit_code, 0);
         EXPECT_EQ(uart_out, "Hi\n");
         EXPECT_GT(machine.Stats().guest_insns, 0ULL);
-        if (mode == MachineConfig::ExecMode::Jit) {
+        if (mode == MachineConfig::ExecMode::JIT) {
             EXPECT_GT(machine.Stats().tbs_compiled, 0ULL);
         }
     }
@@ -450,7 +450,7 @@ TEST(MachineElfTest, SupervisorSstcTimerInterruptViaWfiInIrInterpAndJit) {
     WriteRv64Elf(elf_file.path, kDramBase, kDramBase, kDramBase, image,
                  /*extra_bss_bytes=*/0x2000, kTohostAddr);
 
-    for (const auto mode : {MachineConfig::ExecMode::IrInterp, MachineConfig::ExecMode::Jit}) {
+    for (const auto mode : {MachineConfig::ExecMode::IR_INTERP, MachineConfig::ExecMode::JIT}) {
         std::string uart_out;
         MachineConfig cfg;
         cfg.kernel_path = elf_file.path.string();
@@ -464,7 +464,7 @@ TEST(MachineElfTest, SupervisorSstcTimerInterruptViaWfiInIrInterpAndJit) {
         const int exit_code = machine.Run();
         EXPECT_EQ(exit_code, 0);
         EXPECT_EQ(uart_out, "TD");
-        EXPECT_EQ(machine.Cpu().priv, PrivMode::Supervisor);
+        EXPECT_EQ(machine.Cpu().priv, PrivMode::SUPERVISOR);
         EXPECT_GT(machine.Stats().guest_insns, 0ULL);
     }
 }
@@ -480,7 +480,7 @@ TEST(MachineElfTest, HtifFailureCodeAndMaxInsnsTermination) {
         WriteRv64Elf(fail_elf.path, kDramBase, kDramBase, kDramBase, code, 0x2000, kTohostAddr);
     }
 
-    for (const auto mode : {MachineConfig::ExecMode::IrInterp, MachineConfig::ExecMode::Jit}) {
+    for (const auto mode : {MachineConfig::ExecMode::IR_INTERP, MachineConfig::ExecMode::JIT}) {
         MachineConfig cfg;
         cfg.kernel_path = fail_elf.path.string();
         cfg.ram_mb = 4;
@@ -500,7 +500,7 @@ TEST(MachineElfTest, HtifFailureCodeAndMaxInsnsTermination) {
         WriteRv64Elf(spin_elf.path, kDramBase, kDramBase, kDramBase, code);
     }
 
-    for (const auto mode : {MachineConfig::ExecMode::IrInterp, MachineConfig::ExecMode::Jit}) {
+    for (const auto mode : {MachineConfig::ExecMode::IR_INTERP, MachineConfig::ExecMode::JIT}) {
         MachineConfig cfg;
         cfg.kernel_path = spin_elf.path.string();
         cfg.ram_mb = 4;
@@ -608,7 +608,7 @@ TEST(MachineElfTest, UartRxInterruptViaPlicInSupervisorMode) {
 
     WriteRv64Elf(elf_file.path, kDramBase, kDramBase, kDramBase, image, 0x2000, kTohostAddr);
 
-    for (const auto mode : {MachineConfig::ExecMode::IrInterp, MachineConfig::ExecMode::Jit}) {
+    for (const auto mode : {MachineConfig::ExecMode::IR_INTERP, MachineConfig::ExecMode::JIT}) {
         std::string uart_out;
         MachineConfig cfg;
         cfg.kernel_path = elf_file.path.string();
@@ -711,7 +711,7 @@ TEST(MachineElfTest, Sv39PagingSmcAndFenceIInIrInterpAndJit) {
 
     WriteRv64Elf(elf_file.path, kDramBase, kDramBase, kDramBase, image, 0x5000, kTohostAddr);
 
-    for (const auto mode : {MachineConfig::ExecMode::IrInterp, MachineConfig::ExecMode::Jit}) {
+    for (const auto mode : {MachineConfig::ExecMode::IR_INTERP, MachineConfig::ExecMode::JIT}) {
         std::string uart_out;
         MachineConfig cfg;
         cfg.kernel_path = elf_file.path.string();
@@ -724,7 +724,7 @@ TEST(MachineElfTest, Sv39PagingSmcAndFenceIInIrInterpAndJit) {
         Machine machine(cfg);
         EXPECT_EQ(machine.Run(), 0);
         EXPECT_EQ(uart_out, "123");
-        if (mode == MachineConfig::ExecMode::Jit) {
+        if (mode == MachineConfig::ExecMode::JIT) {
             EXPECT_GE(machine.Stats().code_cache_flushes, 2ULL);
         }
     }
@@ -765,7 +765,7 @@ TEST(MachineElfTest, FenceIWithoutSmcPreservesCodeCacheAndTracksTlbHits) {
     MachineConfig cfg;
     cfg.kernel_path = elf_file.path.string();
     cfg.ram_mb = 4;
-    cfg.exec_mode = MachineConfig::ExecMode::Jit;
+    cfg.exec_mode = MachineConfig::ExecMode::JIT;
     cfg.enable_htif = true;
     cfg.enable_stdin = false;
 
@@ -843,7 +843,7 @@ TEST(MachineElfTest, ClosedStdinHaltsCleanlyOnWfi) {
         WriteRv64Elf(closed_before_wfi_elf.path, kDramBase, kDramBase, kDramBase, code);
     }
 
-    for (const auto mode : {MachineConfig::ExecMode::IrInterp, MachineConfig::ExecMode::Jit}) {
+    for (const auto mode : {MachineConfig::ExecMode::IR_INTERP, MachineConfig::ExecMode::JIT}) {
         {
             MachineConfig cfg;
             cfg.kernel_path = closed_from_start_elf.path.string();
@@ -894,7 +894,7 @@ TEST(MachineElfTest, DirectUnchainedAtMaxInsnsDoesNotSpeculativelyFaultNextPc) {
     PushU32(code, EncodeJal(-8, 0));
     WriteRv64Elf(elf_file.path, kDramBase, kDramBase, kDramBase, code);
 
-    for (const auto mode : {MachineConfig::ExecMode::IrInterp, MachineConfig::ExecMode::Jit}) {
+    for (const auto mode : {MachineConfig::ExecMode::IR_INTERP, MachineConfig::ExecMode::JIT}) {
         MachineConfig cfg;
         cfg.kernel_path = elf_file.path.string();
         cfg.ram_mb = 4;

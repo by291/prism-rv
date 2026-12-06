@@ -51,7 +51,7 @@ constexpr int64_t ExtractJImm(uint32_t word) noexcept {
 
 constexpr DecodedInst MakeIllegal(uint8_t len, uint32_t raw) noexcept {
     DecodedInst inst{};
-    inst.op = RvOpcode::Illegal;
+    inst.op = RvOpcode::ILLEGAL;
     inst.len = len;
     inst.raw = raw;
     return inst;
@@ -77,12 +77,12 @@ DecodedInst DecodeMatchedEntry(uint32_t word, const DecodeEntry& entry) noexcept
             inst.rs1 = ExtractRs1(word);
             inst.imm = SignExtend(word >> 20, 12U);
             break;
-        case InstFormat::IShamt6:
+        case InstFormat::I_SHAMT6:
             inst.rd = ExtractRd(word);
             inst.rs1 = ExtractRs1(word);
             inst.imm = static_cast<int64_t>((word >> 20) & 0x3FU);
             break;
-        case InstFormat::IShamt5:
+        case InstFormat::I_SHAMT5:
             inst.rd = ExtractRd(word);
             inst.rs1 = ExtractRs1(word);
             inst.imm = static_cast<int64_t>((word >> 20) & 0x1FU);
@@ -105,26 +105,26 @@ DecodedInst DecodeMatchedEntry(uint32_t word, const DecodeEntry& entry) noexcept
             inst.rd = ExtractRd(word);
             inst.imm = ExtractJImm(word);
             break;
-        case InstFormat::Amo:
+        case InstFormat::AMO:
             inst.rd = ExtractRd(word);
             inst.rs1 = ExtractRs1(word);
             inst.rs2 = ExtractRs2(word);
             inst.aq = ((word >> 26) & 0x1U) != 0U;
             inst.rl = ((word >> 25) & 0x1U) != 0U;
             break;
-        case InstFormat::Csr:
+        case InstFormat::CSR:
             inst.rd = ExtractRd(word);
             inst.rs1 = ExtractRs1(word);  // Holds rs1 index or 5-bit unsigned zimm.
             inst.imm = static_cast<int64_t>((word >> 20) & 0xFFFU);
             break;
-        case InstFormat::Fence:
+        case InstFormat::FENCE:
             inst.imm = static_cast<int64_t>((word >> 20) & 0xFFFU);
             break;
-        case InstFormat::Rs1Rs2:
+        case InstFormat::RS1_RS2:
             inst.rs1 = ExtractRs1(word);
             inst.rs2 = ExtractRs2(word);
             break;
-        case InstFormat::None:
+        case InstFormat::NONE:
             break;
     }
 
@@ -165,7 +165,7 @@ DecodedInst DecodeInstruction(uint32_t raw_bytes, const IsaConfig& isa) noexcept
     }
 
     const DecodedInst inst = DecodeRv32(raw_bytes);
-    if (inst.op == RvOpcode::Illegal || !isa.Has(inst.ext)) {
+    if (inst.op == RvOpcode::ILLEGAL || !isa.Has(inst.ext)) {
         return MakeIllegal(4, raw_bytes);
     }
 

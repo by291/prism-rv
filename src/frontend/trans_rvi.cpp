@@ -29,41 +29,41 @@ IrTemp EmitEffectiveAddr(TransContext& ctx, RegIdx rs1, int64_t imm) {
         return base;
     }
     const IrTemp offset = ctx.ir.EmitConst(static_cast<uint64_t>(imm));
-    return ctx.ir.EmitAlu(IrOp::Add, base, offset);
+    return ctx.ir.EmitAlu(IrOp::ADD, base, offset);
 }
 
 TransStatus EmitAluImm(TransContext& ctx, const DecodedInst& inst, IrOp op) {
     if (inst.rd == 0) {
-        return TransStatus::Continue;
+        return TransStatus::CONTINUE;
     }
     const IrTemp lhs = ctx.ir.EmitReadGpr(inst.rs1);
     const IrTemp rhs = ctx.ir.EmitConst(static_cast<uint64_t>(inst.imm));
     const IrTemp res = ctx.ir.EmitAlu(op, lhs, rhs);
     ctx.ir.EmitWriteGpr(inst.rd, res);
-    return TransStatus::Continue;
+    return TransStatus::CONTINUE;
 }
 
 TransStatus EmitAluReg(TransContext& ctx, const DecodedInst& inst, IrOp op) {
     if (inst.rd == 0) {
-        return TransStatus::Continue;
+        return TransStatus::CONTINUE;
     }
     const IrTemp lhs = ctx.ir.EmitReadGpr(inst.rs1);
     const IrTemp rhs = ctx.ir.EmitReadGpr(inst.rs2);
     const IrTemp res = ctx.ir.EmitAlu(op, lhs, rhs);
     ctx.ir.EmitWriteGpr(inst.rd, res);
-    return TransStatus::Continue;
+    return TransStatus::CONTINUE;
 }
 
 TransStatus EmitSetCond(TransContext& ctx, const DecodedInst& inst, CondCode cc, bool is_imm) {
     if (inst.rd == 0) {
-        return TransStatus::Continue;
+        return TransStatus::CONTINUE;
     }
     const IrTemp lhs = ctx.ir.EmitReadGpr(inst.rs1);
     const IrTemp rhs =
         is_imm ? ctx.ir.EmitConst(static_cast<uint64_t>(inst.imm)) : ctx.ir.EmitReadGpr(inst.rs2);
     const IrTemp res = ctx.ir.EmitSetCond(cc, lhs, rhs);
     ctx.ir.EmitWriteGpr(inst.rd, res);
-    return TransStatus::Continue;
+    return TransStatus::CONTINUE;
 }
 
 TransStatus EmitLoad(TransContext& ctx, const DecodedInst& inst, MemWidth width) {
@@ -74,14 +74,14 @@ TransStatus EmitLoad(TransContext& ctx, const DecodedInst& inst, MemWidth width)
     if (inst.rd != 0) {
         ctx.ir.EmitWriteGpr(inst.rd, loaded);
     }
-    return TransStatus::Continue;
+    return TransStatus::CONTINUE;
 }
 
 TransStatus EmitStore(TransContext& ctx, const DecodedInst& inst, MemWidth width) {
     const IrTemp vaddr = EmitEffectiveAddr(ctx, inst.rs1, inst.imm);
     const IrTemp val = ctx.ir.EmitReadGpr(inst.rs2);
     ctx.ir.EmitGuestStore(width, vaddr, val);
-    return TransStatus::Continue;
+    return TransStatus::CONTINUE;
 }
 
 TransStatus EmitBranch(TransContext& ctx, const DecodedInst& inst, CondCode cc) {
@@ -96,33 +96,33 @@ TransStatus EmitBranch(TransContext& ctx, const DecodedInst& inst, CondCode cc) 
     const size_t taken_idx = ctx.ir.NextInstIndex();
     ctx.ir.EmitExitDirect(1, ctx.pc + static_cast<uint64_t>(inst.imm), retired);
     ctx.ir.PatchBranchTarget(br_idx, taken_idx);
-    return TransStatus::EndBlock;
+    return TransStatus::END_BLOCK;
 }
 
 std::optional<IrOp> MapRviAluImmOp(RvOpcode op) noexcept {
     switch (op) {
-        case RvOpcode::Addi:
-            return IrOp::Add;
-        case RvOpcode::Xori:
-            return IrOp::Xor;
-        case RvOpcode::Ori:
-            return IrOp::Or;
-        case RvOpcode::Andi:
-            return IrOp::And;
-        case RvOpcode::Slli:
-            return IrOp::Shl;
-        case RvOpcode::Srli:
-            return IrOp::ShrU;
-        case RvOpcode::Srai:
-            return IrOp::ShrS;
-        case RvOpcode::Addiw:
-            return IrOp::AddW;
-        case RvOpcode::Slliw:
-            return IrOp::ShlW;
-        case RvOpcode::Srliw:
-            return IrOp::ShrUW;
-        case RvOpcode::Sraiw:
-            return IrOp::ShrSW;
+        case RvOpcode::ADDI:
+            return IrOp::ADD;
+        case RvOpcode::XORI:
+            return IrOp::XOR;
+        case RvOpcode::ORI:
+            return IrOp::OR;
+        case RvOpcode::ANDI:
+            return IrOp::AND;
+        case RvOpcode::SLLI:
+            return IrOp::SHL;
+        case RvOpcode::SRLI:
+            return IrOp::SHR_U;
+        case RvOpcode::SRAI:
+            return IrOp::SHR_S;
+        case RvOpcode::ADDIW:
+            return IrOp::ADD_W;
+        case RvOpcode::SLLIW:
+            return IrOp::SHL_W;
+        case RvOpcode::SRLIW:
+            return IrOp::SHR_UW;
+        case RvOpcode::SRAIW:
+            return IrOp::SHR_SW;
         default:
             return std::nullopt;
     }
@@ -130,32 +130,32 @@ std::optional<IrOp> MapRviAluImmOp(RvOpcode op) noexcept {
 
 std::optional<IrOp> MapRviAluRegOp(RvOpcode op) noexcept {
     switch (op) {
-        case RvOpcode::Add:
-            return IrOp::Add;
-        case RvOpcode::Sub:
-            return IrOp::Sub;
-        case RvOpcode::Sll:
-            return IrOp::Shl;
-        case RvOpcode::Xor:
-            return IrOp::Xor;
-        case RvOpcode::Srl:
-            return IrOp::ShrU;
-        case RvOpcode::Sra:
-            return IrOp::ShrS;
-        case RvOpcode::Or:
-            return IrOp::Or;
-        case RvOpcode::And:
-            return IrOp::And;
-        case RvOpcode::Addw:
-            return IrOp::AddW;
-        case RvOpcode::Subw:
-            return IrOp::SubW;
-        case RvOpcode::Sllw:
-            return IrOp::ShlW;
-        case RvOpcode::Srlw:
-            return IrOp::ShrUW;
-        case RvOpcode::Sraw:
-            return IrOp::ShrSW;
+        case RvOpcode::ADD:
+            return IrOp::ADD;
+        case RvOpcode::SUB:
+            return IrOp::SUB;
+        case RvOpcode::SLL:
+            return IrOp::SHL;
+        case RvOpcode::XOR:
+            return IrOp::XOR;
+        case RvOpcode::SRL:
+            return IrOp::SHR_U;
+        case RvOpcode::SRA:
+            return IrOp::SHR_S;
+        case RvOpcode::OR:
+            return IrOp::OR;
+        case RvOpcode::AND:
+            return IrOp::AND;
+        case RvOpcode::ADDW:
+            return IrOp::ADD_W;
+        case RvOpcode::SUBW:
+            return IrOp::SUB_W;
+        case RvOpcode::SLLW:
+            return IrOp::SHL_W;
+        case RvOpcode::SRLW:
+            return IrOp::SHR_UW;
+        case RvOpcode::SRAW:
+            return IrOp::SHR_SW;
         default:
             return std::nullopt;
     }
@@ -163,19 +163,19 @@ std::optional<IrOp> MapRviAluRegOp(RvOpcode op) noexcept {
 
 std::optional<MemWidth> MapLoadWidth(RvOpcode op) noexcept {
     switch (op) {
-        case RvOpcode::Lb:
+        case RvOpcode::LB:
             return MemWidth::I8;
-        case RvOpcode::Lh:
+        case RvOpcode::LH:
             return MemWidth::I16;
-        case RvOpcode::Lw:
+        case RvOpcode::LW:
             return MemWidth::I32;
-        case RvOpcode::Ld:
+        case RvOpcode::LD:
             return MemWidth::U64;
-        case RvOpcode::Lbu:
+        case RvOpcode::LBU:
             return MemWidth::U8;
-        case RvOpcode::Lhu:
+        case RvOpcode::LHU:
             return MemWidth::U16;
-        case RvOpcode::Lwu:
+        case RvOpcode::LWU:
             return MemWidth::U32;
         default:
             return std::nullopt;
@@ -184,13 +184,13 @@ std::optional<MemWidth> MapLoadWidth(RvOpcode op) noexcept {
 
 std::optional<MemWidth> MapStoreWidth(RvOpcode op) noexcept {
     switch (op) {
-        case RvOpcode::Sb:
+        case RvOpcode::SB:
             return MemWidth::U8;
-        case RvOpcode::Sh:
+        case RvOpcode::SH:
             return MemWidth::U16;
-        case RvOpcode::Sw:
+        case RvOpcode::SW:
             return MemWidth::U32;
-        case RvOpcode::Sd:
+        case RvOpcode::SD:
             return MemWidth::U64;
         default:
             return std::nullopt;
@@ -199,18 +199,18 @@ std::optional<MemWidth> MapStoreWidth(RvOpcode op) noexcept {
 
 std::optional<CondCode> MapBranchCond(RvOpcode op) noexcept {
     switch (op) {
-        case RvOpcode::Beq:
-            return CondCode::Eq;
-        case RvOpcode::Bne:
-            return CondCode::Ne;
-        case RvOpcode::Blt:
-            return CondCode::Lt;
-        case RvOpcode::Bge:
-            return CondCode::Ge;
-        case RvOpcode::Bltu:
-            return CondCode::LtU;
-        case RvOpcode::Bgeu:
-            return CondCode::GeU;
+        case RvOpcode::BEQ:
+            return CondCode::EQ;
+        case RvOpcode::BNE:
+            return CondCode::NE;
+        case RvOpcode::BLT:
+            return CondCode::LT;
+        case RvOpcode::BGE:
+            return CondCode::GE;
+        case RvOpcode::BLTU:
+            return CondCode::LT_U;
+        case RvOpcode::BGEU:
+            return CondCode::GE_U;
         default:
             return std::nullopt;
     }
@@ -220,52 +220,52 @@ std::optional<CondCode> MapBranchCond(RvOpcode op) noexcept {
 
 TransStatus TranslateRvi(TransContext& ctx, const DecodedInst& inst) {
     switch (inst.op) {
-        case RvOpcode::Lui:
+        case RvOpcode::LUI:
             if (inst.rd != 0) {
                 ctx.ir.EmitWriteGpr(inst.rd, ctx.ir.EmitConst(static_cast<uint64_t>(inst.imm)));
             }
-            return TransStatus::Continue;
+            return TransStatus::CONTINUE;
 
-        case RvOpcode::Auipc:
+        case RvOpcode::AUIPC:
             if (inst.rd != 0) {
                 const uint64_t val = ctx.pc + static_cast<uint64_t>(inst.imm);
                 ctx.ir.EmitWriteGpr(inst.rd, ctx.ir.EmitConst(val));
             }
-            return TransStatus::Continue;
+            return TransStatus::CONTINUE;
 
-        case RvOpcode::Jal:
+        case RvOpcode::JAL:
             if (inst.rd != 0) {
                 ctx.ir.EmitWriteGpr(inst.rd, ctx.ir.EmitConst(ctx.pc + inst.len));
             }
             ctx.ir.EmitExitDirect(0, ctx.pc + static_cast<uint64_t>(inst.imm),
                                   static_cast<uint16_t>(ctx.insns_so_far + 1));
-            return TransStatus::EndBlock;
+            return TransStatus::END_BLOCK;
 
-        case RvOpcode::Jalr: {
+        case RvOpcode::JALR: {
             // Compute target `(gpr[rs1] + imm) & ~1ULL` BEFORE updating `rd` so
             // `jalr x1, x1, 0` jumps to the old `x1` rather than the link address.
             const IrTemp sum = EmitEffectiveAddr(ctx, inst.rs1, inst.imm);
-            const IrTemp target = ctx.ir.EmitAlu(IrOp::And, sum, ctx.ir.EmitConst(~uint64_t{1}));
+            const IrTemp target = ctx.ir.EmitAlu(IrOp::AND, sum, ctx.ir.EmitConst(~uint64_t{1}));
             if (inst.rd != 0) {
                 ctx.ir.EmitWriteGpr(inst.rd, ctx.ir.EmitConst(ctx.pc + inst.len));
             }
             ctx.ir.EmitExitIndirect(target, static_cast<uint16_t>(ctx.insns_so_far + 1));
-            return TransStatus::EndBlock;
+            return TransStatus::END_BLOCK;
         }
 
-        case RvOpcode::Slti:
-            return EmitSetCond(ctx, inst, CondCode::Lt, /*is_imm=*/true);
-        case RvOpcode::Sltiu:
-            return EmitSetCond(ctx, inst, CondCode::LtU, /*is_imm=*/true);
-        case RvOpcode::Slt:
-            return EmitSetCond(ctx, inst, CondCode::Lt, /*is_imm=*/false);
-        case RvOpcode::Sltu:
-            return EmitSetCond(ctx, inst, CondCode::LtU, /*is_imm=*/false);
+        case RvOpcode::SLTI:
+            return EmitSetCond(ctx, inst, CondCode::LT, /*is_imm=*/true);
+        case RvOpcode::SLTIU:
+            return EmitSetCond(ctx, inst, CondCode::LT_U, /*is_imm=*/true);
+        case RvOpcode::SLT:
+            return EmitSetCond(ctx, inst, CondCode::LT, /*is_imm=*/false);
+        case RvOpcode::SLTU:
+            return EmitSetCond(ctx, inst, CondCode::LT_U, /*is_imm=*/false);
 
-        case RvOpcode::Fence:
+        case RvOpcode::FENCE:
             // Single-hart Phase 1 executes sequentially on the host; `FENCE` is an
             // architectural NOP that continues the current Translation Block.
-            return TransStatus::Continue;
+            return TransStatus::CONTINUE;
 
         default:
             break;
@@ -287,7 +287,7 @@ TransStatus TranslateRvi(TransContext& ctx, const DecodedInst& inst) {
         return EmitAluReg(ctx, inst, *ir_op);
     }
 
-    return EmitTrapExit(ctx, static_cast<uint64_t>(ExceptionCode::IllegalInstruction), inst.raw);
+    return EmitTrapExit(ctx, static_cast<uint64_t>(ExceptionCode::ILLEGAL_INSTRUCTION), inst.raw);
 }
 
 }  // namespace prism

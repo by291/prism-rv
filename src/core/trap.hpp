@@ -27,31 +27,31 @@ class CsrBank;
 // Synchronous exception cause codes matching RISC-V Privileged Spec Table 3.6
 // (`mcause` / `scause` values when interrupt bit [63] is 0).
 enum class ExceptionCode : uint64_t {
-    InstructionAddressMisaligned = 0,
-    InstructionAccessFault = 1,
-    IllegalInstruction = 2,
-    Breakpoint = 3,
-    LoadAddressMisaligned = 4,
-    LoadAccessFault = 5,
-    StoreAmoAddressMisaligned = 6,
-    StoreAmoAccessFault = 7,
-    EnvironmentCallFromU = 8,
-    EnvironmentCallFromS = 9,
-    EnvironmentCallFromM = 11,
-    InstructionPageFault = 12,
-    LoadPageFault = 13,
-    StoreAmoPageFault = 15,
+    INSTRUCTION_ADDRESS_MISALIGNED = 0,
+    INSTRUCTION_ACCESS_FAULT = 1,
+    ILLEGAL_INSTRUCTION = 2,
+    BREAKPOINT = 3,
+    LOAD_ADDRESS_MISALIGNED = 4,
+    LOAD_ACCESS_FAULT = 5,
+    STORE_AMO_ADDRESS_MISALIGNED = 6,
+    STORE_AMO_ACCESS_FAULT = 7,
+    ENVIRONMENT_CALL_FROM_U = 8,
+    ENVIRONMENT_CALL_FROM_S = 9,
+    ENVIRONMENT_CALL_FROM_M = 11,
+    INSTRUCTION_PAGE_FAULT = 12,
+    LOAD_PAGE_FAULT = 13,
+    STORE_AMO_PAGE_FAULT = 15,
 };
 
 // Asynchronous interrupt cause codes matching RISC-V Privileged Spec Table 3.6
 // (`mcause` / `scause` values when interrupt bit [63] is 1).
 enum class InterruptCode : uint64_t {
-    SupervisorSoftware = 1,
-    MachineSoftware = 3,
-    SupervisorTimer = 5,
-    MachineTimer = 7,
-    SupervisorExternal = 9,
-    MachineExternal = 11,
+    SUPERVISOR_SOFTWARE = 1,
+    MACHINE_SOFTWARE = 3,
+    SUPERVISOR_TIMER = 5,
+    MACHINE_TIMER = 7,
+    SUPERVISOR_EXTERNAL = 9,
+    MACHINE_EXTERNAL = 11,
 };
 
 // Architectural trap payload passed between MMU/helpers, JIT exit stubs, and

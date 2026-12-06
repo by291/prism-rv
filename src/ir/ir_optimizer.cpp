@@ -32,7 +32,7 @@ std::vector<bool> FindBranchTargets(const IrBlock& block) {
     const size_t n = block.insts.size();
     std::vector<bool> targets(n, false);
     for (const IrInst& inst : block.insts) {
-        if (inst.op == IrOp::BranchCond && inst.imm < n) {
+        if (inst.op == IrOp::BRANCH_COND && inst.imm < n) {
             targets[static_cast<size_t>(inst.imm)] = true;
         }
     }
@@ -40,7 +40,7 @@ std::vector<bool> FindBranchTargets(const IrBlock& block) {
 }
 
 void MakeConstInst(IrInst& inst, uint64_t val) noexcept {
-    inst.op = IrOp::ConstI64;
+    inst.op = IrOp::CONST_I64;
     inst.src1 = kInvalidTemp;
     inst.src2 = kInvalidTemp;
     inst.subop = 0;
@@ -67,25 +67,25 @@ bool TryAlgebraicSimplify(IrInst& inst, const std::vector<std::optional<uint64_t
     auto has_sext32 = [&](IrTemp t) noexcept { return t < is_sext32.size() && is_sext32[t]; };
     auto has_zext32 = [&](IrTemp t) noexcept { return t < is_zext32.size() && is_zext32[t]; };
     auto simplify_to_sext32 = [&](IrTemp src) noexcept {
-        MakeUnaryInst(inst, has_sext32(src) ? IrOp::Mov : IrOp::Sext32, src);
+        MakeUnaryInst(inst, has_sext32(src) ? IrOp::MOV : IrOp::SEXT32, src);
         return true;
     };
 
     switch (inst.op) {
-        case IrOp::Add:
+        case IrOp::ADD:
             if (c2 == 0ULL) {
-                MakeUnaryInst(inst, IrOp::Mov, inst.src1);
+                MakeUnaryInst(inst, IrOp::MOV, inst.src1);
                 return true;
             }
             if (c1 == 0ULL) {
-                MakeUnaryInst(inst, IrOp::Mov, inst.src2);
+                MakeUnaryInst(inst, IrOp::MOV, inst.src2);
                 return true;
             }
             return false;
 
-        case IrOp::Sub:
+        case IrOp::SUB:
             if (c2 == 0ULL) {
-                MakeUnaryInst(inst, IrOp::Mov, inst.src1);
+                MakeUnaryInst(inst, IrOp::MOV, inst.src1);
                 return true;
             }
             if (inst.src1 == inst.src2) {
@@ -94,58 +94,58 @@ bool TryAlgebraicSimplify(IrInst& inst, const std::vector<std::optional<uint64_t
             }
             return false;
 
-        case IrOp::Mul:
+        case IrOp::MUL:
             if (c1 == 0ULL || c2 == 0ULL) {
                 MakeConstInst(inst, 0ULL);
                 return true;
             }
             if (c2 == 1ULL) {
-                MakeUnaryInst(inst, IrOp::Mov, inst.src1);
+                MakeUnaryInst(inst, IrOp::MOV, inst.src1);
                 return true;
             }
             if (c1 == 1ULL) {
-                MakeUnaryInst(inst, IrOp::Mov, inst.src2);
+                MakeUnaryInst(inst, IrOp::MOV, inst.src2);
                 return true;
             }
             return false;
 
-        case IrOp::And:
+        case IrOp::AND:
             if (c1 == 0ULL || c2 == 0ULL) {
                 MakeConstInst(inst, 0ULL);
                 return true;
             }
             if (c2 == ~uint64_t{0} || inst.src1 == inst.src2) {
-                MakeUnaryInst(inst, IrOp::Mov, inst.src1);
+                MakeUnaryInst(inst, IrOp::MOV, inst.src1);
                 return true;
             }
             if (c1 == ~uint64_t{0}) {
-                MakeUnaryInst(inst, IrOp::Mov, inst.src2);
+                MakeUnaryInst(inst, IrOp::MOV, inst.src2);
                 return true;
             }
             return false;
 
-        case IrOp::Or:
+        case IrOp::OR:
             if (c1 == ~uint64_t{0} || c2 == ~uint64_t{0}) {
                 MakeConstInst(inst, ~uint64_t{0});
                 return true;
             }
             if (c2 == 0ULL || inst.src1 == inst.src2) {
-                MakeUnaryInst(inst, IrOp::Mov, inst.src1);
+                MakeUnaryInst(inst, IrOp::MOV, inst.src1);
                 return true;
             }
             if (c1 == 0ULL) {
-                MakeUnaryInst(inst, IrOp::Mov, inst.src2);
+                MakeUnaryInst(inst, IrOp::MOV, inst.src2);
                 return true;
             }
             return false;
 
-        case IrOp::Xor:
+        case IrOp::XOR:
             if (c2 == 0ULL) {
-                MakeUnaryInst(inst, IrOp::Mov, inst.src1);
+                MakeUnaryInst(inst, IrOp::MOV, inst.src1);
                 return true;
             }
             if (c1 == 0ULL) {
-                MakeUnaryInst(inst, IrOp::Mov, inst.src2);
+                MakeUnaryInst(inst, IrOp::MOV, inst.src2);
                 return true;
             }
             if (inst.src1 == inst.src2) {
@@ -154,16 +154,16 @@ bool TryAlgebraicSimplify(IrInst& inst, const std::vector<std::optional<uint64_t
             }
             return false;
 
-        case IrOp::Shl:
-        case IrOp::ShrU:
-        case IrOp::ShrS:
+        case IrOp::SHL:
+        case IrOp::SHR_U:
+        case IrOp::SHR_S:
             if (c2.has_value() && (*c2 & 63ULL) == 0ULL) {
-                MakeUnaryInst(inst, IrOp::Mov, inst.src1);
+                MakeUnaryInst(inst, IrOp::MOV, inst.src1);
                 return true;
             }
             return false;
 
-        case IrOp::AddW:
+        case IrOp::ADD_W:
             // 32-bit identity must preserve sign extension from bit 31 into [63:32].
             if (c2.has_value() && static_cast<uint32_t>(*c2) == 0U) {
                 return simplify_to_sext32(inst.src1);
@@ -173,7 +173,7 @@ bool TryAlgebraicSimplify(IrInst& inst, const std::vector<std::optional<uint64_t
             }
             return false;
 
-        case IrOp::SubW:
+        case IrOp::SUB_W:
             if (c2.has_value() && static_cast<uint32_t>(*c2) == 0U) {
                 return simplify_to_sext32(inst.src1);
             }
@@ -183,7 +183,7 @@ bool TryAlgebraicSimplify(IrInst& inst, const std::vector<std::optional<uint64_t
             }
             return false;
 
-        case IrOp::MulW:
+        case IrOp::MUL_W:
             if ((c1.has_value() && static_cast<uint32_t>(*c1) == 0U) ||
                 (c2.has_value() && static_cast<uint32_t>(*c2) == 0U)) {
                 MakeConstInst(inst, 0ULL);
@@ -197,33 +197,33 @@ bool TryAlgebraicSimplify(IrInst& inst, const std::vector<std::optional<uint64_t
             }
             return false;
 
-        case IrOp::ShlW:
-        case IrOp::ShrUW:
-        case IrOp::ShrSW:
+        case IrOp::SHL_W:
+        case IrOp::SHR_UW:
+        case IrOp::SHR_SW:
             if (c2.has_value() && (*c2 & 31ULL) == 0ULL) {
                 return simplify_to_sext32(inst.src1);
             }
             return false;
 
-        case IrOp::Sext32:
+        case IrOp::SEXT32:
             if (has_sext32(inst.src1)) {
-                MakeUnaryInst(inst, IrOp::Mov, inst.src1);
+                MakeUnaryInst(inst, IrOp::MOV, inst.src1);
                 return true;
             }
             return false;
 
-        case IrOp::Zext32:
+        case IrOp::ZEXT32:
             if (has_zext32(inst.src1)) {
-                MakeUnaryInst(inst, IrOp::Mov, inst.src1);
+                MakeUnaryInst(inst, IrOp::MOV, inst.src1);
                 return true;
             }
             return false;
 
-        case IrOp::SetCond:
+        case IrOp::SET_COND:
             if (inst.src1 == inst.src2) {
                 const CondCode cc = static_cast<CondCode>(inst.subop);
                 const bool always_true =
-                    (cc == CondCode::Eq || cc == CondCode::Ge || cc == CondCode::GeU);
+                    (cc == CondCode::EQ || cc == CondCode::GE || cc == CondCode::GE_U);
                 MakeConstInst(inst, always_true ? 1ULL : 0ULL);
                 return true;
             }
@@ -261,7 +261,7 @@ void FoldAndSimplifyPass(IrBlock& block) {
         const bool is_ssa =
             inst.dst != kInvalidTemp && inst.dst < block.temp_count && def_count[inst.dst] == 1;
 
-        if (inst.op == IrOp::ConstI64 && is_ssa) {
+        if (inst.op == IrOp::CONST_I64 && is_ssa) {
             const_val[inst.dst] = inst.imm;
             is_sext32[inst.dst] = (inst.imm == Sext32(static_cast<uint32_t>(inst.imm)));
             is_zext32[inst.dst] = (inst.imm <= 0xFFFFFFFFULL);
@@ -270,7 +270,7 @@ void FoldAndSimplifyPass(IrBlock& block) {
 
         // Fold unary, binary ALU, or SetCond ops when all operands are constant or
         // simplify algebraically; repeat propagation if reduced to Mov/ConstI64.
-        if (IrOpIsBinaryAlu(inst.op) || IrOpIsUnaryAlu(inst.op) || inst.op == IrOp::SetCond) {
+        if (IrOpIsBinaryAlu(inst.op) || IrOpIsUnaryAlu(inst.op) || inst.op == IrOp::SET_COND) {
             const std::optional<uint64_t> c1 =
                 (inst.src1 < block.temp_count) ? const_val[inst.src1] : std::nullopt;
             const std::optional<uint64_t> c2 =
@@ -280,7 +280,7 @@ void FoldAndSimplifyPass(IrBlock& block) {
                 MakeConstInst(inst, EvalIrAlu(inst.op, *c1, 0));
             } else if (IrOpIsBinaryAlu(inst.op) && c1.has_value() && c2.has_value()) {
                 MakeConstInst(inst, EvalIrAlu(inst.op, *c1, *c2));
-            } else if (inst.op == IrOp::SetCond && c1.has_value() && c2.has_value()) {
+            } else if (inst.op == IrOp::SET_COND && c1.has_value() && c2.has_value()) {
                 const uint64_t res =
                     EvalIrCond(static_cast<CondCode>(inst.subop), *c1, *c2) ? 1ULL : 0ULL;
                 MakeConstInst(inst, res);
@@ -293,19 +293,19 @@ void FoldAndSimplifyPass(IrBlock& block) {
             continue;
         }
 
-        if (inst.op == IrOp::ConstI64) {
+        if (inst.op == IrOp::CONST_I64) {
             const_val[inst.dst] = inst.imm;
             is_sext32[inst.dst] = (inst.imm == Sext32(static_cast<uint32_t>(inst.imm)));
             is_zext32[inst.dst] = (inst.imm <= 0xFFFFFFFFULL);
-        } else if (inst.op == IrOp::Mov && inst.src1 < block.temp_count &&
+        } else if (inst.op == IrOp::MOV && inst.src1 < block.temp_count &&
                    def_count[inst.src1] == 1) {
             copy_of[inst.dst] = copy_of[inst.src1];
             const_val[inst.dst] = const_val[inst.src1];
             is_sext32[inst.dst] = is_sext32[inst.src1];
             is_zext32[inst.dst] = is_zext32[inst.src1];
-        } else if ((inst.op >= IrOp::AddW && inst.op <= IrOp::ShrSW) || inst.op == IrOp::Sext32) {
+        } else if ((inst.op >= IrOp::ADD_W && inst.op <= IrOp::SHR_SW) || inst.op == IrOp::SEXT32) {
             is_sext32[inst.dst] = true;
-        } else if (inst.op == IrOp::Zext32) {
+        } else if (inst.op == IrOp::ZEXT32) {
             is_zext32[inst.dst] = true;
         }
     }
@@ -333,7 +333,7 @@ void CoalesceGprsAndInsertBarriers(IrBlock& block) {
             return;
         }
         IrInst wr{};
-        wr.op = IrOp::WriteGpr;
+        wr.op = IrOp::WRITE_GPR;
         wr.src1 = cached_temp[reg];
         wr.subop = reg;
         wr.guest_pc = dirty_pc[reg];
@@ -381,12 +381,12 @@ void CoalesceGprsAndInsertBarriers(IrBlock& block) {
         flush_and_invalidate_temp(inst.dst);
 
         switch (inst.op) {
-            case IrOp::ReadGpr:
+            case IrOp::READ_GPR:
                 if (inst.subop == 0) {
                     MakeConstInst(inst, 0ULL);
                     out.push_back(inst);
                 } else if (inst.subop < kNumGprs && cached_temp[inst.subop] != kInvalidTemp) {
-                    MakeUnaryInst(inst, IrOp::Mov, cached_temp[inst.subop]);
+                    MakeUnaryInst(inst, IrOp::MOV, cached_temp[inst.subop]);
                     out.push_back(inst);
                 } else {
                     out.push_back(inst);
@@ -397,7 +397,7 @@ void CoalesceGprsAndInsertBarriers(IrBlock& block) {
                 }
                 break;
 
-            case IrOp::WriteGpr:
+            case IrOp::WRITE_GPR:
                 if (inst.subop == 0 || inst.subop >= kNumGprs) {
                     break;
                 }
@@ -411,24 +411,24 @@ void CoalesceGprsAndInsertBarriers(IrBlock& block) {
                 dirty_insns[inst.subop] = inst.insns_so_far;
                 break;
 
-            case IrOp::GuestLoad:
-            case IrOp::GuestStore:
+            case IrOp::GUEST_LOAD:
+            case IrOp::GUEST_STORE:
                 // Review Focus #3: Flush all modified GPRs before potentially trapping
                 // memory ops; cached read values remain valid if no trap occurs.
                 flush_dirty();
                 out.push_back(inst);
                 break;
 
-            case IrOp::CallHelper:
+            case IrOp::CALL_HELPER:
                 // Helpers can both inspect and mutate arbitrary `CpuState::gpr` slots.
                 flush_dirty();
                 out.push_back(inst);
                 invalidate_cache();
                 break;
 
-            case IrOp::BranchCond:
-            case IrOp::ExitDirect:
-            case IrOp::ExitIndirect:
+            case IrOp::BRANCH_COND:
+            case IrOp::EXIT_DIRECT:
+            case IrOp::EXIT_INDIRECT:
                 flush_dirty();
                 invalidate_cache();
                 out.push_back(inst);
@@ -442,7 +442,7 @@ void CoalesceGprsAndInsertBarriers(IrBlock& block) {
     old_to_new[n] = out.size();
 
     for (IrInst& inst : out) {
-        if (inst.op == IrOp::BranchCond && inst.imm <= n) {
+        if (inst.op == IrOp::BRANCH_COND && inst.imm <= n) {
             inst.imm = old_to_new[static_cast<size_t>(inst.imm)];
         }
     }
@@ -503,7 +503,7 @@ void EliminateDeadCodeAndCompactTemps(IrBlock& block) {
             continue;
         }
         IrInst inst = block.insts[i];
-        if (inst.op == IrOp::BranchCond && inst.imm <= n) {
+        if (inst.op == IrOp::BRANCH_COND && inst.imm <= n) {
             inst.imm = old_to_new[static_cast<size_t>(inst.imm)];
         }
         compacted.push_back(inst);

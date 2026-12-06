@@ -33,18 +33,18 @@ struct CsrSpec {
 
 std::optional<CsrSpec> MapCsrSpec(RvOpcode op) noexcept {
     switch (op) {
-        case RvOpcode::Csrrw:
-            return CsrSpec{CsrOp::Write, false};
-        case RvOpcode::Csrrs:
-            return CsrSpec{CsrOp::Set, false};
-        case RvOpcode::Csrrc:
-            return CsrSpec{CsrOp::Clear, false};
-        case RvOpcode::Csrrwi:
-            return CsrSpec{CsrOp::Write, true};
-        case RvOpcode::Csrrsi:
-            return CsrSpec{CsrOp::Set, true};
-        case RvOpcode::Csrrci:
-            return CsrSpec{CsrOp::Clear, true};
+        case RvOpcode::CSRRW:
+            return CsrSpec{CsrOp::WRITE, false};
+        case RvOpcode::CSRRS:
+            return CsrSpec{CsrOp::SET, false};
+        case RvOpcode::CSRRC:
+            return CsrSpec{CsrOp::CLEAR, false};
+        case RvOpcode::CSRRWI:
+            return CsrSpec{CsrOp::WRITE, true};
+        case RvOpcode::CSRRSI:
+            return CsrSpec{CsrOp::SET, true};
+        case RvOpcode::CSRRCI:
+            return CsrSpec{CsrOp::CLEAR, true};
         default:
             return std::nullopt;
     }
@@ -55,7 +55,7 @@ std::optional<CsrSpec> MapCsrSpec(RvOpcode op) noexcept {
 TransStatus TranslateZicsr(TransContext& ctx, const DecodedInst& inst) {
     const std::optional<CsrSpec> spec = MapCsrSpec(inst.op);
     if (!spec.has_value()) {
-        return EmitTrapExit(ctx, static_cast<uint64_t>(ExceptionCode::IllegalInstruction),
+        return EmitTrapExit(ctx, static_cast<uint64_t>(ExceptionCode::ILLEGAL_INSTRUCTION),
                             inst.raw);
     }
 
@@ -77,12 +77,12 @@ TransStatus TranslateZicsr(TransContext& ctx, const DecodedInst& inst) {
 
     // End the TB with an unchainable ExitIndirect on any CSR write (`CSRRW`/
     // `CSRRWI` always write; set/clear write iff `rs1/zimm != 0`).
-    const bool performs_write = (spec->op == CsrOp::Write) || (inst.rs1 != 0);
+    const bool performs_write = (spec->op == CsrOp::WRITE) || (inst.rs1 != 0);
     if (performs_write) {
         return EmitSerializedExit(ctx, inst.len);
     }
 
-    return TransStatus::Continue;
+    return TransStatus::CONTINUE;
 }
 
 }  // namespace prism

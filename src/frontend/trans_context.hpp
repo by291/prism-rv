@@ -32,8 +32,8 @@ namespace prism {
 
 // Control-flow status returned by translating a single decoded instruction.
 enum class TransStatus : uint8_t {
-    Continue = 0,  // Sequential instruction; caller may continue appending to TB.
-    EndBlock = 1,  // Terminator already emitted (`ExitDirect` or `ExitIndirect`).
+    CONTINUE = 0,   // Sequential instruction; caller may continue appending to TB.
+    END_BLOCK = 1,  // Terminator already emitted (`ExitDirect` or `ExitIndirect`).
 };
 
 // Mutable state passed into per-extension instruction translators.
@@ -62,7 +62,7 @@ inline TransStatus EmitTrapExit(TransContext& ctx, uint64_t cause, uint64_t tval
     ctx.ir.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.trap),
                           {t_cause, t_tval, t_pc, t_insns}, false);
     ctx.ir.EmitExitDirect(0, ctx.pc, ctx.insns_so_far);
-    return TransStatus::EndBlock;
+    return TransStatus::END_BLOCK;
 }
 
 // Emits an unchainable `ExitIndirect` to `ctx.pc + inst_len` so direct block
@@ -71,7 +71,7 @@ inline TransStatus EmitTrapExit(TransContext& ctx, uint64_t cause, uint64_t tval
 inline TransStatus EmitSerializedExit(TransContext& ctx, uint8_t inst_len) {
     const IrTemp t_next = ctx.ir.EmitConst(ctx.pc + inst_len);
     ctx.ir.EmitExitIndirect(t_next, static_cast<uint16_t>(ctx.insns_so_far + 1));
-    return TransStatus::EndBlock;
+    return TransStatus::END_BLOCK;
 }
 
 // Stamps the instruction's PC and prior retired count onto `ctx.ir` and
@@ -79,25 +79,25 @@ inline TransStatus EmitSerializedExit(TransContext& ctx, uint8_t inst_len) {
 inline TransStatus TranslateInstruction(TransContext& ctx, const DecodedInst& inst) {
     ctx.ir.SetCurrentGuestPc(ctx.pc, ctx.insns_so_far);
 
-    if (inst.op == RvOpcode::Illegal) {
-        return EmitTrapExit(ctx, static_cast<uint64_t>(ExceptionCode::IllegalInstruction),
+    if (inst.op == RvOpcode::ILLEGAL) {
+        return EmitTrapExit(ctx, static_cast<uint64_t>(ExceptionCode::ILLEGAL_INSTRUCTION),
                             inst.raw);
     }
 
     switch (inst.group) {
-        case InstGroup::Rvi:
+        case InstGroup::RVI:
             return TranslateRvi(ctx, inst);
-        case InstGroup::Rvm:
+        case InstGroup::RVM:
             return TranslateRvm(ctx, inst);
-        case InstGroup::Rva:
+        case InstGroup::RVA:
             return TranslateRva(ctx, inst);
-        case InstGroup::Zicsr:
+        case InstGroup::ZICSR:
             return TranslateZicsr(ctx, inst);
-        case InstGroup::Priv:
+        case InstGroup::PRIV:
             return TranslatePriv(ctx, inst);
     }
 
-    return EmitTrapExit(ctx, static_cast<uint64_t>(ExceptionCode::IllegalInstruction), inst.raw);
+    return EmitTrapExit(ctx, static_cast<uint64_t>(ExceptionCode::ILLEGAL_INSTRUCTION), inst.raw);
 }
 
 }  // namespace prism

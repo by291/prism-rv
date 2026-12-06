@@ -41,7 +41,7 @@ namespace prism {
 struct CpuState {
     uint64_t gpr[kNumGprs]{};           // RISC-V integer registers x0..x31 (`gpr[0]` always 0)
     uint64_t pc = 0;                    // Next guest PC, or faulting PC on synchronous trap
-    PrivMode priv = PrivMode::Machine;  // Current privilege mode (U=0, S=1, M=3)
+    PrivMode priv = PrivMode::MACHINE;  // Current privilege mode (U=0, S=1, M=3)
     uint64_t exec_budget = 0;           // Remaining JIT slice budget (mirrored in ARM64 `x20`)
     uint64_t instret = 0;               // Total retired guest instructions (`minstret`/`instret`)
     uint64_t mhartid = 0;               // Hardware thread ID (always 0 in Phase 1)

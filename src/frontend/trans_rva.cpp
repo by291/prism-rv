@@ -29,50 +29,50 @@ struct AmoSpec {
 
 std::optional<AmoSpec> MapAmoSpec(RvOpcode op) noexcept {
     switch (op) {
-        case RvOpcode::LrW:
-            return AmoSpec{AmoOp::Lr, MemWidth::I32};
-        case RvOpcode::LrD:
-            return AmoSpec{AmoOp::Lr, MemWidth::U64};
-        case RvOpcode::ScW:
-            return AmoSpec{AmoOp::Sc, MemWidth::I32};
-        case RvOpcode::ScD:
-            return AmoSpec{AmoOp::Sc, MemWidth::U64};
-        case RvOpcode::AmoswapW:
-            return AmoSpec{AmoOp::Swap, MemWidth::I32};
-        case RvOpcode::AmoswapD:
-            return AmoSpec{AmoOp::Swap, MemWidth::U64};
-        case RvOpcode::AmoaddW:
-            return AmoSpec{AmoOp::Add, MemWidth::I32};
-        case RvOpcode::AmoaddD:
-            return AmoSpec{AmoOp::Add, MemWidth::U64};
-        case RvOpcode::AmoxorW:
-            return AmoSpec{AmoOp::Xor, MemWidth::I32};
-        case RvOpcode::AmoxorD:
-            return AmoSpec{AmoOp::Xor, MemWidth::U64};
-        case RvOpcode::AmoandW:
-            return AmoSpec{AmoOp::And, MemWidth::I32};
-        case RvOpcode::AmoandD:
-            return AmoSpec{AmoOp::And, MemWidth::U64};
-        case RvOpcode::AmoorW:
-            return AmoSpec{AmoOp::Or, MemWidth::I32};
-        case RvOpcode::AmoorD:
-            return AmoSpec{AmoOp::Or, MemWidth::U64};
-        case RvOpcode::AmominW:
-            return AmoSpec{AmoOp::Min, MemWidth::I32};
-        case RvOpcode::AmominD:
-            return AmoSpec{AmoOp::Min, MemWidth::U64};
-        case RvOpcode::AmomaxW:
-            return AmoSpec{AmoOp::Max, MemWidth::I32};
-        case RvOpcode::AmomaxD:
-            return AmoSpec{AmoOp::Max, MemWidth::U64};
-        case RvOpcode::AmominuW:
-            return AmoSpec{AmoOp::MinU, MemWidth::I32};
-        case RvOpcode::AmominuD:
-            return AmoSpec{AmoOp::MinU, MemWidth::U64};
-        case RvOpcode::AmomaxuW:
-            return AmoSpec{AmoOp::MaxU, MemWidth::I32};
-        case RvOpcode::AmomaxuD:
-            return AmoSpec{AmoOp::MaxU, MemWidth::U64};
+        case RvOpcode::LR_W:
+            return AmoSpec{AmoOp::LR, MemWidth::I32};
+        case RvOpcode::LR_D:
+            return AmoSpec{AmoOp::LR, MemWidth::U64};
+        case RvOpcode::SC_W:
+            return AmoSpec{AmoOp::SC, MemWidth::I32};
+        case RvOpcode::SC_D:
+            return AmoSpec{AmoOp::SC, MemWidth::U64};
+        case RvOpcode::AMOSWAP_W:
+            return AmoSpec{AmoOp::SWAP, MemWidth::I32};
+        case RvOpcode::AMOSWAP_D:
+            return AmoSpec{AmoOp::SWAP, MemWidth::U64};
+        case RvOpcode::AMOADD_W:
+            return AmoSpec{AmoOp::ADD, MemWidth::I32};
+        case RvOpcode::AMOADD_D:
+            return AmoSpec{AmoOp::ADD, MemWidth::U64};
+        case RvOpcode::AMOXOR_W:
+            return AmoSpec{AmoOp::XOR, MemWidth::I32};
+        case RvOpcode::AMOXOR_D:
+            return AmoSpec{AmoOp::XOR, MemWidth::U64};
+        case RvOpcode::AMOAND_W:
+            return AmoSpec{AmoOp::AND, MemWidth::I32};
+        case RvOpcode::AMOAND_D:
+            return AmoSpec{AmoOp::AND, MemWidth::U64};
+        case RvOpcode::AMOOR_W:
+            return AmoSpec{AmoOp::OR, MemWidth::I32};
+        case RvOpcode::AMOOR_D:
+            return AmoSpec{AmoOp::OR, MemWidth::U64};
+        case RvOpcode::AMOMIN_W:
+            return AmoSpec{AmoOp::MIN, MemWidth::I32};
+        case RvOpcode::AMOMIN_D:
+            return AmoSpec{AmoOp::MIN, MemWidth::U64};
+        case RvOpcode::AMOMAX_W:
+            return AmoSpec{AmoOp::MAX, MemWidth::I32};
+        case RvOpcode::AMOMAX_D:
+            return AmoSpec{AmoOp::MAX, MemWidth::U64};
+        case RvOpcode::AMOMINU_W:
+            return AmoSpec{AmoOp::MIN_U, MemWidth::I32};
+        case RvOpcode::AMOMINU_D:
+            return AmoSpec{AmoOp::MIN_U, MemWidth::U64};
+        case RvOpcode::AMOMAXU_W:
+            return AmoSpec{AmoOp::MAX_U, MemWidth::I32};
+        case RvOpcode::AMOMAXU_D:
+            return AmoSpec{AmoOp::MAX_U, MemWidth::U64};
         default:
             return std::nullopt;
     }
@@ -83,7 +83,7 @@ std::optional<AmoSpec> MapAmoSpec(RvOpcode op) noexcept {
 TransStatus TranslateRva(TransContext& ctx, const DecodedInst& inst) {
     const std::optional<AmoSpec> spec = MapAmoSpec(inst.op);
     if (!spec.has_value()) {
-        return EmitTrapExit(ctx, static_cast<uint64_t>(ExceptionCode::IllegalInstruction),
+        return EmitTrapExit(ctx, static_cast<uint64_t>(ExceptionCode::ILLEGAL_INSTRUCTION),
                             inst.raw);
     }
 
@@ -94,12 +94,12 @@ TransStatus TranslateRva(TransContext& ctx, const DecodedInst& inst) {
     const bool write_rd = (inst.rd != 0);
 
     IrTemp ret = kInvalidTemp;
-    if (spec->op == AmoOp::Lr) {
+    if (spec->op == AmoOp::LR) {
         ret = ctx.ir.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.lr),
                                     {t_packed, t_vaddr, t_pc}, write_rd);
     } else {
         const IrTemp t_src = ctx.ir.EmitReadGpr(inst.rs2);
-        const HelperFn fn = (spec->op == AmoOp::Sc) ? ctx.helpers.sc : ctx.helpers.amo;
+        const HelperFn fn = (spec->op == AmoOp::SC) ? ctx.helpers.sc : ctx.helpers.amo;
         ret = ctx.ir.EmitCallHelper(reinterpret_cast<void*>(fn), {t_packed, t_vaddr, t_src, t_pc},
                                     write_rd);
     }
@@ -107,7 +107,7 @@ TransStatus TranslateRva(TransContext& ctx, const DecodedInst& inst) {
     if (write_rd) {
         ctx.ir.EmitWriteGpr(inst.rd, ret);
     }
-    return TransStatus::Continue;
+    return TransStatus::CONTINUE;
 }
 
 }  // namespace prism

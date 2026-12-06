@@ -79,8 +79,8 @@ void EnableSingleLetterExt(IsaConfig& cfg, char letter) {
             cfg.Enable(IsaExt::A);
             cfg.Enable(IsaExt::F);
             cfg.Enable(IsaExt::D);
-            cfg.Enable(IsaExt::Zicsr);
-            cfg.Enable(IsaExt::Zifencei);
+            cfg.Enable(IsaExt::ZICSR);
+            cfg.Enable(IsaExt::ZIFENCEI);
             return;
         default:
             throw std::invalid_argument(std::string("Unsupported single-letter RV64 extension: '") +
@@ -90,15 +90,15 @@ void EnableSingleLetterExt(IsaConfig& cfg, char letter) {
 
 void EnableMultiLetterExt(IsaConfig& cfg, std::string_view token) {
     if (token == "zicsr") {
-        cfg.Enable(IsaExt::Zicsr);
+        cfg.Enable(IsaExt::ZICSR);
     } else if (token == "zifencei") {
-        cfg.Enable(IsaExt::Zifencei);
+        cfg.Enable(IsaExt::ZIFENCEI);
     } else if (token == "zicntr") {
-        cfg.Enable(IsaExt::Zicntr);
+        cfg.Enable(IsaExt::ZICNTR);
     } else if (token == "sstc") {
-        cfg.Enable(IsaExt::Sstc);
+        cfg.Enable(IsaExt::SSTC);
     } else if (token == "zbb") {
-        cfg.Enable(IsaExt::Zbb);
+        cfg.Enable(IsaExt::ZBB);
     } else {
         throw std::invalid_argument("Unsupported multi-letter RV64 extension: " +
                                     std::string(token));

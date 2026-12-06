@@ -83,7 +83,7 @@ void InvalidateReservationForStore(CpuState& cpu, const CsrBank& csrs, Mmu& mmu,
 
     const uint64_t page_offset = vaddr & kPageMask;
     if (page_offset + size <= kPageSize) {
-        const TranslateResult tr = mmu.Translate(cpu, csrs, vaddr, AccessType::Store);
+        const TranslateResult tr = mmu.Translate(cpu, csrs, vaddr, AccessType::STORE);
         if (tr.ok) {
             InvalidateReservationIfOverlapping(cpu, tr.paddr, size);
         }
@@ -92,11 +92,11 @@ void InvalidateReservationForStore(CpuState& cpu, const CsrBank& csrs, Mmu& mmu,
 
     const size_t first_len = static_cast<size_t>(kPageSize - page_offset);
     const size_t second_len = size - first_len;
-    const TranslateResult tr1 = mmu.Translate(cpu, csrs, vaddr, AccessType::Store);
+    const TranslateResult tr1 = mmu.Translate(cpu, csrs, vaddr, AccessType::STORE);
     if (tr1.ok) {
         InvalidateReservationIfOverlapping(cpu, tr1.paddr, first_len);
     }
-    const TranslateResult tr2 = mmu.Translate(cpu, csrs, vaddr + first_len, AccessType::Store);
+    const TranslateResult tr2 = mmu.Translate(cpu, csrs, vaddr + first_len, AccessType::STORE);
     if (tr2.ok) {
         InvalidateReservationIfOverlapping(cpu, tr2.paddr, second_len);
     }
@@ -107,31 +107,31 @@ bool EvalAmoOp(AmoOp op, UInt old_val, UInt src_val, UInt& out_val) noexcept {
     const SInt old_s = static_cast<SInt>(old_val);
     const SInt src_s = static_cast<SInt>(src_val);
     switch (op) {
-        case AmoOp::Swap:
+        case AmoOp::SWAP:
             out_val = src_val;
             return true;
-        case AmoOp::Add:
+        case AmoOp::ADD:
             out_val = old_val + src_val;
             return true;
-        case AmoOp::Xor:
+        case AmoOp::XOR:
             out_val = old_val ^ src_val;
             return true;
-        case AmoOp::And:
+        case AmoOp::AND:
             out_val = old_val & src_val;
             return true;
-        case AmoOp::Or:
+        case AmoOp::OR:
             out_val = old_val | src_val;
             return true;
-        case AmoOp::Min:
+        case AmoOp::MIN:
             out_val = static_cast<UInt>(std::min(old_s, src_s));
             return true;
-        case AmoOp::Max:
+        case AmoOp::MAX:
             out_val = static_cast<UInt>(std::max(old_s, src_s));
             return true;
-        case AmoOp::MinU:
+        case AmoOp::MIN_U:
             out_val = std::min(old_val, src_val);
             return true;
-        case AmoOp::MaxU:
+        case AmoOp::MAX_U:
             out_val = std::max(old_val, src_val);
             return true;
         default:
@@ -175,7 +175,7 @@ uint64_t HelperLoadSlow(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, ui
 
     RuntimeEnv* env = GetEnv(cpu);
     if (cpu == nullptr || env == nullptr || env->mmu == nullptr || env->csrs == nullptr) {
-        return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::LoadAccessFault, vaddr), pc,
+        return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::LOAD_ACCESS_FAULT, vaddr), pc,
                          insns);
     }
 
@@ -200,8 +200,8 @@ uint64_t HelperStoreSlow(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, u
 
     RuntimeEnv* env = GetEnv(cpu);
     if (cpu == nullptr || env == nullptr || env->mmu == nullptr || env->csrs == nullptr) {
-        return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::StoreAmoAccessFault, vaddr), pc,
-                         insns);
+        return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::STORE_AMO_ACCESS_FAULT, vaddr),
+                         pc, insns);
     }
 
     if (env->stats != nullptr) {
@@ -229,12 +229,12 @@ uint64_t HelperCsr(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
 
     RuntimeEnv* env = GetEnv(cpu);
     if (cpu == nullptr || env == nullptr || env->csrs == nullptr) {
-        return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::IllegalInstruction, raw), pc,
+        return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::ILLEGAL_INSTRUCTION, raw), pc,
                          insns);
     }
 
-    const bool should_read = (op != CsrOp::Write) || (rd != 0U);
-    const bool should_write = (op == CsrOp::Write) || (rs1 != 0U);
+    const bool should_read = (op != CsrOp::WRITE) || (rd != 0U);
+    const bool should_write = (op == CsrOp::WRITE) || (rs1 != 0U);
 
     // Temporarily advance `cpu->instret` by `insns` so mid-TB reads of `instret` /
     // `minstret` / `cycle` / `mcycle` observe all preceding instructions in the TB.
@@ -246,7 +246,7 @@ uint64_t HelperCsr(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
         const CsrResult res = env->csrs->Read(addr, *cpu);
         if (!res.ok) {
             cpu->instret = base_instret;
-            return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::IllegalInstruction, raw), pc,
+            return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::ILLEGAL_INSTRUCTION, raw), pc,
                              insns);
         }
         old_val = res.value;
@@ -255,15 +255,15 @@ uint64_t HelperCsr(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
     bool context_changed = false;
     if (should_write) {
         uint64_t new_val = src_val;
-        if (op == CsrOp::Set) {
+        if (op == CsrOp::SET) {
             new_val = old_val | src_val;
-        } else if (op == CsrOp::Clear) {
+        } else if (op == CsrOp::CLEAR) {
             new_val = old_val & ~src_val;
         }
 
         if (!env->csrs->Write(addr, *cpu, new_val, context_changed)) {
             cpu->instret = base_instret;
-            return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::IllegalInstruction, raw), pc,
+            return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::ILLEGAL_INSTRUCTION, raw), pc,
                              insns);
         }
     }
@@ -299,23 +299,24 @@ uint64_t HelperAmo(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
 
     RuntimeEnv* env = GetEnv(cpu);
     if (cpu == nullptr || env == nullptr || env->mmu == nullptr || env->csrs == nullptr) {
-        return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::StoreAmoAccessFault, vaddr), pc,
-                         insns);
+        return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::STORE_AMO_ACCESS_FAULT, vaddr),
+                         pc, insns);
     }
 
     const uint8_t size = MemWidthBytes(width);
     if (size != 4U && size != 8U) {
-        return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::StoreAmoAccessFault, vaddr), pc,
-                         insns);
+        return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::STORE_AMO_ACCESS_FAULT, vaddr),
+                         pc, insns);
     }
 
     if ((vaddr & (static_cast<uint64_t>(size) - 1ULL)) != 0ULL) {
-        return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::StoreAmoAddressMisaligned, vaddr),
+        return RaiseTrap(cpu,
+                         TrapCause::Exception(ExceptionCode::STORE_AMO_ADDRESS_MISALIGNED, vaddr),
                          pc, insns);
     }
 
     // AMOs always require write permission (and set both A and D bits in Sv39).
-    const TranslateResult tr = env->mmu->Translate(*cpu, *env->csrs, vaddr, AccessType::Store);
+    const TranslateResult tr = env->mmu->Translate(*cpu, *env->csrs, vaddr, AccessType::STORE);
     if (!tr.ok) {
         return RaiseTrap(cpu, tr.fault, pc, insns);
     }
@@ -323,10 +324,10 @@ uint64_t HelperAmo(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
     uint64_t raw_old = 0;
     if (!env->mmu->Load(*cpu, *env->csrs, vaddr, size, raw_old)) {
         TrapCause fault = cpu->pending_trap;
-        if (fault.code == static_cast<uint64_t>(ExceptionCode::LoadAccessFault)) {
-            fault.code = static_cast<uint64_t>(ExceptionCode::StoreAmoAccessFault);
-        } else if (fault.code == static_cast<uint64_t>(ExceptionCode::LoadPageFault)) {
-            fault.code = static_cast<uint64_t>(ExceptionCode::StoreAmoPageFault);
+        if (fault.code == static_cast<uint64_t>(ExceptionCode::LOAD_ACCESS_FAULT)) {
+            fault.code = static_cast<uint64_t>(ExceptionCode::STORE_AMO_ACCESS_FAULT);
+        } else if (fault.code == static_cast<uint64_t>(ExceptionCode::LOAD_PAGE_FAULT)) {
+            fault.code = static_cast<uint64_t>(ExceptionCode::STORE_AMO_PAGE_FAULT);
         }
         return RaiseTrap(cpu, fault, pc, insns);
     }
@@ -337,14 +338,14 @@ uint64_t HelperAmo(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
         const uint32_t old32 = static_cast<uint32_t>(raw_old);
         uint32_t new32 = 0;
         if (!EvalAmoOp<uint32_t, int32_t>(op, old32, static_cast<uint32_t>(src_val), new32)) {
-            return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::IllegalInstruction, 0), pc,
+            return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::ILLEGAL_INSTRUCTION, 0), pc,
                              insns);
         }
         new_val = new32;
         ret_val = Sext32(old32);
     } else {
         if (!EvalAmoOp<uint64_t, int64_t>(op, raw_old, src_val, new_val)) {
-            return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::IllegalInstruction, 0), pc,
+            return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::ILLEGAL_INSTRUCTION, 0), pc,
                              insns);
         }
         ret_val = raw_old;
@@ -367,22 +368,22 @@ uint64_t HelperLr(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t
 
     RuntimeEnv* env = GetEnv(cpu);
     if (cpu == nullptr || env == nullptr || env->mmu == nullptr || env->csrs == nullptr) {
-        return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::LoadAccessFault, vaddr), pc,
+        return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::LOAD_ACCESS_FAULT, vaddr), pc,
                          insns);
     }
 
     const uint8_t size = MemWidthBytes(width);
     if (size != 4U && size != 8U) {
-        return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::LoadAccessFault, vaddr), pc,
+        return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::LOAD_ACCESS_FAULT, vaddr), pc,
                          insns);
     }
 
     if ((vaddr & (static_cast<uint64_t>(size) - 1ULL)) != 0ULL) {
-        return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::LoadAddressMisaligned, vaddr), pc,
-                         insns);
+        return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::LOAD_ADDRESS_MISALIGNED, vaddr),
+                         pc, insns);
     }
 
-    const TranslateResult tr = env->mmu->Translate(*cpu, *env->csrs, vaddr, AccessType::Load);
+    const TranslateResult tr = env->mmu->Translate(*cpu, *env->csrs, vaddr, AccessType::LOAD);
     if (!tr.ok) {
         return RaiseTrap(cpu, tr.fault, pc, insns);
     }
@@ -406,22 +407,23 @@ uint64_t HelperSc(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t
 
     RuntimeEnv* env = GetEnv(cpu);
     if (cpu == nullptr || env == nullptr || env->mmu == nullptr || env->csrs == nullptr) {
-        return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::StoreAmoAccessFault, vaddr), pc,
-                         insns);
+        return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::STORE_AMO_ACCESS_FAULT, vaddr),
+                         pc, insns);
     }
 
     const uint8_t size = MemWidthBytes(width);
     if (size != 4U && size != 8U) {
-        return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::StoreAmoAccessFault, vaddr), pc,
-                         insns);
-    }
-
-    if ((vaddr & (static_cast<uint64_t>(size) - 1ULL)) != 0ULL) {
-        return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::StoreAmoAddressMisaligned, vaddr),
+        return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::STORE_AMO_ACCESS_FAULT, vaddr),
                          pc, insns);
     }
 
-    const TranslateResult tr = env->mmu->Translate(*cpu, *env->csrs, vaddr, AccessType::Store);
+    if ((vaddr & (static_cast<uint64_t>(size) - 1ULL)) != 0ULL) {
+        return RaiseTrap(cpu,
+                         TrapCause::Exception(ExceptionCode::STORE_AMO_ADDRESS_MISALIGNED, vaddr),
+                         pc, insns);
+    }
+
+    const TranslateResult tr = env->mmu->Translate(*cpu, *env->csrs, vaddr, AccessType::STORE);
     if (!tr.ok) {
         return RaiseTrap(cpu, tr.fault, pc, insns);
     }
@@ -459,12 +461,12 @@ uint64_t HelperMret(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64
 
     RuntimeEnv* env = GetEnv(cpu);
     if (cpu == nullptr || env == nullptr || env->csrs == nullptr) {
-        return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::IllegalInstruction, raw), pc,
+        return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::ILLEGAL_INSTRUCTION, raw), pc,
                          insns);
     }
 
     if (!ExecMret(*cpu, *env->csrs)) {
-        return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::IllegalInstruction, raw), pc,
+        return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::ILLEGAL_INSTRUCTION, raw), pc,
                          insns);
     }
 
@@ -480,12 +482,12 @@ uint64_t HelperSret(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64
 
     RuntimeEnv* env = GetEnv(cpu);
     if (cpu == nullptr || env == nullptr || env->csrs == nullptr) {
-        return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::IllegalInstruction, raw), pc,
+        return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::ILLEGAL_INSTRUCTION, raw), pc,
                          insns);
     }
 
     if (!ExecSret(*cpu, *env->csrs)) {
-        return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::IllegalInstruction, raw), pc,
+        return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::ILLEGAL_INSTRUCTION, raw), pc,
                          insns);
     }
 
@@ -503,17 +505,17 @@ uint64_t HelperSfenceVma(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, u
 
     RuntimeEnv* env = GetEnv(cpu);
     if (cpu == nullptr || env == nullptr || env->csrs == nullptr) {
-        return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::IllegalInstruction, raw), pc,
+        return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::ILLEGAL_INSTRUCTION, raw), pc,
                          insns);
     }
 
-    if (!env->csrs->Isa().HasSupervisor() || cpu->priv == PrivMode::User) {
-        return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::IllegalInstruction, raw), pc,
+    if (!env->csrs->Isa().HasSupervisor() || cpu->priv == PrivMode::USER) {
+        return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::ILLEGAL_INSTRUCTION, raw), pc,
                          insns);
     }
 
-    if (cpu->priv == PrivMode::Supervisor && (env->csrs->Mstatus() & csr::kMstatusTvm) != 0ULL) {
-        return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::IllegalInstruction, raw), pc,
+    if (cpu->priv == PrivMode::SUPERVISOR && (env->csrs->Mstatus() & csr::kMstatusTvm) != 0ULL) {
+        return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::ILLEGAL_INSTRUCTION, raw), pc,
                          insns);
     }
 
@@ -555,12 +557,12 @@ uint64_t HelperWfi(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
 
     RuntimeEnv* env = GetEnv(cpu);
     if (cpu == nullptr || env == nullptr || env->csrs == nullptr) {
-        return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::IllegalInstruction, raw), pc,
+        return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::ILLEGAL_INSTRUCTION, raw), pc,
                          insns);
     }
 
-    if (cpu->priv != PrivMode::Machine && (env->csrs->Mstatus() & csr::kMstatusTw) != 0ULL) {
-        return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::IllegalInstruction, raw), pc,
+    if (cpu->priv != PrivMode::MACHINE && (env->csrs->Mstatus() & csr::kMstatusTw) != 0ULL) {
+        return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::ILLEGAL_INSTRUCTION, raw), pc,
                          insns);
     }
 

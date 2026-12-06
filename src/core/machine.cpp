@@ -183,7 +183,7 @@ Machine::Machine(const MachineConfig& cfg)
     const LoadedElf loaded = LoadElf64(cfg_.kernel_path, bus_);
     tohost_addr_ = loaded.tohost_addr;
 
-    if (cfg_.exec_mode == MachineConfig::ExecMode::Jit) {
+    if (cfg_.exec_mode == MachineConfig::ExecMode::JIT) {
         jit_ = std::make_unique<JitState>(helpers_, &stats_);
         cpu_.jump_cache_ptr = jit_->tb_cache.JumpCacheData();
     }
@@ -200,7 +200,7 @@ Machine::Machine(const MachineConfig& cfg)
     // the TB (`exec_budget = 0`) without flushing `CodeCache` on every `userret`.
 
     cpu_.pc = loaded.entry_pc;
-    cpu_.priv = PrivMode::Machine;
+    cpu_.priv = PrivMode::MACHINE;
     cpu_.mhartid = 0;
     cpu_.tlb_ptr = tlb_.Data();
     cpu_.machine_ptr = &env_;
@@ -363,7 +363,7 @@ bool Machine::HandleWfiIdle(bool tty_active) {
     if ((csrs_.Mie() & csr::kIrqMtip) != 0ULL && clint_.Mtimecmp() > now) {
         next_timer = std::min(next_timer, clint_.Mtimecmp());
     }
-    if (isa_.Has(IsaExt::Sstc) && (csrs_.Menvcfg() & csr::kMenvcfgStce) != 0ULL &&
+    if (isa_.Has(IsaExt::SSTC) && (csrs_.Menvcfg() & csr::kMenvcfgStce) != 0ULL &&
         (csrs_.Mie() & csr::kIrqStip) != 0ULL && csrs_.Stimecmp() > now) {
         next_timer = std::min(next_timer, csrs_.Stimecmp());
     }
@@ -449,11 +449,11 @@ CompiledTb* Machine::ResolveTb(Addr pc) {
 
     const uint64_t align_mask = isa_.Has(IsaExt::C) ? 1ULL : 3ULL;
     if ((pc & align_mask) != 0ULL) {
-        RaiseImmediateTrap(TrapCause::Exception(ExceptionCode::InstructionAddressMisaligned, pc));
+        RaiseImmediateTrap(TrapCause::Exception(ExceptionCode::INSTRUCTION_ADDRESS_MISALIGNED, pc));
         return nullptr;
     }
 
-    const TranslateResult tr = mmu_.Translate(cpu_, csrs_, pc, AccessType::Fetch);
+    const TranslateResult tr = mmu_.Translate(cpu_, csrs_, pc, AccessType::FETCH);
     if (!tr.ok) {
         RaiseImmediateTrap(tr.fault);
         return nullptr;
@@ -463,24 +463,24 @@ CompiledTb* Machine::ResolveTb(Addr pc) {
     if ((pc & kPageMask) == kStraddlePageOffset) {
         uint64_t lo16 = 0;
         if (!bus_.ReadPhys(tr.paddr, 2, lo16)) {
-            RaiseImmediateTrap(TrapCause::Exception(ExceptionCode::InstructionAccessFault, pc));
+            RaiseImmediateTrap(TrapCause::Exception(ExceptionCode::INSTRUCTION_ACCESS_FAULT, pc));
             return nullptr;
         }
         if ((lo16 & 0x3ULL) == 0x3ULL) {
-            const TranslateResult tr2 = mmu_.Translate(cpu_, csrs_, pc + 2ULL, AccessType::Fetch);
+            const TranslateResult tr2 = mmu_.Translate(cpu_, csrs_, pc + 2ULL, AccessType::FETCH);
             if (!tr2.ok) {
                 RaiseImmediateTrap(tr2.fault);
                 return nullptr;
             }
             if (!bus_.IsPhysMapped(tr2.paddr, 2)) {
                 RaiseImmediateTrap(
-                    TrapCause::Exception(ExceptionCode::InstructionAccessFault, pc + 2ULL));
+                    TrapCause::Exception(ExceptionCode::INSTRUCTION_ACCESS_FAULT, pc + 2ULL));
                 return nullptr;
             }
             straddle_paddr2 = tr2.paddr;
         }
     } else if (!bus_.IsPhysMapped(tr.paddr, 2)) {
-        RaiseImmediateTrap(TrapCause::Exception(ExceptionCode::InstructionAccessFault, pc));
+        RaiseImmediateTrap(TrapCause::Exception(ExceptionCode::INSTRUCTION_ACCESS_FAULT, pc));
         return nullptr;
     }
 
@@ -573,7 +573,7 @@ void Machine::RunJitSlice(uint64_t slice_budget) {
             break;
         }
 
-        if (cpu_.exit_reason == static_cast<uint64_t>(JitExitReason::DirectUnchained) &&
+        if (cpu_.exit_reason == static_cast<uint64_t>(JitExitReason::DIRECT_UNCHAINED) &&
             cpu_.exit_slot_addr != 0ULL) {
             // Stop before fetching/translating `next_pc` when the slice budget is
             // already exhausted so `max_insns`, `tohost`, and pending interrupts run
@@ -638,7 +638,7 @@ void Machine::RunJitSlice(uint64_t slice_budget) {
             continue;
         }
 
-        if (cpu_.exit_reason == static_cast<uint64_t>(JitExitReason::IndirectMiss) &&
+        if (cpu_.exit_reason == static_cast<uint64_t>(JitExitReason::INDIRECT_MISS) &&
             cpu_.exec_budget > 0ULL) {
             continue;
         }
@@ -736,7 +736,7 @@ int Machine::Run() {
             slice_budget = std::min(slice_budget, cfg_.max_insns - stats_.guest_insns);
         }
 
-        if (cfg_.exec_mode == MachineConfig::ExecMode::Jit) {
+        if (cfg_.exec_mode == MachineConfig::ExecMode::JIT) {
             RunJitSlice(slice_budget);
             // One JIT slice may execute up to `slice_budget + max_tb_insns` instructions
             // before the target TB's entry `cbz x20` check fires.

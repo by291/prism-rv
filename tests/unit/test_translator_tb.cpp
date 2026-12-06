@@ -258,7 +258,7 @@ struct TestHarness {
         env.on_flush_all_tbs = [this]() { ++all_tb_flushes; };
         cpu.machine_ptr = &env;
         cpu.tlb_ptr = tlb.Data();
-        cpu.priv = PrivMode::Machine;
+        cpu.priv = PrivMode::MACHINE;
     }
 
     void StepOneTb() {
@@ -302,7 +302,7 @@ TEST(TranslatorTbTest, MultiBlockRviPlusRvcLoopSumsOneToHundred) {
         ++tbs_run;
         if (h.cpu.trap_pending) {
             EXPECT_EQ(h.cpu.pending_trap.code,
-                      static_cast<uint64_t>(ExceptionCode::EnvironmentCallFromM));
+                      static_cast<uint64_t>(ExceptionCode::ENVIRONMENT_CALL_FROM_M));
             EXPECT_EQ(h.cpu.pc, kDramBase + 0x10ULL);
             prism::TakeTrap(h.cpu, h.csrs, h.cpu.pending_trap);
             break;
@@ -366,7 +366,7 @@ TEST(TranslatorTbTest, CrossPageInstructionFetchBoundaryReviewFocus1) {
     bool ctx_changed = false;
     ASSERT_TRUE(h.csrs.Write(prism::csr::kSatp, h.cpu, MakeSv39Satp(l2_pt), ctx_changed));
     ASSERT_TRUE(h.csrs.Write(prism::csr::kStvec, h.cpu, 0x8000'0200ULL, ctx_changed));
-    h.cpu.priv = PrivMode::Supervisor;
+    h.cpu.priv = PrivMode::SUPERVISOR;
 
     // Place 16-bit `c.nop` at `0x8000_0ffc` and 32-bit `addi x10, x10, 7` at `0x8000_0ffe`
     // (straddling the 4 KiB boundary into `0x8000_1000`).
@@ -387,7 +387,7 @@ TEST(TranslatorTbTest, CrossPageInstructionFetchBoundaryReviewFocus1) {
         EXPECT_EQ(tb1.start_pc, 0x8000'0FFCULL);
         EXPECT_EQ(tb1.guest_insn_count, 1U);
         ASSERT_FALSE(tb1.insts.empty());
-        EXPECT_EQ(tb1.insts.back().op, IrOp::ExitDirect);
+        EXPECT_EQ(tb1.insts.back().op, IrOp::EXIT_DIRECT);
         EXPECT_EQ(tb1.insts.back().imm, 0x8000'0FFEULL);
 
         prism::RunIrBlock(tb1, h.cpu, h.ir_hooks);
@@ -407,7 +407,7 @@ TEST(TranslatorTbTest, CrossPageInstructionFetchBoundaryReviewFocus1) {
         prism::RunIrBlock(fault_tb, h.cpu, h.ir_hooks);
         EXPECT_TRUE(h.cpu.trap_pending);
         EXPECT_EQ(h.cpu.pending_trap.code,
-                  static_cast<uint64_t>(ExceptionCode::InstructionPageFault));
+                  static_cast<uint64_t>(ExceptionCode::INSTRUCTION_PAGE_FAULT));
         EXPECT_EQ(h.cpu.pending_trap.tval, 0x8000'1000ULL);
         EXPECT_EQ(h.cpu.pc, 0x8000'0FFEULL);
         EXPECT_EQ(h.cpu.instret, 1ULL);
@@ -417,14 +417,14 @@ TEST(TranslatorTbTest, CrossPageInstructionFetchBoundaryReviewFocus1) {
         EXPECT_EQ(h.csrs.Mepc(), 0x8000'0FFEULL);
         EXPECT_EQ(h.csrs.Read(prism::csr::kMtval, h.cpu).value, 0x8000'1000ULL);
         EXPECT_EQ(h.csrs.Read(prism::csr::kMcause, h.cpu).value,
-                  static_cast<uint64_t>(ExceptionCode::InstructionPageFault));
+                  static_cast<uint64_t>(ExceptionCode::INSTRUCTION_PAGE_FAULT));
     }
 
     // 3. Map page 2 (`V | R | X`) and translate `0x8000_0ffe`: succeeds across both pages,
     //    stops immediately after the straddling instruction at `0x8000_1002`.
     {
         MapSv394k(h.bus, l2_pt, l1_pt, l0_pt, page2_va, page2_pa, kPteV | kPteR | kPteX);
-        h.cpu.priv = PrivMode::Supervisor;
+        h.cpu.priv = PrivMode::SUPERVISOR;
         h.cpu.pc = 0x8000'0FFEULL;
         h.cpu.gpr[10] = 35ULL;
         h.tlb.FlushAll();
@@ -433,7 +433,7 @@ TEST(TranslatorTbTest, CrossPageInstructionFetchBoundaryReviewFocus1) {
         EXPECT_FALSE(h.cpu.trap_pending);
         EXPECT_EQ(cross_tb.guest_insn_count, 1U);
         ASSERT_FALSE(cross_tb.insts.empty());
-        EXPECT_EQ(cross_tb.insts.back().op, IrOp::ExitDirect);
+        EXPECT_EQ(cross_tb.insts.back().op, IrOp::EXIT_DIRECT);
         EXPECT_EQ(cross_tb.insts.back().imm, 0x8000'1002ULL);
 
         prism::RunIrBlock(cross_tb, h.cpu, h.ir_hooks);
@@ -450,7 +450,7 @@ TEST(TranslatorTbTest, CrossPageInstructionFetchBoundaryReviewFocus1) {
         IrBlock edge_tb = h.translator.TranslateBlock(h.cpu, h.csrs, h.mmu, 0x8000'0FFEULL);
         EXPECT_EQ(edge_tb.guest_insn_count, 1U);
         ASSERT_FALSE(edge_tb.insts.empty());
-        EXPECT_EQ(edge_tb.insts.back().op, IrOp::ExitDirect);
+        EXPECT_EQ(edge_tb.insts.back().op, IrOp::EXIT_DIRECT);
         EXPECT_EQ(edge_tb.insts.back().imm, 0x8000'1000ULL);
     }
 }
@@ -601,7 +601,7 @@ TEST(TranslatorTbTest, Rv64aLrScSuccessFailureAndAmoExecution) {
         prism::RunIrBlock(lr_mis_tb, h.cpu, h.ir_hooks);
         EXPECT_TRUE(h.cpu.trap_pending);
         EXPECT_EQ(h.cpu.pending_trap.code,
-                  static_cast<uint64_t>(ExceptionCode::LoadAddressMisaligned));
+                  static_cast<uint64_t>(ExceptionCode::LOAD_ADDRESS_MISALIGNED));
         EXPECT_EQ(h.cpu.pending_trap.tval, target_va + 4ULL);
 
         h.cpu.trap_pending = false;
@@ -611,7 +611,7 @@ TEST(TranslatorTbTest, Rv64aLrScSuccessFailureAndAmoExecution) {
         prism::RunIrBlock(amo_mis_tb, h.cpu, h.ir_hooks);
         EXPECT_TRUE(h.cpu.trap_pending);
         EXPECT_EQ(h.cpu.pending_trap.code,
-                  static_cast<uint64_t>(ExceptionCode::StoreAmoAddressMisaligned));
+                  static_cast<uint64_t>(ExceptionCode::STORE_AMO_ADDRESS_MISALIGNED));
         EXPECT_EQ(h.cpu.pending_trap.tval, target_va + 2ULL);
     }
 }
@@ -690,7 +690,7 @@ TEST(TranslatorTbTest, ZicsrAndPrivilegedHelpersEndToEnd) {
     const int flushes_before_mret = h.vaddr_cache_flushes;
     h.cpu.exec_budget = 100;
     h.StepOneTb();
-    EXPECT_EQ(h.cpu.priv, PrivMode::Supervisor);
+    EXPECT_EQ(h.cpu.priv, PrivMode::SUPERVISOR);
     EXPECT_EQ(h.cpu.pc, kDramBase + 0x14ULL);
     EXPECT_EQ(h.vaddr_cache_flushes, flushes_before_mret + 1);
     EXPECT_EQ(h.cpu.exec_budget, 0ULL);
@@ -722,7 +722,7 @@ TEST(TranslatorTbTest, ZicsrAndPrivilegedHelpersEndToEnd) {
     h.StepOneTb();
     h.cpu.exec_budget = 100;
     h.StepOneTb();
-    EXPECT_EQ(h.cpu.priv, PrivMode::User);
+    EXPECT_EQ(h.cpu.priv, PrivMode::USER);
     EXPECT_EQ(h.cpu.pc, u_code_va);
     EXPECT_EQ(h.cpu.exec_budget, 0ULL);
 
@@ -730,18 +730,18 @@ TEST(TranslatorTbTest, ZicsrAndPrivilegedHelpersEndToEnd) {
     IrBlock illegal_sfence = h.translator.TranslateBlock(h.cpu, h.csrs, h.mmu, h.cpu.pc);
     prism::RunIrBlock(illegal_sfence, h.cpu, h.ir_hooks);
     EXPECT_TRUE(h.cpu.trap_pending);
-    EXPECT_EQ(h.cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::IllegalInstruction));
+    EXPECT_EQ(h.cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::ILLEGAL_INSTRUCTION));
     EXPECT_EQ(h.cpu.pending_trap.tval, sfence_all);
 
     // Additional privilege-trap checks in S-mode (`TVM`, `TSR`, `TW`) & RO CSR write fault.
     h.cpu.trap_pending = false;
-    h.cpu.priv = PrivMode::Machine;
+    h.cpu.priv = PrivMode::MACHINE;
     bool ctx_changed = false;
     const uint64_t trap_bits =
         prism::csr::kMstatusTvm | prism::csr::kMstatusTsr | prism::csr::kMstatusTw;
     ASSERT_TRUE(
         h.csrs.Write(prism::csr::kMstatus, h.cpu, h.csrs.Mstatus() | trap_bits, ctx_changed));
-    h.cpu.priv = PrivMode::Supervisor;
+    h.cpu.priv = PrivMode::SUPERVISOR;
 
     // TVM traps SFENCE.VMA in S-mode.
     ASSERT_TRUE(h.bus.WritePhys(kDramBase + 0x100ULL, 4, sfence_all));
@@ -749,7 +749,7 @@ TEST(TranslatorTbTest, ZicsrAndPrivilegedHelpersEndToEnd) {
     prism::RunIrBlock(h.translator.TranslateBlock(h.cpu, h.csrs, h.mmu, h.cpu.pc), h.cpu,
                       h.ir_hooks);
     EXPECT_TRUE(h.cpu.trap_pending);
-    EXPECT_EQ(h.cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::IllegalInstruction));
+    EXPECT_EQ(h.cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::ILLEGAL_INSTRUCTION));
     EXPECT_EQ(h.cpu.pending_trap.tval, sfence_all);
 
     // TSR traps SRET in S-mode.
@@ -759,7 +759,7 @@ TEST(TranslatorTbTest, ZicsrAndPrivilegedHelpersEndToEnd) {
     prism::RunIrBlock(h.translator.TranslateBlock(h.cpu, h.csrs, h.mmu, h.cpu.pc), h.cpu,
                       h.ir_hooks);
     EXPECT_TRUE(h.cpu.trap_pending);
-    EXPECT_EQ(h.cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::IllegalInstruction));
+    EXPECT_EQ(h.cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::ILLEGAL_INSTRUCTION));
     EXPECT_EQ(h.cpu.pending_trap.tval, 0x10200073U);
 
     // TW traps WFI in S-mode.
@@ -771,20 +771,20 @@ TEST(TranslatorTbTest, ZicsrAndPrivilegedHelpersEndToEnd) {
                       h.ir_hooks);
     EXPECT_TRUE(h.cpu.trap_pending);
     EXPECT_FALSE(h.env.wfi_requested);
-    EXPECT_EQ(h.cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::IllegalInstruction));
+    EXPECT_EQ(h.cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::ILLEGAL_INSTRUCTION));
     EXPECT_EQ(h.cpu.pending_trap.tval, 0x10500073U);
 
     // Writing read-only CSR (`mhartid` from M-mode) traps with IllegalInstruction and `tval ==
     // raw`.
     h.cpu.trap_pending = false;
-    h.cpu.priv = PrivMode::Machine;
+    h.cpu.priv = PrivMode::MACHINE;
     const uint32_t ro_csr_write = EncodeCsrrw(10, prism::csr::kMhartid, 11);
     ASSERT_TRUE(h.bus.WritePhys(kDramBase + 0x10CULL, 4, ro_csr_write));
     h.cpu.pc = kDramBase + 0x10CULL;
     prism::RunIrBlock(h.translator.TranslateBlock(h.cpu, h.csrs, h.mmu, h.cpu.pc), h.cpu,
                       h.ir_hooks);
     EXPECT_TRUE(h.cpu.trap_pending);
-    EXPECT_EQ(h.cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::IllegalInstruction));
+    EXPECT_EQ(h.cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::ILLEGAL_INSTRUCTION));
     EXPECT_EQ(h.cpu.pending_trap.tval, ro_csr_write);
 }
 
@@ -817,7 +817,7 @@ TEST(TranslatorTbTest, SlowMemoryHelpersAndMmioPrecision) {
     EXPECT_EQ(mmio.last_write_size, 8U);
     EXPECT_EQ(h.stats.tlb_misses, 3ULL);
     EXPECT_TRUE(h.cpu.trap_pending);
-    EXPECT_EQ(h.cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::LoadAccessFault));
+    EXPECT_EQ(h.cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::LOAD_ACCESS_FAULT));
     EXPECT_EQ(h.cpu.pending_trap.tval, 0x4000'0000ULL);
     EXPECT_EQ(h.cpu.pc, kDramBase + 8ULL);
     EXPECT_EQ(h.cpu.instret, 2ULL);
@@ -856,7 +856,7 @@ TEST(TranslatorTbTest, MaxTbInsnsLimitNonFirstFetchFaultAndReadOnlyAmoTrap) {
         IrBlock tb1 = small_tb.TranslateBlock(h.cpu, h.csrs, h.mmu, h.cpu.pc);
         EXPECT_EQ(tb1.guest_insn_count, 2U);
         ASSERT_FALSE(tb1.insts.empty());
-        EXPECT_EQ(tb1.insts.back().op, IrOp::ExitDirect);
+        EXPECT_EQ(tb1.insts.back().op, IrOp::EXIT_DIRECT);
         EXPECT_EQ(tb1.insts.back().imm, kDramBase + 8ULL);
         prism::RunIrBlock(tb1, h.cpu, h.ir_hooks);
         EXPECT_EQ(h.cpu.instret, 2ULL);
@@ -878,7 +878,7 @@ TEST(TranslatorTbTest, MaxTbInsnsLimitNonFirstFetchFaultAndReadOnlyAmoTrap) {
         EXPECT_FALSE(h.cpu.trap_pending);
         EXPECT_EQ(ok_tb.guest_insn_count, 1U);
         ASSERT_FALSE(ok_tb.insts.empty());
-        EXPECT_EQ(ok_tb.insts.back().op, IrOp::ExitDirect);
+        EXPECT_EQ(ok_tb.insts.back().op, IrOp::EXIT_DIRECT);
         EXPECT_EQ(ok_tb.insts.back().imm, near_end + 2ULL);
 
         h.cpu.pc = near_end;
@@ -893,7 +893,7 @@ TEST(TranslatorTbTest, MaxTbInsnsLimitNonFirstFetchFaultAndReadOnlyAmoTrap) {
         prism::RunIrBlock(fault_tb, h.cpu, h.ir_hooks);
         EXPECT_TRUE(h.cpu.trap_pending);
         EXPECT_EQ(h.cpu.pending_trap.code,
-                  static_cast<uint64_t>(ExceptionCode::InstructionAccessFault));
+                  static_cast<uint64_t>(ExceptionCode::INSTRUCTION_ACCESS_FAULT));
         EXPECT_EQ(h.cpu.pending_trap.tval, near_end + 2ULL);
     }
 
@@ -920,7 +920,7 @@ TEST(TranslatorTbTest, MaxTbInsnsLimitNonFirstFetchFaultAndReadOnlyAmoTrap) {
         code.Emit32(0x30200073U);                                     // mret (illegal in S-mode)
         code.Emit32(EncodeCsrrs(0, prism::csr::kMie, 13));            // mie write (IRQ recheck)
 
-        h.cpu.priv = PrivMode::Supervisor;
+        h.cpu.priv = PrivMode::SUPERVISOR;
         h.cpu.pc = code_va;
         h.cpu.gpr[10] = 0x9999ULL;
         h.cpu.gpr[11] = ro_va;
@@ -928,7 +928,8 @@ TEST(TranslatorTbTest, MaxTbInsnsLimitNonFirstFetchFaultAndReadOnlyAmoTrap) {
         prism::RunIrBlock(h.translator.TranslateBlock(h.cpu, h.csrs, h.mmu, h.cpu.pc), h.cpu,
                           h.ir_hooks);
         EXPECT_TRUE(h.cpu.trap_pending);
-        EXPECT_EQ(h.cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::StoreAmoPageFault));
+        EXPECT_EQ(h.cpu.pending_trap.code,
+                  static_cast<uint64_t>(ExceptionCode::STORE_AMO_PAGE_FAULT));
         EXPECT_EQ(h.cpu.pending_trap.tval, ro_va);
         EXPECT_EQ(h.cpu.gpr[10], 0x9999ULL);
 
@@ -945,12 +946,12 @@ TEST(TranslatorTbTest, MaxTbInsnsLimitNonFirstFetchFaultAndReadOnlyAmoTrap) {
                           h.ir_hooks);
         EXPECT_TRUE(h.cpu.trap_pending);
         EXPECT_EQ(h.cpu.pending_trap.code,
-                  static_cast<uint64_t>(ExceptionCode::IllegalInstruction));
+                  static_cast<uint64_t>(ExceptionCode::ILLEGAL_INSTRUCTION));
         EXPECT_EQ(h.cpu.pending_trap.tval, 0x30200073U);
 
         // MIE write in M-mode zeroes exec_budget for dispatcher interrupt re-check.
         h.cpu.trap_pending = false;
-        h.cpu.priv = PrivMode::Machine;
+        h.cpu.priv = PrivMode::MACHINE;
         h.cpu.pc = code_va + 8ULL;
         h.cpu.gpr[13] = prism::csr::kIrqMtip;
         h.cpu.exec_budget = 50ULL;

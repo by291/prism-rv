@@ -51,9 +51,9 @@ namespace prism {
 
 // Memory operation class governing Sv39 permission checks and fault codes.
 enum class AccessType : uint8_t {
-    Fetch,
-    Load,
-    Store,
+    FETCH,
+    LOAD,
+    STORE,
 };
 
 // Output of a single-page virtual-to-physical translation (`Mmu::translate`).
@@ -86,7 +86,7 @@ class Mmu {
   private:
     struct TlbContext {
         uint64_t satp = 0;
-        PrivMode data_priv = PrivMode::Machine;
+        PrivMode data_priv = PrivMode::MACHINE;
         bool sum = false;
         bool mxr = false;
         bool valid = false;

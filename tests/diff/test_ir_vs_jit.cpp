@@ -350,7 +350,7 @@ struct ExecEnv {
         env.on_flush_all_tbs = [this]() { ++all_tb_flushes; };
         cpu.machine_ptr = &env;
         cpu.tlb_ptr = tlb.Data();
-        cpu.priv = PrivMode::Machine;
+        cpu.priv = PrivMode::MACHINE;
     }
 
     void WriteBytes(Addr paddr, const std::vector<uint8_t>& bytes) {
@@ -785,7 +785,7 @@ TEST(IrVsJitDiffTest, InlineSoftTlbHitMissMmioAndCrossPageReviewFocus1) {
         setup_sv39(jit_env);
 
         auto init_sv39_cpu = [&](ExecEnv& e) {
-            e.cpu.priv = PrivMode::Supervisor;
+            e.cpu.priv = PrivMode::SUPERVISOR;
             e.cpu.pc = code_va;
             e.cpu.gpr[10] = page1_va;
             e.cpu.gpr[11] = page2_va;
@@ -842,7 +842,7 @@ TEST(IrVsJitDiffTest, InlineSoftTlbHitMissMmioAndCrossPageReviewFocus1) {
         AssertStatesIdentical(ir_env, jit_env, "sv39_cross_page_fault");
         EXPECT_TRUE(jit_env.cpu.trap_pending);
         EXPECT_EQ(jit_env.cpu.pending_trap.code,
-                  static_cast<uint64_t>(ExceptionCode::LoadPageFault));
+                  static_cast<uint64_t>(ExceptionCode::LOAD_PAGE_FAULT));
         EXPECT_EQ(jit_env.cpu.pending_trap.tval, page2_va);
     }
 }
@@ -886,7 +886,7 @@ TEST(IrVsJitDiffTest, MidTbTrapPrecisionReviewFocus3) {
     setup(jit_env);
 
     auto init_cpu = [&](ExecEnv& e) {
-        e.cpu.priv = PrivMode::Supervisor;
+        e.cpu.priv = PrivMode::SUPERVISOR;
         e.cpu.pc = code_va;
         e.cpu.gpr[10] = 0xAAAAULL;
         e.cpu.gpr[11] = 0xBBBBULL;
@@ -902,14 +902,14 @@ TEST(IrVsJitDiffTest, MidTbTrapPrecisionReviewFocus3) {
 
     AssertStatesIdentical(ir_env, jit_env, "mid_tb_fault_raw");
     EXPECT_TRUE(jit_env.cpu.trap_pending);
-    EXPECT_EQ(jit_env.cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::LoadPageFault));
+    EXPECT_EQ(jit_env.cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::LOAD_PAGE_FAULT));
     EXPECT_EQ(jit_env.cpu.pending_trap.tval, unmapped_va);
     EXPECT_EQ(jit_env.cpu.pc, code_va + 8ULL);
     EXPECT_EQ(jit_env.cpu.instret, 2ULL);
     EXPECT_EQ(jit_env.cpu.gpr[10], 0x111ULL);
     EXPECT_EQ(jit_env.cpu.gpr[11], 0xBBBBULL);
     EXPECT_EQ(jit_env.cpu.gpr[14], 0xCCCCULL);
-    EXPECT_EQ(jit_env.cpu.exit_reason, static_cast<uint64_t>(JitExitReason::Trap));
+    EXPECT_EQ(jit_env.cpu.exit_reason, static_cast<uint64_t>(JitExitReason::TRAP));
 
     // Deliver trap and verify sepc / stval match across both harnesses.
     prism::TakeTrap(ir_env.cpu, ir_env.csrs, ir_env.cpu.pending_trap);
@@ -942,7 +942,7 @@ TEST(IrVsJitDiffTest, HighRegisterPressureSpillingAndFourArgHelperCall) {
     for (int i = 0; i < kLiveCount; ++i) {
         const IrTemp gpr = b.EmitReadGpr(static_cast<RegIdx>(1 + (i % 15)));
         const IrTemp k = b.EmitConst(0x100ULL + static_cast<uint64_t>(i) * 17ULL);
-        live[i] = b.EmitAlu(IrOp::Add, gpr, k);
+        live[i] = b.EmitAlu(IrOp::ADD, gpr, k);
     }
 
     // First 4-arg call using `live[0..3]`.
@@ -955,9 +955,9 @@ TEST(IrVsJitDiffTest, HighRegisterPressureSpillingAndFourArgHelperCall) {
     // Combine ALL 32 live temps + both call outputs after the calls so every one
     // of the 32 temps has `crosses_call == true` and must survive in callee-saved
     // registers or stack spill slots!
-    IrTemp acc = b.EmitAlu(IrOp::Xor, call1, call2);
+    IrTemp acc = b.EmitAlu(IrOp::XOR, call1, call2);
     for (int i = 0; i < kLiveCount; ++i) {
-        acc = b.EmitAlu(IrOp::Add, acc, live[i]);
+        acc = b.EmitAlu(IrOp::ADD, acc, live[i]);
     }
     b.EmitWriteGpr(10, acc);
     b.EmitExitDirect(0, kDramBase + 4ULL, 1);
@@ -1012,7 +1012,7 @@ TEST(IrVsJitDiffTest, TbBudgetExhaustionPatchDirectJumpAndLrScStoreInvalidation)
         EXPECT_EQ(jit_env.cpu.gpr[10], 0ULL);
         EXPECT_EQ(jit_env.cpu.instret, 7ULL);
         EXPECT_EQ(jit_env.cpu.pc, kDramBase);
-        EXPECT_EQ(jit_env.cpu.exit_reason, static_cast<uint64_t>(JitExitReason::BudgetExpired));
+        EXPECT_EQ(jit_env.cpu.exit_reason, static_cast<uint64_t>(JitExitReason::BUDGET_EXPIRED));
         EXPECT_EQ(jit_env.cpu.exec_budget, 0ULL);
     }
 
@@ -1050,7 +1050,7 @@ TEST(IrVsJitDiffTest, TbBudgetExhaustionPatchDirectJumpAndLrScStoreInvalidation)
         EXPECT_EQ(jit_env.cpu.instret, 2ULL);
         EXPECT_EQ(jit_env.cpu.pc, kDramBase + 12ULL);
         EXPECT_EQ(jit_env.cpu.exec_budget, 0ULL);
-        EXPECT_EQ(jit_env.cpu.exit_reason, static_cast<uint64_t>(JitExitReason::BudgetExpired));
+        EXPECT_EQ(jit_env.cpu.exit_reason, static_cast<uint64_t>(JitExitReason::BUDGET_EXPIRED));
     }
 
     // 3. LR.D + normal SD (with warm SoftTLB!) + SC.D must clear reservation & fail SC.
@@ -1128,7 +1128,7 @@ TEST(IrVsJitDiffTest, CsrAndPrivilegedHelpersCompareWithIrInterpreter) {
         }
     }
     EXPECT_TRUE(jit_env.cpu.trap_pending);
-    EXPECT_EQ(jit_env.cpu.priv, PrivMode::Supervisor);
+    EXPECT_EQ(jit_env.cpu.priv, PrivMode::SUPERVISOR);
     EXPECT_EQ(jit_env.cpu.gpr[7], 21ULL);
     EXPECT_EQ(jit_env.cpu.instret, 27ULL);
 }
@@ -1180,7 +1180,7 @@ TEST(IrVsJitDiffTest, SpilledOperandsAcrossGuestMemoryDivRemSetCondAndIndirectEx
     for (size_t i = 0; i < anchors.size(); ++i) {
         const IrTemp r = b.EmitReadGpr(static_cast<RegIdx>(1 + (i % 7)));
         const IrTemp k = b.EmitConst(0x200ULL + i * 31ULL);
-        anchors[i] = b.EmitAlu(IrOp::Add, r, k);
+        anchors[i] = b.EmitAlu(IrOp::ADD, r, k);
     }
 
     // Cross a `CallHelper` so `t_addr`, `t_next_pc`, `t_lhs`, `t_rhs`, `t_val`
@@ -1191,29 +1191,29 @@ TEST(IrVsJitDiffTest, SpilledOperandsAcrossGuestMemoryDivRemSetCondAndIndirectEx
     b.EmitGuestStore(MemWidth::U64, t_addr, t_val);
     const IrTemp loaded = b.EmitGuestLoad(MemWidth::U64, t_addr);
 
-    const IrTemp d_mulhsu = b.EmitAlu(IrOp::MulHSU, t_lhs, t_rhs);
-    const IrTemp d_div = b.EmitAlu(IrOp::Div, t_lhs, t_rhs);
-    const IrTemp d_divu = b.EmitAlu(IrOp::DivU, t_lhs, t_rhs);
-    const IrTemp d_rem = b.EmitAlu(IrOp::Rem, t_lhs, t_rhs);
-    const IrTemp d_remu = b.EmitAlu(IrOp::RemU, t_lhs, t_rhs);
-    const IrTemp d_divw = b.EmitAlu(IrOp::DivW, t_lhs, t_rhs);
-    const IrTemp d_divuw = b.EmitAlu(IrOp::DivUW, t_lhs, t_rhs);
-    const IrTemp d_remw = b.EmitAlu(IrOp::RemW, t_lhs, t_rhs);
-    const IrTemp d_remuw = b.EmitAlu(IrOp::RemUW, t_lhs, t_rhs);
-    const IrTemp d_sext = b.EmitAlu(IrOp::Sext32, t_lhs);
-    const IrTemp d_zext = b.EmitAlu(IrOp::Zext32, t_lhs);
+    const IrTemp d_mulhsu = b.EmitAlu(IrOp::MUL_HSU, t_lhs, t_rhs);
+    const IrTemp d_div = b.EmitAlu(IrOp::DIV, t_lhs, t_rhs);
+    const IrTemp d_divu = b.EmitAlu(IrOp::DIV_U, t_lhs, t_rhs);
+    const IrTemp d_rem = b.EmitAlu(IrOp::REM, t_lhs, t_rhs);
+    const IrTemp d_remu = b.EmitAlu(IrOp::REM_U, t_lhs, t_rhs);
+    const IrTemp d_divw = b.EmitAlu(IrOp::DIV_W, t_lhs, t_rhs);
+    const IrTemp d_divuw = b.EmitAlu(IrOp::DIV_UW, t_lhs, t_rhs);
+    const IrTemp d_remw = b.EmitAlu(IrOp::REM_W, t_lhs, t_rhs);
+    const IrTemp d_remuw = b.EmitAlu(IrOp::REM_UW, t_lhs, t_rhs);
+    const IrTemp d_sext = b.EmitAlu(IrOp::SEXT32, t_lhs);
+    const IrTemp d_zext = b.EmitAlu(IrOp::ZEXT32, t_lhs);
 
-    const IrTemp c_eq = b.EmitSetCond(CondCode::Eq, t_lhs, t_rhs);
-    const IrTemp c_ne = b.EmitSetCond(CondCode::Ne, t_lhs, t_rhs);
-    const IrTemp c_lt = b.EmitSetCond(CondCode::Lt, t_lhs, t_rhs);
-    const IrTemp c_ltu = b.EmitSetCond(CondCode::LtU, t_lhs, t_rhs);
-    const IrTemp c_ge = b.EmitSetCond(CondCode::Ge, t_lhs, t_rhs);
-    const IrTemp c_geu = b.EmitSetCond(CondCode::GeU, t_lhs, t_rhs);
+    const IrTemp c_eq = b.EmitSetCond(CondCode::EQ, t_lhs, t_rhs);
+    const IrTemp c_ne = b.EmitSetCond(CondCode::NE, t_lhs, t_rhs);
+    const IrTemp c_lt = b.EmitSetCond(CondCode::LT, t_lhs, t_rhs);
+    const IrTemp c_ltu = b.EmitSetCond(CondCode::LT_U, t_lhs, t_rhs);
+    const IrTemp c_ge = b.EmitSetCond(CondCode::GE, t_lhs, t_rhs);
+    const IrTemp c_geu = b.EmitSetCond(CondCode::GE_U, t_lhs, t_rhs);
 
     // Use every anchor after all ops above so all 20 anchors + t_* stay live!
     IrTemp mix = h0;
     for (IrTemp a : anchors) {
-        mix = b.EmitAlu(IrOp::Xor, mix, a);
+        mix = b.EmitAlu(IrOp::XOR, mix, a);
     }
     const std::array<IrTemp, 18> outputs = {
         loaded,  d_mulhsu, d_div,  d_divu, d_rem, d_remu, d_divw, d_divuw, d_remw,
@@ -1221,8 +1221,8 @@ TEST(IrVsJitDiffTest, SpilledOperandsAcrossGuestMemoryDivRemSetCondAndIndirectEx
     };
     for (size_t i = 0; i < outputs.size(); ++i) {
         const IrTemp s = b.EmitConst(i * 3ULL + 1ULL);
-        const IrTemp shifted = b.EmitAlu(IrOp::Xor, outputs[i], s);
-        mix = b.EmitAlu(IrOp::Add, mix, shifted);
+        const IrTemp shifted = b.EmitAlu(IrOp::XOR, outputs[i], s);
+        mix = b.EmitAlu(IrOp::ADD, mix, shifted);
     }
     b.EmitWriteGpr(15, mix);
     b.EmitWriteGpr(16, loaded);
@@ -1325,7 +1325,7 @@ TEST(IrVsJitDiffTest, MidTbFaultingStoreAndHelperCallPrecision) {
     setup(jit_env);
 
     auto init_store = [&](ExecEnv& e) {
-        e.cpu.priv = PrivMode::Supervisor;
+        e.cpu.priv = PrivMode::SUPERVISOR;
         e.cpu.pc = code_va;
         e.cpu.gpr[10] = 1ULL;
         e.cpu.gpr[11] = 0xCAFEULL;
@@ -1339,14 +1339,14 @@ TEST(IrVsJitDiffTest, MidTbFaultingStoreAndHelperCallPrecision) {
     AssertStatesIdentical(ir_env, jit_env, "mid_tb_store_fault");
     EXPECT_TRUE(jit_env.cpu.trap_pending);
     EXPECT_EQ(jit_env.cpu.pending_trap.code,
-              static_cast<uint64_t>(ExceptionCode::StoreAmoPageFault));
+              static_cast<uint64_t>(ExceptionCode::STORE_AMO_PAGE_FAULT));
     EXPECT_EQ(jit_env.cpu.gpr[10], 0x55ULL);
     EXPECT_EQ(jit_env.cpu.instret, 1ULL);
 
     auto init_helper = [&](ExecEnv& e) {
         e.cpu.trap_pending = false;
         e.cpu.pending_trap = {};
-        e.cpu.priv = PrivMode::Machine;
+        e.cpu.priv = PrivMode::MACHINE;
         e.cpu.pc = code_va + 0x100ULL;
         e.cpu.gpr[10] = 2ULL;
         e.cpu.gpr[11] = 99ULL;
@@ -1361,7 +1361,7 @@ TEST(IrVsJitDiffTest, MidTbFaultingStoreAndHelperCallPrecision) {
     AssertStatesIdentical(ir_env, jit_env, "mid_tb_helper_fault");
     EXPECT_TRUE(jit_env.cpu.trap_pending);
     EXPECT_EQ(jit_env.cpu.pending_trap.code,
-              static_cast<uint64_t>(ExceptionCode::IllegalInstruction));
+              static_cast<uint64_t>(ExceptionCode::ILLEGAL_INSTRUCTION));
     EXPECT_EQ(jit_env.cpu.gpr[10], 0x77ULL);
     EXPECT_EQ(jit_env.cpu.gpr[13], 0xDEADULL);
     EXPECT_EQ(jit_env.cpu.instret, 1ULL);

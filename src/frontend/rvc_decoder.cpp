@@ -83,7 +83,7 @@ constexpr int64_t CjJumpOffset(uint16_t hw) noexcept {
 }
 
 constexpr DecodedInst MakeRvc(RvOpcode op, RegIdx rd, RegIdx rs1, RegIdx rs2, int64_t imm,
-                              uint16_t raw, InstGroup group = InstGroup::Rvi) noexcept {
+                              uint16_t raw, InstGroup group = InstGroup::RVI) noexcept {
     DecodedInst inst{};
     inst.op = op;
     inst.group = group;
@@ -108,17 +108,17 @@ std::optional<DecodedInst> DecodeQ0(uint16_t hw, uint16_t funct3) noexcept {
             if (nzuimm == 0ULL) {
                 return std::nullopt;
             }
-            return MakeRvc(RvOpcode::Addi, Rd2Prime(hw), kRegSp, 0, static_cast<int64_t>(nzuimm),
+            return MakeRvc(RvOpcode::ADDI, Rd2Prime(hw), kRegSp, 0, static_cast<int64_t>(nzuimm),
                            hw);
         }
         case 0b010U:  // C.LW rd', offset(rs1')
-            return MakeRvc(RvOpcode::Lw, Rd2Prime(hw), Rs1Prime(hw), 0, ClCsWordUimm(hw), hw);
+            return MakeRvc(RvOpcode::LW, Rd2Prime(hw), Rs1Prime(hw), 0, ClCsWordUimm(hw), hw);
         case 0b011U:  // C.LD rd', offset(rs1') (RV64C)
-            return MakeRvc(RvOpcode::Ld, Rd2Prime(hw), Rs1Prime(hw), 0, ClCsDwordUimm(hw), hw);
+            return MakeRvc(RvOpcode::LD, Rd2Prime(hw), Rs1Prime(hw), 0, ClCsDwordUimm(hw), hw);
         case 0b110U:  // C.SW rs2', offset(rs1')
-            return MakeRvc(RvOpcode::Sw, 0, Rs1Prime(hw), Rd2Prime(hw), ClCsWordUimm(hw), hw);
+            return MakeRvc(RvOpcode::SW, 0, Rs1Prime(hw), Rd2Prime(hw), ClCsWordUimm(hw), hw);
         case 0b111U:  // C.SD rs2', offset(rs1') (RV64C)
-            return MakeRvc(RvOpcode::Sd, 0, Rs1Prime(hw), Rd2Prime(hw), ClCsDwordUimm(hw), hw);
+            return MakeRvc(RvOpcode::SD, 0, Rs1Prime(hw), Rd2Prime(hw), ClCsDwordUimm(hw), hw);
         default:
             // funct3=001 (C.FLD), 100 (Reserved), 101 (C.FSD) are illegal in RV64IMAC.
             return std::nullopt;
@@ -131,11 +131,11 @@ std::optional<DecodedInst> DecodeQ1Alu(uint16_t hw) noexcept {
 
     switch (funct2) {
         case 0b00U:  // C.SRLI (RV64C allows full 6-bit shamt; shamt==0 is legal HINT)
-            return MakeRvc(RvOpcode::Srli, rd, rd, 0, CShamt6(hw), hw);
+            return MakeRvc(RvOpcode::SRLI, rd, rd, 0, CShamt6(hw), hw);
         case 0b01U:  // C.SRAI (RV64C allows full 6-bit shamt; shamt==0 is legal HINT)
-            return MakeRvc(RvOpcode::Srai, rd, rd, 0, CShamt6(hw), hw);
+            return MakeRvc(RvOpcode::SRAI, rd, rd, 0, CShamt6(hw), hw);
         case 0b10U:  // C.ANDI
-            return MakeRvc(RvOpcode::Andi, rd, rd, 0, CiSimm6(hw), hw);
+            return MakeRvc(RvOpcode::ANDI, rd, rd, 0, CiSimm6(hw), hw);
         case 0b11U: {
             const bool bit12 = BitSlice(hw, 12U, 1U) != 0ULL;
             const uint16_t subop = static_cast<uint16_t>(BitSlice(hw, 5U, 2U));
@@ -143,19 +143,19 @@ std::optional<DecodedInst> DecodeQ1Alu(uint16_t hw) noexcept {
 
             if (!bit12) {
                 static constexpr RvOpcode kCaOps[4] = {
-                    RvOpcode::Sub,
-                    RvOpcode::Xor,
-                    RvOpcode::Or,
-                    RvOpcode::And,
+                    RvOpcode::SUB,
+                    RvOpcode::XOR,
+                    RvOpcode::OR,
+                    RvOpcode::AND,
                 };
                 return MakeRvc(kCaOps[subop], rd, rd, rs2, 0, hw);
             }
 
             if (subop == 0b00U) {
-                return MakeRvc(RvOpcode::Subw, rd, rd, rs2, 0, hw);
+                return MakeRvc(RvOpcode::SUBW, rd, rd, rs2, 0, hw);
             }
             if (subop == 0b01U) {
-                return MakeRvc(RvOpcode::Addw, rd, rd, rs2, 0, hw);
+                return MakeRvc(RvOpcode::ADDW, rd, rd, rs2, 0, hw);
             }
             // bit12=1 with subop=10 or 11 is reserved in RV64C.
             return std::nullopt;
@@ -171,14 +171,14 @@ std::optional<DecodedInst> DecodeQ1(uint16_t hw, uint16_t funct3) noexcept {
     switch (funct3) {
         case 0b000U:  // C.NOP (rd==0) / C.ADDI (rd!=0); zero-imm and rd==0 nonzero-imm are legal
                       // HINTs
-            return MakeRvc(RvOpcode::Addi, rd, rd, 0, CiSimm6(hw), hw);
+            return MakeRvc(RvOpcode::ADDI, rd, rd, 0, CiSimm6(hw), hw);
         case 0b001U:  // C.ADDIW (RV64C): rd == x0 is reserved
             if (rd == kRegZero) {
                 return std::nullopt;
             }
-            return MakeRvc(RvOpcode::Addiw, rd, rd, 0, CiSimm6(hw), hw);
+            return MakeRvc(RvOpcode::ADDIW, rd, rd, 0, CiSimm6(hw), hw);
         case 0b010U:  // C.LI (rd == x0 is a legal HINT)
-            return MakeRvc(RvOpcode::Addi, rd, kRegZero, 0, CiSimm6(hw), hw);
+            return MakeRvc(RvOpcode::ADDI, rd, kRegZero, 0, CiSimm6(hw), hw);
         case 0b011U: {
             if (rd == kRegSp) {
                 // C.ADDI16SP: `nzimm[9] = hw[12]`, `nzimm[4|6|8:7|5] = hw[6:2]`. `nzimm == 0` is
@@ -189,7 +189,7 @@ std::optional<DecodedInst> DecodeQ1(uint16_t hw, uint16_t funct3) noexcept {
                 if (raw == 0ULL) {
                     return std::nullopt;
                 }
-                return MakeRvc(RvOpcode::Addi, kRegSp, kRegSp, 0, SignExtend(raw, 10U), hw);
+                return MakeRvc(RvOpcode::ADDI, kRegSp, kRegSp, 0, SignExtend(raw, 10U), hw);
             }
 
             // C.LUI: `nzimm[17] = hw[12]`, `nzimm[16:12] = hw[6:2]`, `nzimm[11:0] = 0`.
@@ -198,16 +198,16 @@ std::optional<DecodedInst> DecodeQ1(uint16_t hw, uint16_t funct3) noexcept {
             if (raw == 0ULL) {
                 return std::nullopt;
             }
-            return MakeRvc(RvOpcode::Lui, rd, 0, 0, SignExtend(raw, 18U), hw);
+            return MakeRvc(RvOpcode::LUI, rd, 0, 0, SignExtend(raw, 18U), hw);
         }
         case 0b100U:
             return DecodeQ1Alu(hw);
         case 0b101U:  // C.J -> jal x0, offset
-            return MakeRvc(RvOpcode::Jal, kRegZero, 0, 0, CjJumpOffset(hw), hw);
+            return MakeRvc(RvOpcode::JAL, kRegZero, 0, 0, CjJumpOffset(hw), hw);
         case 0b110U:  // C.BEQZ -> beq rs1', x0, offset
-            return MakeRvc(RvOpcode::Beq, 0, Rs1Prime(hw), kRegZero, CbBranchOffset(hw), hw);
+            return MakeRvc(RvOpcode::BEQ, 0, Rs1Prime(hw), kRegZero, CbBranchOffset(hw), hw);
         case 0b111U:  // C.BNEZ -> bne rs1', x0, offset
-            return MakeRvc(RvOpcode::Bne, 0, Rs1Prime(hw), kRegZero, CbBranchOffset(hw), hw);
+            return MakeRvc(RvOpcode::BNE, 0, Rs1Prime(hw), kRegZero, CbBranchOffset(hw), hw);
         default:
             return std::nullopt;
     }
@@ -219,7 +219,7 @@ std::optional<DecodedInst> DecodeQ2(uint16_t hw, uint16_t funct3) noexcept {
 
     switch (funct3) {
         case 0b000U:  // C.SLLI (RV64C allows full 6-bit shamt; rd==0 or shamt==0 are legal HINTs)
-            return MakeRvc(RvOpcode::Slli, rd, rd, 0, CShamt6(hw), hw);
+            return MakeRvc(RvOpcode::SLLI, rd, rd, 0, CShamt6(hw), hw);
         case 0b010U: {
             // C.LWSP: `uimm[5] = hw[12]`, `uimm[4:2] = hw[6:4]`, `uimm[7:6] = hw[3:2]`.
             // Encodings with `rd == x0` are reserved.
@@ -228,7 +228,7 @@ std::optional<DecodedInst> DecodeQ2(uint16_t hw, uint16_t funct3) noexcept {
             }
             const uint64_t uimm = (BitSlice(hw, 4U, 3U) << 2) | (BitSlice(hw, 12U, 1U) << 5) |
                                   (BitSlice(hw, 2U, 2U) << 6);
-            return MakeRvc(RvOpcode::Lw, rd, kRegSp, 0, static_cast<int64_t>(uimm), hw);
+            return MakeRvc(RvOpcode::LW, rd, kRegSp, 0, static_cast<int64_t>(uimm), hw);
         }
         case 0b011U: {
             // C.LDSP (RV64C): `uimm[5] = hw[12]`, `uimm[4:3] = hw[6:5]`, `uimm[8:6] = hw[4:2]`.
@@ -238,7 +238,7 @@ std::optional<DecodedInst> DecodeQ2(uint16_t hw, uint16_t funct3) noexcept {
             }
             const uint64_t uimm = (BitSlice(hw, 5U, 2U) << 3) | (BitSlice(hw, 12U, 1U) << 5) |
                                   (BitSlice(hw, 2U, 3U) << 6);
-            return MakeRvc(RvOpcode::Ld, rd, kRegSp, 0, static_cast<int64_t>(uimm), hw);
+            return MakeRvc(RvOpcode::LD, rd, kRegSp, 0, static_cast<int64_t>(uimm), hw);
         }
         case 0b100U: {
             const bool bit12 = BitSlice(hw, 12U, 1U) != 0ULL;
@@ -248,33 +248,33 @@ std::optional<DecodedInst> DecodeQ2(uint16_t hw, uint16_t funct3) noexcept {
                     if (rd == kRegZero) {
                         return std::nullopt;
                     }
-                    return MakeRvc(RvOpcode::Jalr, kRegZero, rd, 0, 0, hw);
+                    return MakeRvc(RvOpcode::JALR, kRegZero, rd, 0, 0, hw);
                 }
                 // C.MV rd, rs2 (rd == x0 is a legal HINT).
-                return MakeRvc(RvOpcode::Add, rd, kRegZero, rs2, 0, hw);
+                return MakeRvc(RvOpcode::ADD, rd, kRegZero, rs2, 0, hw);
             }
 
             if (rs2 == kRegZero) {
                 if (rd == kRegZero) {
                     // C.EBREAK -> canonical Ebreak dispatched to Priv translator with IsaExt::I.
-                    return MakeRvc(RvOpcode::Ebreak, 0, 0, 0, 0, hw, InstGroup::Priv);
+                    return MakeRvc(RvOpcode::EBREAK, 0, 0, 0, 0, hw, InstGroup::PRIV);
                 }
                 // C.JALR rs1 -> jalr x1, 0(rs1).
-                return MakeRvc(RvOpcode::Jalr, kRegRa, rd, 0, 0, hw);
+                return MakeRvc(RvOpcode::JALR, kRegRa, rd, 0, 0, hw);
             }
 
             // C.ADD rd, rs2 (rd == x0 is a legal HINT).
-            return MakeRvc(RvOpcode::Add, rd, rd, rs2, 0, hw);
+            return MakeRvc(RvOpcode::ADD, rd, rd, rs2, 0, hw);
         }
         case 0b110U: {
             // C.SWSP: `uimm[5:2] = hw[12:9]`, `uimm[7:6] = hw[8:7]`.
             const uint64_t uimm = (BitSlice(hw, 9U, 4U) << 2) | (BitSlice(hw, 7U, 2U) << 6);
-            return MakeRvc(RvOpcode::Sw, 0, kRegSp, rs2, static_cast<int64_t>(uimm), hw);
+            return MakeRvc(RvOpcode::SW, 0, kRegSp, rs2, static_cast<int64_t>(uimm), hw);
         }
         case 0b111U: {
             // C.SDSP (RV64C): `uimm[5:3] = hw[12:10]`, `uimm[8:6] = hw[9:7]`.
             const uint64_t uimm = (BitSlice(hw, 10U, 3U) << 3) | (BitSlice(hw, 7U, 3U) << 6);
-            return MakeRvc(RvOpcode::Sd, 0, kRegSp, rs2, static_cast<int64_t>(uimm), hw);
+            return MakeRvc(RvOpcode::SD, 0, kRegSp, rs2, static_cast<int64_t>(uimm), hw);
         }
         default:
             // funct3=001 (C.FLDSP) and 101 (C.FSDSP) are illegal in RV64IMAC.

@@ -21,7 +21,7 @@ std::string FormatTemp(IrTemp temp) {
 }
 
 std::string FormatCond(uint8_t subop) {
-    if (subop > static_cast<uint8_t>(CondCode::GeU)) {
+    if (subop > static_cast<uint8_t>(CondCode::GE_U)) {
         return fmt::format("?({})", subop);
     }
     return std::string(CondCodeName(static_cast<CondCode>(subop)));
@@ -45,59 +45,59 @@ std::string PrintIr(const IrBlock& block) {
         out += fmt::format("  [{}] ", i);
 
         switch (inst.op) {
-            case IrOp::ConstI64:
+            case IrOp::CONST_I64:
                 out += fmt::format("{} = const.i64 0x{:x}\n", FormatTemp(inst.dst), inst.imm);
                 break;
 
-            case IrOp::Mov:
-            case IrOp::Sext32:
-            case IrOp::Zext32:
+            case IrOp::MOV:
+            case IrOp::SEXT32:
+            case IrOp::ZEXT32:
                 out += fmt::format("{} = {} {}\n", FormatTemp(inst.dst), IrOpName(inst.op),
                                    FormatTemp(inst.src1));
                 break;
 
-            case IrOp::ReadGpr:
+            case IrOp::READ_GPR:
                 out += fmt::format("{} = read_gpr x{}\n", FormatTemp(inst.dst), inst.subop);
                 break;
 
-            case IrOp::WriteGpr:
+            case IrOp::WRITE_GPR:
                 out += fmt::format("write_gpr x{}, {}\n", inst.subop, FormatTemp(inst.src1));
                 break;
 
-            case IrOp::SetCond:
+            case IrOp::SET_COND:
                 out += fmt::format("{} = set_cond.{} {}, {}\n", FormatTemp(inst.dst),
                                    FormatCond(inst.subop), FormatTemp(inst.src1),
                                    FormatTemp(inst.src2));
                 break;
 
-            case IrOp::GuestLoad:
+            case IrOp::GUEST_LOAD:
                 out += fmt::format("{} = guest_load.{} [{}] ; pc=0x{:x} insns={}\n",
                                    FormatTemp(inst.dst), FormatWidth(inst.subop),
                                    FormatTemp(inst.src1), inst.guest_pc, inst.insns_so_far);
                 break;
 
-            case IrOp::GuestStore:
+            case IrOp::GUEST_STORE:
                 out += fmt::format("guest_store.{} [{}], {} ; pc=0x{:x} insns={}\n",
                                    FormatWidth(inst.subop), FormatTemp(inst.src1),
                                    FormatTemp(inst.src2), inst.guest_pc, inst.insns_so_far);
                 break;
 
-            case IrOp::BranchCond:
+            case IrOp::BRANCH_COND:
                 out += fmt::format("br_cond.{} {}, {}, @{}\n", FormatCond(inst.subop),
                                    FormatTemp(inst.src1), FormatTemp(inst.src2), inst.imm);
                 break;
 
-            case IrOp::ExitDirect:
+            case IrOp::EXIT_DIRECT:
                 out += fmt::format("exit_direct slot={}, next_pc=0x{:08x}, insns={}\n", inst.subop,
                                    inst.imm, inst.insns_so_far);
                 break;
 
-            case IrOp::ExitIndirect:
+            case IrOp::EXIT_INDIRECT:
                 out += fmt::format("exit_indirect next_pc={}, insns={}\n", FormatTemp(inst.src1),
                                    inst.insns_so_far);
                 break;
 
-            case IrOp::CallHelper: {
+            case IrOp::CALL_HELPER: {
                 std::string args_str;
                 const uint8_t argc = inst.helper_argc <= 4 ? inst.helper_argc : 4;
                 for (uint8_t a = 0; a < argc; ++a) {

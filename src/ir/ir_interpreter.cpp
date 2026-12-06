@@ -46,68 +46,69 @@ void RunIrBlock(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hooks
         const IrInst& inst = block.insts[ip];
 
         switch (inst.op) {
-            case IrOp::ConstI64:
+            case IrOp::CONST_I64:
                 temps[inst.dst] = inst.imm;
                 break;
 
-            case IrOp::ReadGpr:
+            case IrOp::READ_GPR:
                 temps[inst.dst] = (inst.subop == 0) ? 0ULL : cpu.gpr[inst.subop];
                 break;
 
-            case IrOp::WriteGpr:
+            case IrOp::WRITE_GPR:
                 if (inst.subop != 0) {
                     cpu.gpr[inst.subop] = temps[inst.src1];
                 }
                 break;
 
-            case IrOp::Mov:
-            case IrOp::Sext32:
-            case IrOp::Zext32:
+            case IrOp::MOV:
+            case IrOp::SEXT32:
+            case IrOp::ZEXT32:
                 temps[inst.dst] = EvalIrAlu(inst.op, temps[inst.src1], 0ULL);
                 break;
 
-            case IrOp::Add:
-            case IrOp::Sub:
-            case IrOp::Mul:
-            case IrOp::MulH:
-            case IrOp::MulHU:
-            case IrOp::MulHSU:
-            case IrOp::Div:
-            case IrOp::DivU:
-            case IrOp::Rem:
-            case IrOp::RemU:
-            case IrOp::And:
-            case IrOp::Or:
-            case IrOp::Xor:
-            case IrOp::Shl:
-            case IrOp::ShrU:
-            case IrOp::ShrS:
-            case IrOp::AddW:
-            case IrOp::SubW:
-            case IrOp::MulW:
-            case IrOp::DivW:
-            case IrOp::DivUW:
-            case IrOp::RemW:
-            case IrOp::RemUW:
-            case IrOp::ShlW:
-            case IrOp::ShrUW:
-            case IrOp::ShrSW:
+            case IrOp::ADD:
+            case IrOp::SUB:
+            case IrOp::MUL:
+            case IrOp::MUL_H:
+            case IrOp::MUL_HU:
+            case IrOp::MUL_HSU:
+            case IrOp::DIV:
+            case IrOp::DIV_U:
+            case IrOp::REM:
+            case IrOp::REM_U:
+            case IrOp::AND:
+            case IrOp::OR:
+            case IrOp::XOR:
+            case IrOp::SHL:
+            case IrOp::SHR_U:
+            case IrOp::SHR_S:
+            case IrOp::ADD_W:
+            case IrOp::SUB_W:
+            case IrOp::MUL_W:
+            case IrOp::DIV_W:
+            case IrOp::DIV_UW:
+            case IrOp::REM_W:
+            case IrOp::REM_UW:
+            case IrOp::SHL_W:
+            case IrOp::SHR_UW:
+            case IrOp::SHR_SW:
                 temps[inst.dst] = EvalIrAlu(inst.op, temps[inst.src1], temps[inst.src2]);
                 break;
 
-            case IrOp::SetCond:
+            case IrOp::SET_COND:
                 temps[inst.dst] = EvalIrCond(static_cast<CondCode>(inst.subop), temps[inst.src1],
                                              temps[inst.src2])
                                       ? 1ULL
                                       : 0ULL;
                 break;
 
-            case IrOp::GuestLoad: {
+            case IrOp::GUEST_LOAD: {
                 const Addr vaddr = temps[inst.src1];
                 const MemWidth width = static_cast<MemWidth>(inst.subop);
                 if (!hooks.guest_load) {
                     cpu.trap_pending = true;
-                    cpu.pending_trap = TrapCause::Exception(ExceptionCode::LoadAccessFault, vaddr);
+                    cpu.pending_trap =
+                        TrapCause::Exception(ExceptionCode::LOAD_ACCESS_FAULT, vaddr);
                     cpu.pc = inst.guest_pc;
                     cpu.instret += inst.insns_so_far;
                     return;
@@ -126,14 +127,14 @@ void RunIrBlock(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hooks
                 break;
             }
 
-            case IrOp::GuestStore: {
+            case IrOp::GUEST_STORE: {
                 const Addr vaddr = temps[inst.src1];
                 const uint64_t val = temps[inst.src2];
                 const MemWidth width = static_cast<MemWidth>(inst.subop);
                 if (!hooks.guest_store) {
                     cpu.trap_pending = true;
                     cpu.pending_trap =
-                        TrapCause::Exception(ExceptionCode::StoreAmoAccessFault, vaddr);
+                        TrapCause::Exception(ExceptionCode::STORE_AMO_ACCESS_FAULT, vaddr);
                     cpu.pc = inst.guest_pc;
                     cpu.instret += inst.insns_so_far;
                     return;
@@ -150,7 +151,7 @@ void RunIrBlock(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hooks
                 break;
             }
 
-            case IrOp::BranchCond:
+            case IrOp::BRANCH_COND:
                 if (EvalIrCond(static_cast<CondCode>(inst.subop), temps[inst.src1],
                                temps[inst.src2])) {
                     ip = static_cast<size_t>(inst.imm);
@@ -158,13 +159,13 @@ void RunIrBlock(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hooks
                 }
                 break;
 
-            case IrOp::ExitDirect:
+            case IrOp::EXIT_DIRECT:
                 cpu.pc = inst.imm;
                 cpu.next_pc = inst.imm;
                 cpu.instret += inst.insns_so_far;
                 return;
 
-            case IrOp::ExitIndirect: {
+            case IrOp::EXIT_INDIRECT: {
                 const Addr target_pc = temps[inst.src1];
                 cpu.pc = target_pc;
                 cpu.next_pc = target_pc;
@@ -172,7 +173,7 @@ void RunIrBlock(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hooks
                 return;
             }
 
-            case IrOp::CallHelper: {
+            case IrOp::CALL_HELPER: {
                 uint64_t args[4] = {0, 0, 0, 0};
                 for (uint8_t i = 0; i < inst.helper_argc && i < 4; ++i) {
                     args[i] = temps[inst.helper_args[i]];

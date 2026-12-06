@@ -44,7 +44,7 @@ namespace prism {
 
 // Single 3-address flat IR instruction inside an `IrBlock`.
 struct IrInst {
-    IrOp op = IrOp::ConstI64;    // Operation code.
+    IrOp op = IrOp::CONST_I64;   // Operation code.
     IrTemp dst = kInvalidTemp;   // Destination virtual temp (`kInvalidTemp` if none).
     IrTemp src1 = kInvalidTemp;  // First source temp (`kInvalidTemp` if unused).
     IrTemp src2 = kInvalidTemp;  // Second source temp (`kInvalidTemp` if unused).

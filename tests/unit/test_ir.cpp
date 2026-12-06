@@ -33,7 +33,7 @@ extern "C" uint64_t TestFaultingHelper(prism::CpuState* cpu, uint64_t a0, uint64
     if (cpu != nullptr) {
         cpu->trap_pending = true;
         cpu->pending_trap =
-            prism::TrapCause::Exception(prism::ExceptionCode::IllegalInstruction, a0);
+            prism::TrapCause::Exception(prism::ExceptionCode::ILLEGAL_INSTRUCTION, a0);
         cpu->pc = 0x80000010ULL;
         cpu->instret += 2;
     }
@@ -47,11 +47,11 @@ TEST(IrTest, VerifierAcceptsValidBlocksAndRejectsInvalid) {
         b.SetCurrentGuestPc(0x80000000ULL, 0);
         const prism::IrTemp t_a = b.EmitReadGpr(5);
         const prism::IrTemp t_b = b.EmitConst(10);
-        const prism::IrTemp t_sum = b.EmitAlu(prism::IrOp::Add, t_a, t_b);
+        const prism::IrTemp t_sum = b.EmitAlu(prism::IrOp::ADD, t_a, t_b);
         b.EmitWriteGpr(6, t_sum);
 
         b.SetCurrentGuestPc(0x80000004ULL, 1);
-        const size_t br_idx = b.EmitBranchCond(prism::CondCode::Eq, t_a, t_b, 0);
+        const size_t br_idx = b.EmitBranchCond(prism::CondCode::EQ, t_a, t_b, 0);
         b.EmitExitDirect(0, 0x80000008ULL, 2);
         const size_t taken_idx = b.NextInstIndex();
         b.EmitExitDirect(1, 0x80000100ULL, 2);
@@ -99,20 +99,20 @@ TEST(IrTest, VerifierAcceptsValidBlocksAndRejectsInvalid) {
         bad.start_pc = 0x80000000ULL;
         bad.temp_count = 2;
         prism::IrInst add_inst{};
-        add_inst.op = prism::IrOp::Add;
+        add_inst.op = prism::IrOp::ADD;
         add_inst.dst = 1;
         add_inst.src1 = 0;  // Not defined yet!
         add_inst.src2 = 0;
         bad.insts.push_back(add_inst);
 
         prism::IrInst def_inst{};
-        def_inst.op = prism::IrOp::ConstI64;
+        def_inst.op = prism::IrOp::CONST_I64;
         def_inst.dst = 0;
         def_inst.imm = 7;
         bad.insts.push_back(def_inst);
 
         prism::IrInst exit_inst{};
-        exit_inst.op = prism::IrOp::ExitDirect;
+        exit_inst.op = prism::IrOp::EXIT_DIRECT;
         exit_inst.subop = 0;
         exit_inst.imm = 0x80000004ULL;
         exit_inst.insns_so_far = 1;
@@ -135,7 +135,7 @@ TEST(IrTest, VerifierAcceptsValidBlocksAndRejectsInvalid) {
     {
         prism::IrBuilder b(0x80000000ULL);
         const prism::IrTemp t0 = b.EmitConst(1);
-        b.EmitBranchCond(prism::CondCode::Eq, t0, t0, 0);
+        b.EmitBranchCond(prism::CondCode::EQ, t0, t0, 0);
         b.EmitExitDirect(0, 0x80000004ULL, 1);
         EXPECT_FALSE(prism::VerifyIr(b.Block()));
     }
@@ -145,7 +145,7 @@ TEST(IrTest, VerifierAcceptsValidBlocksAndRejectsInvalid) {
     {
         prism::IrBuilder b(0x80000000ULL);
         const prism::IrTemp t0 = b.EmitConst(1);
-        b.EmitBranchCond(prism::CondCode::Eq, t0, t0, 99);
+        b.EmitBranchCond(prism::CondCode::EQ, t0, t0, 99);
         b.EmitExitDirect(0, 0x80000004ULL, 1);
         EXPECT_FALSE(prism::VerifyIr(b.Block()));
     }
@@ -157,11 +157,11 @@ TEST(IrTest, VerifierAcceptsValidBlocksAndRejectsInvalid) {
     {
         prism::IrBlock bad{};
         bad.temp_count = 1;
-        bad.insts.push_back(prism::IrInst{prism::IrOp::ConstI64, 0, prism::kInvalidTemp,
+        bad.insts.push_back(prism::IrInst{prism::IrOp::CONST_I64, 0, prism::kInvalidTemp,
                                           prism::kInvalidTemp, 0x1000});
         bad.insts.push_back(
-            prism::IrInst{prism::IrOp::GuestLoad, 0, 0, prism::kInvalidTemp, 0, 0, 0, 99});
-        bad.insts.push_back(prism::IrInst{prism::IrOp::ExitDirect, prism::kInvalidTemp,
+            prism::IrInst{prism::IrOp::GUEST_LOAD, 0, 0, prism::kInvalidTemp, 0, 0, 0, 99});
+        bad.insts.push_back(prism::IrInst{prism::IrOp::EXIT_DIRECT, prism::kInvalidTemp,
                                           prism::kInvalidTemp, prism::kInvalidTemp, 0x80000004ULL,
                                           0, 1, 0});
         EXPECT_FALSE(prism::VerifyIr(bad));
@@ -205,12 +205,12 @@ TEST(IrTest, OptimizerConstantFoldsDceAndCoalescesGprs) {
 
     b.SetCurrentGuestPc(0x80000004ULL, 1);
     const prism::IrTemp t32 = b.EmitConst(32);
-    const prism::IrTemp t_sum = b.EmitAlu(prism::IrOp::Add, t_read_x5, t32);
+    const prism::IrTemp t_sum = b.EmitAlu(prism::IrOp::ADD, t_read_x5, t32);
     b.EmitWriteGpr(6, t_sum);
 
     // x0 writes must be dropped and x0 reads folded to 0.
     const prism::IrTemp t_x0 = b.EmitReadGpr(0);
-    const prism::IrTemp t_sum_x0 = b.EmitAlu(prism::IrOp::Add, t_sum, t_x0);
+    const prism::IrTemp t_sum_x0 = b.EmitAlu(prism::IrOp::ADD, t_sum, t_x0);
     b.EmitWriteGpr(0, t_sum_x0);
     b.EmitWriteGpr(7, t_sum_x0);
 
@@ -230,22 +230,22 @@ TEST(IrTest, OptimizerConstantFoldsDceAndCoalescesGprs) {
     bool saw_dead_777 = false;
     bool saw_dead_9999 = false;
     for (const auto& inst : block.insts) {
-        if (inst.op == prism::IrOp::ConstI64 && inst.imm == 42) {
+        if (inst.op == prism::IrOp::CONST_I64 && inst.imm == 42) {
             saw_const_42 = true;
         }
-        if (inst.op == prism::IrOp::ConstI64 && inst.imm == 777) {
+        if (inst.op == prism::IrOp::CONST_I64 && inst.imm == 777) {
             saw_dead_777 = true;
         }
-        if (inst.op == prism::IrOp::ConstI64 && inst.imm == 9999) {
+        if (inst.op == prism::IrOp::CONST_I64 && inst.imm == 9999) {
             saw_dead_9999 = true;
         }
-        if (inst.op == prism::IrOp::Add) {
+        if (inst.op == prism::IrOp::ADD) {
             saw_add = true;
         }
-        if (inst.op == prism::IrOp::ReadGpr) {
+        if (inst.op == prism::IrOp::READ_GPR) {
             saw_read_gpr = true;
         }
-        if (inst.op == prism::IrOp::WriteGpr && inst.subop == 0) {
+        if (inst.op == prism::IrOp::WRITE_GPR && inst.subop == 0) {
             saw_write_x0 = true;
         }
     }
@@ -272,8 +272,8 @@ TEST(IrTest, OptimizerAlgebraicSimplificationPreserves32BitSignExt) {
     b.SetCurrentGuestPc(0x80000000ULL, 0);
     const prism::IrTemp t_in = b.EmitReadGpr(5);
     const prism::IrTemp t_zero = b.EmitConst(0);
-    const prism::IrTemp t_addw = b.EmitAlu(prism::IrOp::AddW, t_in, t_zero);
-    const prism::IrTemp t_xor_self = b.EmitAlu(prism::IrOp::Xor, t_in, t_in);
+    const prism::IrTemp t_addw = b.EmitAlu(prism::IrOp::ADD_W, t_in, t_zero);
+    const prism::IrTemp t_xor_self = b.EmitAlu(prism::IrOp::XOR, t_in, t_in);
     b.EmitWriteGpr(6, t_addw);
     b.EmitWriteGpr(7, t_xor_self);
     b.EmitExitDirect(0, 0x80000004ULL, 1);
@@ -329,7 +329,7 @@ TEST(IrTest, PreciseMidTbTrapFlushReviewFocus3) {
                           prism::Addr pc, uint16_t insns, uint64_t&) -> bool {
         state.trap_pending = true;
         state.pending_trap =
-            prism::TrapCause::Exception(prism::ExceptionCode::LoadPageFault, vaddr);
+            prism::TrapCause::Exception(prism::ExceptionCode::LOAD_PAGE_FAULT, vaddr);
         state.pc = pc;
         state.instret += insns;
         return false;
@@ -342,7 +342,7 @@ TEST(IrTest, PreciseMidTbTrapFlushReviewFocus3) {
     EXPECT_EQ(cpu.gpr[12], 0ULL);
     EXPECT_TRUE(cpu.trap_pending);
     EXPECT_FALSE(cpu.pending_trap.is_interrupt);
-    EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(prism::ExceptionCode::LoadPageFault));
+    EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(prism::ExceptionCode::LOAD_PAGE_FAULT));
     EXPECT_EQ(cpu.pending_trap.tval, 0xdead0000ULL);
     EXPECT_EQ(cpu.pc, 0x80000004ULL);
     EXPECT_EQ(cpu.instret, 1ULL);
@@ -421,7 +421,7 @@ TEST(IrTest, OptimizerRemapsBranchCondTargetsAndKeepsSideEffectingLoads) {
     const prism::IrTemp mmio_addr = b.EmitConst(0x10000000ULL);
     (void)b.EmitGuestLoad(prism::MemWidth::U8, mmio_addr);
 
-    const size_t br = b.EmitBranchCond(prism::CondCode::LtU, lhs, rhs, 0);
+    const size_t br = b.EmitBranchCond(prism::CondCode::LT_U, lhs, rhs, 0);
     b.EmitExitDirect(0, 0x80000004ULL, 1);
     const size_t taken = b.NextInstIndex();
     b.EmitExitDirect(1, 0x80000040ULL, 1);
@@ -481,61 +481,61 @@ TEST(IrTest, InterpreterAluWOpsAndRv64mSemantics) {
     constexpr uint64_t kAllOnes = ~uint64_t{0};
 
     // RV64M signed/unsigned 64-bit div/rem edge cases.
-    EXPECT_EQ(eval_bin(prism::IrOp::Div, kI64Min, kAllOnes), kI64Min);
-    EXPECT_EQ(eval_bin(prism::IrOp::Rem, kI64Min, kAllOnes), 0ULL);
-    EXPECT_EQ(eval_bin(prism::IrOp::Div, 42ULL, 0ULL), kAllOnes);
-    EXPECT_EQ(eval_bin(prism::IrOp::Rem, 42ULL, 0ULL), 42ULL);
-    EXPECT_EQ(eval_bin(prism::IrOp::DivU, 42ULL, 0ULL), kAllOnes);
-    EXPECT_EQ(eval_bin(prism::IrOp::RemU, 42ULL, 0ULL), 42ULL);
-    EXPECT_EQ(eval_bin(prism::IrOp::Div, static_cast<uint64_t>(-100), 7ULL),
+    EXPECT_EQ(eval_bin(prism::IrOp::DIV, kI64Min, kAllOnes), kI64Min);
+    EXPECT_EQ(eval_bin(prism::IrOp::REM, kI64Min, kAllOnes), 0ULL);
+    EXPECT_EQ(eval_bin(prism::IrOp::DIV, 42ULL, 0ULL), kAllOnes);
+    EXPECT_EQ(eval_bin(prism::IrOp::REM, 42ULL, 0ULL), 42ULL);
+    EXPECT_EQ(eval_bin(prism::IrOp::DIV_U, 42ULL, 0ULL), kAllOnes);
+    EXPECT_EQ(eval_bin(prism::IrOp::REM_U, 42ULL, 0ULL), 42ULL);
+    EXPECT_EQ(eval_bin(prism::IrOp::DIV, static_cast<uint64_t>(-100), 7ULL),
               static_cast<uint64_t>(-14));
-    EXPECT_EQ(eval_bin(prism::IrOp::Rem, static_cast<uint64_t>(-100), 7ULL),
+    EXPECT_EQ(eval_bin(prism::IrOp::REM, static_cast<uint64_t>(-100), 7ULL),
               static_cast<uint64_t>(-2));
 
     // RV64M 32-bit W-op div/rem edge cases (with sign extension).
-    EXPECT_EQ(eval_bin(prism::IrOp::DivW, 0x0000000080000000ULL, 0x00000000FFFFFFFFULL),
+    EXPECT_EQ(eval_bin(prism::IrOp::DIV_W, 0x0000000080000000ULL, 0x00000000FFFFFFFFULL),
               0xFFFFFFFF80000000ULL);
-    EXPECT_EQ(eval_bin(prism::IrOp::RemW, 0x0000000080000000ULL, 0x00000000FFFFFFFFULL), 0ULL);
-    EXPECT_EQ(eval_bin(prism::IrOp::DivW, 0x12345678ULL, 0ULL), kAllOnes);
-    EXPECT_EQ(eval_bin(prism::IrOp::RemW, 0x0000000080000005ULL, 0ULL), 0xFFFFFFFF80000005ULL);
-    EXPECT_EQ(eval_bin(prism::IrOp::DivUW, 0x0000000080000000ULL, 1ULL), 0xFFFFFFFF80000000ULL);
-    EXPECT_EQ(eval_bin(prism::IrOp::DivUW, 123ULL, 0ULL), kAllOnes);
-    EXPECT_EQ(eval_bin(prism::IrOp::RemUW, 0x0000000080000005ULL, 0x00000000FFFFFFFFULL),
+    EXPECT_EQ(eval_bin(prism::IrOp::REM_W, 0x0000000080000000ULL, 0x00000000FFFFFFFFULL), 0ULL);
+    EXPECT_EQ(eval_bin(prism::IrOp::DIV_W, 0x12345678ULL, 0ULL), kAllOnes);
+    EXPECT_EQ(eval_bin(prism::IrOp::REM_W, 0x0000000080000005ULL, 0ULL), 0xFFFFFFFF80000005ULL);
+    EXPECT_EQ(eval_bin(prism::IrOp::DIV_UW, 0x0000000080000000ULL, 1ULL), 0xFFFFFFFF80000000ULL);
+    EXPECT_EQ(eval_bin(prism::IrOp::DIV_UW, 123ULL, 0ULL), kAllOnes);
+    EXPECT_EQ(eval_bin(prism::IrOp::REM_UW, 0x0000000080000005ULL, 0x00000000FFFFFFFFULL),
               0xFFFFFFFF80000005ULL);
 
     // High 64-bit multiplication products.
-    EXPECT_EQ(eval_bin(prism::IrOp::MulH, kAllOnes, 2ULL), kAllOnes);
-    EXPECT_EQ(eval_bin(prism::IrOp::MulH, kI64Min, kI64Min), 0x4000000000000000ULL);
-    EXPECT_EQ(eval_bin(prism::IrOp::MulHU, kAllOnes, kAllOnes), ~uint64_t{1});
-    EXPECT_EQ(eval_bin(prism::IrOp::MulHSU, kAllOnes, kAllOnes), kAllOnes);
-    EXPECT_EQ(eval_bin(prism::IrOp::MulHSU, kI64Min, kI64Min), 0xC000000000000000ULL);
+    EXPECT_EQ(eval_bin(prism::IrOp::MUL_H, kAllOnes, 2ULL), kAllOnes);
+    EXPECT_EQ(eval_bin(prism::IrOp::MUL_H, kI64Min, kI64Min), 0x4000000000000000ULL);
+    EXPECT_EQ(eval_bin(prism::IrOp::MUL_HU, kAllOnes, kAllOnes), ~uint64_t{1});
+    EXPECT_EQ(eval_bin(prism::IrOp::MUL_HSU, kAllOnes, kAllOnes), kAllOnes);
+    EXPECT_EQ(eval_bin(prism::IrOp::MUL_HSU, kI64Min, kI64Min), 0xC000000000000000ULL);
 
     // 32-bit W-op shifts (5-bit mask) and sign-extension.
-    EXPECT_EQ(eval_bin(prism::IrOp::ShlW, 0x0000000040000001ULL, 1ULL), 0xFFFFFFFF80000002ULL);
-    EXPECT_EQ(eval_bin(prism::IrOp::ShlW, 0x0000000080000001ULL, 32ULL), 0xFFFFFFFF80000001ULL);
-    EXPECT_EQ(eval_bin(prism::IrOp::ShrUW, 0xFFFFFFFF80000000ULL, 1ULL), 0x0000000040000000ULL);
-    EXPECT_EQ(eval_bin(prism::IrOp::ShrUW, 0x0000000080000000ULL, 32ULL), 0xFFFFFFFF80000000ULL);
-    EXPECT_EQ(eval_bin(prism::IrOp::ShrSW, 0x0000000080000000ULL, 1ULL), 0xFFFFFFFFC0000000ULL);
-    EXPECT_EQ(eval_bin(prism::IrOp::ShrSW, 0x0000000080000000ULL, 32ULL), 0xFFFFFFFF80000000ULL);
+    EXPECT_EQ(eval_bin(prism::IrOp::SHL_W, 0x0000000040000001ULL, 1ULL), 0xFFFFFFFF80000002ULL);
+    EXPECT_EQ(eval_bin(prism::IrOp::SHL_W, 0x0000000080000001ULL, 32ULL), 0xFFFFFFFF80000001ULL);
+    EXPECT_EQ(eval_bin(prism::IrOp::SHR_UW, 0xFFFFFFFF80000000ULL, 1ULL), 0x0000000040000000ULL);
+    EXPECT_EQ(eval_bin(prism::IrOp::SHR_UW, 0x0000000080000000ULL, 32ULL), 0xFFFFFFFF80000000ULL);
+    EXPECT_EQ(eval_bin(prism::IrOp::SHR_SW, 0x0000000080000000ULL, 1ULL), 0xFFFFFFFFC0000000ULL);
+    EXPECT_EQ(eval_bin(prism::IrOp::SHR_SW, 0x0000000080000000ULL, 32ULL), 0xFFFFFFFF80000000ULL);
 
     // 64-bit shifts (6-bit mask).
-    EXPECT_EQ(eval_bin(prism::IrOp::ShrS, 0x8000000000000000ULL, 4ULL), 0xF800000000000000ULL);
-    EXPECT_EQ(eval_bin(prism::IrOp::Shl, 0x1234ULL, 64ULL), 0x1234ULL);
+    EXPECT_EQ(eval_bin(prism::IrOp::SHR_S, 0x8000000000000000ULL, 4ULL), 0xF800000000000000ULL);
+    EXPECT_EQ(eval_bin(prism::IrOp::SHL, 0x1234ULL, 64ULL), 0x1234ULL);
 
     // SetCond signed/unsigned comparisons + Sext32/Zext32 + ExitIndirect + HeapTemp (>512 temps).
     {
         prism::IrBuilder b(0x80000000ULL);
         const prism::IrTemp neg1 = b.EmitConst(~uint64_t{0});
         const prism::IrTemp pos1 = b.EmitConst(1ULL);
-        b.EmitWriteGpr(1, b.EmitSetCond(prism::CondCode::Lt, neg1, pos1));   // -1 < 1 => 1
-        b.EmitWriteGpr(2, b.EmitSetCond(prism::CondCode::LtU, neg1, pos1));  // MAX < 1 => 0
-        b.EmitWriteGpr(3, b.EmitSetCond(prism::CondCode::Ge, neg1, pos1));   // -1 >= 1 => 0
-        b.EmitWriteGpr(4, b.EmitSetCond(prism::CondCode::GeU, neg1, pos1));  // MAX >= 1 => 1
+        b.EmitWriteGpr(1, b.EmitSetCond(prism::CondCode::LT, neg1, pos1));    // -1 < 1 => 1
+        b.EmitWriteGpr(2, b.EmitSetCond(prism::CondCode::LT_U, neg1, pos1));  // MAX < 1 => 0
+        b.EmitWriteGpr(3, b.EmitSetCond(prism::CondCode::GE, neg1, pos1));    // -1 >= 1 => 0
+        b.EmitWriteGpr(4, b.EmitSetCond(prism::CondCode::GE_U, neg1, pos1));  // MAX >= 1 => 1
 
         const prism::IrTemp raw32 = b.EmitConst(0xFFFFFFFF80000001ULL);
-        b.EmitWriteGpr(5, b.EmitAlu(prism::IrOp::Zext32, raw32));
+        b.EmitWriteGpr(5, b.EmitAlu(prism::IrOp::ZEXT32, raw32));
         const prism::IrTemp raw64 = b.EmitConst(0x0000000080000001ULL);
-        b.EmitWriteGpr(6, b.EmitAlu(prism::IrOp::Sext32, raw64));
+        b.EmitWriteGpr(6, b.EmitAlu(prism::IrOp::SEXT32, raw64));
 
         // Exercise >512 temps to cover heap temporary allocation fallback in IrInterpreter.
         prism::IrTemp target = b.EmitConst(0x80001000ULL);
@@ -607,12 +607,12 @@ TEST(IrTest, PrinterDeterministicSnapshot) {
     b.SetCurrentGuestPc(0x80000000ULL, 0);
     const prism::IrTemp t0 = b.EmitConst(0x10ULL);
     const prism::IrTemp t1 = b.EmitReadGpr(5);
-    const prism::IrTemp t2 = b.EmitAlu(prism::IrOp::Add, t0, t1);
+    const prism::IrTemp t2 = b.EmitAlu(prism::IrOp::ADD, t0, t1);
     b.EmitWriteGpr(6, t2);
     b.SetCurrentGuestPc(0x80000004ULL, 1);
     const prism::IrTemp t3 = b.EmitGuestLoad(prism::MemWidth::I32, t2);
     b.EmitGuestStore(prism::MemWidth::U16, t2, t3);
-    const size_t br = b.EmitBranchCond(prism::CondCode::Ne, t3, t0, 0);
+    const size_t br = b.EmitBranchCond(prism::CondCode::NE, t3, t0, 0);
     b.EmitExitDirect(0, 0x80000008ULL, 2);
     const size_t taken = b.NextInstIndex();
     b.EmitExitDirect(1, 0x80000020ULL, 2);
@@ -643,31 +643,31 @@ TEST(IrTest, OptimizerHandlesNonSsaTempRedefinitionsSafely) {
         block.temp_count = 2;
 
         prism::IrInst rd1{};
-        rd1.op = prism::IrOp::ReadGpr;
+        rd1.op = prism::IrOp::READ_GPR;
         rd1.dst = 0;
         rd1.subop = 5;
         block.insts.push_back(rd1);
 
         prism::IrInst redef{};
-        redef.op = prism::IrOp::ConstI64;
+        redef.op = prism::IrOp::CONST_I64;
         redef.dst = 0;
         redef.imm = 99;
         block.insts.push_back(redef);
 
         prism::IrInst rd2{};
-        rd2.op = prism::IrOp::ReadGpr;
+        rd2.op = prism::IrOp::READ_GPR;
         rd2.dst = 1;
         rd2.subop = 5;
         block.insts.push_back(rd2);
 
         prism::IrInst wr{};
-        wr.op = prism::IrOp::WriteGpr;
+        wr.op = prism::IrOp::WRITE_GPR;
         wr.src1 = 1;
         wr.subop = 6;
         block.insts.push_back(wr);
 
         prism::IrInst exit{};
-        exit.op = prism::IrOp::ExitDirect;
+        exit.op = prism::IrOp::EXIT_DIRECT;
         exit.subop = 0;
         exit.imm = 0x80000008ULL;
         exit.insns_so_far = 2;
@@ -701,25 +701,25 @@ TEST(IrTest, OptimizerHandlesNonSsaTempRedefinitionsSafely) {
         block.temp_count = 1;
 
         prism::IrInst c10{};
-        c10.op = prism::IrOp::ConstI64;
+        c10.op = prism::IrOp::CONST_I64;
         c10.dst = 0;
         c10.imm = 10;
         block.insts.push_back(c10);
 
         prism::IrInst wr{};
-        wr.op = prism::IrOp::WriteGpr;
+        wr.op = prism::IrOp::WRITE_GPR;
         wr.src1 = 0;
         wr.subop = 5;
         block.insts.push_back(wr);
 
         prism::IrInst c20{};
-        c20.op = prism::IrOp::ConstI64;
+        c20.op = prism::IrOp::CONST_I64;
         c20.dst = 0;
         c20.imm = 20;
         block.insts.push_back(c20);
 
         prism::IrInst exit{};
-        exit.op = prism::IrOp::ExitDirect;
+        exit.op = prism::IrOp::EXIT_DIRECT;
         exit.subop = 0;
         exit.imm = 0x80000008ULL;
         exit.insns_so_far = 2;
@@ -750,31 +750,31 @@ TEST(IrTest, OptimizerHandlesNonSsaTempRedefinitionsSafely) {
         block.temp_count = 1;
 
         prism::IrInst c10{};
-        c10.op = prism::IrOp::ConstI64;
+        c10.op = prism::IrOp::CONST_I64;
         c10.dst = 0;
         c10.imm = 10;
         block.insts.push_back(c10);
 
         prism::IrInst wr5{};
-        wr5.op = prism::IrOp::WriteGpr;
+        wr5.op = prism::IrOp::WRITE_GPR;
         wr5.src1 = 0;
         wr5.subop = 5;
         block.insts.push_back(wr5);
 
         prism::IrInst rd5{};
-        rd5.op = prism::IrOp::ReadGpr;
+        rd5.op = prism::IrOp::READ_GPR;
         rd5.dst = 0;
         rd5.subop = 5;
         block.insts.push_back(rd5);
 
         prism::IrInst wr6{};
-        wr6.op = prism::IrOp::WriteGpr;
+        wr6.op = prism::IrOp::WRITE_GPR;
         wr6.src1 = 0;
         wr6.subop = 6;
         block.insts.push_back(wr6);
 
         prism::IrInst exit{};
-        exit.op = prism::IrOp::ExitDirect;
+        exit.op = prism::IrOp::EXIT_DIRECT;
         exit.subop = 0;
         exit.imm = 0x80000008ULL;
         exit.insns_so_far = 2;

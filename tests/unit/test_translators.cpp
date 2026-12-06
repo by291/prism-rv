@@ -160,7 +160,7 @@ extern "C" uint64_t StubCsr(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2
         g_helper_log->last_a3 = a3;
         if (g_helper_log->force_trap && cpu != nullptr) {
             cpu->trap_pending = true;
-            cpu->pending_trap = prism::TrapCause::Exception(ExceptionCode::IllegalInstruction, a3);
+            cpu->pending_trap = prism::TrapCause::Exception(ExceptionCode::ILLEGAL_INSTRUCTION, a3);
             cpu->pc = a2;
             cpu->instret += prism::UnpackCsrInsns(a0);
             return 0;
@@ -179,7 +179,8 @@ extern "C" uint64_t StubAmo(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2
         g_helper_log->last_a3 = a3;
         if (g_helper_log->force_trap && cpu != nullptr) {
             cpu->trap_pending = true;
-            cpu->pending_trap = prism::TrapCause::Exception(ExceptionCode::StoreAmoPageFault, a1);
+            cpu->pending_trap =
+                prism::TrapCause::Exception(ExceptionCode::STORE_AMO_PAGE_FAULT, a1);
             cpu->pc = a3;
             cpu->instret += prism::UnpackAmoInsns(a0);
             return 0;
@@ -241,7 +242,7 @@ extern "C" uint64_t StubMret(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a
         g_helper_log->last_a3 = a3;
         if (g_helper_log->force_trap && cpu != nullptr) {
             cpu->trap_pending = true;
-            cpu->pending_trap = prism::TrapCause::Exception(ExceptionCode::IllegalInstruction, a2);
+            cpu->pending_trap = prism::TrapCause::Exception(ExceptionCode::ILLEGAL_INSTRUCTION, a2);
             cpu->pc = a0;
             cpu->instret += a1;
             return 0;
@@ -260,7 +261,7 @@ extern "C" uint64_t StubSret(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a
         g_helper_log->last_a3 = a3;
         if (g_helper_log->force_trap && cpu != nullptr) {
             cpu->trap_pending = true;
-            cpu->pending_trap = prism::TrapCause::Exception(ExceptionCode::IllegalInstruction, a2);
+            cpu->pending_trap = prism::TrapCause::Exception(ExceptionCode::ILLEGAL_INSTRUCTION, a2);
             cpu->pc = a0;
             cpu->instret += a1;
             return 0;
@@ -337,7 +338,7 @@ TransStatus TranslateAndRunSingle(uint32_t raw_bytes, Addr pc, uint16_t insns_so
     TransContext ctx{builder, helpers, pc, insns_so_far};
 
     const TransStatus status = prism::TranslateInstruction(ctx, inst);
-    if (status == TransStatus::Continue) {
+    if (status == TransStatus::CONTINUE) {
         builder.EmitExitDirect(0, pc + inst.len, static_cast<uint16_t>(insns_so_far + 1));
     }
 
@@ -366,8 +367,8 @@ TEST(TranslatorExtTest, RuntimeHelperPackingRoundTrips) {
 
     // CSR arg packing (`op`, `addr`, `rd`, `rs1`, `insns_so_far`).
     {
-        const uint64_t packed = prism::PackCsrArg(CsrOp::Clear, 0xC02U, 31, 17, 63);
-        EXPECT_EQ(prism::UnpackCsrOp(packed), CsrOp::Clear);
+        const uint64_t packed = prism::PackCsrArg(CsrOp::CLEAR, 0xC02U, 31, 17, 63);
+        EXPECT_EQ(prism::UnpackCsrOp(packed), CsrOp::CLEAR);
         EXPECT_EQ(prism::UnpackCsrAddr(packed), 0xC02U);
         EXPECT_EQ(prism::UnpackCsrRd(packed), 31U);
         EXPECT_EQ(prism::UnpackCsrRs1(packed), 17U);
@@ -376,8 +377,8 @@ TEST(TranslatorExtTest, RuntimeHelperPackingRoundTrips) {
 
     // AMO arg packing (`op`, `width`, `aq`, `rl`, `insns_so_far`).
     {
-        const uint64_t packed = prism::PackAmoArg(AmoOp::MaxU, MemWidth::U64, true, false, 19);
-        EXPECT_EQ(prism::UnpackAmoOp(packed), AmoOp::MaxU);
+        const uint64_t packed = prism::PackAmoArg(AmoOp::MAX_U, MemWidth::U64, true, false, 19);
+        EXPECT_EQ(prism::UnpackAmoOp(packed), AmoOp::MAX_U);
         EXPECT_EQ(prism::UnpackAmoWidth(packed), MemWidth::U64);
         EXPECT_TRUE(prism::UnpackAmoAq(packed));
         EXPECT_FALSE(prism::UnpackAmoRl(packed));
@@ -404,7 +405,7 @@ TEST(TranslatorExtTest, Rv64iUpperJumpsAndBranches) {
         CpuState cpu{};
         const TransStatus status = TranslateAndRunSingle(EncodeU(0x80000U, 5, 0x37U), 0x80000000ULL,
                                                          0, cpu, helpers, hooks);
-        EXPECT_EQ(status, TransStatus::Continue);
+        EXPECT_EQ(status, TransStatus::CONTINUE);
         EXPECT_EQ(cpu.gpr[5], 0xFFFFFFFF80000000ULL);
         EXPECT_EQ(cpu.pc, 0x80000004ULL);
         EXPECT_EQ(cpu.instret, 1ULL);
@@ -415,7 +416,7 @@ TEST(TranslatorExtTest, Rv64iUpperJumpsAndBranches) {
         CpuState cpu{};
         const TransStatus status = TranslateAndRunSingle(EncodeU(0x12345U, 6, 0x17U), 0x80000100ULL,
                                                          0, cpu, helpers, hooks);
-        EXPECT_EQ(status, TransStatus::Continue);
+        EXPECT_EQ(status, TransStatus::CONTINUE);
         EXPECT_EQ(cpu.gpr[6], 0x80000100ULL + 0x12345000ULL);
 
         CpuState hi_cpu{};
@@ -438,12 +439,12 @@ TEST(TranslatorExtTest, Rv64iUpperJumpsAndBranches) {
         IrBlock block{};
         const TransStatus status = TranslateAndRunSingle(EncodeJ(0x200, 1, 0x6FU), 0x80001000ULL, 2,
                                                          cpu, helpers, hooks, &block);
-        EXPECT_EQ(status, TransStatus::EndBlock);
+        EXPECT_EQ(status, TransStatus::END_BLOCK);
         EXPECT_EQ(cpu.gpr[1], 0x80001004ULL);
         EXPECT_EQ(cpu.pc, 0x80001200ULL);
         EXPECT_EQ(cpu.instret, 3ULL);
         ASSERT_FALSE(block.insts.empty());
-        EXPECT_EQ(block.insts.back().op, IrOp::ExitDirect);
+        EXPECT_EQ(block.insts.back().op, IrOp::EXIT_DIRECT);
         EXPECT_EQ(block.insts.back().subop, 0U);
     }
 
@@ -452,7 +453,7 @@ TEST(TranslatorExtTest, Rv64iUpperJumpsAndBranches) {
         CpuState cpu{};
         const TransStatus status =
             TranslateAndRunSingle(0xBFFDU, 0x80001008ULL, 0, cpu, helpers, hooks);
-        EXPECT_EQ(status, TransStatus::EndBlock);
+        EXPECT_EQ(status, TransStatus::END_BLOCK);
         EXPECT_EQ(cpu.pc, 0x80001006ULL);
         EXPECT_EQ(cpu.instret, 1ULL);
     }
@@ -463,7 +464,7 @@ TEST(TranslatorExtTest, Rv64iUpperJumpsAndBranches) {
         cpu.gpr[1] = 0x80002000ULL;
         const TransStatus status = TranslateAndRunSingle(EncodeI(5, 1, 0U, 1, 0x67U), 0x80001010ULL,
                                                          0, cpu, helpers, hooks);
-        EXPECT_EQ(status, TransStatus::EndBlock);
+        EXPECT_EQ(status, TransStatus::END_BLOCK);
         // Target = (0x80002000 + 5) & ~1 = 0x80002004; link = 0x80001014.
         EXPECT_EQ(cpu.pc, 0x80002004ULL);
         EXPECT_EQ(cpu.next_pc, 0x80002004ULL);
@@ -477,7 +478,7 @@ TEST(TranslatorExtTest, Rv64iUpperJumpsAndBranches) {
         cpu.gpr[5] = 0x80003003ULL;
         const TransStatus status =
             TranslateAndRunSingle(0x9282U, 0x80001020ULL, 1, cpu, helpers, hooks);
-        EXPECT_EQ(status, TransStatus::EndBlock);
+        EXPECT_EQ(status, TransStatus::END_BLOCK);
         EXPECT_EQ(cpu.pc, 0x80003002ULL);
         EXPECT_EQ(cpu.gpr[1], 0x80001022ULL);
         EXPECT_EQ(cpu.instret, 2ULL);
@@ -512,18 +513,18 @@ TEST(TranslatorExtTest, Rv64iUpperJumpsAndBranches) {
         const TransStatus status =
             TranslateAndRunSingle(word, 0x80004000ULL, 0, cpu, helpers, hooks, &block, DefaultIsa(),
                                   /*run_optimizer=*/false);
-        EXPECT_EQ(status, TransStatus::EndBlock);
+        EXPECT_EQ(status, TransStatus::END_BLOCK);
 
         bool has_branch = false;
         bool has_slot0 = false;
         bool has_slot1 = false;
         for (const IrInst& inst : block.insts) {
-            if (inst.op == IrOp::BranchCond) {
+            if (inst.op == IrOp::BRANCH_COND) {
                 has_branch = true;
-            } else if (inst.op == IrOp::ExitDirect && inst.subop == 0U &&
+            } else if (inst.op == IrOp::EXIT_DIRECT && inst.subop == 0U &&
                        inst.imm == 0x80004004ULL) {
                 has_slot0 = true;
-            } else if (inst.op == IrOp::ExitDirect && inst.subop == 1U &&
+            } else if (inst.op == IrOp::EXIT_DIRECT && inst.subop == 1U &&
                        inst.imm == 0x80004040ULL) {
                 has_slot1 = true;
             }
@@ -722,7 +723,7 @@ TEST(TranslatorExtTest, Rv64iLoadsStoresAluWOpsAndFence) {
 
         const TransStatus fence_status =
             TranslateAndRunSingle(0x0FF0000FU, 0x80000004ULL, 0, cpu, helpers, hooks);
-        EXPECT_EQ(fence_status, TransStatus::Continue);
+        EXPECT_EQ(fence_status, TransStatus::CONTINUE);
         EXPECT_EQ(cpu.pc, 0x80000008ULL);
     }
 
@@ -733,19 +734,19 @@ TEST(TranslatorExtTest, Rv64iLoadsStoresAluWOpsAndFence) {
         TransContext ctx{tb, helpers, 0x80000000ULL, 0};
         // 0x80000000 (len=2): c.li x10, 15 (0x453D: rd=10, imm=15)
         EXPECT_EQ(prism::TranslateInstruction(ctx, prism::DecodeInstruction(0x453DU, isa)),
-                  TransStatus::Continue);
+                  TransStatus::CONTINUE);
         ctx.pc += 2;
         ctx.insns_so_far += 1;
         // 0x80000002 (len=4): addiw x11, x10, -5
         EXPECT_EQ(prism::TranslateInstruction(
                       ctx, prism::DecodeInstruction(EncodeI(-5, 10, 0U, 11, 0x1BU), isa)),
-                  TransStatus::Continue);
+                  TransStatus::CONTINUE);
         ctx.pc += 4;
         ctx.insns_so_far += 1;
         // 0x80000006 (len=4): beq x11, x10, +16 (not taken since 10 != 15)
         EXPECT_EQ(prism::TranslateInstruction(
                       ctx, prism::DecodeInstruction(EncodeB(16, 10, 11, 0U, 0x63U), isa)),
-                  TransStatus::EndBlock);
+                  TransStatus::END_BLOCK);
 
         IrBlock block = tb.TakeBlock();
         std::string err;
@@ -773,7 +774,7 @@ TEST(TranslatorExtTest, Rv64mEdgeCasesReviewFocus4) {
         const uint32_t word = EncodeR(0x01U, 11, 10, funct3, 12, opcode);
         const TransStatus status =
             TranslateAndRunSingle(word, 0x80000000ULL, 0, cpu, helpers, hooks);
-        EXPECT_EQ(status, TransStatus::Continue);
+        EXPECT_EQ(status, TransStatus::CONTINUE);
         return cpu.gpr[12];
     };
 
@@ -823,9 +824,9 @@ TEST(TranslatorExtTest, Rv64aAtomicsEmitHelpersAndPreserveAqRl) {
         cpu.gpr[11] = 0x80005000ULL;
         const TransStatus status = TranslateAndRunSingle(
             EncodeAmo(0x02U, true, false, 0, 11, 3U, 10), 0x80000100ULL, 3, cpu, helpers, hooks);
-        EXPECT_EQ(status, TransStatus::Continue);
+        EXPECT_EQ(status, TransStatus::CONTINUE);
         EXPECT_EQ(log.lr_calls, 1);
-        EXPECT_EQ(prism::UnpackAmoOp(log.last_a0), AmoOp::Lr);
+        EXPECT_EQ(prism::UnpackAmoOp(log.last_a0), AmoOp::LR);
         EXPECT_EQ(prism::UnpackAmoWidth(log.last_a0), MemWidth::U64);
         EXPECT_TRUE(prism::UnpackAmoAq(log.last_a0));
         EXPECT_FALSE(prism::UnpackAmoRl(log.last_a0));
@@ -845,9 +846,9 @@ TEST(TranslatorExtTest, Rv64aAtomicsEmitHelpersAndPreserveAqRl) {
         cpu.gpr[10] = 99ULL;
         const TransStatus status = TranslateAndRunSingle(
             EncodeAmo(0x03U, false, false, 12, 11, 3U, 10), 0x80000104ULL, 4, cpu, helpers, hooks);
-        EXPECT_EQ(status, TransStatus::Continue);
+        EXPECT_EQ(status, TransStatus::CONTINUE);
         EXPECT_EQ(log.sc_calls, 1);
-        EXPECT_EQ(prism::UnpackAmoOp(log.last_a0), AmoOp::Sc);
+        EXPECT_EQ(prism::UnpackAmoOp(log.last_a0), AmoOp::SC);
         EXPECT_EQ(prism::UnpackAmoWidth(log.last_a0), MemWidth::U64);
         EXPECT_EQ(log.last_a1, 0x80005000ULL);
         EXPECT_EQ(log.last_a2, 0xAABBCCDDEEFF0011ULL);
@@ -864,9 +865,9 @@ TEST(TranslatorExtTest, Rv64aAtomicsEmitHelpersAndPreserveAqRl) {
         cpu.gpr[12] = 0x5555ULL;
         const TransStatus status = TranslateAndRunSingle(
             EncodeAmo(0x01U, false, true, 12, 11, 2U, 10), 0x80000108ULL, 2, cpu, helpers, hooks);
-        EXPECT_EQ(status, TransStatus::Continue);
+        EXPECT_EQ(status, TransStatus::CONTINUE);
         EXPECT_EQ(log.amo_calls, 1);
-        EXPECT_EQ(prism::UnpackAmoOp(log.last_a0), AmoOp::Swap);
+        EXPECT_EQ(prism::UnpackAmoOp(log.last_a0), AmoOp::SWAP);
         EXPECT_EQ(prism::UnpackAmoWidth(log.last_a0), MemWidth::I32);
         EXPECT_FALSE(prism::UnpackAmoAq(log.last_a0));
         EXPECT_TRUE(prism::UnpackAmoRl(log.last_a0));
@@ -887,28 +888,28 @@ TEST(TranslatorExtTest, Rv64aAtomicsEmitHelpersAndPreserveAqRl) {
             RegIdx rs2;
         };
         const std::array<AmoExpect, 22> all_rva = {{
-            {0x02U, 2U, AmoOp::Lr, MemWidth::I32, 0},
-            {0x02U, 3U, AmoOp::Lr, MemWidth::U64, 0},
-            {0x03U, 2U, AmoOp::Sc, MemWidth::I32, 12},
-            {0x03U, 3U, AmoOp::Sc, MemWidth::U64, 12},
-            {0x01U, 2U, AmoOp::Swap, MemWidth::I32, 12},
-            {0x01U, 3U, AmoOp::Swap, MemWidth::U64, 12},
-            {0x00U, 2U, AmoOp::Add, MemWidth::I32, 12},
-            {0x00U, 3U, AmoOp::Add, MemWidth::U64, 12},
-            {0x04U, 2U, AmoOp::Xor, MemWidth::I32, 12},
-            {0x04U, 3U, AmoOp::Xor, MemWidth::U64, 12},
-            {0x0CU, 2U, AmoOp::And, MemWidth::I32, 12},
-            {0x0CU, 3U, AmoOp::And, MemWidth::U64, 12},
-            {0x08U, 2U, AmoOp::Or, MemWidth::I32, 12},
-            {0x08U, 3U, AmoOp::Or, MemWidth::U64, 12},
-            {0x10U, 2U, AmoOp::Min, MemWidth::I32, 12},
-            {0x10U, 3U, AmoOp::Min, MemWidth::U64, 12},
-            {0x14U, 2U, AmoOp::Max, MemWidth::I32, 12},
-            {0x14U, 3U, AmoOp::Max, MemWidth::U64, 12},
-            {0x18U, 2U, AmoOp::MinU, MemWidth::I32, 12},
-            {0x18U, 3U, AmoOp::MinU, MemWidth::U64, 12},
-            {0x1CU, 2U, AmoOp::MaxU, MemWidth::I32, 12},
-            {0x1CU, 3U, AmoOp::MaxU, MemWidth::U64, 12},
+            {0x02U, 2U, AmoOp::LR, MemWidth::I32, 0},
+            {0x02U, 3U, AmoOp::LR, MemWidth::U64, 0},
+            {0x03U, 2U, AmoOp::SC, MemWidth::I32, 12},
+            {0x03U, 3U, AmoOp::SC, MemWidth::U64, 12},
+            {0x01U, 2U, AmoOp::SWAP, MemWidth::I32, 12},
+            {0x01U, 3U, AmoOp::SWAP, MemWidth::U64, 12},
+            {0x00U, 2U, AmoOp::ADD, MemWidth::I32, 12},
+            {0x00U, 3U, AmoOp::ADD, MemWidth::U64, 12},
+            {0x04U, 2U, AmoOp::XOR, MemWidth::I32, 12},
+            {0x04U, 3U, AmoOp::XOR, MemWidth::U64, 12},
+            {0x0CU, 2U, AmoOp::AND, MemWidth::I32, 12},
+            {0x0CU, 3U, AmoOp::AND, MemWidth::U64, 12},
+            {0x08U, 2U, AmoOp::OR, MemWidth::I32, 12},
+            {0x08U, 3U, AmoOp::OR, MemWidth::U64, 12},
+            {0x10U, 2U, AmoOp::MIN, MemWidth::I32, 12},
+            {0x10U, 3U, AmoOp::MIN, MemWidth::U64, 12},
+            {0x14U, 2U, AmoOp::MAX, MemWidth::I32, 12},
+            {0x14U, 3U, AmoOp::MAX, MemWidth::U64, 12},
+            {0x18U, 2U, AmoOp::MIN_U, MemWidth::I32, 12},
+            {0x18U, 3U, AmoOp::MIN_U, MemWidth::U64, 12},
+            {0x1CU, 2U, AmoOp::MAX_U, MemWidth::I32, 12},
+            {0x1CU, 3U, AmoOp::MAX_U, MemWidth::U64, 12},
         }};
         for (const auto& ac : all_rva) {
             log = HelperCallLog{};
@@ -920,7 +921,7 @@ TEST(TranslatorExtTest, Rv64aAtomicsEmitHelpersAndPreserveAqRl) {
             const RegIdx rd = (ac.funct3 == 2U) ? 0 : 10;
             const uint32_t word = EncodeAmo(ac.funct5, true, true, ac.rs2, 11, ac.funct3, rd);
             EXPECT_EQ(TranslateAndRunSingle(word, 0x80000100ULL, 1, cpu, helpers, hooks),
-                      TransStatus::Continue);
+                      TransStatus::CONTINUE);
             EXPECT_EQ(prism::UnpackAmoOp(log.last_a0), ac.op);
             EXPECT_EQ(prism::UnpackAmoWidth(log.last_a0), ac.width);
             EXPECT_TRUE(prism::UnpackAmoAq(log.last_a0));
@@ -965,11 +966,11 @@ TEST(TranslatorExtTest, ZicsrInstructionsAndSideEffectPacking) {
         const uint32_t word = EncodeI(0x340, 5, 1U, 0, 0x73U);
         const TransStatus status =
             TranslateAndRunSingle(word, 0x80000000ULL, 1, cpu, helpers, hooks, &block);
-        EXPECT_EQ(status, TransStatus::EndBlock);
+        EXPECT_EQ(status, TransStatus::END_BLOCK);
         ASSERT_FALSE(block.insts.empty());
-        EXPECT_EQ(block.insts.back().op, IrOp::ExitIndirect);
+        EXPECT_EQ(block.insts.back().op, IrOp::EXIT_INDIRECT);
         EXPECT_EQ(log.csr_calls, 1);
-        EXPECT_EQ(prism::UnpackCsrOp(log.last_a0), CsrOp::Write);
+        EXPECT_EQ(prism::UnpackCsrOp(log.last_a0), CsrOp::WRITE);
         EXPECT_EQ(prism::UnpackCsrAddr(log.last_a0), 0x340U);
         EXPECT_EQ(prism::UnpackCsrRd(log.last_a0), 0U);
         EXPECT_EQ(prism::UnpackCsrRs1(log.last_a0), 5U);
@@ -991,9 +992,9 @@ TEST(TranslatorExtTest, ZicsrInstructionsAndSideEffectPacking) {
         const uint32_t word = EncodeI(0xC00, 0, 2U, 10, 0x73U);
         const TransStatus status =
             TranslateAndRunSingle(word, 0x80000010ULL, 0, cpu, helpers, hooks);
-        EXPECT_EQ(status, TransStatus::Continue);
+        EXPECT_EQ(status, TransStatus::CONTINUE);
         EXPECT_EQ(log.csr_calls, 1);
-        EXPECT_EQ(prism::UnpackCsrOp(log.last_a0), CsrOp::Set);
+        EXPECT_EQ(prism::UnpackCsrOp(log.last_a0), CsrOp::SET);
         EXPECT_EQ(prism::UnpackCsrAddr(log.last_a0), 0xC00U);
         EXPECT_EQ(prism::UnpackCsrRd(log.last_a0), 10U);
         EXPECT_EQ(prism::UnpackCsrRs1(log.last_a0), 0U);
@@ -1012,10 +1013,10 @@ TEST(TranslatorExtTest, ZicsrInstructionsAndSideEffectPacking) {
         const uint32_t word = EncodeI(0x300, 17, 6U, 10, 0x73U);
         const TransStatus status =
             TranslateAndRunSingle(word, 0x80000020ULL, 0, cpu, helpers, hooks, &block);
-        EXPECT_EQ(status, TransStatus::EndBlock);
+        EXPECT_EQ(status, TransStatus::END_BLOCK);
         ASSERT_FALSE(block.insts.empty());
-        EXPECT_EQ(block.insts.back().op, IrOp::ExitIndirect);
-        EXPECT_EQ(prism::UnpackCsrOp(log.last_a0), CsrOp::Set);
+        EXPECT_EQ(block.insts.back().op, IrOp::EXIT_INDIRECT);
+        EXPECT_EQ(prism::UnpackCsrOp(log.last_a0), CsrOp::SET);
         EXPECT_EQ(prism::UnpackCsrRs1(log.last_a0), 17U);
         EXPECT_EQ(log.last_a1, 17ULL);
         EXPECT_EQ(cpu.gpr[10], 0xAAULL);
@@ -1030,8 +1031,8 @@ TEST(TranslatorExtTest, ZicsrInstructionsAndSideEffectPacking) {
         const uint32_t word = EncodeI(0x300, 0, 7U, 10, 0x73U);
         const TransStatus status =
             TranslateAndRunSingle(word, 0x80000030ULL, 0, cpu, helpers, hooks);
-        EXPECT_EQ(status, TransStatus::Continue);
-        EXPECT_EQ(prism::UnpackCsrOp(log.last_a0), CsrOp::Clear);
+        EXPECT_EQ(status, TransStatus::CONTINUE);
+        EXPECT_EQ(prism::UnpackCsrOp(log.last_a0), CsrOp::CLEAR);
         EXPECT_EQ(prism::UnpackCsrRs1(log.last_a0), 0U);
         EXPECT_EQ(log.last_a1, 0ULL);
         EXPECT_EQ(cpu.gpr[10], 0xBBULL);
@@ -1047,10 +1048,10 @@ TEST(TranslatorExtTest, ZicsrInstructionsAndSideEffectPacking) {
         const uint32_t word = EncodeI(0x340, 0, 5U, 5, 0x73U);
         const TransStatus status =
             TranslateAndRunSingle(word, 0x80000040ULL, 0, cpu, helpers, hooks, &block);
-        EXPECT_EQ(status, TransStatus::EndBlock);
+        EXPECT_EQ(status, TransStatus::END_BLOCK);
         ASSERT_FALSE(block.insts.empty());
-        EXPECT_EQ(block.insts.back().op, IrOp::ExitIndirect);
-        EXPECT_EQ(prism::UnpackCsrOp(log.last_a0), CsrOp::Write);
+        EXPECT_EQ(block.insts.back().op, IrOp::EXIT_INDIRECT);
+        EXPECT_EQ(prism::UnpackCsrOp(log.last_a0), CsrOp::WRITE);
         EXPECT_EQ(prism::UnpackCsrRs1(log.last_a0), 0U);
         EXPECT_EQ(log.last_a1, 0ULL);
         EXPECT_EQ(cpu.gpr[5], 0xCCULL);
@@ -1070,10 +1071,10 @@ TEST(TranslatorExtTest, PrivilegedAndIllegalInstructions) {
     {
         log = HelperCallLog{};
         CpuState cpu{};
-        cpu.priv = prism::PrivMode::Supervisor;
+        cpu.priv = prism::PrivMode::SUPERVISOR;
         const TransStatus status =
             TranslateAndRunSingle(0x00000073U, 0x80001000ULL, 2, cpu, helpers, hooks);
-        EXPECT_EQ(status, TransStatus::EndBlock);
+        EXPECT_EQ(status, TransStatus::END_BLOCK);
         EXPECT_EQ(log.trap_calls, 1);
         EXPECT_EQ(log.last_a0, prism::kTrapCauseEcall);
         EXPECT_EQ(log.last_a1, 0ULL);
@@ -1081,7 +1082,7 @@ TEST(TranslatorExtTest, PrivilegedAndIllegalInstructions) {
         EXPECT_EQ(log.last_a3, 2ULL);
         EXPECT_TRUE(cpu.trap_pending);
         EXPECT_EQ(cpu.pending_trap.code,
-                  static_cast<uint64_t>(ExceptionCode::EnvironmentCallFromS));
+                  static_cast<uint64_t>(ExceptionCode::ENVIRONMENT_CALL_FROM_S));
         EXPECT_EQ(cpu.instret, 2ULL);
     }
 
@@ -1091,9 +1092,9 @@ TEST(TranslatorExtTest, PrivilegedAndIllegalInstructions) {
         CpuState cpu{};
         const TransStatus status =
             TranslateAndRunSingle(0x9002U, 0x80001010ULL, 1, cpu, helpers, hooks);
-        EXPECT_EQ(status, TransStatus::EndBlock);
+        EXPECT_EQ(status, TransStatus::END_BLOCK);
         EXPECT_EQ(log.trap_calls, 1);
-        EXPECT_EQ(log.last_a0, static_cast<uint64_t>(ExceptionCode::Breakpoint));
+        EXPECT_EQ(log.last_a0, static_cast<uint64_t>(ExceptionCode::BREAKPOINT));
         EXPECT_EQ(log.last_a1, 0x80001010ULL);
         EXPECT_TRUE(cpu.trap_pending);
         EXPECT_EQ(cpu.instret, 1ULL);
@@ -1106,7 +1107,7 @@ TEST(TranslatorExtTest, PrivilegedAndIllegalInstructions) {
         CpuState cpu{};
         const TransStatus mret_status =
             TranslateAndRunSingle(0x30200073U, 0x80001020ULL, 3, cpu, helpers, hooks);
-        EXPECT_EQ(mret_status, TransStatus::EndBlock);
+        EXPECT_EQ(mret_status, TransStatus::END_BLOCK);
         EXPECT_EQ(log.mret_calls, 1);
         EXPECT_EQ(cpu.pc, 0x80002000ULL);
         EXPECT_EQ(cpu.next_pc, 0x80002000ULL);
@@ -1117,7 +1118,7 @@ TEST(TranslatorExtTest, PrivilegedAndIllegalInstructions) {
         CpuState cpu2{};
         const TransStatus sret_status =
             TranslateAndRunSingle(0x10200073U, 0x80001024ULL, 1, cpu2, helpers, hooks);
-        EXPECT_EQ(sret_status, TransStatus::EndBlock);
+        EXPECT_EQ(sret_status, TransStatus::END_BLOCK);
         EXPECT_EQ(log.sret_calls, 1);
         EXPECT_EQ(cpu2.pc, 0x80003000ULL);
         EXPECT_EQ(cpu2.instret, 2ULL);
@@ -1145,9 +1146,9 @@ TEST(TranslatorExtTest, PrivilegedAndIllegalInstructions) {
         const uint32_t sfence_word = EncodeR(0x09U, 11, 10, 0U, 0, 0x73U);
         EXPECT_EQ(TranslateAndRunSingle(sfence_word, 0x80001030ULL, 0, cpu, helpers, hooks,
                                         &sfence_block),
-                  TransStatus::EndBlock);
+                  TransStatus::END_BLOCK);
         ASSERT_FALSE(sfence_block.insts.empty());
-        EXPECT_EQ(sfence_block.insts.back().op, IrOp::ExitIndirect);
+        EXPECT_EQ(sfence_block.insts.back().op, IrOp::EXIT_INDIRECT);
         EXPECT_EQ(log.sfence_calls, 1);
         EXPECT_EQ(log.last_a0, 0x123000ULL);
         EXPECT_EQ(prism::UnpackSfenceRs1(log.last_a1), 10U);
@@ -1164,9 +1165,9 @@ TEST(TranslatorExtTest, PrivilegedAndIllegalInstructions) {
         IrBlock fi_block{};
         EXPECT_EQ(
             TranslateAndRunSingle(0x0000100FU, 0x80001040ULL, 2, cpu_fi, helpers, hooks, &fi_block),
-            TransStatus::EndBlock);
+            TransStatus::END_BLOCK);
         ASSERT_FALSE(fi_block.insts.empty());
-        EXPECT_EQ(fi_block.insts.back().op, IrOp::ExitIndirect);
+        EXPECT_EQ(fi_block.insts.back().op, IrOp::EXIT_INDIRECT);
         EXPECT_EQ(log.fence_i_calls, 1);
         EXPECT_EQ(cpu_fi.pc, 0x80001044ULL);
         EXPECT_EQ(cpu_fi.next_pc, 0x80001044ULL);
@@ -1177,9 +1178,9 @@ TEST(TranslatorExtTest, PrivilegedAndIllegalInstructions) {
         IrBlock wfi_block{};
         EXPECT_EQ(TranslateAndRunSingle(0x10500073U, 0x80001050ULL, 1, cpu_wfi, helpers, hooks,
                                         &wfi_block),
-                  TransStatus::EndBlock);
+                  TransStatus::END_BLOCK);
         ASSERT_FALSE(wfi_block.insts.empty());
-        EXPECT_EQ(wfi_block.insts.back().op, IrOp::ExitIndirect);
+        EXPECT_EQ(wfi_block.insts.back().op, IrOp::EXIT_INDIRECT);
         EXPECT_EQ(log.wfi_calls, 1);
         EXPECT_EQ(cpu_wfi.pc, 0x80001054ULL);
         EXPECT_EQ(cpu_wfi.next_pc, 0x80001054ULL);
@@ -1195,9 +1196,9 @@ TEST(TranslatorExtTest, PrivilegedAndIllegalInstructions) {
         const uint32_t mul_word = EncodeR(0x01U, 11, 10, 0U, 12, 0x33U);
         const TransStatus status =
             TranslateAndRunSingle(mul_word, 0x80001060ULL, 4, cpu, helpers, hooks, nullptr, only_i);
-        EXPECT_EQ(status, TransStatus::EndBlock);
+        EXPECT_EQ(status, TransStatus::END_BLOCK);
         EXPECT_EQ(log.trap_calls, 1);
-        EXPECT_EQ(log.last_a0, static_cast<uint64_t>(ExceptionCode::IllegalInstruction));
+        EXPECT_EQ(log.last_a0, static_cast<uint64_t>(ExceptionCode::ILLEGAL_INSTRUCTION));
         EXPECT_EQ(log.last_a1, mul_word);
         EXPECT_EQ(log.last_a2, 0x80001060ULL);
         EXPECT_EQ(log.last_a3, 4ULL);

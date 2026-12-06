@@ -71,8 +71,8 @@ IrBlock Translator::TranslateBlock(CpuState& cpu, const CsrBank& csrs, Mmu& mmu,
     const uint64_t align_mask = isa_.Has(IsaExt::C) ? 1ULL : 3ULL;
     if ((start_pc & align_mask) != 0ULL) {
         builder.SetCurrentGuestPc(start_pc, 0);
-        (void)EmitTrapExit(ctx, static_cast<uint64_t>(ExceptionCode::InstructionAddressMisaligned),
-                           start_pc);
+        (void)EmitTrapExit(
+            ctx, static_cast<uint64_t>(ExceptionCode::INSTRUCTION_ADDRESS_MISALIGNED), start_pc);
         return FinalizeBlock(builder);
     }
 
@@ -113,7 +113,7 @@ IrBlock Translator::TranslateBlock(CpuState& cpu, const CsrBank& csrs, Mmu& mmu,
         }
 
         const DecodedInst inst = DecodeInstruction(raw_bytes, isa_);
-        if (TranslateInstruction(ctx, inst) == TransStatus::EndBlock) {
+        if (TranslateInstruction(ctx, inst) == TransStatus::END_BLOCK) {
             break;
         }
 

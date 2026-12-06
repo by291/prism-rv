@@ -45,54 +45,54 @@ struct IntervalAssignment {
 template <typename Fn>
 void ForEachUse(const IrInst& inst, Fn&& fn) {
     switch (inst.op) {
-        case IrOp::ConstI64:
-        case IrOp::ReadGpr:
-        case IrOp::ExitDirect:
+        case IrOp::CONST_I64:
+        case IrOp::READ_GPR:
+        case IrOp::EXIT_DIRECT:
             return;
 
-        case IrOp::Mov:
-        case IrOp::Sext32:
-        case IrOp::Zext32:
-        case IrOp::WriteGpr:
-        case IrOp::GuestLoad:
-        case IrOp::ExitIndirect:
+        case IrOp::MOV:
+        case IrOp::SEXT32:
+        case IrOp::ZEXT32:
+        case IrOp::WRITE_GPR:
+        case IrOp::GUEST_LOAD:
+        case IrOp::EXIT_INDIRECT:
             fn(inst.src1);
             return;
 
-        case IrOp::Add:
-        case IrOp::Sub:
-        case IrOp::Mul:
-        case IrOp::MulH:
-        case IrOp::MulHU:
-        case IrOp::MulHSU:
-        case IrOp::Div:
-        case IrOp::DivU:
-        case IrOp::Rem:
-        case IrOp::RemU:
-        case IrOp::And:
-        case IrOp::Or:
-        case IrOp::Xor:
-        case IrOp::Shl:
-        case IrOp::ShrU:
-        case IrOp::ShrS:
-        case IrOp::AddW:
-        case IrOp::SubW:
-        case IrOp::MulW:
-        case IrOp::DivW:
-        case IrOp::DivUW:
-        case IrOp::RemW:
-        case IrOp::RemUW:
-        case IrOp::ShlW:
-        case IrOp::ShrUW:
-        case IrOp::ShrSW:
-        case IrOp::SetCond:
-        case IrOp::GuestStore:
-        case IrOp::BranchCond:
+        case IrOp::ADD:
+        case IrOp::SUB:
+        case IrOp::MUL:
+        case IrOp::MUL_H:
+        case IrOp::MUL_HU:
+        case IrOp::MUL_HSU:
+        case IrOp::DIV:
+        case IrOp::DIV_U:
+        case IrOp::REM:
+        case IrOp::REM_U:
+        case IrOp::AND:
+        case IrOp::OR:
+        case IrOp::XOR:
+        case IrOp::SHL:
+        case IrOp::SHR_U:
+        case IrOp::SHR_S:
+        case IrOp::ADD_W:
+        case IrOp::SUB_W:
+        case IrOp::MUL_W:
+        case IrOp::DIV_W:
+        case IrOp::DIV_UW:
+        case IrOp::REM_W:
+        case IrOp::REM_UW:
+        case IrOp::SHL_W:
+        case IrOp::SHR_UW:
+        case IrOp::SHR_SW:
+        case IrOp::SET_COND:
+        case IrOp::GUEST_STORE:
+        case IrOp::BRANCH_COND:
             fn(inst.src1);
             fn(inst.src2);
             return;
 
-        case IrOp::CallHelper: {
+        case IrOp::CALL_HELPER: {
             const uint8_t argc = std::min<uint8_t>(inst.helper_argc, 4);
             for (uint8_t i = 0; i < argc; ++i) {
                 fn(inst.helper_args[i]);

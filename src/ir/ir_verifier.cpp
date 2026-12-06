@@ -57,25 +57,25 @@ bool VerifyIr(const IrBlock& block, std::string* err) {
 
         // Validate required source temporaries and opcode-specific metadata.
         switch (inst.op) {
-            case IrOp::ConstI64:
+            case IrOp::CONST_I64:
                 break;
 
-            case IrOp::Mov:
-            case IrOp::Sext32:
-            case IrOp::Zext32:
+            case IrOp::MOV:
+            case IrOp::SEXT32:
+            case IrOp::ZEXT32:
                 if (!CheckTempDefined(inst.src1, i, block.temp_count, defined, "src1", err)) {
                     return false;
                 }
                 break;
 
-            case IrOp::ReadGpr:
+            case IrOp::READ_GPR:
                 if (inst.subop >= kNumGprs) {
                     return Fail(err,
                                 fmt::format("inst[{}]: invalid ReadGpr reg x{}", i, inst.subop));
                 }
                 break;
 
-            case IrOp::WriteGpr:
+            case IrOp::WRITE_GPR:
                 if (inst.subop >= kNumGprs) {
                     return Fail(err,
                                 fmt::format("inst[{}]: invalid WriteGpr reg x{}", i, inst.subop));
@@ -85,45 +85,45 @@ bool VerifyIr(const IrBlock& block, std::string* err) {
                 }
                 break;
 
-            case IrOp::SetCond:
-                if (inst.subop > static_cast<uint8_t>(CondCode::GeU)) {
+            case IrOp::SET_COND:
+                if (inst.subop > static_cast<uint8_t>(CondCode::GE_U)) {
                     return Fail(err, fmt::format("inst[{}]: invalid CondCode {}", i, inst.subop));
                 }
                 [[fallthrough]];
 
-            case IrOp::Add:
-            case IrOp::Sub:
-            case IrOp::Mul:
-            case IrOp::MulH:
-            case IrOp::MulHU:
-            case IrOp::MulHSU:
-            case IrOp::Div:
-            case IrOp::DivU:
-            case IrOp::Rem:
-            case IrOp::RemU:
-            case IrOp::And:
-            case IrOp::Or:
-            case IrOp::Xor:
-            case IrOp::Shl:
-            case IrOp::ShrU:
-            case IrOp::ShrS:
-            case IrOp::AddW:
-            case IrOp::SubW:
-            case IrOp::MulW:
-            case IrOp::DivW:
-            case IrOp::DivUW:
-            case IrOp::RemW:
-            case IrOp::RemUW:
-            case IrOp::ShlW:
-            case IrOp::ShrUW:
-            case IrOp::ShrSW:
+            case IrOp::ADD:
+            case IrOp::SUB:
+            case IrOp::MUL:
+            case IrOp::MUL_H:
+            case IrOp::MUL_HU:
+            case IrOp::MUL_HSU:
+            case IrOp::DIV:
+            case IrOp::DIV_U:
+            case IrOp::REM:
+            case IrOp::REM_U:
+            case IrOp::AND:
+            case IrOp::OR:
+            case IrOp::XOR:
+            case IrOp::SHL:
+            case IrOp::SHR_U:
+            case IrOp::SHR_S:
+            case IrOp::ADD_W:
+            case IrOp::SUB_W:
+            case IrOp::MUL_W:
+            case IrOp::DIV_W:
+            case IrOp::DIV_UW:
+            case IrOp::REM_W:
+            case IrOp::REM_UW:
+            case IrOp::SHL_W:
+            case IrOp::SHR_UW:
+            case IrOp::SHR_SW:
                 if (!CheckTempDefined(inst.src1, i, block.temp_count, defined, "src1", err) ||
                     !CheckTempDefined(inst.src2, i, block.temp_count, defined, "src2", err)) {
                     return false;
                 }
                 break;
 
-            case IrOp::GuestLoad:
+            case IrOp::GUEST_LOAD:
                 if (inst.subop > static_cast<uint8_t>(MemWidth::U64)) {
                     return Fail(err, fmt::format("inst[{}]: invalid MemWidth {}", i, inst.subop));
                 }
@@ -132,7 +132,7 @@ bool VerifyIr(const IrBlock& block, std::string* err) {
                 }
                 break;
 
-            case IrOp::GuestStore:
+            case IrOp::GUEST_STORE:
                 if (inst.subop > static_cast<uint8_t>(MemWidth::U64)) {
                     return Fail(err, fmt::format("inst[{}]: invalid MemWidth {}", i, inst.subop));
                 }
@@ -142,8 +142,8 @@ bool VerifyIr(const IrBlock& block, std::string* err) {
                 }
                 break;
 
-            case IrOp::BranchCond:
-                if (inst.subop > static_cast<uint8_t>(CondCode::GeU)) {
+            case IrOp::BRANCH_COND:
+                if (inst.subop > static_cast<uint8_t>(CondCode::GE_U)) {
                     return Fail(err, fmt::format("inst[{}]: invalid CondCode {}", i, inst.subop));
                 }
                 if (!CheckTempDefined(inst.src1, i, block.temp_count, defined, "src1", err) ||
@@ -157,20 +157,20 @@ bool VerifyIr(const IrBlock& block, std::string* err) {
                 is_branch_target[static_cast<size_t>(inst.imm)] = true;
                 break;
 
-            case IrOp::ExitDirect:
+            case IrOp::EXIT_DIRECT:
                 if (inst.subop >= 2) {
                     return Fail(err,
                                 fmt::format("inst[{}]: invalid ExitDirect slot {}", i, inst.subop));
                 }
                 break;
 
-            case IrOp::ExitIndirect:
+            case IrOp::EXIT_INDIRECT:
                 if (!CheckTempDefined(inst.src1, i, block.temp_count, defined, "src1", err)) {
                     return false;
                 }
                 break;
 
-            case IrOp::CallHelper:
+            case IrOp::CALL_HELPER:
                 if (inst.imm == 0) {
                     return Fail(err,
                                 fmt::format("inst[{}]: CallHelper target function is null", i));
@@ -196,7 +196,7 @@ bool VerifyIr(const IrBlock& block, std::string* err) {
                                              i, inst.dst, block.temp_count));
             }
             defined[inst.dst] = true;
-        } else if (inst.op == IrOp::CallHelper) {
+        } else if (inst.op == IrOp::CALL_HELPER) {
             if (inst.dst != kInvalidTemp) {
                 if (inst.dst >= block.temp_count) {
                     return Fail(

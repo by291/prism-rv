@@ -76,19 +76,19 @@ void VerifyAllocationInvariants(const prism::IrBlock& block, const prism::Target
 
         // Record source uses per opcode.
         switch (inst.op) {
-            case prism::IrOp::ConstI64:
-            case prism::IrOp::ReadGpr:
-            case prism::IrOp::ExitDirect:
+            case prism::IrOp::CONST_I64:
+            case prism::IrOp::READ_GPR:
+            case prism::IrOp::EXIT_DIRECT:
                 break;
-            case prism::IrOp::Mov:
-            case prism::IrOp::Sext32:
-            case prism::IrOp::Zext32:
-            case prism::IrOp::WriteGpr:
-            case prism::IrOp::GuestLoad:
-            case prism::IrOp::ExitIndirect:
+            case prism::IrOp::MOV:
+            case prism::IrOp::SEXT32:
+            case prism::IrOp::ZEXT32:
+            case prism::IrOp::WRITE_GPR:
+            case prism::IrOp::GUEST_LOAD:
+            case prism::IrOp::EXIT_INDIRECT:
                 touch(inst.src1, i);
                 break;
-            case prism::IrOp::CallHelper: {
+            case prism::IrOp::CALL_HELPER: {
                 const uint8_t argc = std::min<uint8_t>(inst.helper_argc, 4);
                 for (uint8_t a = 0; a < argc; ++a) {
                     touch(inst.helper_args[a], i);
@@ -483,11 +483,11 @@ TEST(RegAllocTest, Arm64TargetPoolExcludesReservedRegsAndHandlesRealisticBlock) 
     prism::IrBuilder b(0x80000000ULL);
     const prism::IrTemp t_rs1 = b.EmitReadGpr(10);
     const prism::IrTemp t_rs2 = b.EmitReadGpr(11);
-    const prism::IrTemp t_sum = b.EmitAlu(prism::IrOp::Add, t_rs1, t_rs2);
+    const prism::IrTemp t_sum = b.EmitAlu(prism::IrOp::ADD, t_rs1, t_rs2);
     const prism::IrTemp t_loaded = b.EmitGuestLoad(prism::MemWidth::I32, t_sum);
     const prism::IrTemp t_helper = b.EmitCallHelper(reinterpret_cast<void*>(&DummyHelper),
                                                     {t_rs1, t_rs2, t_sum, t_loaded}, true);
-    const size_t br = b.EmitBranchCond(prism::CondCode::Eq, t_helper, t_rs1, 0);
+    const size_t br = b.EmitBranchCond(prism::CondCode::EQ, t_helper, t_rs1, 0);
     b.EmitWriteGpr(12, t_helper);
     b.EmitExitDirect(0, 0x80000004ULL, 1);
     const size_t taken = b.NextInstIndex();
@@ -511,38 +511,38 @@ TEST(RegAllocTest, NonSsaRedefinitionAndZeroPoolsAreSafe) {
     block.temp_count = 3;
 
     prism::IrInst i0{};
-    i0.op = prism::IrOp::ConstI64;
+    i0.op = prism::IrOp::CONST_I64;
     i0.dst = 0;
     i0.imm = 10;
 
     prism::IrInst i1{};
-    i1.op = prism::IrOp::WriteGpr;
+    i1.op = prism::IrOp::WRITE_GPR;
     i1.subop = 1;
     i1.src1 = 0;
 
     prism::IrInst i2{};
-    i2.op = prism::IrOp::ConstI64;
+    i2.op = prism::IrOp::CONST_I64;
     i2.dst = 1;
     i2.imm = 20;
 
     // Redefine t0 at index 3 while t1 [2, 4] is still live!
     prism::IrInst i3{};
-    i3.op = prism::IrOp::ConstI64;
+    i3.op = prism::IrOp::CONST_I64;
     i3.dst = 0;
     i3.imm = 30;
 
     prism::IrInst i4{};
-    i4.op = prism::IrOp::WriteGpr;
+    i4.op = prism::IrOp::WRITE_GPR;
     i4.subop = 2;
     i4.src1 = 1;
 
     prism::IrInst i5{};
-    i5.op = prism::IrOp::ConstI64;
+    i5.op = prism::IrOp::CONST_I64;
     i5.dst = 2;
     i5.imm = 40;
 
     prism::IrInst i6{};
-    i6.op = prism::IrOp::ExitIndirect;
+    i6.op = prism::IrOp::EXIT_INDIRECT;
     i6.src1 = 2;
 
     block.insts = {i0, i1, i2, i3, i4, i5, i6};

@@ -73,9 +73,9 @@ uint64_t WriteMstatusValue(uint64_t current, uint64_t written, const IsaConfig& 
     const uint64_t old_mpp = (current & csr::kMstatusMppMask) >> csr::kMstatusMppShift;
     const uint64_t req_mpp = (written & csr::kMstatusMppMask) >> csr::kMstatusMppShift;
     uint64_t new_mpp = old_mpp;
-    if (req_mpp == static_cast<uint64_t>(PrivMode::Machine) ||
-        (req_mpp == static_cast<uint64_t>(PrivMode::Supervisor) && isa.HasSupervisor()) ||
-        (req_mpp == static_cast<uint64_t>(PrivMode::User) && isa.HasUser())) {
+    if (req_mpp == static_cast<uint64_t>(PrivMode::MACHINE) ||
+        (req_mpp == static_cast<uint64_t>(PrivMode::SUPERVISOR) && isa.HasSupervisor()) ||
+        (req_mpp == static_cast<uint64_t>(PrivMode::USER) && isa.HasUser())) {
         new_mpp = req_mpp;
     }
 
@@ -143,7 +143,7 @@ const CsrDescriptor* CsrBank::FindDescriptor(uint16_t addr) const noexcept {
 bool CsrBank::IsDynamicAccessAllowed(uint16_t addr, const CpuState& cpu) const noexcept {
     // `satp` access in S-mode traps with illegal instruction when `mstatus.TVM == 1`.
     if (addr == csr::kSatp) {
-        if (cpu.priv == PrivMode::Supervisor && (mstatus_ & csr::kMstatusTvm) != 0) {
+        if (cpu.priv == PrivMode::SUPERVISOR && (mstatus_ & csr::kMstatusTvm) != 0) {
             return false;
         }
 
@@ -152,7 +152,7 @@ bool CsrBank::IsDynamicAccessAllowed(uint16_t addr, const CpuState& cpu) const n
 
     // `stimecmp` access in S-mode requires both `menvcfg.STCE == 1` and `mcounteren.TM == 1`.
     if (addr == csr::kStimecmp) {
-        if (cpu.priv == PrivMode::Supervisor) {
+        if (cpu.priv == PrivMode::SUPERVISOR) {
             const bool stce_enabled = (menvcfg_ & csr::kMenvcfgStce) != 0;
             const bool tm_enabled = (mcounteren_ & csr::kCounterenTm) != 0;
             return stce_enabled && tm_enabled;
@@ -166,10 +166,10 @@ bool CsrBank::IsDynamicAccessAllowed(uint16_t addr, const CpuState& cpu) const n
     // in U-mode (RISC-V Privileged Spec §3.1.11 / §4.1.6).
     if (addr == csr::kCycle || addr == csr::kTime || addr == csr::kInstret) {
         const uint64_t bit = uint64_t{1} << (addr - csr::kCycle);
-        if (cpu.priv == PrivMode::Supervisor) {
+        if (cpu.priv == PrivMode::SUPERVISOR) {
             return (mcounteren_ & bit) != 0;
         }
-        if (cpu.priv == PrivMode::User) {
+        if (cpu.priv == PrivMode::USER) {
             return (mcounteren_ & bit) != 0 && (scounteren_ & bit) != 0;
         }
     }
@@ -228,7 +228,7 @@ uint64_t CsrBank::ReadMtime() const {
 }
 
 bool CsrBank::SstcTimerActive() const noexcept {
-    return isa_.Has(IsaExt::Sstc) && (menvcfg_ & csr::kMenvcfgStce) != 0;
+    return isa_.Has(IsaExt::SSTC) && (menvcfg_ & csr::kMenvcfgStce) != 0;
 }
 
 uint64_t CsrBank::EffectiveMip() const {
@@ -253,27 +253,27 @@ uint64_t CsrBank::Sstatus() const noexcept {
 void CsrBank::RegisterUnprivilegedCsrs() {
     RegisterCsr(CsrDescriptor{
         csr::kCycle,
-        PrivMode::User,
+        PrivMode::USER,
         true,
-        IsaExt::Zicntr,
+        IsaExt::ZICNTR,
         [](const CsrBank& bank, const CpuState& cpu) { return cpu.instret + bank.mcycle_offset_; },
         {},
     });
 
     RegisterCsr(CsrDescriptor{
         csr::kTime,
-        PrivMode::User,
+        PrivMode::USER,
         true,
-        IsaExt::Zicntr,
+        IsaExt::ZICNTR,
         [](const CsrBank& bank, const CpuState&) { return bank.ReadMtime(); },
         {},
     });
 
     RegisterCsr(CsrDescriptor{
         csr::kInstret,
-        PrivMode::User,
+        PrivMode::USER,
         true,
-        IsaExt::Zicntr,
+        IsaExt::ZICNTR,
         [](const CsrBank&, const CpuState& cpu) { return cpu.instret; },
         {},
     });
@@ -283,7 +283,7 @@ void CsrBank::RegisterSupervisorCsrs() {
     // Supervisor Trap Setup.
     RegisterCsr(CsrDescriptor{
         csr::kSstatus,
-        PrivMode::Supervisor,
+        PrivMode::SUPERVISOR,
         false,
         std::nullopt,
         [](const CsrBank& bank, const CpuState&) { return bank.Sstatus(); },
@@ -294,7 +294,7 @@ void CsrBank::RegisterSupervisorCsrs() {
 
     RegisterCsr(CsrDescriptor{
         csr::kSie,
-        PrivMode::Supervisor,
+        PrivMode::SUPERVISOR,
         false,
         std::nullopt,
         [](const CsrBank& bank, const CpuState&) {
@@ -308,7 +308,7 @@ void CsrBank::RegisterSupervisorCsrs() {
 
     RegisterCsr(CsrDescriptor{
         csr::kStvec,
-        PrivMode::Supervisor,
+        PrivMode::SUPERVISOR,
         false,
         std::nullopt,
         [](const CsrBank& bank, const CpuState&) { return bank.stvec_; },
@@ -317,12 +317,12 @@ void CsrBank::RegisterSupervisorCsrs() {
 
     RegisterCsr(CsrDescriptor{
         csr::kScounteren,
-        PrivMode::Supervisor,
+        PrivMode::SUPERVISOR,
         false,
         std::nullopt,
         [](const CsrBank& bank, const CpuState&) { return bank.scounteren_; },
         [](CsrBank& bank, CpuState&, uint64_t val) {
-            const uint64_t mask = bank.isa_.Has(IsaExt::Zicntr) ? 0x7ULL : 0ULL;
+            const uint64_t mask = bank.isa_.Has(IsaExt::ZICNTR) ? 0x7ULL : 0ULL;
             bank.scounteren_ = val & mask;
         },
     });
@@ -330,7 +330,7 @@ void CsrBank::RegisterSupervisorCsrs() {
     // Supervisor Configuration (`senvcfg`, WARL 0 in Phase 1).
     RegisterCsr(CsrDescriptor{
         csr::kSenvcfg,
-        PrivMode::Supervisor,
+        PrivMode::SUPERVISOR,
         false,
         std::nullopt,
         [](const CsrBank&, const CpuState&) { return 0ULL; },
@@ -340,7 +340,7 @@ void CsrBank::RegisterSupervisorCsrs() {
     // Supervisor Trap Handling.
     RegisterCsr(CsrDescriptor{
         csr::kSscratch,
-        PrivMode::Supervisor,
+        PrivMode::SUPERVISOR,
         false,
         std::nullopt,
         [](const CsrBank& bank, const CpuState&) { return bank.sscratch_; },
@@ -349,7 +349,7 @@ void CsrBank::RegisterSupervisorCsrs() {
 
     RegisterCsr(CsrDescriptor{
         csr::kSepc,
-        PrivMode::Supervisor,
+        PrivMode::SUPERVISOR,
         false,
         std::nullopt,
         [](const CsrBank& bank, const CpuState&) { return bank.sepc_; },
@@ -358,7 +358,7 @@ void CsrBank::RegisterSupervisorCsrs() {
 
     RegisterCsr(CsrDescriptor{
         csr::kScause,
-        PrivMode::Supervisor,
+        PrivMode::SUPERVISOR,
         false,
         std::nullopt,
         [](const CsrBank& bank, const CpuState&) { return bank.scause_; },
@@ -367,7 +367,7 @@ void CsrBank::RegisterSupervisorCsrs() {
 
     RegisterCsr(CsrDescriptor{
         csr::kStval,
-        PrivMode::Supervisor,
+        PrivMode::SUPERVISOR,
         false,
         std::nullopt,
         [](const CsrBank& bank, const CpuState&) { return bank.stval_; },
@@ -376,7 +376,7 @@ void CsrBank::RegisterSupervisorCsrs() {
 
     RegisterCsr(CsrDescriptor{
         csr::kSip,
-        PrivMode::Supervisor,
+        PrivMode::SUPERVISOR,
         false,
         std::nullopt,
         [](const CsrBank& bank, const CpuState&) {
@@ -392,9 +392,9 @@ void CsrBank::RegisterSupervisorCsrs() {
     // Supervisor Timer Compare (`Sstc` extension).
     RegisterCsr(CsrDescriptor{
         csr::kStimecmp,
-        PrivMode::Supervisor,
+        PrivMode::SUPERVISOR,
         false,
-        IsaExt::Sstc,
+        IsaExt::SSTC,
         [](const CsrBank& bank, const CpuState&) { return bank.stimecmp_; },
         [](CsrBank& bank, CpuState&, uint64_t val) { bank.stimecmp_ = val; },
     });
@@ -402,7 +402,7 @@ void CsrBank::RegisterSupervisorCsrs() {
     // Supervisor Address Translation and Protection (`Sv39` / `Bare` WARL).
     RegisterCsr(CsrDescriptor{
         csr::kSatp,
-        PrivMode::Supervisor,
+        PrivMode::SUPERVISOR,
         false,
         std::nullopt,
         [](const CsrBank& bank, const CpuState&) { return bank.satp_; },
@@ -420,7 +420,7 @@ void CsrBank::RegisterMachineCsrs() {
     // Machine Information Registers (architecturally read-only).
     RegisterCsr(CsrDescriptor{
         csr::kMvendorid,
-        PrivMode::Machine,
+        PrivMode::MACHINE,
         true,
         std::nullopt,
         [](const CsrBank&, const CpuState&) { return 0ULL; },
@@ -429,7 +429,7 @@ void CsrBank::RegisterMachineCsrs() {
 
     RegisterCsr(CsrDescriptor{
         csr::kMarchid,
-        PrivMode::Machine,
+        PrivMode::MACHINE,
         true,
         std::nullopt,
         [](const CsrBank&, const CpuState&) { return 0ULL; },
@@ -438,7 +438,7 @@ void CsrBank::RegisterMachineCsrs() {
 
     RegisterCsr(CsrDescriptor{
         csr::kMimpid,
-        PrivMode::Machine,
+        PrivMode::MACHINE,
         true,
         std::nullopt,
         [](const CsrBank&, const CpuState&) { return 0ULL; },
@@ -447,7 +447,7 @@ void CsrBank::RegisterMachineCsrs() {
 
     RegisterCsr(CsrDescriptor{
         csr::kMhartid,
-        PrivMode::Machine,
+        PrivMode::MACHINE,
         true,
         std::nullopt,
         [](const CsrBank&, const CpuState& cpu) { return cpu.mhartid; },
@@ -456,7 +456,7 @@ void CsrBank::RegisterMachineCsrs() {
 
     RegisterCsr(CsrDescriptor{
         csr::kMconfigptr,
-        PrivMode::Machine,
+        PrivMode::MACHINE,
         true,
         std::nullopt,
         [](const CsrBank&, const CpuState&) { return 0ULL; },
@@ -466,7 +466,7 @@ void CsrBank::RegisterMachineCsrs() {
     // Machine Trap Setup.
     RegisterCsr(CsrDescriptor{
         csr::kMstatus,
-        PrivMode::Machine,
+        PrivMode::MACHINE,
         false,
         std::nullopt,
         [](const CsrBank& bank, const CpuState&) { return bank.mstatus_; },
@@ -479,7 +479,7 @@ void CsrBank::RegisterMachineCsrs() {
     // implementations silently ignore writes without raising an exception.
     RegisterCsr(CsrDescriptor{
         csr::kMisa,
-        PrivMode::Machine,
+        PrivMode::MACHINE,
         false,
         std::nullopt,
         [](const CsrBank& bank, const CpuState&) { return bank.misa_; },
@@ -488,7 +488,7 @@ void CsrBank::RegisterMachineCsrs() {
 
     RegisterCsr(CsrDescriptor{
         csr::kMedeleg,
-        PrivMode::Machine,
+        PrivMode::MACHINE,
         false,
         std::nullopt,
         [](const CsrBank& bank, const CpuState&) { return bank.medeleg_; },
@@ -499,7 +499,7 @@ void CsrBank::RegisterMachineCsrs() {
 
     RegisterCsr(CsrDescriptor{
         csr::kMideleg,
-        PrivMode::Machine,
+        PrivMode::MACHINE,
         false,
         std::nullopt,
         [](const CsrBank& bank, const CpuState&) { return bank.mideleg_; },
@@ -510,7 +510,7 @@ void CsrBank::RegisterMachineCsrs() {
 
     RegisterCsr(CsrDescriptor{
         csr::kMie,
-        PrivMode::Machine,
+        PrivMode::MACHINE,
         false,
         std::nullopt,
         [](const CsrBank& bank, const CpuState&) { return bank.mie_; },
@@ -524,7 +524,7 @@ void CsrBank::RegisterMachineCsrs() {
 
     RegisterCsr(CsrDescriptor{
         csr::kMtvec,
-        PrivMode::Machine,
+        PrivMode::MACHINE,
         false,
         std::nullopt,
         [](const CsrBank& bank, const CpuState&) { return bank.mtvec_; },
@@ -533,24 +533,24 @@ void CsrBank::RegisterMachineCsrs() {
 
     RegisterCsr(CsrDescriptor{
         csr::kMcounteren,
-        PrivMode::Machine,
+        PrivMode::MACHINE,
         false,
         std::nullopt,
         [](const CsrBank& bank, const CpuState&) { return bank.mcounteren_; },
         [](CsrBank& bank, CpuState&, uint64_t val) {
-            const uint64_t mask = bank.isa_.Has(IsaExt::Zicntr) ? 0x7ULL : 0ULL;
+            const uint64_t mask = bank.isa_.Has(IsaExt::ZICNTR) ? 0x7ULL : 0ULL;
             bank.mcounteren_ = val & mask;
         },
     });
 
     RegisterCsr(CsrDescriptor{
         csr::kMenvcfg,
-        PrivMode::Machine,
+        PrivMode::MACHINE,
         false,
         std::nullopt,
         [](const CsrBank& bank, const CpuState&) { return bank.menvcfg_; },
         [](CsrBank& bank, CpuState&, uint64_t val) {
-            const uint64_t writable = bank.isa_.Has(IsaExt::Sstc) ? csr::kMenvcfgStce : 0ULL;
+            const uint64_t writable = bank.isa_.Has(IsaExt::SSTC) ? csr::kMenvcfgStce : 0ULL;
             bank.menvcfg_ = val & writable;
             if ((bank.menvcfg_ & csr::kMenvcfgStce) != 0) {
                 // Clear any legacy software-written `STIP` once `Sstc` owns `STIP`.
@@ -561,7 +561,7 @@ void CsrBank::RegisterMachineCsrs() {
 
     RegisterCsr(CsrDescriptor{
         csr::kMcountinhibit,
-        PrivMode::Machine,
+        PrivMode::MACHINE,
         false,
         std::nullopt,
         [](const CsrBank&, const CpuState&) { return 0ULL; },
@@ -571,7 +571,7 @@ void CsrBank::RegisterMachineCsrs() {
     // Machine Trap Handling.
     RegisterCsr(CsrDescriptor{
         csr::kMscratch,
-        PrivMode::Machine,
+        PrivMode::MACHINE,
         false,
         std::nullopt,
         [](const CsrBank& bank, const CpuState&) { return bank.mscratch_; },
@@ -580,7 +580,7 @@ void CsrBank::RegisterMachineCsrs() {
 
     RegisterCsr(CsrDescriptor{
         csr::kMepc,
-        PrivMode::Machine,
+        PrivMode::MACHINE,
         false,
         std::nullopt,
         [](const CsrBank& bank, const CpuState&) { return bank.mepc_; },
@@ -589,7 +589,7 @@ void CsrBank::RegisterMachineCsrs() {
 
     RegisterCsr(CsrDescriptor{
         csr::kMcause,
-        PrivMode::Machine,
+        PrivMode::MACHINE,
         false,
         std::nullopt,
         [](const CsrBank& bank, const CpuState&) { return bank.mcause_; },
@@ -598,7 +598,7 @@ void CsrBank::RegisterMachineCsrs() {
 
     RegisterCsr(CsrDescriptor{
         csr::kMtval,
-        PrivMode::Machine,
+        PrivMode::MACHINE,
         false,
         std::nullopt,
         [](const CsrBank& bank, const CpuState&) { return bank.mtval_; },
@@ -607,7 +607,7 @@ void CsrBank::RegisterMachineCsrs() {
 
     RegisterCsr(CsrDescriptor{
         csr::kMip,
-        PrivMode::Machine,
+        PrivMode::MACHINE,
         false,
         std::nullopt,
         [](const CsrBank& bank, const CpuState&) { return bank.EffectiveMip(); },
@@ -626,7 +626,7 @@ void CsrBank::RegisterMachineCsrs() {
     // Machine Counters (`mcycle`, `minstret`).
     RegisterCsr(CsrDescriptor{
         csr::kMcycle,
-        PrivMode::Machine,
+        PrivMode::MACHINE,
         false,
         std::nullopt,
         [](const CsrBank& bank, const CpuState& cpu) { return cpu.instret + bank.mcycle_offset_; },
@@ -635,7 +635,7 @@ void CsrBank::RegisterMachineCsrs() {
 
     RegisterCsr(CsrDescriptor{
         csr::kMinstret,
-        PrivMode::Machine,
+        PrivMode::MACHINE,
         false,
         std::nullopt,
         [](const CsrBank&, const CpuState& cpu) { return cpu.instret; },
@@ -646,7 +646,7 @@ void CsrBank::RegisterMachineCsrs() {
     // plus `pmpaddr0..15` stored without enforcing sub-page SoftTLB checks.
     RegisterCsr(CsrDescriptor{
         csr::kPmpcfg0,
-        PrivMode::Machine,
+        PrivMode::MACHINE,
         false,
         std::nullopt,
         [](const CsrBank& bank, const CpuState&) { return bank.pmpcfg0_; },
@@ -655,7 +655,7 @@ void CsrBank::RegisterMachineCsrs() {
 
     RegisterCsr(CsrDescriptor{
         csr::kPmpcfg2,
-        PrivMode::Machine,
+        PrivMode::MACHINE,
         false,
         std::nullopt,
         [](const CsrBank& bank, const CpuState&) { return bank.pmpcfg2_; },
@@ -665,7 +665,7 @@ void CsrBank::RegisterMachineCsrs() {
     for (std::size_t idx = 0; idx < kNumPmpRegions; ++idx) {
         RegisterCsr(CsrDescriptor{
             static_cast<uint16_t>(csr::kPmpaddr0 + idx),
-            PrivMode::Machine,
+            PrivMode::MACHINE,
             false,
             std::nullopt,
             [idx](const CsrBank& bank, const CpuState&) { return bank.pmpaddr_[idx]; },
@@ -679,7 +679,7 @@ void CsrBank::RegisterMachineCsrs() {
     for (const uint16_t addr : {csr::kTselect, csr::kTdata1, csr::kTdata2, csr::kTdata3}) {
         RegisterCsr(CsrDescriptor{
             addr,
-            PrivMode::Machine,
+            PrivMode::MACHINE,
             false,
             std::nullopt,
             [](const CsrBank&, const CpuState&) { return 0ULL; },

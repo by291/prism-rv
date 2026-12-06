@@ -186,7 +186,7 @@ struct JitHarness {
         cpu.machine_ptr = &env;
         cpu.tlb_ptr = tlb.Data();
         cpu.jump_cache_ptr = tb_cache.JumpCacheData();
-        cpu.priv = PrivMode::Machine;
+        cpu.priv = PrivMode::MACHINE;
     }
 
     void WriteBytes(Addr paddr, const std::vector<uint8_t>& bytes) {
@@ -202,7 +202,7 @@ struct JitHarness {
             return hit;
         }
 
-        const auto tr = mmu.Translate(cpu, csrs, pc, AccessType::Fetch);
+        const auto tr = mmu.Translate(cpu, csrs, pc, AccessType::FETCH);
         const uint64_t phys_pc = tr.ok ? tr.paddr : pc;
         const TbKey key{phys_pc, cpu.priv, static_cast<uint32_t>(csrs.Satp() >> 60)};
         if (CompiledTb* phys_hit = tb_cache.LookupPhys(key)) {
@@ -246,7 +246,7 @@ struct JitHarness {
                 break;
             }
 
-            if (cpu.exit_reason == static_cast<uint64_t>(JitExitReason::DirectUnchained) &&
+            if (cpu.exit_reason == static_cast<uint64_t>(JitExitReason::DIRECT_UNCHAINED) &&
                 cpu.exit_slot_addr != 0) {
                 CompiledTb* target_tb = ResolveTb(cpu.next_pc);
                 ASSERT_NE(target_tb, nullptr);
@@ -262,7 +262,7 @@ struct JitHarness {
                 continue;
             }
 
-            if (cpu.exit_reason == static_cast<uint64_t>(JitExitReason::IndirectMiss) &&
+            if (cpu.exit_reason == static_cast<uint64_t>(JitExitReason::INDIRECT_MISS) &&
                 cpu.exec_budget > 0) {
                 continue;
             }
@@ -307,7 +307,7 @@ TEST(ChainingTest, DirectBlockChainingLoopAndBudgetPreemptionReviewFocus5) {
     // a small initial slice covering the first 2 iterations (10 instructions).
     h.RunSlice(/*budget=*/10);
     EXPECT_FALSE(h.cpu.trap_pending);
-    EXPECT_EQ(h.cpu.exit_reason, static_cast<uint64_t>(JitExitReason::BudgetExpired));
+    EXPECT_EQ(h.cpu.exit_reason, static_cast<uint64_t>(JitExitReason::BUDGET_EXPIRED));
     EXPECT_EQ(h.cpu.gpr[10], 2ULL);
     EXPECT_EQ(h.cpu.gpr[12], 4ULL);
     EXPECT_EQ(h.cpu.gpr[11], 9'998ULL);
@@ -329,7 +329,7 @@ TEST(ChainingTest, DirectBlockChainingLoopAndBudgetPreemptionReviewFocus5) {
 
     EXPECT_EQ(h.trampoline_entries - entries_before, 1U);
     EXPECT_EQ(h.cpu.exec_budget, 0ULL);
-    EXPECT_EQ(h.cpu.exit_reason, static_cast<uint64_t>(JitExitReason::BudgetExpired));
+    EXPECT_EQ(h.cpu.exit_reason, static_cast<uint64_t>(JitExitReason::BUDGET_EXPIRED));
     EXPECT_EQ(h.cpu.pc, kDramBase);
     EXPECT_EQ(h.cpu.instret, 2'010ULL);
     EXPECT_EQ(h.cpu.gpr[10], 402ULL);
@@ -344,7 +344,7 @@ TEST(ChainingTest, DirectBlockChainingLoopAndBudgetPreemptionReviewFocus5) {
 
     ASSERT_TRUE(h.cpu.trap_pending);
     EXPECT_EQ(h.cpu.pending_trap.code,
-              static_cast<uint64_t>(prism::ExceptionCode::EnvironmentCallFromM));
+              static_cast<uint64_t>(prism::ExceptionCode::ENVIRONMENT_CALL_FROM_M));
     EXPECT_EQ(h.cpu.pc, kDramBase + 12ULL);
     EXPECT_EQ(h.cpu.gpr[10], 10'000ULL);
     // Iteration 10,000 hits `x11 == 0` in `TB_A` and falls through to `ecall`,
@@ -408,7 +408,7 @@ TEST(ChainingTest, InlineJumpCacheHitsAndSerializingBudgetCheck) {
     h.cpu.exec_budget = 2;  // `callee` executes 2 insns -> budget drops to 0 before exit!
     h.trampoline.Enter(h.cpu, callee_tb->entry);
     EXPECT_EQ(h.cpu.exec_budget, 0ULL);
-    EXPECT_EQ(h.cpu.exit_reason, static_cast<uint64_t>(JitExitReason::BudgetExpired));
+    EXPECT_EQ(h.cpu.exit_reason, static_cast<uint64_t>(JitExitReason::BUDGET_EXPIRED));
     EXPECT_EQ(h.cpu.pc, kDramBase + 0x0CULL);
     EXPECT_EQ(h.cpu.indirect_cache_hits, hits_before);
 
@@ -433,7 +433,7 @@ TEST(ChainingTest, InlineJumpCacheHitsAndSerializingBudgetCheck) {
     h.trampoline.Enter(h.cpu, fence_tb->entry);
 
     EXPECT_EQ(h.cpu.exec_budget, 0ULL);
-    EXPECT_EQ(h.cpu.exit_reason, static_cast<uint64_t>(JitExitReason::BudgetExpired));
+    EXPECT_EQ(h.cpu.exit_reason, static_cast<uint64_t>(JitExitReason::BUDGET_EXPIRED));
     EXPECT_EQ(h.cpu.pc, kDramBase + 0x204ULL);
     EXPECT_EQ(h.cpu.gpr[15], 0ULL);  // Did NOT bypass C++ dispatcher via JumpCache!
     EXPECT_EQ(h.cpu.indirect_cache_hits, hits_before_fence);
@@ -456,7 +456,7 @@ TEST(ChainingTest, InlineJumpCacheHitsAndSerializingBudgetCheck) {
     h.cpu.exec_budget = 100ULL;
     h.trampoline.Enter(h.cpu, sfence_tb->entry);
     EXPECT_EQ(h.cpu.exec_budget, 0ULL);
-    EXPECT_EQ(h.cpu.exit_reason, static_cast<uint64_t>(JitExitReason::BudgetExpired));
+    EXPECT_EQ(h.cpu.exit_reason, static_cast<uint64_t>(JitExitReason::BUDGET_EXPIRED));
     EXPECT_EQ(h.cpu.pc, kDramBase + 0x304ULL);
     EXPECT_EQ(h.cpu.gpr[15], 0ULL);
     EXPECT_EQ(h.cpu.indirect_cache_hits, hits_before_fence);
@@ -470,7 +470,7 @@ TEST(ChainingTest, InlineJumpCacheHitsAndSerializingBudgetCheck) {
     h.cpu.gpr[1] = kDramBase + 0x0CULL;
     h.cpu.exec_budget = 50ULL;
     h.trampoline.Enter(h.cpu, callee_tb->entry);
-    EXPECT_EQ(h.cpu.exit_reason, static_cast<uint64_t>(JitExitReason::IndirectMiss));
+    EXPECT_EQ(h.cpu.exit_reason, static_cast<uint64_t>(JitExitReason::INDIRECT_MISS));
     EXPECT_EQ(h.cpu.exec_budget, 48ULL);
     EXPECT_EQ(h.cpu.pc, kDramBase + 0x0CULL);
 
@@ -485,7 +485,7 @@ TEST(ChainingTest, InlineJumpCacheHitsAndSerializingBudgetCheck) {
     h.cpu.exec_budget = 0ULL;
     h.trampoline.Enter(h.cpu, callee_tb->entry);
     EXPECT_EQ(h.cpu.exec_budget, 0ULL);
-    EXPECT_EQ(h.cpu.exit_reason, static_cast<uint64_t>(JitExitReason::BudgetExpired));
+    EXPECT_EQ(h.cpu.exit_reason, static_cast<uint64_t>(JitExitReason::BUDGET_EXPIRED));
     EXPECT_EQ(h.cpu.pc, kDramBase + 0x100ULL);
     EXPECT_EQ(h.cpu.next_pc, kDramBase + 0x100ULL);
     EXPECT_EQ(h.cpu.gpr[10], 500ULL);
@@ -623,7 +623,7 @@ TEST(ChainingTest, CrossPageDirectChainsUnchainedOnFlushVaddrCache) {
     h.WriteBytes(pa_next_2, code_next_2);
 
     bool changed = false;
-    h.cpu.priv = PrivMode::Supervisor;
+    h.cpu.priv = PrivMode::SUPERVISOR;
     ASSERT_TRUE(h.csrs.Write(prism::csr::kSatp, h.cpu, MakeSv39Satp(l2_1), changed));
 
     // Execute AS1 with x11 = 1 -> resolves & cross-page-chains `0x10004 -> 0x11000` (`PA_NEXT_1`).
@@ -854,7 +854,7 @@ TEST(ChainingTest, ExitIndirectWithSpilledTargetProbesJumpCacheCleanly) {
     for (int i = 0; i < 30; ++i) {
         const prism::IrTemp r = b.EmitReadGpr(static_cast<RegIdx>(2 + (i % 10)));
         const prism::IrTemp k = b.EmitConst(0x10ULL + static_cast<uint64_t>(i));
-        live.push_back(b.EmitAlu(prism::IrOp::Add, r, k));
+        live.push_back(b.EmitAlu(prism::IrOp::ADD, r, k));
     }
 
     // Dummy pure C-ABI call forcing all caller-saved registers to spill.
@@ -864,7 +864,7 @@ TEST(ChainingTest, ExitIndirectWithSpilledTargetProbesJumpCacheCleanly) {
 
     prism::IrTemp acc = b.EmitConst(0ULL);
     for (prism::IrTemp t : live) {
-        acc = b.EmitAlu(prism::IrOp::Xor, acc, t);
+        acc = b.EmitAlu(prism::IrOp::XOR, acc, t);
     }
     b.EmitWriteGpr(11, acc);
     b.EmitExitIndirect(spilled_target, 1);
@@ -903,7 +903,7 @@ TEST(ChainingTest, TbCacheEdgeCasesNullEntriesSlotBoundsAndExhaustionFlush) {
     static_assert(alignof(JumpCacheEntry) == 16);
     static_assert(prism::kJumpCacheSize == 2048);
 
-    const TbKey key{kDramBase, PrivMode::Machine, 0};
+    const TbKey key{kDramBase, PrivMode::MACHINE, 0};
     CompiledTb empty_tb{};
     EXPECT_EQ(tb_cache.Insert(key, kDramBase, empty_tb), nullptr);
     EXPECT_EQ(tb_cache.LookupPhys(key), nullptr);
@@ -958,7 +958,7 @@ TEST(ChainingTest, TbCacheEdgeCasesNullEntriesSlotBoundsAndExhaustionFlush) {
         if (next_tb.entry == nullptr) {
             break;
         }
-        const TbKey k{kDramBase + (compiled_count * 4ULL), PrivMode::Machine, 0};
+        const TbKey k{kDramBase + (compiled_count * 4ULL), PrivMode::MACHINE, 0};
         ASSERT_NE(tb_cache.Insert(k, kDramBase + (compiled_count * 4ULL), next_tb), nullptr);
         ++compiled_count;
     }

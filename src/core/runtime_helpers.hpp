@@ -59,24 +59,24 @@ inline constexpr uint64_t kTrapCauseEcall = ~uint64_t{0};
 
 // CSR read-modify-write operation kind passed to `RuntimeHelperTable::csr`.
 enum class CsrOp : uint8_t {
-    Write = 0,  // `CSRRW` / `CSRRWI` (skip read side-effects iff `rd == 0`)
-    Set = 1,    // `CSRRS` / `CSRRSI` (skip write side-effects iff `rs1/zimm == 0`)
-    Clear = 2,  // `CSRRC` / `CSRRCI` (skip write side-effects iff `rs1/zimm == 0`)
+    WRITE = 0,  // `CSRRW` / `CSRRWI` (skip read side-effects iff `rd == 0`)
+    SET = 1,    // `CSRRS` / `CSRRSI` (skip write side-effects iff `rs1/zimm == 0`)
+    CLEAR = 2,  // `CSRRC` / `CSRRCI` (skip write side-effects iff `rs1/zimm == 0`)
 };
 
 // RV64A atomic operation kind passed to `RuntimeHelperTable::{lr,sc,amo}`.
 enum class AmoOp : uint8_t {
-    Lr = 0,
-    Sc,
-    Swap,
-    Add,
-    Xor,
-    And,
-    Or,
-    Min,
-    Max,
-    MinU,
-    MaxU,
+    LR = 0,
+    SC,
+    SWAP,
+    ADD,
+    XOR,
+    AND,
+    OR,
+    MIN,
+    MAX,
+    MIN_U,
+    MAX_U,
 };
 
 // -----------------------------------------------------------------------------

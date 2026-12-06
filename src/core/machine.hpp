@@ -63,9 +63,9 @@ struct MachineConfig {
     size_t ram_mb = 128;
 
     enum class ExecMode {
-        Jit,
-        IrInterp,
-    } exec_mode = ExecMode::Jit;
+        JIT,
+        IR_INTERP,
+    } exec_mode = ExecMode::JIT;
 
     bool dump_ir = false;
     bool dump_asm = false;

@@ -19,13 +19,13 @@ TEST(IsaConfigTest, DefaultPhase1StringAndMisa) {
     EXPECT_TRUE(cfg.Has(prism::IsaExt::M));
     EXPECT_TRUE(cfg.Has(prism::IsaExt::A));
     EXPECT_TRUE(cfg.Has(prism::IsaExt::C));
-    EXPECT_TRUE(cfg.Has(prism::IsaExt::Zicsr));
-    EXPECT_TRUE(cfg.Has(prism::IsaExt::Zifencei));
-    EXPECT_TRUE(cfg.Has(prism::IsaExt::Zicntr));
-    EXPECT_TRUE(cfg.Has(prism::IsaExt::Sstc));
+    EXPECT_TRUE(cfg.Has(prism::IsaExt::ZICSR));
+    EXPECT_TRUE(cfg.Has(prism::IsaExt::ZIFENCEI));
+    EXPECT_TRUE(cfg.Has(prism::IsaExt::ZICNTR));
+    EXPECT_TRUE(cfg.Has(prism::IsaExt::SSTC));
     EXPECT_FALSE(cfg.Has(prism::IsaExt::F));
     EXPECT_FALSE(cfg.Has(prism::IsaExt::D));
-    EXPECT_FALSE(cfg.Has(prism::IsaExt::Zbb));
+    EXPECT_FALSE(cfg.Has(prism::IsaExt::ZBB));
     EXPECT_FALSE(cfg.Has(prism::IsaExt::V));
 
     EXPECT_EQ(cfg.MisaValue() >> 62, 2ULL);  // MXL = 2 (RV64)
@@ -43,7 +43,7 @@ TEST(IsaConfigTest, MinimalBaseGExtensionAndToggling) {
     EXPECT_TRUE(base.Has(prism::IsaExt::I));
     EXPECT_FALSE(base.Has(prism::IsaExt::M));
     EXPECT_FALSE(base.Has(prism::IsaExt::C));
-    EXPECT_FALSE(base.Has(prism::IsaExt::Zicsr));
+    EXPECT_FALSE(base.Has(prism::IsaExt::ZICSR));
     EXPECT_EQ(base.MisaValue() >> 62, 2ULL);
 
     auto g_cfg = prism::IsaConfig::Parse("RV64GC_Zbb_V");
@@ -52,10 +52,10 @@ TEST(IsaConfigTest, MinimalBaseGExtensionAndToggling) {
     EXPECT_TRUE(g_cfg.Has(prism::IsaExt::A));
     EXPECT_TRUE(g_cfg.Has(prism::IsaExt::F));
     EXPECT_TRUE(g_cfg.Has(prism::IsaExt::D));
-    EXPECT_TRUE(g_cfg.Has(prism::IsaExt::Zicsr));
-    EXPECT_TRUE(g_cfg.Has(prism::IsaExt::Zifencei));
+    EXPECT_TRUE(g_cfg.Has(prism::IsaExt::ZICSR));
+    EXPECT_TRUE(g_cfg.Has(prism::IsaExt::ZIFENCEI));
     EXPECT_TRUE(g_cfg.Has(prism::IsaExt::C));
-    EXPECT_TRUE(g_cfg.Has(prism::IsaExt::Zbb));
+    EXPECT_TRUE(g_cfg.Has(prism::IsaExt::ZBB));
     EXPECT_TRUE(g_cfg.Has(prism::IsaExt::V));
     EXPECT_NE(g_cfg.MisaValue() & (1ULL << ('F' - 'A')), 0ULL);
     EXPECT_NE(g_cfg.MisaValue() & (1ULL << ('D' - 'A')), 0ULL);
@@ -67,7 +67,7 @@ TEST(IsaConfigTest, MinimalBaseGExtensionAndToggling) {
 
     auto canonical_v = prism::IsaConfig::Parse("rv64gcv_zbb");
     EXPECT_TRUE(canonical_v.Has(prism::IsaExt::V));
-    EXPECT_TRUE(canonical_v.Has(prism::IsaExt::Zbb));
+    EXPECT_TRUE(canonical_v.Has(prism::IsaExt::ZBB));
 }
 
 TEST(IsaConfigTest, RejectsInvalidIsaStrings) {
@@ -105,7 +105,7 @@ TEST(CpuStateTest, StandardLayoutForJitOffsets) {
     EXPECT_LT(sizeof(prism::CpuState), 4096U);
 
     prism::CpuState cpu{};
-    EXPECT_EQ(cpu.priv, prism::PrivMode::Machine);
+    EXPECT_EQ(cpu.priv, prism::PrivMode::MACHINE);
     EXPECT_FALSE(cpu.trap_pending);
     EXPECT_FALSE(cpu.reservation_valid);
     EXPECT_EQ(cpu.tlb_ptr, nullptr);
@@ -114,33 +114,33 @@ TEST(CpuStateTest, StandardLayoutForJitOffsets) {
 }
 
 TEST(TrapCauseTest, RiscvSpecCodesAndEncoding) {
-    EXPECT_EQ(static_cast<uint64_t>(prism::PrivMode::User), 0U);
-    EXPECT_EQ(static_cast<uint64_t>(prism::PrivMode::Supervisor), 1U);
-    EXPECT_EQ(static_cast<uint64_t>(prism::PrivMode::Machine), 3U);
+    EXPECT_EQ(static_cast<uint64_t>(prism::PrivMode::USER), 0U);
+    EXPECT_EQ(static_cast<uint64_t>(prism::PrivMode::SUPERVISOR), 1U);
+    EXPECT_EQ(static_cast<uint64_t>(prism::PrivMode::MACHINE), 3U);
 
-    EXPECT_EQ(static_cast<uint64_t>(prism::ExceptionCode::IllegalInstruction), 2U);
-    EXPECT_EQ(static_cast<uint64_t>(prism::ExceptionCode::EnvironmentCallFromU), 8U);
-    EXPECT_EQ(static_cast<uint64_t>(prism::ExceptionCode::EnvironmentCallFromS), 9U);
-    EXPECT_EQ(static_cast<uint64_t>(prism::ExceptionCode::EnvironmentCallFromM), 11U);
-    EXPECT_EQ(static_cast<uint64_t>(prism::ExceptionCode::InstructionPageFault), 12U);
-    EXPECT_EQ(static_cast<uint64_t>(prism::ExceptionCode::LoadPageFault), 13U);
-    EXPECT_EQ(static_cast<uint64_t>(prism::ExceptionCode::StoreAmoPageFault), 15U);
+    EXPECT_EQ(static_cast<uint64_t>(prism::ExceptionCode::ILLEGAL_INSTRUCTION), 2U);
+    EXPECT_EQ(static_cast<uint64_t>(prism::ExceptionCode::ENVIRONMENT_CALL_FROM_U), 8U);
+    EXPECT_EQ(static_cast<uint64_t>(prism::ExceptionCode::ENVIRONMENT_CALL_FROM_S), 9U);
+    EXPECT_EQ(static_cast<uint64_t>(prism::ExceptionCode::ENVIRONMENT_CALL_FROM_M), 11U);
+    EXPECT_EQ(static_cast<uint64_t>(prism::ExceptionCode::INSTRUCTION_PAGE_FAULT), 12U);
+    EXPECT_EQ(static_cast<uint64_t>(prism::ExceptionCode::LOAD_PAGE_FAULT), 13U);
+    EXPECT_EQ(static_cast<uint64_t>(prism::ExceptionCode::STORE_AMO_PAGE_FAULT), 15U);
 
-    EXPECT_EQ(static_cast<uint64_t>(prism::InterruptCode::SupervisorSoftware), 1U);
-    EXPECT_EQ(static_cast<uint64_t>(prism::InterruptCode::MachineSoftware), 3U);
-    EXPECT_EQ(static_cast<uint64_t>(prism::InterruptCode::SupervisorTimer), 5U);
-    EXPECT_EQ(static_cast<uint64_t>(prism::InterruptCode::MachineTimer), 7U);
-    EXPECT_EQ(static_cast<uint64_t>(prism::InterruptCode::SupervisorExternal), 9U);
-    EXPECT_EQ(static_cast<uint64_t>(prism::InterruptCode::MachineExternal), 11U);
+    EXPECT_EQ(static_cast<uint64_t>(prism::InterruptCode::SUPERVISOR_SOFTWARE), 1U);
+    EXPECT_EQ(static_cast<uint64_t>(prism::InterruptCode::MACHINE_SOFTWARE), 3U);
+    EXPECT_EQ(static_cast<uint64_t>(prism::InterruptCode::SUPERVISOR_TIMER), 5U);
+    EXPECT_EQ(static_cast<uint64_t>(prism::InterruptCode::MACHINE_TIMER), 7U);
+    EXPECT_EQ(static_cast<uint64_t>(prism::InterruptCode::SUPERVISOR_EXTERNAL), 9U);
+    EXPECT_EQ(static_cast<uint64_t>(prism::InterruptCode::MACHINE_EXTERNAL), 11U);
 
     const auto exc =
-        prism::TrapCause::Exception(prism::ExceptionCode::LoadPageFault, 0xdeadbeefULL);
+        prism::TrapCause::Exception(prism::ExceptionCode::LOAD_PAGE_FAULT, 0xdeadbeefULL);
     EXPECT_FALSE(exc.is_interrupt);
     EXPECT_EQ(exc.code, 13ULL);
     EXPECT_EQ(exc.tval, 0xdeadbeefULL);
     EXPECT_EQ(exc.EncodedCause(), 13ULL);
 
-    const auto irq = prism::TrapCause::Interrupt(prism::InterruptCode::SupervisorTimer);
+    const auto irq = prism::TrapCause::Interrupt(prism::InterruptCode::SUPERVISOR_TIMER);
     EXPECT_TRUE(irq.is_interrupt);
     EXPECT_EQ(irq.code, 5ULL);
     EXPECT_EQ(irq.tval, 0ULL);

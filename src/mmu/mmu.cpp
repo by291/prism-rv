@@ -40,26 +40,26 @@ constexpr uint8_t MaxBusChunk(size_t rem) noexcept {
 
 constexpr TrapCause PageFaultFor(AccessType type, uint64_t vaddr) noexcept {
     switch (type) {
-        case AccessType::Fetch:
-            return TrapCause::Exception(ExceptionCode::InstructionPageFault, vaddr);
-        case AccessType::Load:
-            return TrapCause::Exception(ExceptionCode::LoadPageFault, vaddr);
-        case AccessType::Store:
-            return TrapCause::Exception(ExceptionCode::StoreAmoPageFault, vaddr);
+        case AccessType::FETCH:
+            return TrapCause::Exception(ExceptionCode::INSTRUCTION_PAGE_FAULT, vaddr);
+        case AccessType::LOAD:
+            return TrapCause::Exception(ExceptionCode::LOAD_PAGE_FAULT, vaddr);
+        case AccessType::STORE:
+            return TrapCause::Exception(ExceptionCode::STORE_AMO_PAGE_FAULT, vaddr);
     }
-    return TrapCause::Exception(ExceptionCode::LoadPageFault, vaddr);
+    return TrapCause::Exception(ExceptionCode::LOAD_PAGE_FAULT, vaddr);
 }
 
 constexpr TrapCause AccessFaultFor(AccessType type, uint64_t vaddr) noexcept {
     switch (type) {
-        case AccessType::Fetch:
-            return TrapCause::Exception(ExceptionCode::InstructionAccessFault, vaddr);
-        case AccessType::Load:
-            return TrapCause::Exception(ExceptionCode::LoadAccessFault, vaddr);
-        case AccessType::Store:
-            return TrapCause::Exception(ExceptionCode::StoreAmoAccessFault, vaddr);
+        case AccessType::FETCH:
+            return TrapCause::Exception(ExceptionCode::INSTRUCTION_ACCESS_FAULT, vaddr);
+        case AccessType::LOAD:
+            return TrapCause::Exception(ExceptionCode::LOAD_ACCESS_FAULT, vaddr);
+        case AccessType::STORE:
+            return TrapCause::Exception(ExceptionCode::STORE_AMO_ACCESS_FAULT, vaddr);
     }
-    return TrapCause::Exception(ExceptionCode::LoadAccessFault, vaddr);
+    return TrapCause::Exception(ExceptionCode::LOAD_ACCESS_FAULT, vaddr);
 }
 
 void SetTrap(CpuState& cpu, const TrapCause& fault) noexcept {
@@ -70,23 +70,23 @@ void SetTrap(CpuState& cpu, const TrapCause& fault) noexcept {
 PrivMode ResolveEffectivePriv(const CpuState& cpu, const CsrBank& csrs, AccessType type) noexcept {
     // `mstatus.MPRV` affects explicit loads/stores from M-mode only; instruction
     // fetches ALWAYS execute under `cpu.priv`.
-    if (type == AccessType::Fetch || cpu.priv != PrivMode::Machine) {
+    if (type == AccessType::FETCH || cpu.priv != PrivMode::MACHINE) {
         return cpu.priv;
     }
 
     const uint64_t mstatus = csrs.Mstatus();
     if ((mstatus & csr::kMstatusMprv) == 0ULL) {
-        return PrivMode::Machine;
+        return PrivMode::MACHINE;
     }
 
     const uint64_t mpp = (mstatus & csr::kMstatusMppMask) >> csr::kMstatusMppShift;
-    if (mpp == static_cast<uint64_t>(PrivMode::Machine)) {
-        return PrivMode::Machine;
+    if (mpp == static_cast<uint64_t>(PrivMode::MACHINE)) {
+        return PrivMode::MACHINE;
     }
-    if (mpp == static_cast<uint64_t>(PrivMode::Supervisor) && csrs.Isa().HasSupervisor()) {
-        return PrivMode::Supervisor;
+    if (mpp == static_cast<uint64_t>(PrivMode::SUPERVISOR) && csrs.Isa().HasSupervisor()) {
+        return PrivMode::SUPERVISOR;
     }
-    return csrs.Isa().HasUser() ? PrivMode::User : PrivMode::Machine;
+    return csrs.Isa().HasUser() ? PrivMode::USER : PrivMode::MACHINE;
 }
 
 constexpr bool IsCanonicalSv39Vaddr(uint64_t vaddr) noexcept {
@@ -105,7 +105,7 @@ Mmu::WalkResult Mmu::WalkSv39(const CpuState& cpu, const CsrBank& csrs, uint64_t
     const uint64_t satp = csrs.Satp();
     const uint64_t mode = satp >> csr::kSatpModeShift;
 
-    if (eff_priv == PrivMode::Machine || mode == csr::kSatpModeBare) {
+    if (eff_priv == PrivMode::MACHINE || mode == csr::kSatpModeBare) {
         return WalkResult{TranslateResult{true, vaddr, {}}, 0, 0, false};
     }
 
@@ -152,23 +152,23 @@ Mmu::WalkResult Mmu::WalkSv39(const CpuState& cpu, const CsrBank& csrs, uint64_t
         // - S-mode can never fetch from a `U == 1` page, and can only load/store
         //   a `U == 1` page when `sstatus.SUM == 1`.
         const bool user_page = (pte & kPteU) != 0ULL;
-        if (eff_priv == PrivMode::User && !user_page) {
+        if (eff_priv == PrivMode::USER && !user_page) {
             return WalkResult{TranslateResult{false, 0, PageFaultFor(type, vaddr)}, 0, 0, false};
         }
-        if (eff_priv == PrivMode::Supervisor && user_page && (type == AccessType::Fetch || !sum)) {
+        if (eff_priv == PrivMode::SUPERVISOR && user_page && (type == AccessType::FETCH || !sum)) {
             return WalkResult{TranslateResult{false, 0, PageFaultFor(type, vaddr)}, 0, 0, false};
         }
 
         // Operation permission check (`R`, `W`, `X`, and `sstatus.MXR` for X->R).
         bool perm_ok = false;
         switch (type) {
-            case AccessType::Fetch:
+            case AccessType::FETCH:
                 perm_ok = (pte & kPteX) != 0ULL;
                 break;
-            case AccessType::Load:
+            case AccessType::LOAD:
                 perm_ok = (pte & kPteR) != 0ULL || (mxr && (pte & kPteX) != 0ULL);
                 break;
-            case AccessType::Store:
+            case AccessType::STORE:
                 perm_ok = (pte & kPteW) != 0ULL;
                 break;
         }
@@ -189,7 +189,7 @@ Mmu::WalkResult Mmu::WalkSv39(const CpuState& cpu, const CsrBank& csrs, uint64_t
             ((ppn << kPageShift) & ~page_offset_mask) | (vaddr & page_offset_mask);
 
         // Hardware A/D update plan (applied only after all permission/alignment checks pass).
-        const uint64_t required_ad = kPteA | ((type == AccessType::Store) ? kPteD : 0ULL);
+        const uint64_t required_ad = kPteA | ((type == AccessType::STORE) ? kPteD : 0ULL);
         const bool needs_ad_write = (pte & required_ad) != required_ad;
         return WalkResult{TranslateResult{true, paddr, {}}, pte_addr, pte | required_ad,
                           needs_ad_write};
@@ -227,13 +227,13 @@ TranslateResult Mmu::Translate(const CpuState& cpu, const CsrBank& csrs, uint64_
 
 bool Mmu::SyncTlbContext(const CpuState& cpu, const CsrBank& csrs, AccessType type) noexcept {
     const uint64_t satp = csrs.Satp();
-    const PrivMode data_priv = ResolveEffectivePriv(cpu, csrs, AccessType::Load);
+    const PrivMode data_priv = ResolveEffectivePriv(cpu, csrs, AccessType::LOAD);
 
     // Under `MPRV == 1` in M-mode with `MPP < M` and Sv39 enabled, instruction
     // fetches still run in M-mode Bare while `SoftTlb` caches `MPP`'s Sv39 data
     // mappings; bypass `SoftTlb` on fetch rather than colliding on `host_addend`.
-    if (type == AccessType::Fetch && cpu.priv == PrivMode::Machine &&
-        data_priv != PrivMode::Machine && (satp >> csr::kSatpModeShift) == csr::kSatpModeSv39) {
+    if (type == AccessType::FETCH && cpu.priv == PrivMode::MACHINE &&
+        data_priv != PrivMode::MACHINE && (satp >> csr::kSatpModeShift) == csr::kSatpModeSv39) {
         return false;
     }
 
@@ -308,7 +308,7 @@ bool Mmu::ReadSinglePageSlice(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr
 
     if (use_tlb) {
         const SoftTlbEntry& slot = tlb_.EntryFor(vaddr);
-        const uint64_t tag = (type == AccessType::Fetch) ? slot.exec_tag : slot.read_tag;
+        const uint64_t tag = (type == AccessType::FETCH) ? slot.exec_tag : slot.read_tag;
         if (tag == page_vaddr) {
             const uintptr_t host_addr = static_cast<uintptr_t>(vaddr) + slot.host_addend;
             std::memcpy(dst, reinterpret_cast<const void*>(host_addr), len);
@@ -329,7 +329,7 @@ bool Mmu::ReadSinglePageSlice(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr
 
     if (use_tlb) {
         if (uint8_t* page_host = bus_.DramHostPtr(res.paddr & ~kPageMask, kPageSize)) {
-            if (type == AccessType::Fetch) {
+            if (type == AccessType::FETCH) {
                 tlb_.InstallExec(vaddr, page_host);
             } else {
                 tlb_.InstallRead(vaddr, page_host);
@@ -393,20 +393,20 @@ void Mmu::HandleStoreTlbAndSmc(uint64_t vaddr, uint64_t paddr, bool use_tlb) {
 }
 
 bool Mmu::Load(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size, uint64_t& out) {
-    return ReadMem(cpu, csrs, vaddr, size, AccessType::Load, out);
+    return ReadMem(cpu, csrs, vaddr, size, AccessType::LOAD, out);
 }
 
 bool Mmu::Fetch(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size, uint64_t& out) {
-    return ReadMem(cpu, csrs, vaddr, size, AccessType::Fetch, out);
+    return ReadMem(cpu, csrs, vaddr, size, AccessType::FETCH, out);
 }
 
 bool Mmu::Store(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size, uint64_t val) {
     if (!IsValidAccessSize(size)) {
-        SetTrap(cpu, AccessFaultFor(AccessType::Store, vaddr));
+        SetTrap(cpu, AccessFaultFor(AccessType::STORE, vaddr));
         return false;
     }
 
-    const bool use_tlb = SyncTlbContext(cpu, csrs, AccessType::Store);
+    const bool use_tlb = SyncTlbContext(cpu, csrs, AccessType::STORE);
     const uint64_t page_offset = vaddr & kPageMask;
 
     if (page_offset + size <= kPageSize) {
@@ -420,7 +420,7 @@ bool Mmu::Store(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size
             }
         }
 
-        const TranslateResult res = Translate(cpu, csrs, vaddr, AccessType::Store);
+        const TranslateResult res = Translate(cpu, csrs, vaddr, AccessType::STORE);
         if (!res.ok) {
             SetTrap(cpu, res.fault);
             return false;
@@ -429,7 +429,7 @@ bool Mmu::Store(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size
         uint8_t buf[8] = {};
         std::memcpy(buf, &val, size);
         if (!WritePhysBytes(res.paddr, size, buf)) {
-            SetTrap(cpu, AccessFaultFor(AccessType::Store, vaddr));
+            SetTrap(cpu, AccessFaultFor(AccessType::STORE, vaddr));
             return false;
         }
 
@@ -444,43 +444,43 @@ bool Mmu::Store(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size
     const size_t second_len = size - first_len;
     const uint64_t vaddr2 = vaddr + first_len;
 
-    const WalkResult walk1 = WalkSv39(cpu, csrs, vaddr, AccessType::Store);
+    const WalkResult walk1 = WalkSv39(cpu, csrs, vaddr, AccessType::STORE);
     if (!walk1.translate.ok) {
         SetTrap(cpu, walk1.translate.fault);
         return false;
     }
     if (!bus_.IsPhysMapped(walk1.translate.paddr, first_len)) {
-        SetTrap(cpu, AccessFaultFor(AccessType::Store, vaddr));
+        SetTrap(cpu, AccessFaultFor(AccessType::STORE, vaddr));
         return false;
     }
 
-    const WalkResult walk2 = WalkSv39(cpu, csrs, vaddr2, AccessType::Store);
+    const WalkResult walk2 = WalkSv39(cpu, csrs, vaddr2, AccessType::STORE);
     if (!walk2.translate.ok) {
         SetTrap(cpu, walk2.translate.fault);
         return false;
     }
     if (!bus_.IsPhysMapped(walk2.translate.paddr, second_len)) {
-        SetTrap(cpu, AccessFaultFor(AccessType::Store, vaddr2));
+        SetTrap(cpu, AccessFaultFor(AccessType::STORE, vaddr2));
         return false;
     }
 
     if (!CommitAdUpdate(walk1)) {
-        SetTrap(cpu, AccessFaultFor(AccessType::Store, vaddr));
+        SetTrap(cpu, AccessFaultFor(AccessType::STORE, vaddr));
         return false;
     }
     if (!CommitAdUpdate(walk2)) {
-        SetTrap(cpu, AccessFaultFor(AccessType::Store, vaddr2));
+        SetTrap(cpu, AccessFaultFor(AccessType::STORE, vaddr2));
         return false;
     }
 
     uint8_t buf[8] = {};
     std::memcpy(buf, &val, size);
     if (!WritePhysBytes(walk1.translate.paddr, first_len, buf)) {
-        SetTrap(cpu, AccessFaultFor(AccessType::Store, vaddr));
+        SetTrap(cpu, AccessFaultFor(AccessType::STORE, vaddr));
         return false;
     }
     if (!WritePhysBytes(walk2.translate.paddr, second_len, buf + first_len)) {
-        SetTrap(cpu, AccessFaultFor(AccessType::Store, vaddr2));
+        SetTrap(cpu, AccessFaultFor(AccessType::STORE, vaddr2));
         return false;
     }
 

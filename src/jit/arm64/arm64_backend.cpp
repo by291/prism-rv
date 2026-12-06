@@ -101,17 +101,17 @@ void CheckAsm(asmjit::Error err, const char* step) {
 
 asmjit::arm::CondCode ToArmCc(CondCode cc) {
     switch (cc) {
-        case CondCode::Eq:
+        case CondCode::EQ:
             return asmjit::arm::CondCode::kEQ;
-        case CondCode::Ne:
+        case CondCode::NE:
             return asmjit::arm::CondCode::kNE;
-        case CondCode::Lt:
+        case CondCode::LT:
             return asmjit::arm::CondCode::kLT;
-        case CondCode::LtU:
+        case CondCode::LT_U:
             return asmjit::arm::CondCode::kLO;
-        case CondCode::Ge:
+        case CondCode::GE:
             return asmjit::arm::CondCode::kGE;
-        case CondCode::GeU:
+        case CondCode::GE_U:
             return asmjit::arm::CondCode::kHS;
     }
     throw std::invalid_argument("Arm64Backend: invalid IR CondCode");
@@ -567,14 +567,14 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
     CheckAsm(a.bind(ctx.inst_labels[idx]), "bind inst_label");
 
     switch (inst.op) {
-        case IrOp::ConstI64: {
+        case IrOp::CONST_I64: {
             const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x16);
             EmitMovU64(a, d, inst.imm);
             ctx.CommitDst(inst.dst, d);
             return;
         }
 
-        case IrOp::Mov: {
+        case IrOp::MOV: {
             const TempLocation& dst_loc = ctx.regalloc.locations[inst.dst];
             const TempLocation& src_loc = ctx.regalloc.locations[inst.src1];
             if (!dst_loc.is_spilled && !src_loc.is_spilled) {
@@ -593,7 +593,7 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
             return;
         }
 
-        case IrOp::ReadGpr: {
+        case IrOp::READ_GPR: {
             const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x16);
             if (inst.subop == 0) {
                 CheckAsm(a.movz(d, 0), "movz read_x0");
@@ -606,7 +606,7 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
             return;
         }
 
-        case IrOp::WriteGpr: {
+        case IrOp::WRITE_GPR: {
             if (inst.subop == 0) {
                 return;
             }
@@ -617,52 +617,52 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
             return;
         }
 
-        case IrOp::Add:
-        case IrOp::Sub:
-        case IrOp::Mul:
-        case IrOp::MulH:
-        case IrOp::MulHU:
-        case IrOp::And:
-        case IrOp::Or:
-        case IrOp::Xor:
-        case IrOp::Shl:
-        case IrOp::ShrU:
-        case IrOp::ShrS: {
+        case IrOp::ADD:
+        case IrOp::SUB:
+        case IrOp::MUL:
+        case IrOp::MUL_H:
+        case IrOp::MUL_HU:
+        case IrOp::AND:
+        case IrOp::OR:
+        case IrOp::XOR:
+        case IrOp::SHL:
+        case IrOp::SHR_U:
+        case IrOp::SHR_S: {
             const asmjit::a64::GpX a1 = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
             const asmjit::a64::GpX a2 = ctx.ReadTemp(inst.src2, asmjit::a64::x17);
             const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x28);
             switch (inst.op) {
-                case IrOp::Add:
+                case IrOp::ADD:
                     CheckAsm(a.add(d, a1, a2), "add");
                     break;
-                case IrOp::Sub:
+                case IrOp::SUB:
                     CheckAsm(a.sub(d, a1, a2), "sub");
                     break;
-                case IrOp::Mul:
+                case IrOp::MUL:
                     CheckAsm(a.mul(d, a1, a2), "mul");
                     break;
-                case IrOp::MulH:
+                case IrOp::MUL_H:
                     CheckAsm(a.smulh(d, a1, a2), "smulh");
                     break;
-                case IrOp::MulHU:
+                case IrOp::MUL_HU:
                     CheckAsm(a.umulh(d, a1, a2), "umulh");
                     break;
-                case IrOp::And:
+                case IrOp::AND:
                     CheckAsm(a.and_(d, a1, a2), "and");
                     break;
-                case IrOp::Or:
+                case IrOp::OR:
                     CheckAsm(a.orr(d, a1, a2), "orr");
                     break;
-                case IrOp::Xor:
+                case IrOp::XOR:
                     CheckAsm(a.eor(d, a1, a2), "eor");
                     break;
-                case IrOp::Shl:
+                case IrOp::SHL:
                     CheckAsm(a.lsl(d, a1, a2), "lsl");
                     break;
-                case IrOp::ShrU:
+                case IrOp::SHR_U:
                     CheckAsm(a.lsr(d, a1, a2), "lsr");
                     break;
-                case IrOp::ShrS:
+                case IrOp::SHR_S:
                     CheckAsm(a.asr(d, a1, a2), "asr");
                     break;
                 default:
@@ -672,7 +672,7 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
             return;
         }
 
-        case IrOp::MulHSU: {
+        case IrOp::MUL_HSU: {
             // `high64(int64(a) * uint64(b)) == umulh(a, b) - ((int64(a) < 0) ? b : 0)`.
             const asmjit::a64::GpX a1 = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
             const asmjit::a64::GpX a2 = ctx.ReadTemp(inst.src2, asmjit::a64::x17);
@@ -685,57 +685,57 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
             return;
         }
 
-        case IrOp::Div:
+        case IrOp::DIV:
             EmitSignedDivRem(ctx, inst, /*is_rem=*/false, /*is_w=*/false);
             return;
-        case IrOp::Rem:
+        case IrOp::REM:
             EmitSignedDivRem(ctx, inst, /*is_rem=*/true, /*is_w=*/false);
             return;
-        case IrOp::DivW:
+        case IrOp::DIV_W:
             EmitSignedDivRem(ctx, inst, /*is_rem=*/false, /*is_w=*/true);
             return;
-        case IrOp::RemW:
+        case IrOp::REM_W:
             EmitSignedDivRem(ctx, inst, /*is_rem=*/true, /*is_w=*/true);
             return;
-        case IrOp::DivU:
+        case IrOp::DIV_U:
             EmitUnsignedDivRem(ctx, inst, /*is_rem=*/false, /*is_w=*/false);
             return;
-        case IrOp::RemU:
+        case IrOp::REM_U:
             EmitUnsignedDivRem(ctx, inst, /*is_rem=*/true, /*is_w=*/false);
             return;
-        case IrOp::DivUW:
+        case IrOp::DIV_UW:
             EmitUnsignedDivRem(ctx, inst, /*is_rem=*/false, /*is_w=*/true);
             return;
-        case IrOp::RemUW:
+        case IrOp::REM_UW:
             EmitUnsignedDivRem(ctx, inst, /*is_rem=*/true, /*is_w=*/true);
             return;
 
-        case IrOp::AddW:
-        case IrOp::SubW:
-        case IrOp::MulW:
-        case IrOp::ShlW:
-        case IrOp::ShrUW:
-        case IrOp::ShrSW: {
+        case IrOp::ADD_W:
+        case IrOp::SUB_W:
+        case IrOp::MUL_W:
+        case IrOp::SHL_W:
+        case IrOp::SHR_UW:
+        case IrOp::SHR_SW: {
             const asmjit::a64::GpX a1 = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
             const asmjit::a64::GpX a2 = ctx.ReadTemp(inst.src2, asmjit::a64::x17);
             const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x28);
             switch (inst.op) {
-                case IrOp::AddW:
+                case IrOp::ADD_W:
                     CheckAsm(a.add(d.w(), a1.w(), a2.w()), "addw");
                     break;
-                case IrOp::SubW:
+                case IrOp::SUB_W:
                     CheckAsm(a.sub(d.w(), a1.w(), a2.w()), "subw");
                     break;
-                case IrOp::MulW:
+                case IrOp::MUL_W:
                     CheckAsm(a.mul(d.w(), a1.w(), a2.w()), "mulw");
                     break;
-                case IrOp::ShlW:
+                case IrOp::SHL_W:
                     CheckAsm(a.lsl(d.w(), a1.w(), a2.w()), "lslw");
                     break;
-                case IrOp::ShrUW:
+                case IrOp::SHR_UW:
                     CheckAsm(a.lsr(d.w(), a1.w(), a2.w()), "lsrw");
                     break;
-                case IrOp::ShrSW:
+                case IrOp::SHR_SW:
                     CheckAsm(a.asr(d.w(), a1.w(), a2.w()), "asrw");
                     break;
                 default:
@@ -746,7 +746,7 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
             return;
         }
 
-        case IrOp::Sext32: {
+        case IrOp::SEXT32: {
             const asmjit::a64::GpX s = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
             const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x16);
             CheckAsm(a.sxtw(d, s.w()), "sxtw");
@@ -754,7 +754,7 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
             return;
         }
 
-        case IrOp::Zext32: {
+        case IrOp::ZEXT32: {
             const asmjit::a64::GpX s = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
             const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x16);
             CheckAsm(a.mov(d.w(), s.w()), "zext32");
@@ -762,7 +762,7 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
             return;
         }
 
-        case IrOp::SetCond: {
+        case IrOp::SET_COND: {
             const asmjit::a64::GpX a1 = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
             const asmjit::a64::GpX a2 = ctx.ReadTemp(inst.src2, asmjit::a64::x17);
             const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x28);
@@ -772,7 +772,7 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
             return;
         }
 
-        case IrOp::GuestLoad: {
+        case IrOp::GUEST_LOAD: {
             const asmjit::Label slow_label = a.newLabel();
             const asmjit::Label resume_label = a.newLabel();
             const asmjit::a64::GpX vaddr_reg =
@@ -809,7 +809,7 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
             return;
         }
 
-        case IrOp::GuestStore: {
+        case IrOp::GUEST_STORE: {
             const asmjit::Label slow_label = a.newLabel();
             const asmjit::Label resume_label = a.newLabel();
             const asmjit::a64::GpX vaddr_reg =
@@ -839,7 +839,7 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
             return;
         }
 
-        case IrOp::BranchCond: {
+        case IrOp::BRANCH_COND: {
             const asmjit::a64::GpX a1 = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
             const asmjit::a64::GpX a2 = ctx.ReadTemp(inst.src2, asmjit::a64::x17);
             CheckAsm(a.cmp(a1, a2), "cmp br_cond");
@@ -849,7 +849,7 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
             return;
         }
 
-        case IrOp::ExitDirect: {
+        case IrOp::EXIT_DIRECT: {
             const uint8_t slot = inst.subop;
             EmitRetireAndConsumeBudget(ctx, inst.insns_so_far);
             ctx.direct_slot_used[slot] = true;
@@ -861,7 +861,7 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
             return;
         }
 
-        case IrOp::ExitIndirect: {
+        case IrOp::EXIT_INDIRECT: {
             ctx.needs_indirect_exit = true;
             const asmjit::a64::GpX target = ctx.ReadTemp(inst.src1, asmjit::a64::x0);
             if (target.id() != asmjit::a64::x0.id()) {
@@ -909,7 +909,7 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
             return;
         }
 
-        case IrOp::CallHelper: {
+        case IrOp::CALL_HELPER: {
             EmitMoveArgsToCAbi(ctx, inst.helper_args, inst.helper_argc);
             EmitHelperBlrAndTrapCheck(ctx, inst.imm);
             if (inst.dst != kInvalidTemp) {
@@ -930,7 +930,7 @@ void EmitOutOfLineStubs(EmitCtx& ctx) {
         const MemWidth width = static_cast<MemWidth>(inst.subop);
         const uint64_t packed_arg = PackMemArg(width, inst.insns_so_far);
 
-        if (inst.op == IrOp::GuestLoad) {
+        if (inst.op == IrOp::GUEST_LOAD) {
             const IrTemp args[1] = {inst.src1};
             EmitMoveArgsToCAbi(ctx, args, 1);
             EmitMovU64(a, asmjit::a64::x2, packed_arg);
@@ -963,7 +963,7 @@ void EmitOutOfLineStubs(EmitCtx& ctx) {
         CheckAsm(a.adr(asmjit::a64::x16, ctx.direct_patch_labels[slot]), "adr exit_slot");
         CheckAsm(a.str(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kExitSlotAddrOffset)),
                  "str exit_slot");
-        EmitMovU64(a, asmjit::a64::x16, static_cast<uint64_t>(JitExitReason::DirectUnchained));
+        EmitMovU64(a, asmjit::a64::x16, static_cast<uint64_t>(JitExitReason::DIRECT_UNCHAINED));
         CheckAsm(a.str(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kExitReasonOffset)),
                  "str direct exit_reason");
         CheckAsm(a.b(ctx.exit_epilogue_stub_label), "b exit_epilogue");
@@ -978,7 +978,7 @@ void EmitOutOfLineStubs(EmitCtx& ctx) {
              "str budget next_pc");
     CheckAsm(a.str(asmjit::a64::xzr, asmjit::a64::ptr(asmjit::a64::x19, kExitSlotAddrOffset)),
              "str budget slot_addr");
-    EmitMovU64(a, asmjit::a64::x16, static_cast<uint64_t>(JitExitReason::BudgetExpired));
+    EmitMovU64(a, asmjit::a64::x16, static_cast<uint64_t>(JitExitReason::BUDGET_EXPIRED));
     CheckAsm(a.str(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kExitReasonOffset)),
              "str budget exit_reason");
     if (ctx.needs_indirect_exit || ctx.needs_trap_exit) {
@@ -989,11 +989,11 @@ void EmitOutOfLineStubs(EmitCtx& ctx) {
     if (ctx.needs_indirect_exit) {
         const asmjit::Label indirect_exit_common = a.newLabel();
         CheckAsm(a.bind(ctx.exit_indirect_budget_label), "bind exit_indirect_budget");
-        EmitMovU64(a, asmjit::a64::x16, static_cast<uint64_t>(JitExitReason::BudgetExpired));
+        EmitMovU64(a, asmjit::a64::x16, static_cast<uint64_t>(JitExitReason::BUDGET_EXPIRED));
         CheckAsm(a.b(indirect_exit_common), "b indirect_exit_common");
 
         CheckAsm(a.bind(ctx.exit_indirect_miss_label), "bind exit_indirect_miss");
-        EmitMovU64(a, asmjit::a64::x16, static_cast<uint64_t>(JitExitReason::IndirectMiss));
+        EmitMovU64(a, asmjit::a64::x16, static_cast<uint64_t>(JitExitReason::INDIRECT_MISS));
 
         CheckAsm(a.bind(indirect_exit_common), "bind indirect_exit_common");
         CheckAsm(a.str(asmjit::a64::xzr, asmjit::a64::ptr(asmjit::a64::x19, kExitSlotAddrOffset)),
@@ -1012,7 +1012,7 @@ void EmitOutOfLineStubs(EmitCtx& ctx) {
                  "ldr trap pc");
         CheckAsm(a.str(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kNextPcOffset)),
                  "str trap next_pc");
-        EmitMovU64(a, asmjit::a64::x16, static_cast<uint64_t>(JitExitReason::Trap));
+        EmitMovU64(a, asmjit::a64::x16, static_cast<uint64_t>(JitExitReason::TRAP));
         CheckAsm(a.str(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kExitReasonOffset)),
                  "str trap exit_reason");
     }

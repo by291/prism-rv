@@ -31,26 +31,26 @@ TransStatus EmitXret(TransContext& ctx, const DecodedInst& inst, HelperFn fn) {
     const IrTemp t_next =
         ctx.ir.EmitCallHelper(reinterpret_cast<void*>(fn), {t_pc, t_insns, t_raw}, true);
     ctx.ir.EmitExitIndirect(t_next, static_cast<uint16_t>(ctx.insns_so_far + 1));
-    return TransStatus::EndBlock;
+    return TransStatus::END_BLOCK;
 }
 
 }  // namespace
 
 TransStatus TranslatePriv(TransContext& ctx, const DecodedInst& inst) {
     switch (inst.op) {
-        case RvOpcode::Ecall:
+        case RvOpcode::ECALL:
             return EmitTrapExit(ctx, kTrapCauseEcall, 0ULL);
 
-        case RvOpcode::Ebreak:
-            return EmitTrapExit(ctx, static_cast<uint64_t>(ExceptionCode::Breakpoint), ctx.pc);
+        case RvOpcode::EBREAK:
+            return EmitTrapExit(ctx, static_cast<uint64_t>(ExceptionCode::BREAKPOINT), ctx.pc);
 
-        case RvOpcode::Mret:
+        case RvOpcode::MRET:
             return EmitXret(ctx, inst, ctx.helpers.mret);
 
-        case RvOpcode::Sret:
+        case RvOpcode::SRET:
             return EmitXret(ctx, inst, ctx.helpers.sret);
 
-        case RvOpcode::SfenceVma: {
+        case RvOpcode::SFENCE_VMA: {
             const IrTemp t_vaddr = ctx.ir.EmitReadGpr(inst.rs1);
             const IrTemp t_packed =
                 ctx.ir.EmitConst(PackSfenceArg(inst.rs1, inst.rs2, ctx.insns_so_far, inst.raw));
@@ -61,7 +61,7 @@ TransStatus TranslatePriv(TransContext& ctx, const DecodedInst& inst) {
             return EmitSerializedExit(ctx, inst.len);
         }
 
-        case RvOpcode::FenceI: {
+        case RvOpcode::FENCE_I: {
             const IrTemp t_next = ctx.ir.EmitConst(ctx.pc + inst.len);
             const IrTemp t_pc = ctx.ir.EmitConst(ctx.pc);
             const IrTemp t_insns = ctx.ir.EmitConst(ctx.insns_so_far);
@@ -70,7 +70,7 @@ TransStatus TranslatePriv(TransContext& ctx, const DecodedInst& inst) {
             return EmitSerializedExit(ctx, inst.len);
         }
 
-        case RvOpcode::Wfi: {
+        case RvOpcode::WFI: {
             const IrTemp t_next = ctx.ir.EmitConst(ctx.pc + inst.len);
             const IrTemp t_pc = ctx.ir.EmitConst(ctx.pc);
             const IrTemp t_insns = ctx.ir.EmitConst(ctx.insns_so_far);
@@ -81,7 +81,7 @@ TransStatus TranslatePriv(TransContext& ctx, const DecodedInst& inst) {
         }
 
         default:
-            return EmitTrapExit(ctx, static_cast<uint64_t>(ExceptionCode::IllegalInstruction),
+            return EmitTrapExit(ctx, static_cast<uint64_t>(ExceptionCode::ILLEGAL_INSTRUCTION),
                                 inst.raw);
     }
 }

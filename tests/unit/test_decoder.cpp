@@ -76,8 +76,8 @@ TEST(DecoderTest, Rv64iUpperJumpsBranchesLoadsStoresAluAndFence) {
     {
         const uint32_t w = EncodeU(0x80000U, 5, 0x37U);
         const DecodedInst inst = prism::DecodeInstruction(w, isa);
-        EXPECT_EQ(inst.op, RvOpcode::Lui);
-        EXPECT_EQ(inst.group, InstGroup::Rvi);
+        EXPECT_EQ(inst.op, RvOpcode::LUI);
+        EXPECT_EQ(inst.group, InstGroup::RVI);
         EXPECT_EQ(inst.ext, IsaExt::I);
         EXPECT_EQ(inst.len, 4U);
         EXPECT_FALSE(inst.is_compressed);
@@ -90,8 +90,8 @@ TEST(DecoderTest, Rv64iUpperJumpsBranchesLoadsStoresAluAndFence) {
     {
         const uint32_t w = EncodeU(0x12345U, 10, 0x17U);
         const DecodedInst inst = prism::DecodeInstruction(w, isa);
-        EXPECT_EQ(inst.op, RvOpcode::Auipc);
-        EXPECT_EQ(inst.group, InstGroup::Rvi);
+        EXPECT_EQ(inst.op, RvOpcode::AUIPC);
+        EXPECT_EQ(inst.group, InstGroup::RVI);
         EXPECT_EQ(inst.ext, IsaExt::I);
         EXPECT_EQ(inst.rd, 10U);
         EXPECT_EQ(inst.imm, 0x12345000LL);
@@ -100,12 +100,12 @@ TEST(DecoderTest, Rv64iUpperJumpsBranchesLoadsStoresAluAndFence) {
     // JAL x1, -16 & JAL x0, +0x1234.
     {
         const DecodedInst jal_neg = prism::DecodeInstruction(EncodeJ(-16, 1, 0x6FU), isa);
-        EXPECT_EQ(jal_neg.op, RvOpcode::Jal);
+        EXPECT_EQ(jal_neg.op, RvOpcode::JAL);
         EXPECT_EQ(jal_neg.rd, 1U);
         EXPECT_EQ(jal_neg.imm, -16);
 
         const DecodedInst jal_pos = prism::DecodeInstruction(EncodeJ(0x1234, 0, 0x6FU), isa);
-        EXPECT_EQ(jal_pos.op, RvOpcode::Jal);
+        EXPECT_EQ(jal_pos.op, RvOpcode::JAL);
         EXPECT_EQ(jal_pos.rd, 0U);
         EXPECT_EQ(jal_pos.imm, 0x1234);
     }
@@ -113,13 +113,13 @@ TEST(DecoderTest, Rv64iUpperJumpsBranchesLoadsStoresAluAndFence) {
     // JALR x1, -4(x10), plus invalid funct3 != 0 rejected.
     {
         const DecodedInst jalr = prism::DecodeInstruction(EncodeI(-4, 10, 0, 1, 0x67U), isa);
-        EXPECT_EQ(jalr.op, RvOpcode::Jalr);
+        EXPECT_EQ(jalr.op, RvOpcode::JALR);
         EXPECT_EQ(jalr.rd, 1U);
         EXPECT_EQ(jalr.rs1, 10U);
         EXPECT_EQ(jalr.imm, -4);
 
         const DecodedInst bad_jalr = prism::DecodeInstruction(EncodeI(0, 10, 1, 1, 0x67U), isa);
-        EXPECT_EQ(bad_jalr.op, RvOpcode::Illegal);
+        EXPECT_EQ(bad_jalr.op, RvOpcode::ILLEGAL);
     }
 
     // All 6 B-type branches.
@@ -129,23 +129,23 @@ TEST(DecoderTest, Rv64iUpperJumpsBranchesLoadsStoresAluAndFence) {
         int32_t offset;
     };
     const std::array<BranchCase, 6> branches = {{
-        {0U, RvOpcode::Beq, -8},
-        {1U, RvOpcode::Bne, 12},
-        {4U, RvOpcode::Blt, -4096},
-        {5U, RvOpcode::Bge, 4094},
-        {6U, RvOpcode::Bltu, 256},
-        {7U, RvOpcode::Bgeu, -128},
+        {0U, RvOpcode::BEQ, -8},
+        {1U, RvOpcode::BNE, 12},
+        {4U, RvOpcode::BLT, -4096},
+        {5U, RvOpcode::BGE, 4094},
+        {6U, RvOpcode::BLTU, 256},
+        {7U, RvOpcode::BGEU, -128},
     }};
     for (const auto& bc : branches) {
         const DecodedInst inst =
             prism::DecodeInstruction(EncodeB(bc.offset, 12, 11, bc.funct3, 0x63U), isa);
         EXPECT_EQ(inst.op, bc.op);
-        EXPECT_EQ(inst.group, InstGroup::Rvi);
+        EXPECT_EQ(inst.group, InstGroup::RVI);
         EXPECT_EQ(inst.rs1, 11U);
         EXPECT_EQ(inst.rs2, 12U);
         EXPECT_EQ(inst.imm, bc.offset);
     }
-    EXPECT_EQ(prism::DecodeInstruction(EncodeB(4, 1, 2, 2U, 0x63U), isa).op, RvOpcode::Illegal);
+    EXPECT_EQ(prism::DecodeInstruction(EncodeB(4, 1, 2, 2U, 0x63U), isa).op, RvOpcode::ILLEGAL);
 
     // All 7 loads + funct3=7 illegal.
     struct LoadCase {
@@ -153,13 +153,13 @@ TEST(DecoderTest, Rv64iUpperJumpsBranchesLoadsStoresAluAndFence) {
         RvOpcode op;
     };
     const std::array<LoadCase, 7> loads = {{
-        {0U, RvOpcode::Lb},
-        {1U, RvOpcode::Lh},
-        {2U, RvOpcode::Lw},
-        {3U, RvOpcode::Ld},
-        {4U, RvOpcode::Lbu},
-        {5U, RvOpcode::Lhu},
-        {6U, RvOpcode::Lwu},
+        {0U, RvOpcode::LB},
+        {1U, RvOpcode::LH},
+        {2U, RvOpcode::LW},
+        {3U, RvOpcode::LD},
+        {4U, RvOpcode::LBU},
+        {5U, RvOpcode::LHU},
+        {6U, RvOpcode::LWU},
     }};
     for (const auto& lc : loads) {
         const DecodedInst inst =
@@ -169,7 +169,7 @@ TEST(DecoderTest, Rv64iUpperJumpsBranchesLoadsStoresAluAndFence) {
         EXPECT_EQ(inst.rs1, 2U);
         EXPECT_EQ(inst.imm, -24);
     }
-    EXPECT_EQ(prism::DecodeInstruction(EncodeI(0, 2, 7U, 15, 0x03U), isa).op, RvOpcode::Illegal);
+    EXPECT_EQ(prism::DecodeInstruction(EncodeI(0, 2, 7U, 15, 0x03U), isa).op, RvOpcode::ILLEGAL);
 
     // All 4 stores + funct3=4 illegal.
     struct StoreCase {
@@ -177,10 +177,10 @@ TEST(DecoderTest, Rv64iUpperJumpsBranchesLoadsStoresAluAndFence) {
         RvOpcode op;
     };
     const std::array<StoreCase, 4> stores = {{
-        {0U, RvOpcode::Sb},
-        {1U, RvOpcode::Sh},
-        {2U, RvOpcode::Sw},
-        {3U, RvOpcode::Sd},
+        {0U, RvOpcode::SB},
+        {1U, RvOpcode::SH},
+        {2U, RvOpcode::SW},
+        {3U, RvOpcode::SD},
     }};
     for (const auto& sc : stores) {
         const DecodedInst inst =
@@ -190,56 +190,56 @@ TEST(DecoderTest, Rv64iUpperJumpsBranchesLoadsStoresAluAndFence) {
         EXPECT_EQ(inst.rs2, 14U);
         EXPECT_EQ(inst.imm, -32);
     }
-    EXPECT_EQ(prism::DecodeInstruction(EncodeS(0, 14, 2, 4U, 0x23U), isa).op, RvOpcode::Illegal);
+    EXPECT_EQ(prism::DecodeInstruction(EncodeS(0, 14, 2, 4U, 0x23U), isa).op, RvOpcode::ILLEGAL);
 
     // OP-IMM including RV64 6-bit shifts.
-    EXPECT_EQ(prism::DecodeInstruction(EncodeI(-1, 5, 0U, 6, 0x13U), isa).op, RvOpcode::Addi);
+    EXPECT_EQ(prism::DecodeInstruction(EncodeI(-1, 5, 0U, 6, 0x13U), isa).op, RvOpcode::ADDI);
     EXPECT_EQ(prism::DecodeInstruction(EncodeI(-1, 5, 0U, 6, 0x13U), isa).imm, -1);
-    EXPECT_EQ(prism::DecodeInstruction(EncodeI(42, 5, 2U, 6, 0x13U), isa).op, RvOpcode::Slti);
-    EXPECT_EQ(prism::DecodeInstruction(EncodeI(42, 5, 3U, 6, 0x13U), isa).op, RvOpcode::Sltiu);
-    EXPECT_EQ(prism::DecodeInstruction(EncodeI(0x55, 5, 4U, 6, 0x13U), isa).op, RvOpcode::Xori);
-    EXPECT_EQ(prism::DecodeInstruction(EncodeI(0x55, 5, 6U, 6, 0x13U), isa).op, RvOpcode::Ori);
-    EXPECT_EQ(prism::DecodeInstruction(EncodeI(0x55, 5, 7U, 6, 0x13U), isa).op, RvOpcode::Andi);
+    EXPECT_EQ(prism::DecodeInstruction(EncodeI(42, 5, 2U, 6, 0x13U), isa).op, RvOpcode::SLTI);
+    EXPECT_EQ(prism::DecodeInstruction(EncodeI(42, 5, 3U, 6, 0x13U), isa).op, RvOpcode::SLTIU);
+    EXPECT_EQ(prism::DecodeInstruction(EncodeI(0x55, 5, 4U, 6, 0x13U), isa).op, RvOpcode::XORI);
+    EXPECT_EQ(prism::DecodeInstruction(EncodeI(0x55, 5, 6U, 6, 0x13U), isa).op, RvOpcode::ORI);
+    EXPECT_EQ(prism::DecodeInstruction(EncodeI(0x55, 5, 7U, 6, 0x13U), isa).op, RvOpcode::ANDI);
 
     const DecodedInst slli = prism::DecodeInstruction(EncodeI(63, 7, 1U, 8, 0x13U), isa);
-    EXPECT_EQ(slli.op, RvOpcode::Slli);
+    EXPECT_EQ(slli.op, RvOpcode::SLLI);
     EXPECT_EQ(slli.imm, 63);
 
     const DecodedInst srli = prism::DecodeInstruction(EncodeI(37, 7, 5U, 8, 0x13U), isa);
-    EXPECT_EQ(srli.op, RvOpcode::Srli);
+    EXPECT_EQ(srli.op, RvOpcode::SRLI);
     EXPECT_EQ(srli.imm, 37);
 
     const DecodedInst srai =
         prism::DecodeInstruction(EncodeI(static_cast<int32_t>(0x400U | 61U), 7, 5U, 8, 0x13U), isa);
-    EXPECT_EQ(srai.op, RvOpcode::Srai);
+    EXPECT_EQ(srai.op, RvOpcode::SRAI);
     EXPECT_EQ(srai.rd, 8U);
     EXPECT_EQ(srai.rs1, 7U);
     EXPECT_EQ(srai.imm, 61);
 
     // OP-IMM-32 (W-variants): shamt[5] == 1 MUST be illegal on SLLIW/SRLIW/SRAIW.
     const DecodedInst addiw = prism::DecodeInstruction(EncodeI(-7, 9, 0U, 10, 0x1BU), isa);
-    EXPECT_EQ(addiw.op, RvOpcode::Addiw);
+    EXPECT_EQ(addiw.op, RvOpcode::ADDIW);
     EXPECT_EQ(addiw.rd, 10U);
     EXPECT_EQ(addiw.rs1, 9U);
     EXPECT_EQ(addiw.imm, -7);
 
     const DecodedInst slliw = prism::DecodeInstruction(EncodeI(31, 9, 1U, 10, 0x1BU), isa);
-    EXPECT_EQ(slliw.op, RvOpcode::Slliw);
+    EXPECT_EQ(slliw.op, RvOpcode::SLLIW);
     EXPECT_EQ(slliw.imm, 31);
 
     const DecodedInst srliw = prism::DecodeInstruction(EncodeI(19, 9, 5U, 10, 0x1BU), isa);
-    EXPECT_EQ(srliw.op, RvOpcode::Srliw);
+    EXPECT_EQ(srliw.op, RvOpcode::SRLIW);
     EXPECT_EQ(srliw.imm, 19);
 
     const DecodedInst sraiw = prism::DecodeInstruction(
         EncodeI(static_cast<int32_t>(0x400U | 12U), 9, 5U, 10, 0x1BU), isa);
-    EXPECT_EQ(sraiw.op, RvOpcode::Sraiw);
+    EXPECT_EQ(sraiw.op, RvOpcode::SRAIW);
     EXPECT_EQ(sraiw.imm, 12);
 
-    EXPECT_EQ(prism::DecodeInstruction(EncodeI(32, 9, 1U, 10, 0x1BU), isa).op, RvOpcode::Illegal);
-    EXPECT_EQ(prism::DecodeInstruction(EncodeI(32, 9, 5U, 10, 0x1BU), isa).op, RvOpcode::Illegal);
+    EXPECT_EQ(prism::DecodeInstruction(EncodeI(32, 9, 1U, 10, 0x1BU), isa).op, RvOpcode::ILLEGAL);
+    EXPECT_EQ(prism::DecodeInstruction(EncodeI(32, 9, 5U, 10, 0x1BU), isa).op, RvOpcode::ILLEGAL);
     EXPECT_EQ(prism::DecodeInstruction(EncodeI(0x420, 9, 5U, 10, 0x1BU), isa).op,
-              RvOpcode::Illegal);
+              RvOpcode::ILLEGAL);
 
     // R-type 64-bit OP & 32-bit OP-32.
     struct RCase {
@@ -249,27 +249,27 @@ TEST(DecoderTest, Rv64iUpperJumpsBranchesLoadsStoresAluAndFence) {
         RvOpcode op;
     };
     const std::array<RCase, 15> r_ops = {{
-        {0x00U, 0U, 0x33U, RvOpcode::Add},
-        {0x20U, 0U, 0x33U, RvOpcode::Sub},
-        {0x00U, 1U, 0x33U, RvOpcode::Sll},
-        {0x00U, 2U, 0x33U, RvOpcode::Slt},
-        {0x00U, 3U, 0x33U, RvOpcode::Sltu},
-        {0x00U, 4U, 0x33U, RvOpcode::Xor},
-        {0x00U, 5U, 0x33U, RvOpcode::Srl},
-        {0x20U, 5U, 0x33U, RvOpcode::Sra},
-        {0x00U, 6U, 0x33U, RvOpcode::Or},
-        {0x00U, 7U, 0x33U, RvOpcode::And},
-        {0x00U, 0U, 0x3BU, RvOpcode::Addw},
-        {0x20U, 0U, 0x3BU, RvOpcode::Subw},
-        {0x00U, 1U, 0x3BU, RvOpcode::Sllw},
-        {0x00U, 5U, 0x3BU, RvOpcode::Srlw},
-        {0x20U, 5U, 0x3BU, RvOpcode::Sraw},
+        {0x00U, 0U, 0x33U, RvOpcode::ADD},
+        {0x20U, 0U, 0x33U, RvOpcode::SUB},
+        {0x00U, 1U, 0x33U, RvOpcode::SLL},
+        {0x00U, 2U, 0x33U, RvOpcode::SLT},
+        {0x00U, 3U, 0x33U, RvOpcode::SLTU},
+        {0x00U, 4U, 0x33U, RvOpcode::XOR},
+        {0x00U, 5U, 0x33U, RvOpcode::SRL},
+        {0x20U, 5U, 0x33U, RvOpcode::SRA},
+        {0x00U, 6U, 0x33U, RvOpcode::OR},
+        {0x00U, 7U, 0x33U, RvOpcode::AND},
+        {0x00U, 0U, 0x3BU, RvOpcode::ADDW},
+        {0x20U, 0U, 0x3BU, RvOpcode::SUBW},
+        {0x00U, 1U, 0x3BU, RvOpcode::SLLW},
+        {0x00U, 5U, 0x3BU, RvOpcode::SRLW},
+        {0x20U, 5U, 0x3BU, RvOpcode::SRAW},
     }};
     for (const auto& rc : r_ops) {
         const DecodedInst inst =
             prism::DecodeInstruction(EncodeR(rc.funct7, 4, 3, rc.funct3, 2, rc.opcode), isa);
         EXPECT_EQ(inst.op, rc.op);
-        EXPECT_EQ(inst.group, InstGroup::Rvi);
+        EXPECT_EQ(inst.group, InstGroup::RVI);
         EXPECT_EQ(inst.ext, IsaExt::I);
         EXPECT_EQ(inst.rd, 2U);
         EXPECT_EQ(inst.rs1, 3U);
@@ -279,8 +279,8 @@ TEST(DecoderTest, Rv64iUpperJumpsBranchesLoadsStoresAluAndFence) {
     // FENCE, FENCE.TSO, and PAUSE hints.
     for (const uint32_t fence_word : {0x0FF0000FU, 0x8330000FU, 0x0100000FU}) {
         const DecodedInst inst = prism::DecodeInstruction(fence_word, isa);
-        EXPECT_EQ(inst.op, RvOpcode::Fence);
-        EXPECT_EQ(inst.group, InstGroup::Rvi);
+        EXPECT_EQ(inst.op, RvOpcode::FENCE);
+        EXPECT_EQ(inst.group, InstGroup::RVI);
         EXPECT_EQ(inst.ext, IsaExt::I);
         EXPECT_EQ(inst.len, 4U);
     }
@@ -295,26 +295,26 @@ TEST(DecoderTest, Rv64mInstructions) {
         RvOpcode op;
     };
     const std::array<MCase, 13> m_ops = {{
-        {0U, 0x33U, RvOpcode::Mul},
-        {1U, 0x33U, RvOpcode::Mulh},
-        {2U, 0x33U, RvOpcode::Mulhsu},
-        {3U, 0x33U, RvOpcode::Mulhu},
-        {4U, 0x33U, RvOpcode::Div},
-        {5U, 0x33U, RvOpcode::Divu},
-        {6U, 0x33U, RvOpcode::Rem},
-        {7U, 0x33U, RvOpcode::Remu},
-        {0U, 0x3BU, RvOpcode::Mulw},
-        {4U, 0x3BU, RvOpcode::Divw},
-        {5U, 0x3BU, RvOpcode::Divuw},
-        {6U, 0x3BU, RvOpcode::Remw},
-        {7U, 0x3BU, RvOpcode::Remuw},
+        {0U, 0x33U, RvOpcode::MUL},
+        {1U, 0x33U, RvOpcode::MULH},
+        {2U, 0x33U, RvOpcode::MULHSU},
+        {3U, 0x33U, RvOpcode::MULHU},
+        {4U, 0x33U, RvOpcode::DIV},
+        {5U, 0x33U, RvOpcode::DIVU},
+        {6U, 0x33U, RvOpcode::REM},
+        {7U, 0x33U, RvOpcode::REMU},
+        {0U, 0x3BU, RvOpcode::MULW},
+        {4U, 0x3BU, RvOpcode::DIVW},
+        {5U, 0x3BU, RvOpcode::DIVUW},
+        {6U, 0x3BU, RvOpcode::REMW},
+        {7U, 0x3BU, RvOpcode::REMUW},
     }};
 
     for (const auto& mc : m_ops) {
         const DecodedInst inst =
             prism::DecodeInstruction(EncodeR(0x01U, 12, 11, mc.funct3, 10, mc.opcode), isa);
         EXPECT_EQ(inst.op, mc.op);
-        EXPECT_EQ(inst.group, InstGroup::Rvm);
+        EXPECT_EQ(inst.group, InstGroup::RVM);
         EXPECT_EQ(inst.ext, IsaExt::M);
         EXPECT_EQ(inst.len, 4U);
         EXPECT_FALSE(inst.is_compressed);
@@ -325,11 +325,11 @@ TEST(DecoderTest, Rv64mInstructions) {
 
     // Unsupported OP-32 M funct3 values (1, 2, 3) must decode as Illegal.
     EXPECT_EQ(prism::DecodeInstruction(EncodeR(0x01U, 12, 11, 1U, 10, 0x3BU), isa).op,
-              RvOpcode::Illegal);
+              RvOpcode::ILLEGAL);
     EXPECT_EQ(prism::DecodeInstruction(EncodeR(0x01U, 12, 11, 2U, 10, 0x3BU), isa).op,
-              RvOpcode::Illegal);
+              RvOpcode::ILLEGAL);
     EXPECT_EQ(prism::DecodeInstruction(EncodeR(0x01U, 12, 11, 3U, 10, 0x3BU), isa).op,
-              RvOpcode::Illegal);
+              RvOpcode::ILLEGAL);
 }
 
 TEST(DecoderTest, Rv64aAtomicsAqRlAndLrRs2Constraint) {
@@ -339,8 +339,8 @@ TEST(DecoderTest, Rv64aAtomicsAqRlAndLrRs2Constraint) {
     {
         const DecodedInst inst =
             prism::DecodeInstruction(EncodeAmo(0x02U, true, false, 0, 11, 3U, 10), isa);
-        EXPECT_EQ(inst.op, RvOpcode::LrD);
-        EXPECT_EQ(inst.group, InstGroup::Rva);
+        EXPECT_EQ(inst.op, RvOpcode::LR_D);
+        EXPECT_EQ(inst.group, InstGroup::RVA);
         EXPECT_EQ(inst.ext, IsaExt::A);
         EXPECT_TRUE(inst.aq);
         EXPECT_FALSE(inst.rl);
@@ -351,16 +351,16 @@ TEST(DecoderTest, Rv64aAtomicsAqRlAndLrRs2Constraint) {
 
     // lr.w / lr.d with rs2 != 0 MUST decode as Illegal per RV64A spec.
     EXPECT_EQ(prism::DecodeInstruction(EncodeAmo(0x02U, false, false, 1, 11, 2U, 10), isa).op,
-              RvOpcode::Illegal);
+              RvOpcode::ILLEGAL);
     EXPECT_EQ(prism::DecodeInstruction(EncodeAmo(0x02U, true, true, 5, 11, 3U, 10), isa).op,
-              RvOpcode::Illegal);
+              RvOpcode::ILLEGAL);
 
     // amoswap.w.rl x10, x12, (x11)
     {
         const DecodedInst inst =
             prism::DecodeInstruction(EncodeAmo(0x01U, false, true, 12, 11, 2U, 10), isa);
-        EXPECT_EQ(inst.op, RvOpcode::AmoswapW);
-        EXPECT_EQ(inst.group, InstGroup::Rva);
+        EXPECT_EQ(inst.op, RvOpcode::AMOSWAP_W);
+        EXPECT_EQ(inst.group, InstGroup::RVA);
         EXPECT_EQ(inst.ext, IsaExt::A);
         EXPECT_FALSE(inst.aq);
         EXPECT_TRUE(inst.rl);
@@ -376,17 +376,17 @@ TEST(DecoderTest, Rv64aAtomicsAqRlAndLrRs2Constraint) {
         RegIdx rs2;
     };
     const std::array<AmoCase, 11> amo_ops = {{
-        {0x02U, RvOpcode::LrW, RvOpcode::LrD, 0},
-        {0x03U, RvOpcode::ScW, RvOpcode::ScD, 7},
-        {0x01U, RvOpcode::AmoswapW, RvOpcode::AmoswapD, 7},
-        {0x00U, RvOpcode::AmoaddW, RvOpcode::AmoaddD, 7},
-        {0x04U, RvOpcode::AmoxorW, RvOpcode::AmoxorD, 7},
-        {0x0CU, RvOpcode::AmoandW, RvOpcode::AmoandD, 7},
-        {0x08U, RvOpcode::AmoorW, RvOpcode::AmoorD, 7},
-        {0x10U, RvOpcode::AmominW, RvOpcode::AmominD, 7},
-        {0x14U, RvOpcode::AmomaxW, RvOpcode::AmomaxD, 7},
-        {0x18U, RvOpcode::AmominuW, RvOpcode::AmominuD, 7},
-        {0x1CU, RvOpcode::AmomaxuW, RvOpcode::AmomaxuD, 7},
+        {0x02U, RvOpcode::LR_W, RvOpcode::LR_D, 0},
+        {0x03U, RvOpcode::SC_W, RvOpcode::SC_D, 7},
+        {0x01U, RvOpcode::AMOSWAP_W, RvOpcode::AMOSWAP_D, 7},
+        {0x00U, RvOpcode::AMOADD_W, RvOpcode::AMOADD_D, 7},
+        {0x04U, RvOpcode::AMOXOR_W, RvOpcode::AMOXOR_D, 7},
+        {0x0CU, RvOpcode::AMOAND_W, RvOpcode::AMOAND_D, 7},
+        {0x08U, RvOpcode::AMOOR_W, RvOpcode::AMOOR_D, 7},
+        {0x10U, RvOpcode::AMOMIN_W, RvOpcode::AMOMIN_D, 7},
+        {0x14U, RvOpcode::AMOMAX_W, RvOpcode::AMOMAX_D, 7},
+        {0x18U, RvOpcode::AMOMINU_W, RvOpcode::AMOMINU_D, 7},
+        {0x1CU, RvOpcode::AMOMAXU_W, RvOpcode::AMOMAXU_D, 7},
     }};
     for (const auto& ac : amo_ops) {
         const DecodedInst w_inst =
@@ -409,9 +409,9 @@ TEST(DecoderTest, ZicsrZifenceiAndPrivilegedInstructions) {
     // CSRRW x10, satp (0x180), x11
     {
         const DecodedInst inst = prism::DecodeInstruction(EncodeI(0x180, 11, 1U, 10, 0x73U), isa);
-        EXPECT_EQ(inst.op, RvOpcode::Csrrw);
-        EXPECT_EQ(inst.group, InstGroup::Zicsr);
-        EXPECT_EQ(inst.ext, IsaExt::Zicsr);
+        EXPECT_EQ(inst.op, RvOpcode::CSRRW);
+        EXPECT_EQ(inst.group, InstGroup::ZICSR);
+        EXPECT_EQ(inst.ext, IsaExt::ZICSR);
         EXPECT_EQ(inst.rd, 10U);
         EXPECT_EQ(inst.rs1, 11U);
         EXPECT_EQ(inst.imm, 0x180);
@@ -420,32 +420,32 @@ TEST(DecoderTest, ZicsrZifenceiAndPrivilegedInstructions) {
     // CSRRS x10, cycle (0xC00), x0 — CSR address must be unsigned 12-bit (not sign-extended!).
     {
         const DecodedInst inst = prism::DecodeInstruction(EncodeI(0xC00, 0, 2U, 10, 0x73U), isa);
-        EXPECT_EQ(inst.op, RvOpcode::Csrrs);
+        EXPECT_EQ(inst.op, RvOpcode::CSRRS);
         EXPECT_EQ(inst.imm, 0xC00);
     }
 
     // CSRRSI x5, mstatus (0x300), zimm=17
     {
         const DecodedInst inst = prism::DecodeInstruction(EncodeI(0x300, 17, 6U, 5, 0x73U), isa);
-        EXPECT_EQ(inst.op, RvOpcode::Csrrsi);
-        EXPECT_EQ(inst.group, InstGroup::Zicsr);
-        EXPECT_EQ(inst.ext, IsaExt::Zicsr);
+        EXPECT_EQ(inst.op, RvOpcode::CSRRSI);
+        EXPECT_EQ(inst.group, InstGroup::ZICSR);
+        EXPECT_EQ(inst.ext, IsaExt::ZICSR);
         EXPECT_EQ(inst.rd, 5U);
         EXPECT_EQ(inst.rs1, 17U);
         EXPECT_EQ(inst.imm, 0x300);
     }
 
-    EXPECT_EQ(prism::DecodeInstruction(EncodeI(0x300, 3, 3U, 5, 0x73U), isa).op, RvOpcode::Csrrc);
-    EXPECT_EQ(prism::DecodeInstruction(EncodeI(0x300, 3, 5U, 5, 0x73U), isa).op, RvOpcode::Csrrwi);
-    EXPECT_EQ(prism::DecodeInstruction(EncodeI(0x300, 3, 7U, 5, 0x73U), isa).op, RvOpcode::Csrrci);
-    EXPECT_EQ(prism::DecodeInstruction(EncodeI(0x300, 3, 4U, 5, 0x73U), isa).op, RvOpcode::Illegal);
+    EXPECT_EQ(prism::DecodeInstruction(EncodeI(0x300, 3, 3U, 5, 0x73U), isa).op, RvOpcode::CSRRC);
+    EXPECT_EQ(prism::DecodeInstruction(EncodeI(0x300, 3, 5U, 5, 0x73U), isa).op, RvOpcode::CSRRWI);
+    EXPECT_EQ(prism::DecodeInstruction(EncodeI(0x300, 3, 7U, 5, 0x73U), isa).op, RvOpcode::CSRRCI);
+    EXPECT_EQ(prism::DecodeInstruction(EncodeI(0x300, 3, 4U, 5, 0x73U), isa).op, RvOpcode::ILLEGAL);
 
     // FENCE.I (0x0000100F)
     {
         const DecodedInst inst = prism::DecodeInstruction(0x0000100FU, isa);
-        EXPECT_EQ(inst.op, RvOpcode::FenceI);
-        EXPECT_EQ(inst.group, InstGroup::Priv);
-        EXPECT_EQ(inst.ext, IsaExt::Zifencei);
+        EXPECT_EQ(inst.op, RvOpcode::FENCE_I);
+        EXPECT_EQ(inst.group, InstGroup::PRIV);
+        EXPECT_EQ(inst.ext, IsaExt::ZIFENCEI);
         EXPECT_EQ(inst.len, 4U);
     }
 
@@ -455,16 +455,16 @@ TEST(DecoderTest, ZicsrZifenceiAndPrivilegedInstructions) {
         RvOpcode op;
     };
     const std::array<PrivCase, 5> priv_ops = {{
-        {0x00000073U, RvOpcode::Ecall},
-        {0x00100073U, RvOpcode::Ebreak},
-        {0x10200073U, RvOpcode::Sret},
-        {0x30200073U, RvOpcode::Mret},
-        {0x10500073U, RvOpcode::Wfi},
+        {0x00000073U, RvOpcode::ECALL},
+        {0x00100073U, RvOpcode::EBREAK},
+        {0x10200073U, RvOpcode::SRET},
+        {0x30200073U, RvOpcode::MRET},
+        {0x10500073U, RvOpcode::WFI},
     }};
     for (const auto& pc : priv_ops) {
         const DecodedInst inst = prism::DecodeInstruction(pc.word, isa);
         EXPECT_EQ(inst.op, pc.op);
-        EXPECT_EQ(inst.group, InstGroup::Priv);
+        EXPECT_EQ(inst.group, InstGroup::PRIV);
         EXPECT_EQ(inst.ext, IsaExt::I);
         EXPECT_EQ(inst.len, 4U);
     }
@@ -473,8 +473,8 @@ TEST(DecoderTest, ZicsrZifenceiAndPrivilegedInstructions) {
     {
         const uint32_t w = EncodeR(0x09U, 11, 10, 0U, 0, 0x73U);
         const DecodedInst inst = prism::DecodeInstruction(w, isa);
-        EXPECT_EQ(inst.op, RvOpcode::SfenceVma);
-        EXPECT_EQ(inst.group, InstGroup::Priv);
+        EXPECT_EQ(inst.op, RvOpcode::SFENCE_VMA);
+        EXPECT_EQ(inst.group, InstGroup::PRIV);
         EXPECT_EQ(inst.ext, IsaExt::I);
         EXPECT_EQ(inst.rs1, 10U);
         EXPECT_EQ(inst.rs2, 11U);
@@ -482,11 +482,11 @@ TEST(DecoderTest, ZicsrZifenceiAndPrivilegedInstructions) {
     }
 
     // Non-zero rd/rs1 on ECALL/MRET, non-zero rd on SFENCE.VMA, and URET must be Illegal.
-    EXPECT_EQ(prism::DecodeInstruction(0x00000073U | (1U << 7), isa).op, RvOpcode::Illegal);
-    EXPECT_EQ(prism::DecodeInstruction(0x30200073U | (1U << 15), isa).op, RvOpcode::Illegal);
+    EXPECT_EQ(prism::DecodeInstruction(0x00000073U | (1U << 7), isa).op, RvOpcode::ILLEGAL);
+    EXPECT_EQ(prism::DecodeInstruction(0x30200073U | (1U << 15), isa).op, RvOpcode::ILLEGAL);
     EXPECT_EQ(prism::DecodeInstruction(EncodeR(0x09U, 11, 10, 0U, 1, 0x73U), isa).op,
-              RvOpcode::Illegal);
-    EXPECT_EQ(prism::DecodeInstruction(0x00200073U, isa).op, RvOpcode::Illegal);
+              RvOpcode::ILLEGAL);
+    EXPECT_EQ(prism::DecodeInstruction(0x00200073U, isa).op, RvOpcode::ILLEGAL);
 }
 
 TEST(DecoderTest, RvcAllQuadrantsAndCanonicalExpansion) {
@@ -497,8 +497,8 @@ TEST(DecoderTest, RvcAllQuadrantsAndCanonicalExpansion) {
     {
         const uint16_t hw = 0x1FE0U;
         const DecodedInst inst = prism::DecodeInstruction(0xDEAD0000U | hw, isa);
-        EXPECT_EQ(inst.op, RvOpcode::Addi);
-        EXPECT_EQ(inst.group, InstGroup::Rvi);
+        EXPECT_EQ(inst.op, RvOpcode::ADDI);
+        EXPECT_EQ(inst.group, InstGroup::RVI);
         EXPECT_EQ(inst.ext, IsaExt::I);
         EXPECT_EQ(inst.len, 2U);
         EXPECT_TRUE(inst.is_compressed);
@@ -511,7 +511,7 @@ TEST(DecoderTest, RvcAllQuadrantsAndCanonicalExpansion) {
     {
         const uint16_t hw = 0x4444U;
         const DecodedInst inst = prism::DecodeInstruction(hw, isa);
-        EXPECT_EQ(inst.op, RvOpcode::Lw);
+        EXPECT_EQ(inst.op, RvOpcode::LW);
         EXPECT_EQ(inst.rd, 9U);
         EXPECT_EQ(inst.rs1, 8U);
         EXPECT_EQ(inst.imm, 12);
@@ -522,7 +522,7 @@ TEST(DecoderTest, RvcAllQuadrantsAndCanonicalExpansion) {
     {
         const uint16_t hw = 0x7FE8U;
         const DecodedInst inst = prism::DecodeInstruction(hw, isa);
-        EXPECT_EQ(inst.op, RvOpcode::Ld);
+        EXPECT_EQ(inst.op, RvOpcode::LD);
         EXPECT_EQ(inst.rd, 10U);
         EXPECT_EQ(inst.rs1, 15U);
         EXPECT_EQ(inst.imm, 248);
@@ -531,7 +531,7 @@ TEST(DecoderTest, RvcAllQuadrantsAndCanonicalExpansion) {
     {
         const uint16_t hw = 0xC064U;
         const DecodedInst inst = prism::DecodeInstruction(hw, isa);
-        EXPECT_EQ(inst.op, RvOpcode::Sw);
+        EXPECT_EQ(inst.op, RvOpcode::SW);
         EXPECT_EQ(inst.rs1, 8U);
         EXPECT_EQ(inst.rs2, 9U);
         EXPECT_EQ(inst.imm, 68);
@@ -540,7 +540,7 @@ TEST(DecoderTest, RvcAllQuadrantsAndCanonicalExpansion) {
     {
         const uint16_t hw = 0xE52CU;
         const DecodedInst inst = prism::DecodeInstruction(hw, isa);
-        EXPECT_EQ(inst.op, RvOpcode::Sd);
+        EXPECT_EQ(inst.op, RvOpcode::SD);
         EXPECT_EQ(inst.rs1, 10U);
         EXPECT_EQ(inst.rs2, 11U);
         EXPECT_EQ(inst.imm, 72);
@@ -550,7 +550,7 @@ TEST(DecoderTest, RvcAllQuadrantsAndCanonicalExpansion) {
     // c.nop (0x0001)
     {
         const DecodedInst inst = prism::DecodeInstruction(0x0001U, isa);
-        EXPECT_EQ(inst.op, RvOpcode::Addi);
+        EXPECT_EQ(inst.op, RvOpcode::ADDI);
         EXPECT_EQ(inst.rd, 0U);
         EXPECT_EQ(inst.rs1, 0U);
         EXPECT_EQ(inst.imm, 0);
@@ -560,7 +560,7 @@ TEST(DecoderTest, RvcAllQuadrantsAndCanonicalExpansion) {
     // c.addi x10, -1 -> funct3=000, imm[5]=1, rd=10, imm[4:0]=11111 -> 0x157D
     {
         const DecodedInst inst = prism::DecodeInstruction(0x157DU, isa);
-        EXPECT_EQ(inst.op, RvOpcode::Addi);
+        EXPECT_EQ(inst.op, RvOpcode::ADDI);
         EXPECT_EQ(inst.rd, 10U);
         EXPECT_EQ(inst.rs1, 10U);
         EXPECT_EQ(inst.imm, -1);
@@ -569,7 +569,7 @@ TEST(DecoderTest, RvcAllQuadrantsAndCanonicalExpansion) {
     // c.addiw x10, -32 -> funct3=001, imm[5]=1, rd=10, imm[4:0]=00000 -> 0x3501
     {
         const DecodedInst inst = prism::DecodeInstruction(0x3501U, isa);
-        EXPECT_EQ(inst.op, RvOpcode::Addiw);
+        EXPECT_EQ(inst.op, RvOpcode::ADDIW);
         EXPECT_EQ(inst.rd, 10U);
         EXPECT_EQ(inst.rs1, 10U);
         EXPECT_EQ(inst.imm, -32);
@@ -577,7 +577,7 @@ TEST(DecoderTest, RvcAllQuadrantsAndCanonicalExpansion) {
     // c.li x5, 15 -> funct3=010, imm[5]=0, rd=5, imm[4:0]=01111 -> 0x42BD
     {
         const DecodedInst inst = prism::DecodeInstruction(0x42BDU, isa);
-        EXPECT_EQ(inst.op, RvOpcode::Addi);
+        EXPECT_EQ(inst.op, RvOpcode::ADDI);
         EXPECT_EQ(inst.rd, 5U);
         EXPECT_EQ(inst.rs1, 0U);
         EXPECT_EQ(inst.imm, 15);
@@ -585,7 +585,7 @@ TEST(DecoderTest, RvcAllQuadrantsAndCanonicalExpansion) {
     // c.addi16sp sp, -16 -> funct3=011, imm[9]=1, rd=2, imm[4|6|8:7|5]=11111 -> 0x717D
     {
         const DecodedInst inst = prism::DecodeInstruction(0x717DU, isa);
-        EXPECT_EQ(inst.op, RvOpcode::Addi);
+        EXPECT_EQ(inst.op, RvOpcode::ADDI);
         EXPECT_EQ(inst.rd, 2U);
         EXPECT_EQ(inst.rs1, 2U);
         EXPECT_EQ(inst.imm, -16);
@@ -594,7 +594,7 @@ TEST(DecoderTest, RvcAllQuadrantsAndCanonicalExpansion) {
     // c.addi16sp sp, +496 -> funct3=011, imm[9]=0, rd=2, imm[4|6|8:7|5]=11111 -> 0x617D
     {
         const DecodedInst inst = prism::DecodeInstruction(0x617DU, isa);
-        EXPECT_EQ(inst.op, RvOpcode::Addi);
+        EXPECT_EQ(inst.op, RvOpcode::ADDI);
         EXPECT_EQ(inst.rd, 2U);
         EXPECT_EQ(inst.rs1, 2U);
         EXPECT_EQ(inst.imm, 496);
@@ -602,14 +602,14 @@ TEST(DecoderTest, RvcAllQuadrantsAndCanonicalExpansion) {
     // c.lui x5, 0xFFFFF (-0x1000) -> funct3=011, imm[17]=1, rd=5, imm[16:12]=11111 -> 0x72FD
     {
         const DecodedInst inst = prism::DecodeInstruction(0x72FDU, isa);
-        EXPECT_EQ(inst.op, RvOpcode::Lui);
+        EXPECT_EQ(inst.op, RvOpcode::LUI);
         EXPECT_EQ(inst.rd, 5U);
         EXPECT_EQ(inst.imm, -0x1000LL);
     }
     // c.srli x8, 35 -> funct3=100, shamt[5]=1, [11:10]=00, rd'=0(x8), shamt[4:0]=3 -> 0x900D
     {
         const DecodedInst inst = prism::DecodeInstruction(0x900DU, isa);
-        EXPECT_EQ(inst.op, RvOpcode::Srli);
+        EXPECT_EQ(inst.op, RvOpcode::SRLI);
         EXPECT_EQ(inst.rd, 8U);
         EXPECT_EQ(inst.rs1, 8U);
         EXPECT_EQ(inst.imm, 35);
@@ -617,7 +617,7 @@ TEST(DecoderTest, RvcAllQuadrantsAndCanonicalExpansion) {
     // c.srai x9, 63 -> funct3=100, shamt[5]=1, [11:10]=01, rd'=1(x9), shamt[4:0]=31 -> 0x94FD
     {
         const DecodedInst inst = prism::DecodeInstruction(0x94FDU, isa);
-        EXPECT_EQ(inst.op, RvOpcode::Srai);
+        EXPECT_EQ(inst.op, RvOpcode::SRAI);
         EXPECT_EQ(inst.rd, 9U);
         EXPECT_EQ(inst.rs1, 9U);
         EXPECT_EQ(inst.imm, 63);
@@ -625,23 +625,23 @@ TEST(DecoderTest, RvcAllQuadrantsAndCanonicalExpansion) {
     // c.andi x10, -2 -> funct3=100, imm[5]=1, [11:10]=10, rd'=2(x10), imm[4:0]=30 -> 0x9979
     {
         const DecodedInst inst = prism::DecodeInstruction(0x9979U, isa);
-        EXPECT_EQ(inst.op, RvOpcode::Andi);
+        EXPECT_EQ(inst.op, RvOpcode::ANDI);
         EXPECT_EQ(inst.rd, 10U);
         EXPECT_EQ(inst.rs1, 10U);
         EXPECT_EQ(inst.imm, -2);
     }
     // CA arithmetic: c.sub, c.xor, c.or, c.and, c.subw, c.addw (rd'=x8, rs2'=x9)
-    EXPECT_EQ(prism::DecodeInstruction(0x8C05U, isa).op, RvOpcode::Sub);
-    EXPECT_EQ(prism::DecodeInstruction(0x8C25U, isa).op, RvOpcode::Xor);
-    EXPECT_EQ(prism::DecodeInstruction(0x8C45U, isa).op, RvOpcode::Or);
-    EXPECT_EQ(prism::DecodeInstruction(0x8C65U, isa).op, RvOpcode::And);
-    EXPECT_EQ(prism::DecodeInstruction(0x9C05U, isa).op, RvOpcode::Subw);
-    EXPECT_EQ(prism::DecodeInstruction(0x9C25U, isa).op, RvOpcode::Addw);
+    EXPECT_EQ(prism::DecodeInstruction(0x8C05U, isa).op, RvOpcode::SUB);
+    EXPECT_EQ(prism::DecodeInstruction(0x8C25U, isa).op, RvOpcode::XOR);
+    EXPECT_EQ(prism::DecodeInstruction(0x8C45U, isa).op, RvOpcode::OR);
+    EXPECT_EQ(prism::DecodeInstruction(0x8C65U, isa).op, RvOpcode::AND);
+    EXPECT_EQ(prism::DecodeInstruction(0x9C05U, isa).op, RvOpcode::SUBW);
+    EXPECT_EQ(prism::DecodeInstruction(0x9C25U, isa).op, RvOpcode::ADDW);
 
     // c.j -2 -> 0xBFFD
     {
         const DecodedInst inst = prism::DecodeInstruction(0xBFFDU, isa);
-        EXPECT_EQ(inst.op, RvOpcode::Jal);
+        EXPECT_EQ(inst.op, RvOpcode::JAL);
         EXPECT_EQ(inst.rd, 0U);
         EXPECT_EQ(inst.imm, -2);
         EXPECT_EQ(inst.len, 2U);
@@ -649,7 +649,7 @@ TEST(DecoderTest, RvcAllQuadrantsAndCanonicalExpansion) {
     // c.beqz x8, -2 -> 0xDC7D
     {
         const DecodedInst inst = prism::DecodeInstruction(0xDC7DU, isa);
-        EXPECT_EQ(inst.op, RvOpcode::Beq);
+        EXPECT_EQ(inst.op, RvOpcode::BEQ);
         EXPECT_EQ(inst.rs1, 8U);
         EXPECT_EQ(inst.rs2, 0U);
         EXPECT_EQ(inst.imm, -2);
@@ -659,7 +659,7 @@ TEST(DecoderTest, RvcAllQuadrantsAndCanonicalExpansion) {
     // +16 = 0b000010000 -> offset[4]=1 -> hw[11]=1 (0x0800): 0xE881
     {
         const DecodedInst inst = prism::DecodeInstruction(0xE881U, isa);
-        EXPECT_EQ(inst.op, RvOpcode::Bne);
+        EXPECT_EQ(inst.op, RvOpcode::BNE);
         EXPECT_EQ(inst.rs1, 9U);
         EXPECT_EQ(inst.rs2, 0U);
         EXPECT_EQ(inst.imm, 16);
@@ -670,7 +670,7 @@ TEST(DecoderTest, RvcAllQuadrantsAndCanonicalExpansion) {
     // c.slli x10, 40 -> funct3=000, shamt[5]=1, rd=10, shamt[4:0]=8 -> 0x1522
     {
         const DecodedInst inst = prism::DecodeInstruction(0x1522U, isa);
-        EXPECT_EQ(inst.op, RvOpcode::Slli);
+        EXPECT_EQ(inst.op, RvOpcode::SLLI);
         EXPECT_EQ(inst.rd, 10U);
         EXPECT_EQ(inst.rs1, 10U);
         EXPECT_EQ(inst.imm, 40);
@@ -678,7 +678,7 @@ TEST(DecoderTest, RvcAllQuadrantsAndCanonicalExpansion) {
     // c.lwsp x1, 252(sp) -> funct3=010, off[5]=1, rd=1, off[4:2|7:6]=11111 -> 0x50FE
     {
         const DecodedInst inst = prism::DecodeInstruction(0x50FEU, isa);
-        EXPECT_EQ(inst.op, RvOpcode::Lw);
+        EXPECT_EQ(inst.op, RvOpcode::LW);
         EXPECT_EQ(inst.rd, 1U);
         EXPECT_EQ(inst.rs1, 2U);
         EXPECT_EQ(inst.imm, 252);
@@ -686,7 +686,7 @@ TEST(DecoderTest, RvcAllQuadrantsAndCanonicalExpansion) {
     // c.ldsp x1, 504(sp) -> funct3=011, off[5]=1, rd=1, off[4:3|8:6]=11111 -> 0x70FE
     {
         const DecodedInst inst = prism::DecodeInstruction(0x70FEU, isa);
-        EXPECT_EQ(inst.op, RvOpcode::Ld);
+        EXPECT_EQ(inst.op, RvOpcode::LD);
         EXPECT_EQ(inst.rd, 1U);
         EXPECT_EQ(inst.rs1, 2U);
         EXPECT_EQ(inst.imm, 504);
@@ -695,7 +695,7 @@ TEST(DecoderTest, RvcAllQuadrantsAndCanonicalExpansion) {
     // c.jr x1 (0x8082) -> jalr x0, 0(x1)
     {
         const DecodedInst inst = prism::DecodeInstruction(0x8082U, isa);
-        EXPECT_EQ(inst.op, RvOpcode::Jalr);
+        EXPECT_EQ(inst.op, RvOpcode::JALR);
         EXPECT_EQ(inst.rd, 0U);
         EXPECT_EQ(inst.rs1, 1U);
         EXPECT_EQ(inst.imm, 0);
@@ -704,7 +704,7 @@ TEST(DecoderTest, RvcAllQuadrantsAndCanonicalExpansion) {
     // c.mv x10, x11 -> funct3=100, bit12=0, rd=10, rs2=11, op=10 -> 0x852E
     {
         const DecodedInst inst = prism::DecodeInstruction(0x852EU, isa);
-        EXPECT_EQ(inst.op, RvOpcode::Add);
+        EXPECT_EQ(inst.op, RvOpcode::ADD);
         EXPECT_EQ(inst.rd, 10U);
         EXPECT_EQ(inst.rs1, 0U);
         EXPECT_EQ(inst.rs2, 11U);
@@ -713,8 +713,8 @@ TEST(DecoderTest, RvcAllQuadrantsAndCanonicalExpansion) {
     // c.ebreak (0x9002) -> Ebreak in Priv group with IsaExt::I and len == 2
     {
         const DecodedInst inst = prism::DecodeInstruction(0x9002U, isa);
-        EXPECT_EQ(inst.op, RvOpcode::Ebreak);
-        EXPECT_EQ(inst.group, InstGroup::Priv);
+        EXPECT_EQ(inst.op, RvOpcode::EBREAK);
+        EXPECT_EQ(inst.group, InstGroup::PRIV);
         EXPECT_EQ(inst.ext, IsaExt::I);
         EXPECT_EQ(inst.len, 2U);
         EXPECT_TRUE(inst.is_compressed);
@@ -723,7 +723,7 @@ TEST(DecoderTest, RvcAllQuadrantsAndCanonicalExpansion) {
     // c.jalr x5 -> funct3=100, bit12=1, rd=5, rs2=0, op=10 -> 0x9282
     {
         const DecodedInst inst = prism::DecodeInstruction(0x9282U, isa);
-        EXPECT_EQ(inst.op, RvOpcode::Jalr);
+        EXPECT_EQ(inst.op, RvOpcode::JALR);
         EXPECT_EQ(inst.rd, 1U);
         EXPECT_EQ(inst.rs1, 5U);
         EXPECT_EQ(inst.imm, 0);
@@ -732,7 +732,7 @@ TEST(DecoderTest, RvcAllQuadrantsAndCanonicalExpansion) {
     // c.add x10, x11 -> funct3=100, bit12=1, rd=10, rs2=11, op=10 -> 0x952E
     {
         const DecodedInst inst = prism::DecodeInstruction(0x952EU, isa);
-        EXPECT_EQ(inst.op, RvOpcode::Add);
+        EXPECT_EQ(inst.op, RvOpcode::ADD);
         EXPECT_EQ(inst.rd, 10U);
         EXPECT_EQ(inst.rs1, 10U);
         EXPECT_EQ(inst.rs2, 11U);
@@ -741,7 +741,7 @@ TEST(DecoderTest, RvcAllQuadrantsAndCanonicalExpansion) {
     // c.swsp x1, 252(sp) -> funct3=110, off[5:2|7:6]=111111, rs2=1, op=10 -> 0xDF86
     {
         const DecodedInst inst = prism::DecodeInstruction(0xDF86U, isa);
-        EXPECT_EQ(inst.op, RvOpcode::Sw);
+        EXPECT_EQ(inst.op, RvOpcode::SW);
         EXPECT_EQ(inst.rs1, 2U);
         EXPECT_EQ(inst.rs2, 1U);
         EXPECT_EQ(inst.imm, 252);
@@ -749,7 +749,7 @@ TEST(DecoderTest, RvcAllQuadrantsAndCanonicalExpansion) {
     // c.sdsp x1, 504(sp) -> funct3=111, off[5:3|8:6]=111111, rs2=1, op=10 -> 0xFF86
     {
         const DecodedInst inst = prism::DecodeInstruction(0xFF86U, isa);
-        EXPECT_EQ(inst.op, RvOpcode::Sd);
+        EXPECT_EQ(inst.op, RvOpcode::SD);
         EXPECT_EQ(inst.rs1, 2U);
         EXPECT_EQ(inst.rs2, 1U);
         EXPECT_EQ(inst.imm, 504);
@@ -780,7 +780,7 @@ TEST(DecoderTest, RvcIllegalReservedAndHintEncodings) {
     for (const uint16_t hw : reserved) {
         EXPECT_FALSE(prism::DecodeRvc(hw).has_value()) << "hw=0x" << std::hex << hw;
         const DecodedInst inst = prism::DecodeInstruction(0xCAFE0000U | hw, isa);
-        EXPECT_EQ(inst.op, RvOpcode::Illegal) << "hw=0x" << std::hex << hw;
+        EXPECT_EQ(inst.op, RvOpcode::ILLEGAL) << "hw=0x" << std::hex << hw;
         EXPECT_EQ(inst.len, 2U);
         EXPECT_EQ(inst.raw, hw);
     }
@@ -792,16 +792,16 @@ TEST(DecoderTest, RvcIllegalReservedAndHintEncodings) {
     EXPECT_FALSE(prism::DecodeRvc(0x0013U).has_value());
 
     // Legal RV64C HINT encodings (per RISC-V Spec Table 16.6 & riscv-tests rv64uc-p-rvc).
-    EXPECT_EQ(prism::DecodeInstruction(0x0005U, isa).op, RvOpcode::Addi);  // c.nop 1
-    EXPECT_EQ(prism::DecodeInstruction(0x0081U, isa).op, RvOpcode::Addi);  // c.addi x1, 0
-    EXPECT_EQ(prism::DecodeInstruction(0x507DU, isa).op, RvOpcode::Addi);  // c.li x0, -1
-    EXPECT_EQ(prism::DecodeInstruction(0x6005U, isa).op, RvOpcode::Lui);   // c.lui x0, 1
-    EXPECT_EQ(prism::DecodeInstruction(0x0016U, isa).op, RvOpcode::Slli);  // c.slli x0, 5
-    EXPECT_EQ(prism::DecodeInstruction(0x0082U, isa).op, RvOpcode::Slli);  // c.slli x1, 0
-    EXPECT_EQ(prism::DecodeInstruction(0x8001U, isa).op, RvOpcode::Srli);  // c.srli x8, 0
-    EXPECT_EQ(prism::DecodeInstruction(0x8401U, isa).op, RvOpcode::Srai);  // c.srai x8, 0
-    EXPECT_EQ(prism::DecodeInstruction(0x802AU, isa).op, RvOpcode::Add);   // c.mv x0, x10
-    EXPECT_EQ(prism::DecodeInstruction(0x902AU, isa).op, RvOpcode::Add);   // c.add x0, x10
+    EXPECT_EQ(prism::DecodeInstruction(0x0005U, isa).op, RvOpcode::ADDI);  // c.nop 1
+    EXPECT_EQ(prism::DecodeInstruction(0x0081U, isa).op, RvOpcode::ADDI);  // c.addi x1, 0
+    EXPECT_EQ(prism::DecodeInstruction(0x507DU, isa).op, RvOpcode::ADDI);  // c.li x0, -1
+    EXPECT_EQ(prism::DecodeInstruction(0x6005U, isa).op, RvOpcode::LUI);   // c.lui x0, 1
+    EXPECT_EQ(prism::DecodeInstruction(0x0016U, isa).op, RvOpcode::SLLI);  // c.slli x0, 5
+    EXPECT_EQ(prism::DecodeInstruction(0x0082U, isa).op, RvOpcode::SLLI);  // c.slli x1, 0
+    EXPECT_EQ(prism::DecodeInstruction(0x8001U, isa).op, RvOpcode::SRLI);  // c.srli x8, 0
+    EXPECT_EQ(prism::DecodeInstruction(0x8401U, isa).op, RvOpcode::SRAI);  // c.srai x8, 0
+    EXPECT_EQ(prism::DecodeInstruction(0x802AU, isa).op, RvOpcode::ADD);   // c.mv x0, x10
+    EXPECT_EQ(prism::DecodeInstruction(0x902AU, isa).op, RvOpcode::ADD);   // c.add x0, x10
 }
 
 TEST(DecoderTest, IsaExtensionGatingAndDisjointTables) {
@@ -811,7 +811,7 @@ TEST(DecoderTest, IsaExtensionGatingAndDisjointTables) {
         no_m.Disable(IsaExt::M);
         const uint32_t mul_word = EncodeR(0x01U, 12, 11, 0U, 10, 0x33U);
         const DecodedInst inst = prism::DecodeInstruction(mul_word, no_m);
-        EXPECT_EQ(inst.op, RvOpcode::Illegal);
+        EXPECT_EQ(inst.op, RvOpcode::ILLEGAL);
         EXPECT_EQ(inst.len, 4U);
         EXPECT_EQ(inst.raw, mul_word);
     }
@@ -822,20 +822,20 @@ TEST(DecoderTest, IsaExtensionGatingAndDisjointTables) {
         no_a.Disable(IsaExt::A);
         const uint32_t lr_word = EncodeAmo(0x02U, true, false, 0, 11, 3U, 10);
         const DecodedInst inst = prism::DecodeInstruction(lr_word, no_a);
-        EXPECT_EQ(inst.op, RvOpcode::Illegal);
+        EXPECT_EQ(inst.op, RvOpcode::ILLEGAL);
         EXPECT_EQ(inst.raw, lr_word);
     }
 
     // Disabling Zicsr / Zifencei gates CSR ops / FENCE.I.
     {
         IsaConfig no_csr = DefaultRv64Isa();
-        no_csr.Disable(IsaExt::Zicsr);
+        no_csr.Disable(IsaExt::ZICSR);
         const uint32_t csrrw_word = EncodeI(0x300, 11, 1U, 10, 0x73U);
-        EXPECT_EQ(prism::DecodeInstruction(csrrw_word, no_csr).op, RvOpcode::Illegal);
+        EXPECT_EQ(prism::DecodeInstruction(csrrw_word, no_csr).op, RvOpcode::ILLEGAL);
 
         IsaConfig no_fencei = DefaultRv64Isa();
-        no_fencei.Disable(IsaExt::Zifencei);
-        EXPECT_EQ(prism::DecodeInstruction(0x0000100FU, no_fencei).op, RvOpcode::Illegal);
+        no_fencei.Disable(IsaExt::ZIFENCEI);
+        EXPECT_EQ(prism::DecodeInstruction(0x0000100FU, no_fencei).op, RvOpcode::ILLEGAL);
     }
 
     // Disabling C turns compressed instructions into Illegal with len == 2 and masked 16-bit raw.
@@ -843,7 +843,7 @@ TEST(DecoderTest, IsaExtensionGatingAndDisjointTables) {
         IsaConfig no_c = DefaultRv64Isa();
         no_c.Disable(IsaExt::C);
         const DecodedInst inst = prism::DecodeInstruction(0xBEEF157DU, no_c);  // c.addi x10, -1
-        EXPECT_EQ(inst.op, RvOpcode::Illegal);
+        EXPECT_EQ(inst.op, RvOpcode::ILLEGAL);
         EXPECT_EQ(inst.len, 2U);
         EXPECT_EQ(inst.raw, 0x157DU);
     }
@@ -854,20 +854,20 @@ TEST(DecoderTest, IsaExtensionGatingAndDisjointTables) {
         IsaConfig only_c;
         only_c.Enable(IsaExt::C);
         EXPECT_EQ(prism::DecodeInstruction(EncodeI(1, 0, 0U, 1, 0x13U), only_c).op,
-                  RvOpcode::Illegal);
+                  RvOpcode::ILLEGAL);
         const DecodedInst c_nop = prism::DecodeInstruction(0x0001U, only_c);
-        EXPECT_EQ(c_nop.op, RvOpcode::Illegal);
+        EXPECT_EQ(c_nop.op, RvOpcode::ILLEGAL);
         EXPECT_EQ(c_nop.len, 2U);
         EXPECT_EQ(c_nop.raw, 0x0001U);
 
         const DecodedInst non32 = prism::DecodeRv32(0x0001U);
-        EXPECT_EQ(non32.op, RvOpcode::Illegal);
+        EXPECT_EQ(non32.op, RvOpcode::ILLEGAL);
         EXPECT_EQ(non32.len, 4U);
     }
 
-    EXPECT_EQ(prism::RvOpcodeName(RvOpcode::Illegal), "illegal");
-    EXPECT_EQ(prism::RvOpcodeName(RvOpcode::SfenceVma), "sfence.vma");
-    EXPECT_EQ(prism::InstGroupName(InstGroup::Priv), "priv");
+    EXPECT_EQ(prism::RvOpcodeName(RvOpcode::ILLEGAL), "illegal");
+    EXPECT_EQ(prism::RvOpcodeName(RvOpcode::SFENCE_VMA), "sfence.vma");
+    EXPECT_EQ(prism::InstGroupName(InstGroup::PRIV), "priv");
 
     // Verify every entry across all 5 declarative tables is well-formed and pairwise disjoint.
     std::vector<DecodeEntry> all_entries;

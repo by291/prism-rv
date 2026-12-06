@@ -34,7 +34,7 @@ TEST(CsrTrapTest, MisaIsReadOnlyAndWritesAreSilentlyIgnored) {
     const IsaConfig isa = MakePhase1Isa();
     CsrBank csrs(isa);
     CpuState cpu{};
-    cpu.priv = PrivMode::Machine;
+    cpu.priv = PrivMode::MACHINE;
 
     const auto initial = csrs.Read(prism::csr::kMisa, cpu);
     ASSERT_TRUE(initial.ok);
@@ -48,7 +48,7 @@ TEST(CsrTrapTest, MisaIsReadOnlyAndWritesAreSilentlyIgnored) {
     EXPECT_EQ(csrs.Read(prism::csr::kMisa, cpu).value, isa.MisaValue());
 
     // Lower privilege modes cannot access `misa`.
-    cpu.priv = PrivMode::Supervisor;
+    cpu.priv = PrivMode::SUPERVISOR;
     EXPECT_FALSE(csrs.Read(prism::csr::kMisa, cpu).ok);
     EXPECT_FALSE(csrs.Write(prism::csr::kMisa, cpu, 0ULL, context_changed));
 }
@@ -57,7 +57,7 @@ TEST(CsrTrapTest, SstatusViewsAndMasksArchitecturalSubsetOfMstatus) {
     const IsaConfig isa = MakePhase1Isa();
     CsrBank csrs(isa);
     CpuState cpu{};
-    cpu.priv = PrivMode::Machine;
+    cpu.priv = PrivMode::MACHINE;
 
     // RV64 reset state fixes `UXL = 2` ([33:32]) and `SXL = 2` ([35:34]).
     const auto mstatus_init = csrs.Read(prism::csr::kMstatus, cpu);
@@ -75,7 +75,7 @@ TEST(CsrTrapTest, SstatusViewsAndMasksArchitecturalSubsetOfMstatus) {
     ASSERT_TRUE(csrs.Write(prism::csr::kMstatus, cpu, m_bits, context_changed));
     EXPECT_TRUE(context_changed);
 
-    cpu.priv = PrivMode::Supervisor;
+    cpu.priv = PrivMode::SUPERVISOR;
     const auto sstatus_before = csrs.Read(prism::csr::kSstatus, cpu);
     ASSERT_TRUE(sstatus_before.ok);
     EXPECT_EQ(sstatus_before.value, uint64_t{2} << 32);
@@ -91,7 +91,7 @@ TEST(CsrTrapTest, SstatusViewsAndMasksArchitecturalSubsetOfMstatus) {
                                       prism::csr::kSstatusMxr | (uint64_t{2} << 32);
     EXPECT_EQ(csrs.Read(prism::csr::kSstatus, cpu).value, expected_sstatus);
 
-    cpu.priv = PrivMode::Machine;
+    cpu.priv = PrivMode::MACHINE;
     const uint64_t mstatus_after = csrs.Read(prism::csr::kMstatus, cpu).value;
     EXPECT_EQ(mstatus_after & m_bits, m_bits);
     EXPECT_EQ((mstatus_after >> 34) & 0x3ULL, 2ULL);
@@ -112,18 +112,18 @@ TEST(CsrTrapTest, SstcTimerAndZicntrCounterenGating) {
     bool context_changed = false;
 
     // Before `menvcfg.STCE = 1`, `STIP` (bit 5) must NOT be asserted by `mtime >= stimecmp`.
-    cpu.priv = PrivMode::Machine;
+    cpu.priv = PrivMode::MACHINE;
     ASSERT_TRUE(csrs.Write(prism::csr::kStimecmp, cpu, 100ULL, context_changed));
     EXPECT_TRUE(context_changed);
     EXPECT_EQ(csrs.EffectiveMip() & prism::csr::kIrqStip, 0ULL);
 
     // S-mode cannot access `stimecmp` or `time` until `menvcfg.STCE = 1` and `mcounteren.TM = 1`.
-    cpu.priv = PrivMode::Supervisor;
+    cpu.priv = PrivMode::SUPERVISOR;
     EXPECT_FALSE(csrs.Read(prism::csr::kStimecmp, cpu).ok);
     EXPECT_FALSE(csrs.Read(prism::csr::kTime, cpu).ok);
 
     // Enable `menvcfg.STCE = 1` in M-mode; `mtime (500) >= stimecmp (100)` asserts `STIP`.
-    cpu.priv = PrivMode::Machine;
+    cpu.priv = PrivMode::MACHINE;
     context_changed = false;
     ASSERT_TRUE(csrs.Write(prism::csr::kMenvcfg, cpu, prism::csr::kMenvcfgStce, context_changed));
     EXPECT_TRUE(context_changed);
@@ -143,7 +143,7 @@ TEST(CsrTrapTest, SstcTimerAndZicntrCounterenGating) {
     // Enable `mcounteren.TM = 1` (bit 1); now S-mode can read `time` and `stimecmp`.
     ASSERT_TRUE(
         csrs.Write(prism::csr::kMcounteren, cpu, prism::csr::kCounterenTm, context_changed));
-    cpu.priv = PrivMode::Supervisor;
+    cpu.priv = PrivMode::SUPERVISOR;
     const auto s_time = csrs.Read(prism::csr::kTime, cpu);
     ASSERT_TRUE(s_time.ok);
     EXPECT_EQ(s_time.value, 1000ULL);
@@ -153,26 +153,26 @@ TEST(CsrTrapTest, SstcTimerAndZicntrCounterenGating) {
     EXPECT_FALSE(csrs.Write(prism::csr::kTime, cpu, 0ULL, context_changed));
 
     // U-mode requires BOTH `mcounteren.TM` and `scounteren.TM`.
-    cpu.priv = PrivMode::User;
+    cpu.priv = PrivMode::USER;
     EXPECT_FALSE(csrs.Read(prism::csr::kTime, cpu).ok);
-    cpu.priv = PrivMode::Supervisor;
+    cpu.priv = PrivMode::SUPERVISOR;
     ASSERT_TRUE(
         csrs.Write(prism::csr::kScounteren, cpu, prism::csr::kCounterenTm, context_changed));
-    cpu.priv = PrivMode::User;
+    cpu.priv = PrivMode::USER;
     const auto u_time = csrs.Read(prism::csr::kTime, cpu);
     ASSERT_TRUE(u_time.ok);
     EXPECT_EQ(u_time.value, 1000ULL);
 
     // Without `Sstc`, `stimecmp` is illegal even in M-mode.
     CsrBank no_sstc_csrs(IsaConfig::Parse("rv64imac_zicsr_zicntr"));
-    cpu.priv = PrivMode::Machine;
+    cpu.priv = PrivMode::MACHINE;
     EXPECT_FALSE(no_sstc_csrs.Read(prism::csr::kStimecmp, cpu).ok);
 }
 
 TEST(CsrTrapTest, ZeroDebugTriggerAndMinimalPmpStubs) {
     CsrBank csrs(MakePhase1Isa());
     CpuState cpu{};
-    cpu.priv = PrivMode::Machine;
+    cpu.priv = PrivMode::MACHINE;
     bool context_changed = false;
 
     // `tselect` and `tdata1` report zero hardware triggers and absorb writes without trapping.
@@ -194,7 +194,7 @@ TEST(CsrTrapTest, ZeroDebugTriggerAndMinimalPmpStubs) {
 
     // Odd `pmpcfg1` does not exist on RV64; S-mode cannot read PMP CSRs.
     EXPECT_FALSE(csrs.Read(0x3A1, cpu).ok);
-    cpu.priv = PrivMode::Supervisor;
+    cpu.priv = PrivMode::SUPERVISOR;
     EXPECT_FALSE(csrs.Read(prism::csr::kPmpcfg0, cpu).ok);
     EXPECT_FALSE(csrs.Read(prism::csr::kPmpaddr0, cpu).ok);
 }
@@ -202,7 +202,7 @@ TEST(CsrTrapTest, ZeroDebugTriggerAndMinimalPmpStubs) {
 TEST(CsrTrapTest, DelegatedEcallAndSretTransition) {
     CsrBank csrs(MakePhase1Isa());
     CpuState cpu{};
-    cpu.priv = PrivMode::Machine;
+    cpu.priv = PrivMode::MACHINE;
     bool context_changed = false;
 
     // Delegate S-mode `ecall` (bit 9) to S-mode and configure vectors.
@@ -212,14 +212,14 @@ TEST(CsrTrapTest, DelegatedEcallAndSretTransition) {
     ASSERT_TRUE(csrs.Write(prism::csr::kMstatus, cpu,
                            prism::csr::kMstatusSie | prism::csr::kMstatusMprv, context_changed));
 
-    cpu.priv = PrivMode::Supervisor;
+    cpu.priv = PrivMode::SUPERVISOR;
     cpu.pc = 0x80000124ULL;
     cpu.reservation_valid = true;
     cpu.reservation_paddr = 0x80004000ULL;
 
-    prism::TakeTrap(cpu, csrs, TrapCause::Exception(ExceptionCode::EnvironmentCallFromS));
+    prism::TakeTrap(cpu, csrs, TrapCause::Exception(ExceptionCode::ENVIRONMENT_CALL_FROM_S));
 
-    EXPECT_EQ(cpu.priv, PrivMode::Supervisor);
+    EXPECT_EQ(cpu.priv, PrivMode::SUPERVISOR);
     EXPECT_EQ(cpu.pc, 0x80001000ULL);
     EXPECT_FALSE(cpu.reservation_valid);
     EXPECT_EQ(csrs.Read(prism::csr::kSepc, cpu).value, 0x80000124ULL);
@@ -237,7 +237,7 @@ TEST(CsrTrapTest, DelegatedEcallAndSretTransition) {
     ASSERT_TRUE(prism::ExecSret(cpu, csrs));
 
     EXPECT_EQ(cpu.pc, 0x80000128ULL);
-    EXPECT_EQ(cpu.priv, PrivMode::Supervisor);
+    EXPECT_EQ(cpu.priv, PrivMode::SUPERVISOR);
     EXPECT_FALSE(cpu.reservation_valid);
 
     const uint64_t sstatus_after_sret = csrs.Read(prism::csr::kSstatus, cpu).value;
@@ -253,20 +253,20 @@ TEST(CsrTrapTest, SretAndMretIllegalConditionsAndTvmSatp) {
     bool context_changed = false;
 
     // `sret` in U-mode is illegal.
-    cpu.priv = PrivMode::User;
+    cpu.priv = PrivMode::USER;
     cpu.pc = 0x1000ULL;
     EXPECT_FALSE(prism::ExecSret(cpu, csrs));
-    EXPECT_EQ(cpu.priv, PrivMode::User);
+    EXPECT_EQ(cpu.priv, PrivMode::USER);
     EXPECT_EQ(cpu.pc, 0x1000ULL);
     EXPECT_FALSE(prism::ExecMret(cpu, csrs));
 
     // `sret` in S-mode when `mstatus.TSR == 1` is illegal.
-    cpu.priv = PrivMode::Machine;
+    cpu.priv = PrivMode::MACHINE;
     ASSERT_TRUE(csrs.Write(prism::csr::kMstatus, cpu,
                            prism::csr::kMstatusTsr | prism::csr::kMstatusTvm, context_changed));
     ASSERT_TRUE(csrs.Write(prism::csr::kSepc, cpu, 0x80000400ULL, context_changed));
 
-    cpu.priv = PrivMode::Supervisor;
+    cpu.priv = PrivMode::SUPERVISOR;
     cpu.pc = 0x80000800ULL;
     EXPECT_FALSE(prism::ExecSret(cpu, csrs));
     EXPECT_EQ(cpu.pc, 0x80000800ULL);
@@ -276,7 +276,7 @@ TEST(CsrTrapTest, SretAndMretIllegalConditionsAndTvmSatp) {
     EXPECT_FALSE(csrs.Write(prism::csr::kSatp, cpu, uint64_t{8} << 60, context_changed));
     EXPECT_FALSE(prism::ExecMret(cpu, csrs));
 
-    cpu.priv = PrivMode::Machine;
+    cpu.priv = PrivMode::MACHINE;
     context_changed = false;
     // Unsupported `satp.MODE = 9` (Sv48) is ignored per WARL; `MODE = 8` (Sv39) sticks.
     ASSERT_TRUE(csrs.Write(prism::csr::kSatp, cpu, uint64_t{9} << 60, context_changed));
@@ -289,13 +289,13 @@ TEST(CsrTrapTest, SretAndMretIllegalConditionsAndTvmSatp) {
     // `TSR == 1` does NOT trap `sret` when executed in M-mode.
     EXPECT_TRUE(prism::ExecSret(cpu, csrs));
     EXPECT_EQ(cpu.pc, 0x80000400ULL);
-    EXPECT_EQ(cpu.priv, PrivMode::User);
+    EXPECT_EQ(cpu.priv, PrivMode::USER);
 }
 
 TEST(CsrTrapTest, NonDelegatedTrapMretAndPendingInterruptPriority) {
     CsrBank csrs(MakePhase1Isa());
     CpuState cpu{};
-    cpu.priv = PrivMode::Machine;
+    cpu.priv = PrivMode::MACHINE;
     bool context_changed = false;
 
     // `medeleg` bit 11 (`EnvironmentCallFromM`) must remain hardwired 0.
@@ -316,12 +316,12 @@ TEST(CsrTrapTest, NonDelegatedTrapMretAndPendingInterruptPriority) {
     const auto top_irq = prism::CheckPendingInterrupt(cpu, csrs);
     ASSERT_TRUE(top_irq.has_value());
     EXPECT_TRUE(top_irq->is_interrupt);
-    EXPECT_EQ(top_irq->code, static_cast<uint64_t>(InterruptCode::MachineExternal));
+    EXPECT_EQ(top_irq->code, static_cast<uint64_t>(InterruptCode::MACHINE_EXTERNAL));
 
     // Take vectored `MEIP` in M-mode: jumps to `base + 4 * 11`.
     cpu.pc = 0x80000500ULL;
     prism::TakeTrap(cpu, csrs, *top_irq);
-    EXPECT_EQ(cpu.priv, PrivMode::Machine);
+    EXPECT_EQ(cpu.priv, PrivMode::MACHINE);
     EXPECT_EQ(cpu.pc, 0x80004000ULL + 4ULL * 11ULL);
     EXPECT_EQ(csrs.Read(prism::csr::kMepc, cpu).value, 0x80000500ULL);
     EXPECT_EQ(csrs.Read(prism::csr::kMcause, cpu).value, (uint64_t{1} << 63) | 11ULL);
@@ -330,7 +330,7 @@ TEST(CsrTrapTest, NonDelegatedTrapMretAndPendingInterruptPriority) {
 
     // `mret` back to M-mode preserves `MPRV`.
     ASSERT_TRUE(prism::ExecMret(cpu, csrs));
-    EXPECT_EQ(cpu.priv, PrivMode::Machine);
+    EXPECT_EQ(cpu.priv, PrivMode::MACHINE);
     EXPECT_EQ(cpu.pc, 0x80000500ULL);
     EXPECT_NE(csrs.Mstatus() & prism::csr::kMstatusMie, 0ULL);
     EXPECT_NE(csrs.Mstatus() & prism::csr::kMstatusMprv, 0ULL);
@@ -344,29 +344,29 @@ TEST(CsrTrapTest, NonDelegatedTrapMretAndPendingInterruptPriority) {
 
     EXPECT_FALSE(
         prism::CheckPendingInterrupt(cpu, csrs).has_value());    // Delegated to S, in M-mode.
-    cpu.priv = PrivMode::User;
+    cpu.priv = PrivMode::USER;
     const auto u_irq = prism::CheckPendingInterrupt(cpu, csrs);  // Enabled in U even if SIE==0.
     ASSERT_TRUE(u_irq.has_value());
-    EXPECT_EQ(u_irq->code, static_cast<uint64_t>(InterruptCode::SupervisorTimer));
+    EXPECT_EQ(u_irq->code, static_cast<uint64_t>(InterruptCode::SUPERVISOR_TIMER));
 
     // Verify `mret` returning to U-mode clears `MPRV`.
-    cpu.priv = PrivMode::Machine;
+    cpu.priv = PrivMode::MACHINE;
     ASSERT_TRUE(csrs.Write(prism::csr::kMstatus, cpu, prism::csr::kMstatusMprv, context_changed));
     ASSERT_TRUE(prism::ExecMret(cpu, csrs));
-    EXPECT_EQ(cpu.priv, PrivMode::User);
+    EXPECT_EQ(cpu.priv, PrivMode::USER);
     EXPECT_EQ(csrs.Mstatus() & prism::csr::kMstatusMprv, 0ULL);
 
     // Verify extensible custom CSR registration.
     uint64_t custom_backing = 42;
     csrs.RegisterCsr(CsrDescriptor{
         0x8F0,
-        PrivMode::Supervisor,
+        PrivMode::SUPERVISOR,
         false,
         std::nullopt,
         [&custom_backing](const CsrBank&, const CpuState&) { return custom_backing; },
         [&custom_backing](CsrBank&, CpuState&, uint64_t val) { custom_backing = val; },
     });
-    cpu.priv = PrivMode::Supervisor;
+    cpu.priv = PrivMode::SUPERVISOR;
     EXPECT_EQ(csrs.Read(0x8F0, cpu).value, 42ULL);
     ASSERT_TRUE(csrs.Write(0x8F0, cpu, 99ULL, context_changed));
     EXPECT_EQ(csrs.Read(0x8F0, cpu).value, 99ULL);
@@ -378,12 +378,12 @@ TEST(CsrTrapTest, SieSipDelegationMaskingCountersAndIalignEpc) {
     bool context_changed = false;
 
     // Delegate only `SSIP` (bit 1) and `STIP` (bit 5); `SEIP` (bit 9) remains undelegated.
-    cpu.priv = PrivMode::Machine;
+    cpu.priv = PrivMode::MACHINE;
     ASSERT_TRUE(csrs.Write(prism::csr::kMideleg, cpu, prism::csr::kIrqSsip | prism::csr::kIrqStip,
                            context_changed));
 
     // Attempting to enable all bits via `sie` updates only delegated bits `SSIE | STIE`.
-    cpu.priv = PrivMode::Supervisor;
+    cpu.priv = PrivMode::SUPERVISOR;
     ASSERT_TRUE(csrs.Write(prism::csr::kSie, cpu, ~uint64_t{0}, context_changed));
     EXPECT_EQ(csrs.Read(prism::csr::kSie, cpu).value, prism::csr::kIrqSsip | prism::csr::kIrqStip);
     EXPECT_EQ(csrs.Mie(), prism::csr::kIrqSsip | prism::csr::kIrqStip);
@@ -394,7 +394,7 @@ TEST(CsrTrapTest, SieSipDelegationMaskingCountersAndIalignEpc) {
     EXPECT_EQ(csrs.Read(prism::csr::kSip, cpu).value, prism::csr::kIrqSsip);
 
     // Hardware `SEIP` via `set_irq_bits` survives M-mode clearing software `mip`.
-    cpu.priv = PrivMode::Machine;
+    cpu.priv = PrivMode::MACHINE;
     csrs.SetIrqBits(prism::csr::kIrqSeip, true);
     ASSERT_TRUE(csrs.Write(prism::csr::kMip, cpu, 0ULL, context_changed));
     EXPECT_EQ(csrs.EffectiveMip(), prism::csr::kIrqSeip);
