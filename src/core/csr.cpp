@@ -40,9 +40,59 @@ constexpr uint64_t kMachineIrqMask =
 
 // `pmpcfg*` stores 8 bytes of `(L, reserved[6:5]=0, A[4:3], X, W, R)`.
 constexpr uint64_t kPmpcfgWritableMask = 0x9F9F9F9F9F9F9F9FULL;
+constexpr uint8_t kPmpcfgLockBit = 0x80U;
+constexpr uint8_t kPmpcfgAddrModeMask = 0x18U;
+constexpr uint8_t kPmpcfgAddrModeTor = 0x08U;
 
 // RV64 `pmpaddr*` stores 54 address bits `[55:2]` (bits `[63:54]` are WPRI 0).
 constexpr uint64_t kPmpaddrMask = (uint64_t{1} << 54) - 1ULL;
+
+// Writes an RV64 `pmpcfg*` register while preserving any byte whose `L` (Lock)
+// bit is already set (RISC-V Privileged Spec §3.7.1).
+void WritePmpcfgRespectingLock(uint64_t& cfg_reg, uint64_t val) noexcept {
+  const uint64_t sanitized = val & kPmpcfgWritableMask;
+  uint64_t next = cfg_reg;
+
+  for (unsigned byte_idx = 0U; byte_idx < 8U; ++byte_idx) {
+    const unsigned shift = byte_idx * 8U;
+    const uint8_t cur_byte = static_cast<uint8_t>((cfg_reg >> shift) & 0xFFULL);
+    if ((cur_byte & kPmpcfgLockBit) != 0U) {
+      continue;
+    }
+
+    const uint64_t lane_mask = 0xFFULL << shift;
+    next = (next & ~lane_mask) | (sanitized & lane_mask);
+  }
+
+  cfg_reg = next;
+}
+
+uint8_t ReadPmpcfgByte(uint64_t pmpcfg0, uint64_t pmpcfg2, std::size_t idx) noexcept {
+  const uint64_t reg = (idx < 8U) ? pmpcfg0 : pmpcfg2;
+  const unsigned shift = static_cast<unsigned>((idx % 8U) * 8U);
+  return static_cast<uint8_t>((reg >> shift) & 0xFFULL);
+}
+
+// RISC-V Privileged Spec §3.7.1: writes to `pmpaddr[i]` are ignored if entry
+// `i` is locked (`L=1`) OR if entry `i+1` is locked with `A == TOR` (because
+// `pmpaddr[i]` serves as the lower bound of TOR region `i+1`).
+bool IsPmpAddrLocked(uint64_t pmpcfg0, uint64_t pmpcfg2, std::size_t idx,
+                     std::size_t num_regions) noexcept {
+  const uint8_t self_cfg = ReadPmpcfgByte(pmpcfg0, pmpcfg2, idx);
+  if ((self_cfg & kPmpcfgLockBit) != 0U) {
+    return true;
+  }
+
+  if (idx + 1U < num_regions) {
+    const uint8_t next_cfg = ReadPmpcfgByte(pmpcfg0, pmpcfg2, idx + 1U);
+    if ((next_cfg & kPmpcfgLockBit) != 0U &&
+        (next_cfg & kPmpcfgAddrModeMask) == kPmpcfgAddrModeTor) {
+      return true;
+    }
+  }
+
+  return false;
+}
 
 bool IsContextChangingCsr(uint16_t addr) noexcept {
   switch (addr) {
@@ -773,18 +823,23 @@ void CsrBank::RegisterMachineCsrs() {
       false,
       std::nullopt,
       [](const CsrBank&, const CpuState& cpu) { return cpu.instret; },
-      [](CsrBank&, CpuState& cpu, uint64_t val) { cpu.instret = val; },
+      [](CsrBank& bank, CpuState& cpu, uint64_t val) {
+        // Keep `mcycle` (`cpu.instret + mcycle_offset_`) continuous across `minstret` writes.
+        bank.mcycle_offset_ += cpu.instret - val;
+        cpu.instret = val;
+      },
   });
 
   // Minimal Physical Memory Protection (PMP): even-numbered `pmpcfg0`/`pmpcfg2`
-  // plus `pmpaddr0..15` stored without enforcing sub-page SoftTLB checks.
+  // plus `pmpaddr0..15` with spec-compliant `L`-bit write locking (without
+  // enforcing sub-page SoftTLB checks).
   RegisterCsrUnchecked(CsrDescriptor{
       csr::kPmpcfg0,
       PrivMode::MACHINE,
       false,
       std::nullopt,
       [](const CsrBank& bank, const CpuState&) { return bank.pmpcfg0_; },
-      [](CsrBank& bank, CpuState&, uint64_t val) { bank.pmpcfg0_ = val & kPmpcfgWritableMask; },
+      [](CsrBank& bank, CpuState&, uint64_t val) { WritePmpcfgRespectingLock(bank.pmpcfg0_, val); },
   });
 
   RegisterCsrUnchecked(CsrDescriptor{
@@ -793,7 +848,7 @@ void CsrBank::RegisterMachineCsrs() {
       false,
       std::nullopt,
       [](const CsrBank& bank, const CpuState&) { return bank.pmpcfg2_; },
-      [](CsrBank& bank, CpuState&, uint64_t val) { bank.pmpcfg2_ = val & kPmpcfgWritableMask; },
+      [](CsrBank& bank, CpuState&, uint64_t val) { WritePmpcfgRespectingLock(bank.pmpcfg2_, val); },
   });
 
   for (std::size_t idx = 0; idx < kNumPmpRegions; ++idx) {
@@ -803,7 +858,12 @@ void CsrBank::RegisterMachineCsrs() {
         false,
         std::nullopt,
         [idx](const CsrBank& bank, const CpuState&) { return bank.pmpaddr_[idx]; },
-        [idx](CsrBank& bank, CpuState&, uint64_t val) { bank.pmpaddr_[idx] = val & kPmpaddrMask; },
+        [idx](CsrBank& bank, CpuState&, uint64_t val) {
+          if (IsPmpAddrLocked(bank.pmpcfg0_, bank.pmpcfg2_, idx, kNumPmpRegions)) {
+            return;
+          }
+          bank.pmpaddr_[idx] = val & kPmpaddrMask;
+        },
     });
   }
 

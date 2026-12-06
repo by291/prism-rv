@@ -695,4 +695,67 @@ TEST(CsrTrapTest, MipCsrrsCsrrcDoesNotLatchExternalSeip) {
   EXPECT_EQ(csrs.EffectiveMip(), 0ULL);
 }
 
+TEST(CsrTrapTest, WriteMinstretPreservesMcycle) {
+  const IsaConfig isa = IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+  CsrBank csrs(isa);
+  CpuState cpu{};
+  cpu.priv = PrivMode::MACHINE;
+  cpu.instret = 1000ULL;
+  bool ctx_changed = false;
+
+  ASSERT_EQ(csrs.Read(prism::csr::kMcycle, cpu).value, 1000ULL);
+  ASSERT_EQ(csrs.Read(prism::csr::kMinstret, cpu).value, 1000ULL);
+
+  // Overwriting `minstret` must adjust `mcycle_offset_` so `mcycle`/`cycle`
+  // remain continuous rather than jumping by the `minstret` write delta.
+  ASSERT_TRUE(csrs.Write(prism::csr::kMinstret, cpu, 50ULL, ctx_changed));
+  EXPECT_EQ(csrs.Read(prism::csr::kMinstret, cpu).value, 50ULL);
+  EXPECT_EQ(csrs.Read(prism::csr::kMcycle, cpu).value, 1000ULL);
+
+  // Subsequent instruction retirement advances both counters identically.
+  cpu.instret += 25ULL;
+  EXPECT_EQ(csrs.Read(prism::csr::kMinstret, cpu).value, 75ULL);
+  EXPECT_EQ(csrs.Read(prism::csr::kMcycle, cpu).value, 1025ULL);
+}
+
+TEST(CsrTrapTest, PmpLockPreventsCfgAndAddrOverwrite) {
+  const IsaConfig isa = IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+  CsrBank csrs(isa);
+  CpuState cpu{};
+  cpu.priv = PrivMode::MACHINE;
+  bool ctx_changed = false;
+
+  // Seed `pmpaddr0..2` and lock entry 0 (`L=1, A=NAPOT, R|W|X=1` -> `0x9F`).
+  constexpr uint16_t kPmpaddr1 = static_cast<uint16_t>(prism::csr::kPmpaddr0 + 1U);
+  constexpr uint16_t kPmpaddr2 = static_cast<uint16_t>(prism::csr::kPmpaddr0 + 2U);
+  ASSERT_TRUE(csrs.Write(prism::csr::kPmpaddr0, cpu, 0x1234ULL, ctx_changed));
+  ASSERT_TRUE(csrs.Write(kPmpaddr1, cpu, 0x5678ULL, ctx_changed));
+  ASSERT_TRUE(csrs.Write(kPmpaddr2, cpu, 0x9ABCULL, ctx_changed));
+  ASSERT_TRUE(csrs.Write(prism::csr::kPmpcfg0, cpu, 0x0000'0000'0000'009FULL, ctx_changed));
+
+  // Attempting to clear byte 0 (locked) while setting byte 1 (unlocked) to `0x0F`
+  // must preserve byte 0 and accept byte 1.
+  ASSERT_TRUE(csrs.Write(prism::csr::kPmpcfg0, cpu, 0x0000'0000'0000'0F00ULL, ctx_changed));
+  EXPECT_EQ(csrs.Read(prism::csr::kPmpcfg0, cpu).value & 0xFFFFULL, 0x0F9FULL);
+
+  // Locked `pmpaddr0` ignores writes, while unlocked `pmpaddr1` still accepts writes.
+  ASSERT_TRUE(csrs.Write(prism::csr::kPmpaddr0, cpu, 0xAAAAULL, ctx_changed));
+  EXPECT_EQ(csrs.Read(prism::csr::kPmpaddr0, cpu).value, 0x1234ULL);
+
+  // RISC-V Priv Spec §3.7.1: locking entry 2 with `A == TOR` (`0x88`) also locks
+  // `pmpaddr1` because `pmpaddr1` defines the lower bound of TOR region 2.
+  ASSERT_TRUE(csrs.Write(prism::csr::kPmpcfg0, cpu, 0x0000'0000'0088'0F9FULL, ctx_changed));
+  ASSERT_TRUE(csrs.Write(kPmpaddr1, cpu, 0xBBBBULL, ctx_changed));
+  EXPECT_EQ(csrs.Read(kPmpaddr1, cpu).value, 0x5678ULL);
+
+  // Locking entry 15 (`pmpcfg2` byte 7) must lock `pmpaddr15` without out-of-bounds checks.
+  const uint16_t kPmpaddr15 = static_cast<uint16_t>(prism::csr::kPmpaddr0 + 15U);
+  ASSERT_TRUE(csrs.Write(kPmpaddr15, cpu, 0x7777ULL, ctx_changed));
+  ASSERT_TRUE(csrs.Write(prism::csr::kPmpcfg2, cpu, 0x8FULL << 56, ctx_changed));
+  ASSERT_TRUE(csrs.Write(kPmpaddr15, cpu, 0x8888ULL, ctx_changed));
+  EXPECT_EQ(csrs.Read(kPmpaddr15, cpu).value, 0x7777ULL);
+  ASSERT_TRUE(csrs.Write(prism::csr::kPmpcfg2, cpu, 0ULL, ctx_changed));
+  EXPECT_EQ((csrs.Read(prism::csr::kPmpcfg2, cpu).value >> 56) & 0xFFULL, 0x8FULL);
+}
+
 }  // namespace
