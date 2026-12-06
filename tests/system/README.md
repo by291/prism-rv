@@ -25,13 +25,13 @@ git clone --depth 1 https://github.com/riscv-software-src/riscv-tests.git /tmp/p
 git -C /tmp/prism-rv-workloads/riscv-tests submodule update --init --recursive --depth 1
 ```
 
-Build the RV64 ISA suites (`rv64ui`, `rv64uc`, `rv64um`, `rv64ua`, `rv64si`, `rv64mi`). On toolchains with newlib (`riscv64-unknown-elf-gcc`):
+Build the RV64 ISA suites (`rv64ui`, `rv64uc`, `rv64um`, `rv64ua`, `rv64uf`, `rv64ud`, `rv64si`, `rv64mi`). On toolchains with newlib (`riscv64-unknown-elf-gcc`):
 
 ```bash
 cd /tmp/prism-rv-workloads/riscv-tests
 autoconf
 ./configure --prefix=/tmp/prism-rv-workloads/riscv-tests-install --with-xlen=64
-make -C isa -j"$(sysctl -n hw.ncpu)" XLEN=64 rv64ui rv64uc rv64um rv64ua rv64si rv64mi
+make -C isa -j"$(sysctl -n hw.ncpu)" XLEN=64 rv64ui rv64uc rv64um rv64ua rv64uf rv64ud rv64si rv64mi
 ```
 
 On macOS Homebrew bare-metal `riscv64-elf-gcc` (which omits newlib headers needed by `env/v/*.c` for `rv64ui-v-*`), provide minimal freestanding stub headers:
@@ -43,7 +43,7 @@ touch /tmp/prism-rv-workloads/stub-inc/ctype.h /tmp/prism-rv-workloads/stub-inc/
 make -C /tmp/prism-rv-workloads/riscv-tests/isa -j"$(sysctl -n hw.ncpu)" \
   XLEN=64 RISCV_PREFIX=riscv64-elf- \
   RISCV_GCC_OPTS="-static -mcmodel=medany -fvisibility=hidden -nostdlib -nostartfiles -ffreestanding -isystem /tmp/prism-rv-workloads/stub-inc" \
-  rv64ui rv64uc rv64um rv64ua rv64si rv64mi
+  rv64ui rv64uc rv64um rv64ua rv64uf rv64ud rv64si rv64mi
 ```
 
 ### Upstream MIT `xv6-riscv` (`CPUS=1`)

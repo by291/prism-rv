@@ -8,15 +8,17 @@ Each phase is designed to be **independently testable**, deliver a **concrete en
 flowchart LR
     P1["Phase 1 ✅<br/>xv6-riscv Single-Hart<br/>ARM64 JIT Baseline"]
     P2["Phase 2 ✅<br/>JIT Performance &<br/>Page-Granular Invalidation"]
-    P3["Phase 3<br/>Full RV64GC (F/D) &<br/>GDB Remote Stub"]
+    P3A["Phase 3A ✅<br/>Full RV64F/D &<br/>RV64GC Floating-Point"]
+    P3B["Phase 3B<br/>GDB Remote Stub"]
     P4["Phase 4<br/>Multi-Hart SMP<br/>(xv6 CPUS=3 / MTTCG)"]
     P5["Phase 5<br/>Linux + BusyBox<br/>Full-System Boot"]
     P6["Phase 6<br/>x86_64 Backend, Linux Host<br/>& Zbb/RVV Extensions"]
 
     P1 --> P2
-    P2 --> P3
-    P3 --> P4
-    P3 --> P5
+    P2 --> P3A
+    P3A --> P3B
+    P3B --> P4
+    P3B --> P5
     P4 --> P5
     P2 --> P6
 ```
@@ -57,19 +59,26 @@ flowchart LR
 
 ---
 
-## Phase 3 — Full `RV64GC` (`F`/`D` Floating-Point) & GDB Remote Stub *(Recommended Next)*
+## Phase 3A — Full `RV64GC` (`RV64F` + `RV64D` + `RV64C` Floating-Point) *(Completed ✅)*
 
-**Why here:** Stress-tests `prism-rv`'s modular ISA extensibility (`IsaConfig`, decode tables, per-extension translators, CSR registry), completes `RV64GC` required for Linux userland, and equips the emulator with an interactive kernel debugger *before* tackling SMP and Linux.
+- **Delivered:**
+  1. **Unified `vcpkg` Overlay Port (`berkeley-softfloat-riscv`)**: Packages `ucb-bar/berkeley-softfloat-3` (`source/RISCV/specialize.h` for canonical NaNs, after-rounding tininess, and RISC-V saturation, with `THREAD_LOCAL=__thread`) as a local `vcpkg` overlay port linked `PRIVATE` to `prism_runtime`.
+  2. **Architectural FP State & `mstatus.FS`/`SD`**: Added `fpr[32]` and `fcsr` to `CpuState`, `fflags`/`frm`/`fcsr` CSRs gated by `IsaExt::F` and `mstatus.FS != Off`, writable `mstatus.FS`/`sstatus.FS` + derived read-only `SD`, and `TbKey::flags` specialization (`fs_state` + `frm_invalid`) for zero-overhead `FS == Dirty` steady-state execution and compile-time `FS == Off` / invalid-`rm` trapping without flushing `SoftTlb`.
+  3. **Complete 66-Op Decoder, IR, & Hybrid ARM64 Lowering**: Added `kRvfTable` (30 ops), `kRvdTable` (32 ops), RV64C FP (`C.FLD`/`C.FSD`/`C.FLDSP`/`C.FSDSP` gated by `C+D`), flat IR `READ_FPR`/`WRITE_FPR` with `IrOptimizer` FPR coalescing (`f0..f31`), single-instruction ARM64 lowering for loads/stores/`FMV.*`/`FSGNJ*` (branchless NaN-unboxing on `.S`), and 5 SoftFloat-3 C-ABI helpers (`fp_arith`, `fp_fma`, `fp_cmp`, `fp_cvt`, `fp_mark_dirty`). Upgraded default `--isa` to `rv64gc_zicntr_sstc`.
+- **Verified Results:**
+  - C++ `gtest` unit + IR-vs-JIT differential tests (with `fpr[32]`/`fcsr`/`mstatus` parity): **100% pass** (zero warnings, zero `clang-format` violations, zero C++ exceptions in `src/`, zero `std::vector<bool>` in Phase 3A code).
+  - Official `riscv-tests` (all 11 ISA suites including `rv64uf-p/v-*` and `rv64ud-p/v-*`, `jit` + `ir-interp`): **427 / 427 pass** in **2.65 s**.
+  - Upstream MIT `xv6-riscv` (`CPUS=1`) under new default `rv64gc_zicntr_sstc`: boot + `usertests -q` 100% pass with zero regressions.
 
-- **Learning Focus:** IEEE-754 semantics (NaN-boxing, dynamic rounding `frm`, accrued exceptions `fflags`), ARM64 FP/NEON codegen, and the GDB Remote Serial Protocol (RSP).
+---
+
+## Phase 3B — GDB Remote Serial Protocol Stub *(Recommended Next)*
+
+**Why here:** Equips the emulator with an interactive kernel debugger *before* tackling multi-hart SMP and Linux kernel bring-up.
+
 - **Key Deliverables:**
-  1. **RV64F & RV64D Extensions**
-     - Add `double/uint64_t fpr[32]` and `fcsr` (`frm`/`fflags`) to `CpuState`, plus `mstatus.FS` (`Off`/`Initial`/`Clean`/`Dirty`) state tracking and illegal-instruction gating when `FS == Off`.
-     - Add `kRvfTable` / `kRvdTable` + `trans_rvf.cpp` / `trans_rvd.cpp` + FP IR ops (lowering common ops directly to ARM64 FP instructions via `asmjit::a64::Assembler` and delegating tricky rounding/classification corners to helpers first).
-  2. **GDB Remote Serial Protocol Stub (`--gdb <port>`)**
-     - TCP RSP server supporting `riscv64-elf-gdb` / `gdb-multiarch` / `lldb`: register read/write (XML target description for RV64GC + CSRs), guest virtual/physical memory inspection, software breakpoints (TB split at breakpoint PC), single-stepping (`max_tb_insns = 1`), and `Ctrl-C` halt.
+  - **GDB Remote Serial Protocol Stub (`--gdb <port>`)**: TCP RSP server supporting `riscv64-elf-gdb` / `gdb-multiarch` / `lldb`: register read/write (XML target description for RV64GC + CSRs), guest virtual/physical memory inspection, software breakpoints (TB split at breakpoint PC), single-stepping (`max_tb_insns = 1`), and `Ctrl-C` halt.
 - **Exit Criteria:**
-  - Official `rv64uf-p-*`, `rv64uf-v-*`, `rv64ud-p-*`, `rv64ud-v-*` pass in both `jit` and `ir-interp`.
   - Attach GDB to a running `xv6-riscv` kernel, set a breakpoint in `syscall()` / `scheduler()`, inspect backtrace and registers, single-step, and continue cleanly.
 
 ---

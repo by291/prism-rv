@@ -24,6 +24,10 @@ RISCV_TESTS_SUITES = (
     "rv64um-p-",
     "rv64ua-p-",
     "rv64uc-p-",
+    "rv64uf-p-",
+    "rv64uf-v-",
+    "rv64ud-p-",
+    "rv64ud-v-",
     "rv64mi-p-",
     "rv64si-p-",
 )

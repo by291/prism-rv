@@ -342,7 +342,7 @@ struct ExecEnv {
     int vaddr_flushes = 0;
     int all_tb_flushes = 0;
 
-    ExecEnv() {
+    explicit ExecEnv(IsaConfig cfg_isa = MakePhase1Isa()) : isa(cfg_isa) {
         env.csrs = &csrs;
         env.mmu = &mmu;
         env.tlb = &tlb;
@@ -384,6 +384,11 @@ void AssertStatesIdentical(const ExecEnv& ir_env, const ExecEnv& jit_env, const 
     for (size_t r = 0; r < prism::kNumGprs; ++r) {
         EXPECT_EQ(jit_env.cpu.gpr[r], ir_env.cpu.gpr[r]) << context << " gpr[" << r << "]";
     }
+    for (size_t r = 0; r < prism::kNumFprs; ++r) {
+        EXPECT_EQ(jit_env.cpu.fpr[r], ir_env.cpu.fpr[r]) << context << " fpr[" << r << "]";
+    }
+    EXPECT_EQ(jit_env.cpu.fcsr, ir_env.cpu.fcsr) << context << " fcsr";
+    EXPECT_EQ(jit_env.csrs.Mstatus(), ir_env.csrs.Mstatus()) << context << " mstatus";
     EXPECT_EQ(jit_env.cpu.pc, ir_env.cpu.pc) << context << " pc";
     EXPECT_EQ(jit_env.cpu.priv, ir_env.cpu.priv) << context << " priv";
     EXPECT_EQ(jit_env.cpu.instret, ir_env.cpu.instret) << context << " instret";
@@ -416,9 +421,10 @@ struct DiffResult {
 DiffResult RunAndCompare(const std::vector<uint8_t>& rv64_program_bytes,
                          const CpuState& initial_cpu,
                          const std::function<void(ExecEnv&)>& ram_setup = {},
-                         uint32_t max_tbs = 256, bool stop_on_trap = true) {
-    ExecEnv ir_env;
-    ExecEnv jit_env;
+                         uint32_t max_tbs = 256, bool stop_on_trap = true,
+                         IsaConfig cfg_isa = MakePhase1Isa()) {
+    ExecEnv ir_env(cfg_isa);
+    ExecEnv jit_env(cfg_isa);
 
     ir_env.cpu = initial_cpu;
     ir_env.cpu.machine_ptr = &ir_env.env;
@@ -1780,6 +1786,144 @@ TEST(IrVsJitDiffTest, LazyInstretOvershootNullTlbFallbackAndInlineStatsConfig) {
         ASSERT_TRUE(env_off.trampoline.Enter(env_off.cpu, tb_on.entry).IsOk());
         EXPECT_GT(env_off.cpu.tlb_hits, 0ULL);
         EXPECT_GT(env_off.cpu.indirect_cache_hits, 0ULL);
+    }
+}
+
+TEST(IrVsJitDiffTest, Rv64fLoadStoreMoveSignInjectAndUnboxParity) {
+    const IsaConfig gc_isa = IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+    constexpr Addr kDataAddr = kDramBase + 0x4000ULL;
+    constexpr Addr kCrossPageAddr = kDramBase + 0x4FFEULL;  // 2 bytes before page boundary!
+
+    std::vector<uint8_t> prog;
+    // Enable `mstatus.FS = Initial` (`0x2000`).
+    PushU32(prog, EncodeU(2U, 5, 0x37U));  // lui t0, 2
+    PushU32(prog, EncodeI(static_cast<int32_t>(prism::csr::kMstatus), 5, 2U, 0, 0x73U));  // csrs
+    // Aligned `flw f0, 0(a0)` (`f0` is read-write!), unaligned `flw f1, 1(a0)`,
+    // page-crossing `flw f2, 0(a1)`, and `fsw` back to DRAM.
+    PushU32(prog, EncodeI(0, 10, 2U, 0, 0x07U));   // flw f0, 0(a0)
+    PushU32(prog, EncodeI(1, 10, 2U, 1, 0x07U));   // flw f1, 1(a0)
+    PushU32(prog, EncodeI(0, 11, 2U, 2, 0x07U));   // flw f2, 0(a1)
+    PushU32(prog, EncodeS(16, 0, 10, 2U, 0x27U));  // fsw f0, 16(a0)
+    // `FMV.W.X` / `FMV.X.W` (raw low 32 bits, sign-extended) + `FSGNJ{,N,X}.S` on boxed & unboxed!
+    PushU32(prog, EncodeR(0x78U, 0, 12, 0U, 3, 0x53U));  // fmv.w.x f3, a2
+    PushU32(prog, EncodeR(0x70U, 0, 3, 0U, 13, 0x53U));  // fmv.x.w a3, f3
+    PushU32(prog, EncodeR(0x70U, 0, 4, 0U, 14, 0x53U));  // fmv.x.w a4, f4 (unboxed)
+    PushU32(prog, EncodeS(20, 4, 10, 2U, 0x27U));        // fsw f4, 20(a0) (raw)
+    PushU32(prog, EncodeR(0x10U, 3, 0, 0U, 5, 0x53U));   // fsgnj.s  f5, f0, f3
+    PushU32(prog, EncodeR(0x10U, 3, 0, 1U, 6, 0x53U));   // fsgnjn.s f6, f0, f3
+    PushU32(prog, EncodeR(0x10U, 3, 0, 2U, 7, 0x53U));   // fsgnjx.s f7, f0, f3
+    PushU32(prog, EncodeR(0x10U, 4, 4, 0U, 8, 0x53U));   // fsgnj.s  f8, f4, f4 (unbox->qNaN)
+    PushU32(prog, EncodeR(0x10U, 4, 0, 1U, 9, 0x53U));   // fsgnjn.s f9, f0, f4
+    PushU32(prog, 0x00000073U);                          // ecall
+
+    CpuState init{};
+    init.pc = kDramBase;
+    init.gpr[10] = kDataAddr;
+    init.gpr[11] = kCrossPageAddr;
+    init.gpr[12] = 0x1111'2222'BF80'0000ULL;  // low 32 = -1.0f
+    init.fpr[4] = 0x0000'0000'8000'5678ULL;   // intentionally unboxed!
+
+    auto setup = [](ExecEnv& e) {
+        ASSERT_TRUE(e.bus.WritePhys(kDataAddr, 4, 0x4049'0FDBULL));       // ~pi (f32)
+        ASSERT_TRUE(e.bus.WritePhys(kDataAddr + 4, 4, 0x1122'3344ULL));
+        ASSERT_TRUE(e.bus.WritePhys(kCrossPageAddr, 4, 0xC020'0000ULL));  // -2.5f across page!
+    };
+
+    (void)RunAndCompare(prog, init, setup, 64, true, gc_isa);
+}
+
+TEST(IrVsJitDiffTest, Rv64dAndRvcFpArithmeticFmaMinMaxCmpCvtParity) {
+    const IsaConfig gc_isa = IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+    constexpr Addr kDataAddr = kDramBase + 0x4000ULL;
+
+    auto encode_r4 = [](uint32_t rs3, uint32_t fmt, uint32_t rs2, uint32_t rs1, uint32_t rm,
+                        uint32_t rd, uint32_t opcode) -> uint32_t {
+        return ((rs3 & 0x1FU) << 27) | ((fmt & 0x3U) << 25) | ((rs2 & 0x1FU) << 20) |
+               ((rs1 & 0x1FU) << 15) | ((rm & 0x7U) << 12) | ((rd & 0x1FU) << 7) | (opcode & 0x7FU);
+    };
+
+    std::vector<uint8_t> prog;
+    // Enable `mstatus.FS = Initial`.
+    PushU32(prog, EncodeU(2U, 5, 0x37U));
+    PushU32(prog, EncodeI(static_cast<int32_t>(prism::csr::kMstatus), 5, 2U, 0, 0x73U));
+    // RV64C FP compressed loads/stores: `c.fldsp f0, 0(sp)`, `c.fld f8, 8(x10)`, `c.fsd f8,
+    // 16(x10)`, `c.fsdsp f0, 24(sp)`.
+    PushU16(prog, 0x2002U);  // c.fldsp f0, 0(sp)  (rd == f0!)
+    PushU16(prog, 0x2500U);  // c.fld   f8, 8(x10) (rs1'=2->x10, rd'=0->f8, imm=8)
+    PushU16(prog, 0xA900U);  // c.fsd   f8, 16(x10)
+    PushU16(prog, 0xAC02U);  // c.fsdsp f0, 24(sp)
+    // Arithmetic, FMA, FMIN/FMAX, FSGNJ.D, FEQ/FLT/FLE, FCLASS, and FCVT across all 5 RMs.
+    PushU32(prog, EncodeR(0x01U, 8, 0, 0U, 1, 0x53U));     // fadd.d   f1, f0, f8 (RNE)
+    PushU32(prog, EncodeR(0x05U, 8, 0, 1U, 2, 0x53U));     // fsub.d   f2, f0, f8 (RTZ)
+    PushU32(prog, EncodeR(0x09U, 8, 0, 2U, 3, 0x53U));     // fmul.d   f3, f0, f8 (RDN)
+    PushU32(prog, EncodeR(0x0DU, 8, 0, 3U, 4, 0x53U));     // fdiv.d   f4, f0, f8 (RUP)
+    PushU32(prog, EncodeR(0x2DU, 0, 1, 4U, 5, 0x53U));     // fsqrt.d  f5, f1     (RMM)
+    PushU32(prog, encode_r4(8, 1U, 1, 0, 0U, 6, 0x43U));   // fmadd.d  f6, f0, f1, f8
+    PushU32(prog, encode_r4(8, 1U, 1, 0, 0U, 7, 0x47U));   // fmsub.d  f7, f0, f1, f8
+    PushU32(prog, encode_r4(8, 1U, 1, 0, 0U, 9, 0x4BU));   // fnmsub.d f9, f0, f1, f8
+    PushU32(prog, encode_r4(8, 1U, 1, 0, 0U, 10, 0x4FU));  // fnmadd.d f10, f0, f1, f8
+    PushU32(prog, EncodeR(0x15U, 12, 11, 0U, 13, 0x53U));  // fmin.d   f13, -0.0, +0.0
+    PushU32(prog, EncodeR(0x15U, 12, 11, 1U, 14, 0x53U));  // fmax.d   f14, -0.0, +0.0
+    PushU32(prog, EncodeR(0x11U, 11, 0, 2U, 15, 0x53U));   // fsgnjx.d f15, f0, -0.0
+    PushU32(prog, EncodeR(0x51U, 8, 0, 2U, 11, 0x53U));    // feq.d    a1, f0, f8
+    PushU32(prog, EncodeR(0x51U, 8, 0, 1U, 12, 0x53U));    // flt.d    a2, f0, f8
+    PushU32(prog, EncodeR(0x51U, 8, 0, 0U, 13, 0x53U));    // fle.d    a3, f0, f8
+    PushU32(prog, EncodeR(0x71U, 0, 11, 1U, 14, 0x53U));   // fclass.d a4, -0.0
+    PushU32(prog, EncodeR(0x20U, 1, 5, 0U, 16, 0x53U));    // fcvt.s.d f16, f5
+    PushU32(prog, EncodeR(0x21U, 0, 16, 0U, 17, 0x53U));   // fcvt.d.s f17, f16
+    PushU32(prog, EncodeR(0x61U, 1, 18, 4U, 15, 0x53U));   // fcvt.wu.d a5, 2^31 (Sext32!)
+    PushU32(prog, EncodeR(0x69U, 2, 15, 0U, 19, 0x53U));   // fcvt.d.l  f19, a5
+    PushU32(prog, EncodeR(0x71U, 0, 19, 0U, 16, 0x53U));   // fmv.x.d   a6, f19
+    PushU32(prog, EncodeR(0x79U, 0, 16, 0U, 20, 0x53U));   // fmv.d.x   f20, a6
+    PushU32(prog, 0x00000073U);                            // ecall
+
+    CpuState init{};
+    init.pc = kDramBase;
+    init.gpr[2] = kDataAddr;                  // sp
+    init.gpr[10] = kDataAddr;                 // a0
+    init.fpr[11] = 0x8000'0000'0000'0000ULL;  // -0.0
+    init.fpr[12] = 0x0000'0000'0000'0000ULL;  // +0.0
+    init.fpr[18] = 0x41E0'0000'0000'0000ULL;  // 2147483648.0 (tests RV64 Sext32 on FCVT.WU.D)
+
+    auto setup = [](ExecEnv& e) {
+        ASSERT_TRUE(e.bus.WritePhys(kDataAddr, 8, 0x4004'0000'0000'0000ULL));      // 2.5
+        ASSERT_TRUE(e.bus.WritePhys(kDataAddr + 8, 8, 0x3FF8'0000'0000'0000ULL));  // 1.5
+    };
+
+    (void)RunAndCompare(prog, init, setup, 64, true, gc_isa);
+}
+
+TEST(IrVsJitDiffTest, Rv64fdFsLifecycleFaultingLoadAndDynamicFrmTrapParity) {
+    const IsaConfig gc_isa = IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+
+    // 1. Faulting `FLW` from unmapped address under `FS == Clean` must leave `FS == Clean`
+    //    identically in both IR interpreter and ARM64 JIT.
+    {
+        std::vector<uint8_t> prog;
+        PushU32(prog, EncodeU(4U, 5, 0x37U));         // lui t0, 4 (`0x4000` = FS Clean)
+        PushU32(prog, EncodeI(static_cast<int32_t>(prism::csr::kMstatus), 5, 1U, 0, 0x73U));
+        PushU32(prog, EncodeI(0, 10, 2U, 0, 0x07U));  // flw f0, 0(a0) -> unmapped fault!
+
+        CpuState init{};
+        init.pc = kDramBase;
+        init.gpr[10] = 0x5000'0000ULL;  // unmapped address
+
+        (void)RunAndCompare(prog, init, {}, 16, true, gc_isa);
+    }
+
+    // 2. Dynamic `frm = 5` causes `IllegalInstruction` on `FADD.D` with `rm = 7 (DYN)`.
+    {
+        std::vector<uint8_t> prog;
+        PushU32(prog, EncodeU(2U, 5, 0x37U));  // FS = Initial
+        PushU32(prog, EncodeI(static_cast<int32_t>(prism::csr::kMstatus), 5, 2U, 0, 0x73U));
+        PushU32(prog,
+                EncodeI(static_cast<int32_t>(prism::csr::kFrm), 5, 5U, 0, 0x73U));  // csrrwi frm, 5
+        PushU32(prog, EncodeR(0x01U, 1, 0, 7U, 2, 0x53U));  // fadd.d f2, f0, f1 (DYN -> trap!)
+
+        CpuState init{};
+        init.pc = kDramBase;
+
+        (void)RunAndCompare(prog, init, {}, 16, true, gc_isa);
     }
 }
 
