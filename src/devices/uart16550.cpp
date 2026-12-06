@@ -19,15 +19,18 @@ constexpr bool IsValidAccessSize(uint8_t size) noexcept {
 Uart16550::Uart16550(Plic& plic, uint32_t irq) : plic_(plic), irq_(irq) {}
 
 void Uart16550::SetTxCallback(std::function<void(uint8_t)> cb) {
+  std::lock_guard<std::mutex> lock(mu_);
   tx_callback_ = std::move(cb);
 }
 
 void Uart16550::PushRxByte(uint8_t byte) {
+  std::lock_guard<std::mutex> lock(mu_);
   rx_fifo_.push_back(byte);
-  UpdateIrq();
+  UpdateIrqLocked();
 }
 
-void Uart16550::UpdateIrq() noexcept {
+void Uart16550::UpdateIrqLocked() {
+  // Strict lock hierarchy: `Uart16550::mu_` -> `Plic::mu_` (never reversed).
   plic_.SetIrq(irq_, RxIrqPending() || TxIrqPending());
 }
 
@@ -35,6 +38,8 @@ uint64_t Uart16550::Read(uint64_t offset, uint8_t size) {
   if (!IsValidAccessSize(size) || offset >= 8ULL) {
     return 0ULL;
   }
+
+  std::lock_guard<std::mutex> lock(mu_);
 
   switch (offset) {
     case kRegRbrThrDll: {
@@ -46,7 +51,7 @@ uint64_t Uart16550::Read(uint64_t offset, uint8_t size) {
       }
       const uint8_t byte = rx_fifo_.front();
       rx_fifo_.pop_front();
-      UpdateIrq();
+      UpdateIrqLocked();
       return static_cast<uint64_t>(byte);
     }
 
@@ -62,7 +67,7 @@ uint64_t Uart16550::Read(uint64_t offset, uint8_t size) {
       if (TxIrqPending()) {
         // Reading `IIR` clears `thre_ip_` only when THRE is the reported interrupt.
         thre_ip_ = false;
-        UpdateIrq();
+        UpdateIrqLocked();
         return static_cast<uint64_t>(fifo_bits | 0x02U);
       }
       return static_cast<uint64_t>(fifo_bits | 0x01U);
@@ -96,65 +101,73 @@ void Uart16550::Write(uint64_t offset, uint8_t size, uint64_t value) {
   }
 
   const uint8_t val = static_cast<uint8_t>(value & 0xFFULL);
+  std::function<void(uint8_t)> tx_cb;
 
-  switch (offset) {
-    case kRegRbrThrDll:
-      if (DlabEnabled()) {
-        dll_ = val;
-        return;
-      }
-      if (tx_callback_) {
-        tx_callback_(val);
-      }
-      // Transmission completes synchronously, so `THR` immediately becomes empty
-      // and latches a `THRE` edge for `IER.TX_ENABLE` consumers such as `xv6`.
-      thre_ip_ = true;
-      UpdateIrq();
-      return;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
 
-    case kRegIerDlm: {
-      if (DlabEnabled()) {
-        dlm_ = val;
-        return;
-      }
-      const uint8_t old_ier = ier_;
-      ier_ = val & 0x0FU;
-      if ((ier_ & kIerTxEnable) == 0U) {
-        thre_ip_ = false;
-      } else if ((old_ier & kIerTxEnable) == 0U) {
+    switch (offset) {
+      case kRegRbrThrDll:
+        if (DlabEnabled()) {
+          dll_ = val;
+          return;
+        }
+        tx_cb = tx_callback_;
+        // Transmission completes synchronously, so `THR` immediately becomes empty
+        // and latches a `THRE` edge for `IER.TX_ENABLE` consumers such as `xv6`.
         thre_ip_ = true;
+        UpdateIrqLocked();
+        break;
+
+      case kRegIerDlm: {
+        if (DlabEnabled()) {
+          dlm_ = val;
+          return;
+        }
+        const uint8_t old_ier = ier_;
+        ier_ = val & 0x0FU;
+        if ((ier_ & kIerTxEnable) == 0U) {
+          thre_ip_ = false;
+        } else if ((old_ier & kIerTxEnable) == 0U) {
+          thre_ip_ = true;
+        }
+        UpdateIrqLocked();
+        return;
       }
-      UpdateIrq();
-      return;
+
+      case kRegIirFcr:
+        fifo_enabled_ = (val & kFcrFifoEnable) != 0U;
+        if ((val & kFcrClearRx) != 0U) {
+          rx_fifo_.clear();
+          UpdateIrqLocked();
+        }
+        return;
+
+      case kRegLcr:
+        lcr_ = val;
+        return;
+
+      case kRegMcr:
+        mcr_ = val;
+        return;
+
+      case kRegLsr:
+      case kRegMsr:
+        // `LSR` and `MSR` are read-only status registers.
+        return;
+
+      case kRegScr:
+        scr_ = val;
+        return;
+
+      default:
+        return;
     }
+  }
 
-    case kRegIirFcr:
-      fifo_enabled_ = (val & kFcrFifoEnable) != 0U;
-      if ((val & kFcrClearRx) != 0U) {
-        rx_fifo_.clear();
-        UpdateIrq();
-      }
-      return;
-
-    case kRegLcr:
-      lcr_ = val;
-      return;
-
-    case kRegMcr:
-      mcr_ = val;
-      return;
-
-    case kRegLsr:
-    case kRegMsr:
-      // `LSR` and `MSR` are read-only status registers.
-      return;
-
-    case kRegScr:
-      scr_ = val;
-      return;
-
-    default:
-      return;
+  // Invoke host stdout/TX callback outside `mu_` to avoid blocking other harts.
+  if (tx_cb) {
+    tx_cb(val);
   }
 }
 

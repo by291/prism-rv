@@ -5,6 +5,7 @@
 #include "devices/virtio_blk.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -42,6 +43,7 @@ VirtioBlk::VirtioBlk(AddressSpace& bus, Plic& plic, uint32_t irq,
     : bus_(bus), plic_(plic), irq_(irq), on_code_page_write_(std::move(on_code_page_write)) {}
 
 bool VirtioBlk::AttachImage(const std::string& path) {
+  std::lock_guard<std::mutex> lock(mu_);
   std::fstream stream(path, std::ios::in | std::ios::out | std::ios::binary);
   if (!stream.is_open()) {
     return false;
@@ -60,6 +62,7 @@ bool VirtioBlk::AttachImage(const std::string& path) {
 }
 
 void VirtioBlk::AttachMemoryImage(std::vector<uint8_t> data) {
+  std::lock_guard<std::mutex> lock(mu_);
   if (file_stream_.is_open()) {
     file_stream_.close();
   }
@@ -340,6 +343,9 @@ void VirtioBlk::ProcessQueue() {
       break;
     }
 
+    // Release barrier ensures DMA payload and `used.ring` entry become visible
+    // to remote harts strictly before `used.idx` advances.
+    std::atomic_thread_fence(std::memory_order_release);
     const uint16_t next_used_idx = static_cast<uint16_t>(used_idx + 1U);
     if (!DmaWrite(queue_device_ + 2ULL, &next_used_idx, sizeof(next_used_idx))) {
       break;
@@ -357,6 +363,8 @@ uint64_t VirtioBlk::Read(uint64_t offset, uint8_t size) {
   if (!IsValidAccessSize(size) || offset >= kSize) {
     return 0ULL;
   }
+
+  std::lock_guard<std::mutex> lock(mu_);
 
   // Device-specific config space (`0x100..0x107`: 64-bit `capacity` in sectors).
   if (offset >= kRegConfigBase) {
@@ -406,6 +414,8 @@ void VirtioBlk::Write(uint64_t offset, uint8_t size, uint64_t value) {
   if (size != 4U || (offset & 3ULL) != 0ULL || offset >= kRegConfigBase) {
     return;
   }
+
+  std::lock_guard<std::mutex> lock(mu_);
 
   const uint32_t val32 = static_cast<uint32_t>(value);
 

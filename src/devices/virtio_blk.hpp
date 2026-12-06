@@ -31,6 +31,7 @@
 #include <cstdint>
 #include <fstream>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -146,6 +147,7 @@ class VirtioBlk final : public Device {
   Plic& plic_;
   uint32_t irq_ = kDefaultIrq;
   std::function<void(uint64_t paddr)> on_code_page_write_;
+  mutable std::mutex mu_;
 
   // Backing storage (either `mem_image_` or `file_stream_` is active).
   std::vector<uint8_t> mem_image_;

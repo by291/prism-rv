@@ -1,11 +1,13 @@
 // =============================================================================
-// devices/clint.cpp — Core Local Interruptor (CLINT) Implementation
+// devices/clint.cpp — Multi-Hart Core Local Interruptor (CLINT) Implementation
 // =============================================================================
 
 #include "devices/clint.hpp"
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
+#include <utility>
 
 namespace prism {
 namespace {
@@ -48,8 +50,35 @@ void WriteRegSlice(uint64_t& reg, uint64_t reg_offset, uint8_t size, uint64_t va
 
 }  // namespace
 
+Clint::Clint(uint32_t num_harts, std::function<void(uint32_t hart_id)> on_ipi_wake)
+    : num_harts_(std::clamp<uint32_t>(num_harts, 1U, kMaxHarts)),
+      on_ipi_wake_(std::move(on_ipi_wake)) {
+  for (uint32_t h = 0U; h < kMaxHarts; ++h) {
+    msip_[h].store(0U, std::memory_order_relaxed);
+    mtimecmp_[h].store(std::numeric_limits<uint64_t>::max(), std::memory_order_relaxed);
+  }
+}
+
+void Clint::SetIpiWakeCallback(std::function<void(uint32_t hart_id)> cb) {
+  std::lock_guard<std::mutex> lock(mu_);
+  on_ipi_wake_ = std::move(cb);
+}
+
 void Clint::AdvanceTicks(uint64_t ticks) noexcept {
-  mtime_ += ticks;
+  if (ticks == 0ULL) {
+    return;
+  }
+  mtime_.fetch_add(ticks, std::memory_order_acq_rel);
+}
+
+void Clint::AdvanceTo(uint64_t target_mtime) noexcept {
+  uint64_t cur = mtime_.load(std::memory_order_acquire);
+  while (cur < target_mtime) {
+    if (mtime_.compare_exchange_weak(cur, target_mtime, std::memory_order_acq_rel,
+                                     std::memory_order_acquire)) {
+      return;
+    }
+  }
 }
 
 uint64_t Clint::Read(uint64_t offset, uint8_t size) {
@@ -57,16 +86,25 @@ uint64_t Clint::Read(uint64_t offset, uint8_t size) {
     return 0ULL;
   }
 
-  if (offset >= kMsipOffset && offset < kMsipOffset + 4ULL) {
-    return ReadRegSlice(static_cast<uint64_t>(msip_), offset - kMsipOffset, size, 4ULL);
+  const uint64_t msip_end = kMsipOffset + static_cast<uint64_t>(num_harts_) * 4ULL;
+  if (offset >= kMsipOffset && offset < msip_end) {
+    const uint64_t rel = offset - kMsipOffset;
+    const uint32_t hart = static_cast<uint32_t>(rel / 4ULL);
+    const uint64_t val = static_cast<uint64_t>(msip_[hart].load(std::memory_order_acquire));
+    return ReadRegSlice(val, rel % 4ULL, size, 4ULL);
   }
 
-  if (offset >= kMtimecmpOffset && offset < kMtimecmpOffset + 8ULL) {
-    return ReadRegSlice(mtimecmp_, offset - kMtimecmpOffset, size, 8ULL);
+  const uint64_t mtimecmp_end = kMtimecmpOffset + static_cast<uint64_t>(num_harts_) * 8ULL;
+  if (offset >= kMtimecmpOffset && offset < mtimecmp_end) {
+    const uint64_t rel = offset - kMtimecmpOffset;
+    const uint32_t hart = static_cast<uint32_t>(rel / 8ULL);
+    const uint64_t val = mtimecmp_[hart].load(std::memory_order_acquire);
+    return ReadRegSlice(val, rel % 8ULL, size, 8ULL);
   }
 
   if (offset >= kMtimeOffset && offset < kMtimeOffset + 8ULL) {
-    return ReadRegSlice(mtime_, offset - kMtimeOffset, size, 8ULL);
+    const uint64_t val = mtime_.load(std::memory_order_acquire);
+    return ReadRegSlice(val, offset - kMtimeOffset, size, 8ULL);
   }
 
   return 0ULL;
@@ -77,21 +115,47 @@ void Clint::Write(uint64_t offset, uint8_t size, uint64_t value) {
     return;
   }
 
-  if (offset >= kMsipOffset && offset < kMsipOffset + 4ULL) {
-    uint64_t reg = static_cast<uint64_t>(msip_);
-    WriteRegSlice(reg, offset - kMsipOffset, size, value, 4ULL);
-    // Only bit 0 of `msip[0]` is implemented; upper 31 bits are RAZ/WI.
-    msip_ = static_cast<uint32_t>(reg & 1ULL);
-    return;
+  std::function<void(uint32_t)> wake_cb;
+  uint32_t wake_hart = 0U;
+  bool should_wake = false;
+
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+
+    const uint64_t msip_end = kMsipOffset + static_cast<uint64_t>(num_harts_) * 4ULL;
+    if (offset >= kMsipOffset && offset < msip_end) {
+      const uint64_t rel = offset - kMsipOffset;
+      const uint32_t hart = static_cast<uint32_t>(rel / 4ULL);
+      uint64_t reg = static_cast<uint64_t>(msip_[hart].load(std::memory_order_relaxed));
+      WriteRegSlice(reg, rel % 4ULL, size, value, 4ULL);
+
+      // Only bit 0 of `msip[h]` is implemented; upper 31 bits are RAZ/WI.
+      const uint32_t next_msip = static_cast<uint32_t>(reg & 1ULL);
+      msip_[hart].store(next_msip, std::memory_order_release);
+      if (next_msip != 0U && on_ipi_wake_) {
+        wake_cb = on_ipi_wake_;
+        wake_hart = hart;
+        should_wake = true;
+      }
+    } else {
+      const uint64_t mtimecmp_end = kMtimecmpOffset + static_cast<uint64_t>(num_harts_) * 8ULL;
+      if (offset >= kMtimecmpOffset && offset < mtimecmp_end) {
+        const uint64_t rel = offset - kMtimecmpOffset;
+        const uint32_t hart = static_cast<uint32_t>(rel / 8ULL);
+        uint64_t reg = mtimecmp_[hart].load(std::memory_order_relaxed);
+        WriteRegSlice(reg, rel % 8ULL, size, value, 8ULL);
+        mtimecmp_[hart].store(reg, std::memory_order_release);
+      } else if (offset >= kMtimeOffset && offset < kMtimeOffset + 8ULL) {
+        uint64_t reg = mtime_.load(std::memory_order_relaxed);
+        WriteRegSlice(reg, offset - kMtimeOffset, size, value, 8ULL);
+        mtime_.store(reg, std::memory_order_release);
+      }
+    }
   }
 
-  if (offset >= kMtimecmpOffset && offset < kMtimecmpOffset + 8ULL) {
-    WriteRegSlice(mtimecmp_, offset - kMtimecmpOffset, size, value, 8ULL);
-    return;
-  }
-
-  if (offset >= kMtimeOffset && offset < kMtimeOffset + 8ULL) {
-    WriteRegSlice(mtime_, offset - kMtimeOffset, size, value, 8ULL);
+  // Invoke wake callback strictly outside `mu_` to avoid lock-order inversion.
+  if (should_wake) {
+    wake_cb(wake_hart);
   }
 }
 

@@ -1,11 +1,13 @@
 // =============================================================================
-// devices/plic.cpp — RISC-V Platform-Level Interrupt Controller Implementation
+// devices/plic.cpp — Multi-Hart RISC-V PLIC Implementation
 // =============================================================================
 
 #include "devices/plic.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <cstdint>
+#include <utility>
 
 namespace prism {
 namespace {
@@ -26,25 +28,53 @@ void SetIrqBit(std::array<uint32_t, Plic::kNumWords>& words, uint32_t irq, bool 
 
 }  // namespace
 
-void Plic::SetIrq(uint32_t irq, bool level) noexcept {
+Plic::Plic(uint32_t num_harts, std::function<void()> on_irq_wake)
+    : num_harts_(std::clamp<uint32_t>(num_harts, 1U, kMaxHarts)),
+      num_contexts_(num_harts_ * 2U),
+      on_irq_wake_(std::move(on_irq_wake)) {
+  for (uint32_t ctx = 0U; ctx < kMaxContexts; ++ctx) {
+    context_pending_[ctx].store(false, std::memory_order_relaxed);
+  }
+}
+
+void Plic::SetIrqWakeCallback(std::function<void()> cb) {
+  std::lock_guard<std::mutex> lock(mu_);
+  on_irq_wake_ = std::move(cb);
+}
+
+void Plic::SetIrq(uint32_t irq, bool level) {
   if (irq == 0U || irq >= kMaxIrqs) {
     return;
   }
 
-  SetIrqBit(level_words_, irq, level);
-  if (level) {
-    // Only latch pending when the gateway is not already waiting for `COMPLETE`.
-    if (!TestIrqBit(claimed_words_, irq)) {
-      SetIrqBit(pending_words_, irq, true);
+  std::function<void()> wake_cb;
+  bool should_wake = false;
+
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+
+    SetIrqBit(level_words_, irq, level);
+    if (level) {
+      // Only latch pending when the gateway is not already waiting for `COMPLETE`.
+      if (!TestIrqBit(claimed_words_, irq)) {
+        SetIrqBit(pending_words_, irq, true);
+      }
+    } else {
+      SetIrqBit(pending_words_, irq, false);
     }
-  } else {
-    SetIrqBit(pending_words_, irq, false);
+
+    if (UpdateContextOutputsLocked() && on_irq_wake_) {
+      wake_cb = on_irq_wake_;
+      should_wake = true;
+    }
   }
 
-  UpdateContextOutputs();
+  if (should_wake) {
+    wake_cb();
+  }
 }
 
-uint32_t Plic::HighestPendingIrq(uint32_t ctx) const noexcept {
+uint32_t Plic::HighestPendingIrqLocked(uint32_t ctx) const noexcept {
   uint32_t best_irq = 0U;
   uint32_t best_prio = thresholds_[ctx];
 
@@ -66,25 +96,25 @@ uint32_t Plic::HighestPendingIrq(uint32_t ctx) const noexcept {
   return best_irq;
 }
 
-uint32_t Plic::ClaimIrq(uint32_t ctx) noexcept {
-  const uint32_t best_irq = HighestPendingIrq(ctx);
+uint32_t Plic::ClaimIrqLocked(uint32_t ctx) noexcept {
+  const uint32_t best_irq = HighestPendingIrqLocked(ctx);
   if (best_irq != 0U) {
     SetIrqBit(pending_words_, best_irq, false);
     SetIrqBit(claimed_words_, best_irq, true);
-    UpdateContextOutputs();
+    (void)UpdateContextOutputsLocked();
   }
 
   return best_irq;
 }
 
-void Plic::CompleteIrq(uint32_t ctx, uint32_t irq) noexcept {
+bool Plic::CompleteIrqLocked(uint32_t ctx, uint32_t irq) noexcept {
   if (irq == 0U || irq >= kMaxIrqs) {
-    return;
+    return false;
   }
 
   // RISC-V PLIC Spec §8: ignore completion if `irq` is not enabled for `ctx`.
   if (!TestIrqBit(enable_words_[ctx], irq)) {
-    return;
+    return false;
   }
 
   SetIrqBit(claimed_words_, irq, false);
@@ -93,19 +123,28 @@ void Plic::CompleteIrq(uint32_t ctx, uint32_t irq) noexcept {
     SetIrqBit(pending_words_, irq, true);
   }
 
-  UpdateContextOutputs();
+  return UpdateContextOutputsLocked();
 }
 
-void Plic::UpdateContextOutputs() noexcept {
-  for (uint32_t ctx = 0U; ctx < kNumContexts; ++ctx) {
-    context_pending_[ctx] = HighestPendingIrq(ctx) != 0U;
+bool Plic::UpdateContextOutputsLocked() noexcept {
+  bool any_rose = false;
+  for (uint32_t ctx = 0U; ctx < num_contexts_; ++ctx) {
+    const bool prev = context_pending_[ctx].load(std::memory_order_relaxed);
+    const bool next = HighestPendingIrqLocked(ctx) != 0U;
+    context_pending_[ctx].store(next, std::memory_order_release);
+    if (!prev && next) {
+      any_rose = true;
+    }
   }
+  return any_rose;
 }
 
 uint64_t Plic::Read(uint64_t offset, uint8_t size) {
   if (size != 4U || (offset & 3ULL) != 0ULL || offset >= kSize) {
     return 0ULL;
   }
+
+  std::lock_guard<std::mutex> lock(mu_);
 
   // Priority array: `0x000000..0x000FFC` (1024 x 4-byte entries).
   if (offset < kPriorityBase + static_cast<uint64_t>(kMaxIrqs) * 4ULL) {
@@ -120,7 +159,7 @@ uint64_t Plic::Read(uint64_t offset, uint8_t size) {
   }
 
   // Per-context enable bits: `0x002000 + ctx * 0x80`.
-  const uint64_t enable_end = kEnableBase + static_cast<uint64_t>(kNumContexts) * kEnableStride;
+  const uint64_t enable_end = kEnableBase + static_cast<uint64_t>(num_contexts_) * kEnableStride;
   if (offset >= kEnableBase && offset < enable_end) {
     const uint64_t rel = offset - kEnableBase;
     const uint32_t ctx = static_cast<uint32_t>(rel / kEnableStride);
@@ -129,7 +168,7 @@ uint64_t Plic::Read(uint64_t offset, uint8_t size) {
   }
 
   // Per-context threshold (`+0x000`) and claim (`+0x004`): `0x200000 + ctx * 0x1000`.
-  const uint64_t context_end = kContextBase + static_cast<uint64_t>(kNumContexts) * kContextStride;
+  const uint64_t context_end = kContextBase + static_cast<uint64_t>(num_contexts_) * kContextStride;
   if (offset >= kContextBase && offset < context_end) {
     const uint64_t rel = offset - kContextBase;
     const uint32_t ctx = static_cast<uint32_t>(rel / kContextStride);
@@ -138,7 +177,7 @@ uint64_t Plic::Read(uint64_t offset, uint8_t size) {
       return static_cast<uint64_t>(thresholds_[ctx]);
     }
     if (ctx_off == 0x4ULL) {
-      return static_cast<uint64_t>(ClaimIrq(ctx));
+      return static_cast<uint64_t>(ClaimIrqLocked(ctx));
     }
   }
 
@@ -151,47 +190,65 @@ void Plic::Write(uint64_t offset, uint8_t size, uint64_t value) {
   }
 
   const uint32_t val32 = static_cast<uint32_t>(value);
+  std::function<void()> wake_cb;
+  bool should_wake = false;
 
-  // Priority array: IRQ 0 is hardwired to 0.
-  if (offset < kPriorityBase + static_cast<uint64_t>(kMaxIrqs) * 4ULL) {
-    const uint32_t irq = static_cast<uint32_t>((offset - kPriorityBase) / 4ULL);
-    if (irq != 0U) {
-      priorities_[irq] = val32;
-      UpdateContextOutputs();
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+
+    // Priority array: IRQ 0 is hardwired to 0.
+    if (offset < kPriorityBase + static_cast<uint64_t>(kMaxIrqs) * 4ULL) {
+      const uint32_t irq = static_cast<uint32_t>((offset - kPriorityBase) / 4ULL);
+      if (irq != 0U) {
+        priorities_[irq] = val32;
+        if (UpdateContextOutputsLocked() && on_irq_wake_) {
+          wake_cb = on_irq_wake_;
+          should_wake = true;
+        }
+      }
+    } else if (offset >= kPendingBase &&
+               offset < kPendingBase + static_cast<uint64_t>(kNumWords) * 4ULL) {
+      // Pending array (`0x001000..0x00107C`) is read-only.
+    } else {
+      // Per-context enable bits: `0x002000 + ctx * 0x80`.
+      const uint64_t enable_end =
+          kEnableBase + static_cast<uint64_t>(num_contexts_) * kEnableStride;
+      if (offset >= kEnableBase && offset < enable_end) {
+        const uint64_t rel = offset - kEnableBase;
+        const uint32_t ctx = static_cast<uint32_t>(rel / kEnableStride);
+        const uint32_t word_idx = static_cast<uint32_t>((rel % kEnableStride) / 4ULL);
+        enable_words_[ctx][word_idx] = (word_idx == 0U) ? (val32 & ~uint32_t{1}) : val32;
+        if (UpdateContextOutputsLocked() && on_irq_wake_) {
+          wake_cb = on_irq_wake_;
+          should_wake = true;
+        }
+      } else {
+        // Per-context threshold (`+0x000`) and complete (`+0x004`): `0x200000 + ctx * 0x1000`.
+        const uint64_t context_end =
+            kContextBase + static_cast<uint64_t>(num_contexts_) * kContextStride;
+        if (offset >= kContextBase && offset < context_end) {
+          const uint64_t rel = offset - kContextBase;
+          const uint32_t ctx = static_cast<uint32_t>(rel / kContextStride);
+          const uint64_t ctx_off = rel % kContextStride;
+          if (ctx_off == 0x0ULL) {
+            thresholds_[ctx] = val32;
+            if (UpdateContextOutputsLocked() && on_irq_wake_) {
+              wake_cb = on_irq_wake_;
+              should_wake = true;
+            }
+          } else if (ctx_off == 0x4ULL) {
+            if (CompleteIrqLocked(ctx, val32) && on_irq_wake_) {
+              wake_cb = on_irq_wake_;
+              should_wake = true;
+            }
+          }
+        }
+      }
     }
-    return;
   }
 
-  // Pending array (`0x001000..0x00107C`) is read-only.
-  if (offset >= kPendingBase && offset < kPendingBase + static_cast<uint64_t>(kNumWords) * 4ULL) {
-    return;
-  }
-
-  // Per-context enable bits: `0x002000 + ctx * 0x80`.
-  const uint64_t enable_end = kEnableBase + static_cast<uint64_t>(kNumContexts) * kEnableStride;
-  if (offset >= kEnableBase && offset < enable_end) {
-    const uint64_t rel = offset - kEnableBase;
-    const uint32_t ctx = static_cast<uint32_t>(rel / kEnableStride);
-    const uint32_t word_idx = static_cast<uint32_t>((rel % kEnableStride) / 4ULL);
-    enable_words_[ctx][word_idx] = (word_idx == 0U) ? (val32 & ~uint32_t{1}) : val32;
-    UpdateContextOutputs();
-    return;
-  }
-
-  // Per-context threshold (`+0x000`) and complete (`+0x004`): `0x200000 + ctx * 0x1000`.
-  const uint64_t context_end = kContextBase + static_cast<uint64_t>(kNumContexts) * kContextStride;
-  if (offset >= kContextBase && offset < context_end) {
-    const uint64_t rel = offset - kContextBase;
-    const uint32_t ctx = static_cast<uint32_t>(rel / kContextStride);
-    const uint64_t ctx_off = rel % kContextStride;
-    if (ctx_off == 0x0ULL) {
-      thresholds_[ctx] = val32;
-      UpdateContextOutputs();
-      return;
-    }
-    if (ctx_off == 0x4ULL) {
-      CompleteIrq(ctx, val32);
-    }
+  if (should_wake) {
+    wake_cb();
   }
 }
 

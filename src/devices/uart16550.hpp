@@ -29,6 +29,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <mutex>
 
 #include "devices/device.hpp"
 #include "devices/plic.hpp"
@@ -77,10 +78,11 @@ class Uart16550 final : public Device {
   bool DlabEnabled() const noexcept { return (lcr_ & kLcrDlab) != 0U; }
   bool RxIrqPending() const noexcept { return (ier_ & kIerRxEnable) != 0U && !rx_fifo_.empty(); }
   bool TxIrqPending() const noexcept { return (ier_ & kIerTxEnable) != 0U && thre_ip_; }
-  void UpdateIrq() noexcept;
+  void UpdateIrqLocked();
 
   Plic& plic_;
   uint32_t irq_ = kDefaultIrq;
+  mutable std::mutex mu_;
   std::function<void(uint8_t)> tx_callback_;
 
   std::deque<uint8_t> rx_fifo_;

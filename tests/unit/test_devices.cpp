@@ -708,4 +708,78 @@ TEST(DevicesTest, SifiveTestPoweroffPassFailResetAndRead) {
   EXPECT_EQ(exit_codes[3], 0);
 }
 
+TEST(DevicesTest, MultiHartClintMsipMtimecmpAdvanceToAndIpiWake) {
+  std::vector<uint32_t> woken_harts;
+  Clint clint(/*num_harts=*/4U, [&](uint32_t hart_id) { woken_harts.push_back(hart_id); });
+
+  // Each hart starts with `msip == 0` and `mtimecmp == UINT64_MAX`.
+  for (uint32_t h = 0U; h < 4U; ++h) {
+    EXPECT_FALSE(clint.MsipPending(h));
+    EXPECT_FALSE(clint.MtipPending(h));
+  }
+
+  // Write `msip[2] = 1` at `kMsipOffset + 2 * 4` -> wakes hart 2 only.
+  clint.Write(Clint::kMsipOffset + 8ULL, 4, 1ULL);
+  EXPECT_FALSE(clint.MsipPending(0U));
+  EXPECT_FALSE(clint.MsipPending(1U));
+  EXPECT_TRUE(clint.MsipPending(2U));
+  EXPECT_FALSE(clint.MsipPending(3U));
+  ASSERT_EQ(woken_harts.size(), 1U);
+  EXPECT_EQ(woken_harts[0], 2U);
+
+  // Clearing `msip[2] = 0` must not fire a spurious IPI wake.
+  clint.Write(Clint::kMsipOffset + 8ULL, 4, 0ULL);
+  EXPECT_FALSE(clint.MsipPending(2U));
+  EXPECT_EQ(woken_harts.size(), 1U);
+
+  // Independent `mtimecmp[h]` registers at `0x4000 + 8 * h` and monotonic `AdvanceTo`.
+  clint.Write(Clint::kMtimecmpOffset + 0ULL, 8, 100ULL);
+  clint.Write(Clint::kMtimecmpOffset + 8ULL, 8, 50ULL);
+  clint.Write(Clint::kMtimecmpOffset + 24ULL, 8, 200ULL);
+
+  clint.AdvanceTo(60ULL);
+  EXPECT_EQ(clint.Mtime(), 60ULL);
+  EXPECT_FALSE(clint.MtipPending(0U));
+  EXPECT_TRUE(clint.MtipPending(1U));
+  EXPECT_FALSE(clint.MtipPending(3U));
+
+  // `AdvanceTo` with a smaller timestamp must NEVER move `mtime` backwards.
+  clint.AdvanceTo(10ULL);
+  EXPECT_EQ(clint.Mtime(), 60ULL);
+
+  clint.AdvanceTo(100ULL);
+  EXPECT_TRUE(clint.MtipPending(0U));
+  EXPECT_TRUE(clint.MtipPending(1U));
+  EXPECT_FALSE(clint.MtipPending(3U));
+}
+
+TEST(DevicesTest, MultiHartPlicContextsClaimCompleteAndWakeCallback) {
+  uint32_t wake_count = 0U;
+  Plic plic(/*num_harts=*/4U, [&]() { ++wake_count; });
+
+  // Configure IRQ 10 priority = 1; enable ONLY on Hart 2 S-mode context (`2*2 + 1 = 5`).
+  constexpr uint32_t kHart2SCtx = 5U;
+  plic.Write(10ULL * 4ULL, 4, 1ULL);
+  plic.Write(Plic::kEnableBase + kHart2SCtx * Plic::kEnableStride, 4, 1ULL << 10);
+  plic.Write(Plic::kContextBase + kHart2SCtx * Plic::kContextStride, 4, 0ULL);
+
+  plic.SetIrq(10U, true);
+  EXPECT_FALSE(plic.SeipPending(0U));
+  EXPECT_FALSE(plic.SeipPending(1U));
+  EXPECT_TRUE(plic.SeipPending(2U));
+  EXPECT_FALSE(plic.MeipPending(2U));
+  EXPECT_FALSE(plic.SeipPending(3U));
+  EXPECT_GE(wake_count, 1U);
+
+  // Hart 0 claiming returns 0; Hart 2 S-mode claiming returns IRQ 10.
+  EXPECT_EQ(plic.Read(Plic::kContextBase + 1ULL * Plic::kContextStride + 4ULL, 4), 0ULL);
+  EXPECT_EQ(plic.Read(Plic::kContextBase + kHart2SCtx * Plic::kContextStride + 4ULL, 4), 10ULL);
+  EXPECT_FALSE(plic.SeipPending(2U));
+
+  // Complete on Hart 2 S-mode while line is lowered clears cleanly.
+  plic.SetIrq(10U, false);
+  plic.Write(Plic::kContextBase + kHart2SCtx * Plic::kContextStride + 4ULL, 4, 10ULL);
+  EXPECT_FALSE(plic.SeipPending(2U));
+}
+
 }  // namespace
