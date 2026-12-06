@@ -156,6 +156,9 @@ add_library(prism_jit STATIC
   src/jit/reg_alloc.cpp
   src/jit/tb_cache.cpp
   src/jit/arm64/arm64_backend.cpp
+  src/jit/arm64/arm64_folding.cpp
+  src/jit/arm64/arm64_lower.cpp
+  src/jit/arm64/arm64_stubs.cpp
   src/jit/arm64/trampoline.cpp
 )
 target_link_libraries(prism_jit
