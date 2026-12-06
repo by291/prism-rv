@@ -102,6 +102,8 @@ target_link_libraries(prism_devices
   PRIVATE
     prism_warnings
 )
+# VirtIO ring indices use `std::atomic_ref<uint16_t>` over `uint8_t`-backed DRAM.
+target_compile_options(prism_devices PRIVATE -fno-strict-aliasing)
 
 # Modular RISC-V frontend (RVC expander, declarative 32-bit decode tables,
 # per-extension IR translators, and TB translation driver).
@@ -140,6 +142,9 @@ target_link_libraries(prism_runtime
     prism_mmu
     prism_warnings
 )
+# RV64A AMO and LR/SC helpers use `std::atomic_ref<uint32_t/uint64_t>` over
+# `uint8_t`-backed guest DRAM.
+target_compile_options(prism_runtime PRIVATE -fno-strict-aliasing)
 
 # Target-agnostic linear-scan register allocator and JIT compilation backend.
 add_library(prism_jit STATIC
@@ -219,6 +224,7 @@ target_link_libraries(prism-rv PRIVATE
 )
 
 enable_testing()
+include(GoogleTest)
 
 add_executable(prism_unit_tests
   tests/unit/test_chaining.cpp
@@ -247,7 +253,7 @@ target_link_libraries(prism_unit_tests PRIVATE
   GTest::gtest_main
 )
 
-add_test(NAME prism_unit_tests COMMAND prism_unit_tests)
+gtest_discover_tests(prism_unit_tests)
 
 add_executable(prism_diff_tests
   tests/diff/test_ir_vs_jit.cpp
@@ -261,4 +267,4 @@ target_link_libraries(prism_diff_tests PRIVATE
   GTest::gtest_main
 )
 
-add_test(NAME prism_diff_tests COMMAND prism_diff_tests)
+gtest_discover_tests(prism_diff_tests)
