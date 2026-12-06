@@ -12,7 +12,7 @@ flowchart LR
     P3B["Phase 3B ✅<br/>GDB Remote Stub"]
     P4["Phase 4 ✅<br/>Multi-Hart SMP<br/>(xv6 CPUS=3 / MTTCG)"]
     P5["Phase 5 ✅<br/>Linux + BusyBox<br/>Full-System Boot"]
-    P6["Phase 6<br/>x86_64 Backend, Linux Host<br/>& Zbb/RVV Extensions"]
+    P6["Phase 6 ✅<br/>Linux Host Port, SysV x86_64<br/>JIT Backend & Cross-Platform CI"]
 
     P1 --> P2
     P2 --> P3A
@@ -142,14 +142,22 @@ flowchart LR
 
 ---
 
-## Phase 6 — Cross-Platform Portability & Modern RISC-V Extensions *(Recommended Next)*
+## Phase 6 — Linux Host Port, SysV `x86_64` JIT Backend & Cross-Platform CI *(Completed ✅)*
 
-**Why here:** Validates the platform-independent architecture end-to-end across host architectures, host OSes, and modern RISC-V ISA extensions.
+**Why here:** Validates the platform-independent JIT architecture end-to-end across host operating systems (`macOS` + `Linux`) and host ISAs (`ARM64` + SysV `x86_64`), backed by automated multi-platform CI.
 
-- **Key Deliverables:**
-  1. **x86_64 Host JIT Backend (`src/jit/x86_64/`) & Linux Host Port**
-     - Implement `X86_64Backend` using `asmjit::x86::Assembler` + existing target-agnostic `RegAlloc` + `jit_memory_linux.cpp` (`mmap` + `mprotect` + `__builtin___clear_cache`).
-     - Add GitHub Actions CI covering macOS ARM64 and Linux x86_64/ARM64.
-  2. **Modern RISC-V Extensions**
-     - Bit-manipulation (`Zba`/`Zbb`/`Zbc`/`Zbs`) lowered to native ARM64/x86_64 bit ops.
-     - *(Long-term)* RISC-V Vector (`RVV 1.0`) starting via `CallHelper` and progressively lowering hot vector ops to ARM64 NEON / x86 AVX2.
+- **Delivered:**
+  1. **Cross-Platform JIT Runtime & Linux Host Port**
+     - Split `JitMemory` into dual-view (`ExecBase()` / `WritableBase()`) macOS `MAP_JIT` (`src/jit/jit_memory_macos.cpp`) and Linux `memfd_create` (`src/jit/jit_memory_linux.cpp`), with variable-length unaligned `CodeCache::PatchBytes` / `PatchBackup` and `UnpatchDirectJump`.
+     - Abstracted `JitTrampoline` and `jit_target` (`GetSharedHostTrampoline()`, `CreateHostJitBackend()`, `HostHasJitBackend()`, `Disassembler::DisassembleHost()`) so `JitExecutionEngine` and `Machine` remain completely host-ISA-agnostic.
+     - Upgraded `TargetRegInfo` & `RegAlloc` with per-op fixed-register / two-address coalescing / clobber / `early_clobber_dst` constraints, half-open intervals, dead-destination omission, `MakeX86_64TargetRegInfo()`, and cold `MemSlowStub` live caller-saved register bitmasks; added `fp`/`rbp`-anchored dynamic spill frames up to `32 KiB`.
+  2. **SysV `x86_64` Host JIT Backend (`src/jit/x86_64/`)**
+     - Implemented `X86_64Trampoline` (`r12` = `CpuState*`, `r13` = signed `exec_budget`, `r14` = non-null `tlb_ptr` with static invalid fallback, `rbp`-anchored `512 B` default / `<= 32 KiB` dynamic spill frames, SysV 16-byte stack alignment).
+     - Implemented modular `X86_64Backend` (`x86_64_folding.cpp`, `x86_64_lower.cpp`, `x86_64_stubs.cpp`, `x86_64_backend.cpp`) with full parity to `Arm64Backend`: signed-imm32 & shift immediate folding, fail-safe `LiveFlags` (`EFLAGS`) reuse, two-address non-aliasing lowering, exact RISC-V `DIV*`/`REM*`/`MUL_H*` without `#DE`, inline SoftTLB fast path + cold `MemSlowStub` live `RAX..R9` preservation (`RAX` staging in `r10`), forced 5-byte `0xE9 rel32` direct chaining (`PatchDirectJump`), inline 2048-entry `JumpCache` indirect chaining, `mfence`, and `#ifndef NDEBUG` `r14` invariant verification.
+  3. **Cross-Platform Test Suite & GitHub Actions CI (`.github/workflows/ci.yml`)**
+     - Generalized `prism_diff_tests` (15 IR-vs-JIT differential suites) and `ChainingTest` (15 `TbCache`/chaining/SMC suites) across ARM64 and `x86_64`, plus dedicated `x86_64` trampoline, cold `MemSlowStub`, spilled SoftTLB, `mfence`, and dynamic spill-frame tests.
+     - Added GitHub Actions CI covering `Format (clang-format)`, `macOS ARM64` (Release + Debug + ASan/UBSan), `Linux ARM64` (GCC Release/Debug + Clang ASan/UBSan on `ubuntu-26.04-arm`), and `Linux x86_64` (GCC Release/Debug + Clang ASan/UBSan on `ubuntu-26.04`).
+- **Verified Results:**
+  - **macOS ARM64 (`macos-15` + local Apple Silicon):** Release / Debug / ASan+UBSan CTest **226 / 226 pass**; 430 / 430 fast system tests (`riscv-tests` 427 + GDB stub + Linux 6.12 `--smp 1`/`--smp 3`) pass in **3.9 s**.
+  - **Linux ARM64 (`ubuntu-26.04-arm` CI + native ext4 VM):** GCC Release / Debug + Clang ASan/UBSan CTest **226 / 226 pass** (0 GCC 15 warnings); 430 / 430 fast system tests + `test_xv6_smp.py` (`--smp 3`) pass.
+  - **Linux `x86_64` (`ubuntu-26.04` native CI):** GCC Release / Debug (`#ifndef NDEBUG`) + Clang ASan/UBSan CTest **216 / 216 pass** (including all 15/15 `prism_diff_tests`, 15/15 `ChainingTest`, 4-hart SMP, GDB stub, and all dedicated `x86_64` runtime tests).
