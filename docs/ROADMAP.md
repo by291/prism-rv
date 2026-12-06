@@ -103,7 +103,10 @@ flowchart LR
 - **Verified Results:**
   - C++ `gtest` unit + SMP integration tests (4-hart `amoadd`/`amoswap` spinlock/`lr`+`sc` contention in `JIT` & `IR_INTERP`, 3-hart CLINT IPI `WFI` wakeups, live cross-hart SMC without `fence.i`, atomic PTE A/D stress, multi-hart CLINT/PLIC): **100% pass** (0 warnings, `clang-format` clean, 0 C++ exceptions in `src/`).
   - Official `riscv-tests`: **427 / 427 pass**; GDB stub regression (`tests/system/test_gdb_stub.py`, `--smp 1`): **pass**.
-  - Unmodified upstream `xv6-riscv` with **`--smp 3`** (`tests/system/test_xv6_smp.py`): boots all 3 harts (`hart 0`, `hart 1 starting`, `hart 2 starting`), passes **`usertests -q` twice back-to-back AND full `usertests` (`ALL TESTS PASSED`)** in **80.5 s** total with zero deadlocks, panics, or `CodeCache` flush storms.
+  - Unmodified upstream `xv6-riscv` with **`--smp 3`** (`tests/system/test_xv6_smp.py`): boots all 3 harts (`hart 0`, `hart 1 starting`, `hart 2 starting`), passes **`usertests -q` twice back-to-back AND full `usertests` (`ALL TESTS PASSED`)** in **75.2 s** total with zero deadlocks, panics, or `CodeCache` flush storms.
+  - Head-to-head SMP benchmark on Apple Silicon (`prism-rv --smp 3` vs. `qemu-system-riscv64 -smp 3` MTTCG, via `tests/system/benchmark_qemu.py --smp 3`):
+    - `xv6-riscv` `usertests -q` (`31.5B` guest insns): **14.13 s (`2,233 MIPS`)** vs. QEMU **42.82 s** — **`0.33x` wall time (3.03× faster than QEMU MTTCG)**, `0` `CodeCache` flushes.
+    - Full `xv6-riscv` `usertests` (`85.8B` guest insns): **45.24 s (`1,898 MIPS`)** vs. QEMU **145.62 s** — **`0.31x` wall time (3.22× faster than QEMU MTTCG)**, `0` `CodeCache` flushes (`14,310` page invalidations).
 
 ---
 

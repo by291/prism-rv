@@ -181,6 +181,7 @@ def run_prism_xv6(
     run_usertests: bool,
     quick_usertests: bool,
     inline_stats: bool,
+    smp: int,
     timeout: float,
 ) -> RunResult:
     kernel = xv6_dir / "kernel" / "kernel"
@@ -194,6 +195,8 @@ def run_prism_xv6(
             str(kernel),
             "--drive",
             str(disk_copy),
+            "--smp",
+            str(smp),
             "--stats",
         ]
         if inline_stats:
@@ -239,6 +242,7 @@ def run_qemu_xv6(
     xv6_dir: Path,
     run_usertests: bool,
     quick_usertests: bool,
+    smp: int,
     timeout: float,
 ) -> RunResult:
     kernel = xv6_dir / "kernel" / "kernel"
@@ -257,7 +261,7 @@ def run_qemu_xv6(
             "-m",
             "128M",
             "-smp",
-            "1",
+            str(smp),
             "-nographic",
             "-global",
             "virtio-mmio.force-legacy=false",
@@ -401,12 +405,22 @@ def main() -> int:
         help="Benchmark workload (default: usertests)",
     )
     parser.add_argument(
+        "--smp",
+        type=int,
+        default=1,
+        help="Number of RISC-V harts for xv6 benchmarks (1..8, default: 1)",
+    )
+    parser.add_argument(
         "--inline-stats",
         action="store_true",
         help="Pass --inline-stats to prism-rv to record SoftTLB/JumpCache hit counters",
     )
     parser.add_argument("--timeout", type=float, default=900.0, help="Per-run timeout in seconds")
     args = parser.parse_args()
+
+    if not 1 <= args.smp <= 8:
+        print(f"Error: --smp must be in range 1..8 (got {args.smp})", file=sys.stderr)
+        return 1
 
     if not args.prism_rv.is_file():
         print(f"Error: prism-rv binary not found at {args.prism_rv}", file=sys.stderr)
@@ -459,27 +473,30 @@ def main() -> int:
     run_usertests = args.workload in ("usertests", "usertests-q")
     quick_usertests = args.workload == "usertests-q"
 
-    print(f"Running prism-rv ({args.workload})...", flush=True)
+    print(f"Running prism-rv ({args.workload}, smp={args.smp})...", flush=True)
     prism_res = run_prism_xv6(
         args.prism_rv,
         xv6_dir,
         run_usertests,
         quick_usertests,
         args.inline_stats,
+        args.smp,
         args.timeout,
     )
 
     qemu_res = None
     if shutil.which(args.qemu) or os.path.isfile(args.qemu):
-        print(f"Running qemu-system-riscv64 ({args.workload})...", flush=True)
-        qemu_res = run_qemu_xv6(args.qemu, xv6_dir, run_usertests, quick_usertests, args.timeout)
+        print(f"Running qemu-system-riscv64 ({args.workload}, smp={args.smp})...", flush=True)
+        qemu_res = run_qemu_xv6(
+            args.qemu, xv6_dir, run_usertests, quick_usertests, args.smp, args.timeout
+        )
     else:
         print(
             f"Warning: qemu-system-riscv64 not found at {args.qemu}; skipping QEMU run.",
             file=sys.stderr,
         )
 
-    print_report(f"xv6-riscv {args.workload}", prism_res, qemu_res)
+    print_report(f"xv6-riscv {args.workload}, smp={args.smp}", prism_res, qemu_res)
     return 0
 
 
