@@ -84,8 +84,27 @@ uint64_t Uart16550::Read(uint64_t offset, uint8_t size) {
       return static_cast<uint64_t>(kLsrThre | kLsrTemt | dr);
     }
 
-    case kRegMsr:
+    case kRegMsr: {
+      if ((mcr_ & kMcrLoop) != 0U) {
+        // In NS16550A loopback mode (probed by Linux `serial8250` autoconfig),
+        // MCR control outputs feed directly back into the upper nibble of MSR.
+        uint8_t loop_msr = 0U;
+        if ((mcr_ & kMcrRts) != 0U) {
+          loop_msr |= kMsrCts;
+        }
+        if ((mcr_ & kMcrDtr) != 0U) {
+          loop_msr |= kMsrDsr;
+        }
+        if ((mcr_ & kMcrOut1) != 0U) {
+          loop_msr |= kMsrRi;
+        }
+        if ((mcr_ & kMcrOut2) != 0U) {
+          loop_msr |= kMsrDcd;
+        }
+        return static_cast<uint64_t>(loop_msr);
+      }
       return static_cast<uint64_t>(msr_);
+    }
 
     case kRegScr:
       return static_cast<uint64_t>(scr_);
@@ -112,7 +131,12 @@ void Uart16550::Write(uint64_t offset, uint8_t size, uint64_t value) {
           dll_ = val;
           return;
         }
-        tx_cb = tx_callback_;
+        if ((mcr_ & kMcrLoop) != 0U) {
+          // Local loopback routes transmitted bytes directly back to RX FIFO.
+          rx_fifo_.push_back(val);
+        } else {
+          tx_cb = tx_callback_;
+        }
         // Transmission completes synchronously, so `THR` immediately becomes empty
         // and latches a `THRE` edge for `IER.TX_ENABLE` consumers such as `xv6`.
         thre_ip_ = true;

@@ -106,6 +106,9 @@ class VirtioBlk final : public Device {
   // Attaches an in-memory raw disk image buffer (used primarily by unit tests).
   void AttachMemoryImage(std::vector<uint8_t> data);
 
+  // Returns `true` when a file-backed or in-memory disk image is attached.
+  bool HasImage() const noexcept;
+
   uint64_t CapacitySectors() const noexcept { return disk_size_bytes_ / kSectorSize; }
 
   uint64_t Read(uint64_t offset, uint8_t size) override;
@@ -142,6 +145,7 @@ class VirtioBlk final : public Device {
   bool ReadDisk(uint64_t offset, uint8_t* dst, size_t len);
   bool WriteDisk(uint64_t offset, const uint8_t* src, size_t len);
   void FlushDisk();
+  bool HasImageLocked() const noexcept { return !mem_image_.empty() || file_stream_.is_open(); }
 
   AddressSpace& bus_;
   Plic& plic_;

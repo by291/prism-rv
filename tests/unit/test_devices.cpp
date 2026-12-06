@@ -782,4 +782,52 @@ TEST(DevicesTest, MultiHartPlicContextsClaimCompleteAndWakeCallback) {
   EXPECT_FALSE(plic.SeipPending(2U));
 }
 
+TEST(DevicesTest, Uart16550LoopbackModeAndMsrReflection) {
+  Plic plic;
+  Uart16550 uart(plic, Uart16550::kDefaultIrq);
+
+  std::string host_tx;
+  uart.SetTxCallback([&](uint8_t byte) { host_tx.push_back(static_cast<char>(byte)); });
+
+  // Enable NS16550A loopback (`MCR_LOOP = 0x10`) with RTS|OUT1|OUT2 (`0x1E`), matching
+  // Linux `serial8250` autoconfig probe: `MSR[7:4]` must reflect `DCD|RI|DSR|CTS`.
+  uart.Write(Uart16550::kRegMcr, 1, 0x1EULL);
+  EXPECT_EQ(uart.Read(Uart16550::kRegMsr, 1) & 0xF0ULL, 0xD0ULL);  // DCD|RI|CTS (DTR=0)
+  uart.Write(Uart16550::kRegMcr, 1, 0x1FULL);
+  EXPECT_EQ(uart.Read(Uart16550::kRegMsr, 1) & 0xF0ULL, 0xF0ULL);  // DCD|RI|DSR|CTS
+  uart.Write(Uart16550::kRegMcr, 1, 0x10ULL);
+  EXPECT_EQ(uart.Read(Uart16550::kRegMsr, 1) & 0xF0ULL, 0x00ULL);
+
+  // Under `MCR_LOOP`, writing `THR` loops into `RBR` without invoking host `tx_callback_`.
+  uart.Write(Uart16550::kRegRbrThrDll, 1, 'L');
+  EXPECT_TRUE(host_tx.empty());
+  EXPECT_EQ(uart.Read(Uart16550::kRegLsr, 1) & Uart16550::kLsrDataReady, Uart16550::kLsrDataReady);
+  EXPECT_EQ(uart.Read(Uart16550::kRegRbrThrDll, 1), static_cast<uint64_t>('L'));
+
+  // Disabling `MCR_LOOP` restores normal host TX delivery.
+  uart.Write(Uart16550::kRegMcr, 1, 0x00ULL);
+  uart.Write(Uart16550::kRegRbrThrDll, 1, 'N');
+  EXPECT_EQ(host_tx, "N");
+}
+
+TEST(DevicesTest, VirtioBlkUnattachedDeviceIdZeroAndFlushFeatureBit) {
+  AddressSpace bus(0x8000'0000ULL, 64ULL * 1024ULL);
+  Plic plic;
+  VirtioBlk blk(bus, plic);
+
+  // Unattached VirtIO-MMIO slot must advertise `DeviceID == 0` per VirtIO 1.2 §4.2.2.
+  EXPECT_FALSE(blk.HasImage());
+  EXPECT_EQ(blk.Read(VirtioBlk::kRegDeviceId, 4), 0ULL);
+
+  // Attaching an image restores `DeviceID == 2` and advertises `VIRTIO_BLK_F_FLUSH` (bit 9).
+  blk.AttachMemoryImage(std::vector<uint8_t>(4096U, 0U));
+  EXPECT_TRUE(blk.HasImage());
+  EXPECT_EQ(blk.Read(VirtioBlk::kRegDeviceId, 4), VirtioBlk::kDeviceIdBlk);
+
+  blk.Write(VirtioBlk::kRegDeviceFeaturesSel, 4, 0U);
+  EXPECT_EQ(blk.Read(VirtioBlk::kRegDeviceFeatures, 4) & (1ULL << 9), 1ULL << 9);
+  blk.Write(VirtioBlk::kRegDeviceFeaturesSel, 4, 1U);
+  EXPECT_EQ(blk.Read(VirtioBlk::kRegDeviceFeatures, 4) & 1ULL, 1ULL);  // VIRTIO_F_VERSION_1
+}
+
 }  // namespace

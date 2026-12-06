@@ -59,9 +59,18 @@ class Uart16550 final : public Device {
   static constexpr uint8_t kFcrFifoEnable = 1U << 0;
   static constexpr uint8_t kFcrClearRx = 1U << 1;
   static constexpr uint8_t kLcrDlab = 1U << 7;
+  static constexpr uint8_t kMcrDtr = 1U << 0;
+  static constexpr uint8_t kMcrRts = 1U << 1;
+  static constexpr uint8_t kMcrOut1 = 1U << 2;
+  static constexpr uint8_t kMcrOut2 = 1U << 3;
+  static constexpr uint8_t kMcrLoop = 1U << 4;
   static constexpr uint8_t kLsrDataReady = 1U << 0;
   static constexpr uint8_t kLsrThre = 1U << 5;
   static constexpr uint8_t kLsrTemt = 1U << 6;
+  static constexpr uint8_t kMsrCts = 1U << 4;
+  static constexpr uint8_t kMsrDsr = 1U << 5;
+  static constexpr uint8_t kMsrRi = 1U << 6;
+  static constexpr uint8_t kMsrDcd = 1U << 7;
 
   explicit Uart16550(Plic& plic, uint32_t irq = kDefaultIrq);
 

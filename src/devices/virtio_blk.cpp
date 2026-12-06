@@ -17,6 +17,7 @@
 namespace prism {
 namespace {
 
+constexpr uint32_t kVirtioBlkFeatureFlush = 1U << 9;         // `VIRTIO_BLK_F_FLUSH` (bit 9).
 constexpr uint32_t kVirtioFeatureVersion1LoWord1 = 1U << 0;  // `VIRTIO_F_VERSION_1` (bit 32).
 
 constexpr bool IsValidAccessSize(uint8_t size) noexcept {
@@ -68,6 +69,11 @@ void VirtioBlk::AttachMemoryImage(std::vector<uint8_t> data) {
   }
   disk_size_bytes_ = static_cast<uint64_t>(data.size());
   mem_image_ = std::move(data);
+}
+
+bool VirtioBlk::HasImage() const noexcept {
+  std::lock_guard<std::mutex> lock(mu_);
+  return HasImageLocked();
 }
 
 void VirtioBlk::ResetDevice() noexcept {
@@ -387,10 +393,14 @@ uint64_t VirtioBlk::Read(uint64_t offset, uint8_t size) {
     case kRegVersion:
       return static_cast<uint64_t>(kVersion);
     case kRegDeviceId:
-      return static_cast<uint64_t>(kDeviceIdBlk);
+      // Per VirtIO 1.2 §4.2.2, an unpopulated MMIO slot reports `DeviceID == 0`.
+      return HasImageLocked() ? static_cast<uint64_t>(kDeviceIdBlk) : 0ULL;
     case kRegVendorId:
       return static_cast<uint64_t>(kVendorIdQemu);
     case kRegDeviceFeatures:
+      if (device_features_sel_ == 0U) {
+        return static_cast<uint64_t>(kVirtioBlkFeatureFlush);
+      }
       if (device_features_sel_ == 1U) {
         return static_cast<uint64_t>(kVirtioFeatureVersion1LoWord1);
       }
