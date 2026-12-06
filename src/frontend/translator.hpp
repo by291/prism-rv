@@ -19,6 +19,7 @@
 // =============================================================================
 
 #include <cstdint>
+#include <unordered_set>
 
 #include "core/cpu_state.hpp"
 #include "core/csr.hpp"
@@ -38,9 +39,16 @@ class Translator {
   // Translates one guest Translation Block starting at `start_pc`.
   // Fetch faults on instruction #0 yield an `IrBlock` that raises the exact
   // synchronous fault when executed (`cpu.trap_pending` is NOT left set by
-  // `translate_block` itself); fetch failures on later instructions cleanly
+  // `TranslateBlock` itself); fetch failures on later instructions cleanly
   // terminate the TB at `pc` without speculative faulting.
-  IrBlock TranslateBlock(CpuState& cpu, const CsrBank& csrs, Mmu& mmu, Addr start_pc);
+  //
+  // When `breakpoints` is non-null, any instruction at index `> 0` whose PC
+  // appears in `*breakpoints` truncates the TB immediately before that PC so
+  // no multi-instruction TB spans across a debugger breakpoint. When
+  // `max_insns_override > 0`, it caps the TB length (e.g., `1` for single-step).
+  IrBlock TranslateBlock(CpuState& cpu, const CsrBank& csrs, Mmu& mmu, Addr start_pc,
+                         const std::unordered_set<Addr>* breakpoints = nullptr,
+                         uint32_t max_insns_override = 0);
 
   uint32_t MaxTbInsns() const noexcept { return max_tb_insns_; }
 

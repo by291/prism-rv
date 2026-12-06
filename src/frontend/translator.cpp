@@ -60,13 +60,20 @@ Translator::Translator(const IsaConfig& isa, const RuntimeHelperTable& helpers,
       helpers_(helpers),
       max_tb_insns_(std::clamp<uint32_t>(max_tb_insns, 1U, std::numeric_limits<uint16_t>::max())) {}
 
-IrBlock Translator::TranslateBlock(CpuState& cpu, const CsrBank& csrs, Mmu& mmu, Addr start_pc) {
+IrBlock Translator::TranslateBlock(CpuState& cpu, const CsrBank& csrs, Mmu& mmu, Addr start_pc,
+                                   const std::unordered_set<Addr>* breakpoints,
+                                   uint32_t max_insns_override) {
   IrBuilder builder(start_pc);
   const uint8_t fs_state = csrs.FsState();
   const bool frm_invalid = (((cpu.fcsr >> csr::kFrmShift) & csr::kFrmMask) >= 5ULL);
   TransContext ctx{builder, helpers_, start_pc, 0, fs_state, frm_invalid};
   Addr pc = start_pc;
   uint16_t insns = 0;
+
+  const uint32_t limit =
+      (max_insns_override > 0U)
+          ? std::min<uint32_t>(max_insns_override, std::numeric_limits<uint16_t>::max())
+          : max_tb_insns_;
 
   // Enforce architectural IALIGN (`2` bytes with `C`, `4` bytes without `C`)
   // before touching instruction memory.
@@ -78,7 +85,14 @@ IrBlock Translator::TranslateBlock(CpuState& cpu, const CsrBank& csrs, Mmu& mmu,
     return FinalizeBlock(builder);
   }
 
-  while (insns < max_tb_insns_) {
+  while (insns < limit) {
+    if (insns > 0U && breakpoints != nullptr && breakpoints->contains(pc)) {
+      // Truncate strictly before a later breakpoint PC so control returns to
+      // the dispatcher at `pc` before executing the breakpointed instruction.
+      builder.EmitExitDirect(0, pc, insns);
+      break;
+    }
+
     ctx.pc = pc;
     ctx.insns_so_far = insns;
     builder.SetCurrentGuestPc(pc, insns);
@@ -122,7 +136,7 @@ IrBlock Translator::TranslateBlock(CpuState& cpu, const CsrBank& csrs, Mmu& mmu,
     ++insns;
     pc += inst.len;
 
-    if (insns >= max_tb_insns_ || straddled_page || (pc & kPageMask) == 0ULL) {
+    if (insns >= limit || straddled_page || (pc & kPageMask) == 0ULL) {
       builder.EmitExitDirect(0, pc, insns);
       break;
     }

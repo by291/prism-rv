@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <unordered_set>
 #include <vector>
 
 #include "core/cpu_state.hpp"
@@ -1013,6 +1014,45 @@ TEST(TranslatorTbTest, SstatusSieToggleAndSamePrivSretPreserveTlbAndVaddrCache) 
   EXPECT_EQ(h.tlb.EntryFor(kDataPage).read_tag, kDataPage);
   EXPECT_EQ(h.vaddr_cache_flushes, flushes_before_sret);
   EXPECT_EQ(h.cpu.exec_budget, 0);
+}
+
+TEST(TranslatorTbTest, TruncatesBeforeBreakpointAndRespectsMaxInsnsOverride) {
+  TestHarness h;
+
+  // Straight-line block of four 32-bit `addi` instructions followed by `ebreak`.
+  CodeStreamWriter code(h.bus, kDramBase);
+  code.Emit32(EncodeI(1, 10, 0U, 10, 0x13U));  // +0:  addi x10, x10, 1
+  code.Emit32(EncodeI(2, 10, 0U, 10, 0x13U));  // +4:  addi x10, x10, 2
+  code.Emit32(EncodeI(4, 10, 0U, 10, 0x13U));  // +8:  addi x10, x10, 4
+  code.Emit32(EncodeI(8, 10, 0U, 10, 0x13U));  // +12: addi x10, x10, 8
+  code.Emit32(0x00100073U);                    // +16: ebreak
+
+  // 1. Breakpoint at `+8` truncates a TB starting at `+0` to 2 instructions ending at `+8`.
+  const std::unordered_set<prism::Addr> bp_mid{kDramBase + 8ULL};
+  const IrBlock truncated =
+      h.translator.TranslateBlock(h.cpu, h.csrs, h.mmu, kDramBase, &bp_mid, 0U);
+  EXPECT_EQ(truncated.guest_insn_count, 2U);
+  ASSERT_FALSE(truncated.insts.empty());
+  EXPECT_EQ(truncated.insts.back().op, IrOp::EXIT_DIRECT);
+  EXPECT_EQ(truncated.insts.back().imm, kDramBase + 8ULL);
+
+  // 2. Breakpoint at `start_pc` itself still translates instruction #0 (used for step-over),
+  //    and `max_insns_override = 1` caps the block to exactly 1 instruction.
+  const std::unordered_set<prism::Addr> bp_start{kDramBase};
+  const IrBlock step_over =
+      h.translator.TranslateBlock(h.cpu, h.csrs, h.mmu, kDramBase, &bp_start, 1U);
+  EXPECT_EQ(step_over.guest_insn_count, 1U);
+  ASSERT_FALSE(step_over.insts.empty());
+  EXPECT_EQ(step_over.insts.back().op, IrOp::EXIT_DIRECT);
+  EXPECT_EQ(step_over.insts.back().imm, kDramBase + 4ULL);
+
+  // 3. `max_insns_override = 1` without breakpoints also produces a single-instruction TB.
+  const IrBlock single_step =
+      h.translator.TranslateBlock(h.cpu, h.csrs, h.mmu, kDramBase, nullptr, 1U);
+  EXPECT_EQ(single_step.guest_insn_count, 1U);
+  ASSERT_FALSE(single_step.insts.empty());
+  EXPECT_EQ(single_step.insts.back().op, IrOp::EXIT_DIRECT);
+  EXPECT_EQ(single_step.insts.back().imm, kDramBase + 4ULL);
 }
 
 }  // namespace
