@@ -341,4 +341,120 @@ TEST(FpHelpersTest, FsDirtyTrackingAndMarkDirtyHelper) {
     EXPECT_EQ(cpu.exec_budget, 0);
 }
 
+TEST(FpHelpersTest, HardFloatFastPathMatchesSoftFloatAndFallsBackOnEdges) {
+    // Compare every fast-path-eligible op (`fcsr` already has `NX == 1` and `rm == RNE`)
+    // against the exact SoftFloat-3 path (`fcsr == 0` -> `NX == 0` forces SoftFloat),
+    // and verify edge cases (overflow, underflow, min_normal, div0, neg sqrt, NaN, ±0)
+    // still set exact architectural flags (`OF`, `UF`, `DZ`, `NV`).
+    auto check_arith_f64 = [](FpArithOp op, uint64_t a, uint64_t b, uint32_t expected_extra_flags) {
+        CpuState cpu_sf{};
+        cpu_sf.fcsr = 0U;  // `NX == 0` -> guaranteed SoftFloat-3 reference path.
+        const uint64_t ref = prism::HelperFpArith(
+            &cpu_sf, PackFpArg(static_cast<uint8_t>(op), true, kRmRne), a, b, 0ULL);
+
+        CpuState cpu_hf{};
+        cpu_hf.fcsr = kFlagNx;  // `NX == 1` + `RNE` -> eligible for HardFloat fast path.
+        const uint64_t got = prism::HelperFpArith(
+            &cpu_hf, PackFpArg(static_cast<uint8_t>(op), true, kRmRne), a, b, 0ULL);
+
+        EXPECT_EQ(got, ref);
+        EXPECT_EQ(cpu_hf.fcsr & 0x1FU, (cpu_sf.fcsr & 0x1FU) | kFlagNx);
+        EXPECT_EQ(cpu_hf.fcsr & expected_extra_flags, expected_extra_flags);
+    };
+
+    // Normal finite fast-path hits.
+    check_arith_f64(FpArithOp::ADD, BitsF64(1.25), BitsF64(-0.75), 0U);
+    check_arith_f64(FpArithOp::SUB, BitsF64(3.5), BitsF64(3.5), 0U);  // exact +0.0
+    check_arith_f64(FpArithOp::MUL, BitsF64(1.3333333333333333), BitsF64(2.718281828459045), 0U);
+    check_arith_f64(FpArithOp::DIV, BitsF64(1.0), BitsF64(3.0), 0U);
+    check_arith_f64(FpArithOp::SQRT, BitsF64(2.0), 0ULL, 0U);
+
+    // Overflow (`OF = 0x04`), underflow (`UF = 0x02`), div-by-zero (`DZ = 0x08`), invalid (`NV`).
+    constexpr uint32_t kFlagUf = 0x02U;
+    constexpr uint32_t kFlagOf = 0x04U;
+    check_arith_f64(FpArithOp::ADD, 0x7FEF'FFFF'FFFF'FFFFULL, 0x7FEF'FFFF'FFFF'FFFFULL, kFlagOf);
+    check_arith_f64(FpArithOp::MUL, 0x7FEF'FFFF'FFFF'FFFFULL, BitsF64(2.0), kFlagOf);
+    check_arith_f64(FpArithOp::MUL, 0x0010'0000'0000'0001ULL, BitsF64(0.5), kFlagUf);
+    check_arith_f64(FpArithOp::DIV, BitsF64(1.0), BitsF64(0.0), kFlagDz);
+    check_arith_f64(FpArithOp::SQRT, BitsF64(-2.0), 0ULL, kFlagNv);
+
+    // Fused multiply-add fast path vs SoftFloat-3 (including single-rounding precision check).
+    for (const FpFmaOp fma_op : {FpFmaOp::MADD, FpFmaOp::MSUB, FpFmaOp::NMSUB, FpFmaOp::NMADD}) {
+        const uint64_t a = BitsF64(1.0 + 0x1p-52);
+        const uint64_t b = BitsF64(1.0 - 0x1p-52);
+        const uint64_t c = BitsF64(1.0);
+
+        CpuState cpu_sf{};
+        const uint64_t ref = prism::HelperFpFma(
+            &cpu_sf, PackFpArg(static_cast<uint8_t>(fma_op), true, kRmRne), a, b, c);
+        CpuState cpu_hf{};
+        cpu_hf.fcsr = kFlagNx;
+        const uint64_t got = prism::HelperFpFma(
+            &cpu_hf, PackFpArg(static_cast<uint8_t>(fma_op), true, kRmRne), a, b, c);
+
+        EXPECT_EQ(got, ref);
+        EXPECT_EQ(cpu_hf.fcsr & 0x1FU, (cpu_sf.fcsr & 0x1FU) | kFlagNx);
+    }
+
+    // Single-precision fast path parity (`FADD.S`, `FMUL.S`, `FDIV.S`, `FSQRT.S`, `FMADD.S`).
+    {
+        CpuState cpu_sf{};
+        CpuState cpu_hf{};
+        cpu_hf.fcsr = kFlagNx;
+        EXPECT_EQ(prism::HelperFpArith(
+                      &cpu_hf, PackFpArg(static_cast<uint8_t>(FpArithOp::DIV), false, kRmRne),
+                      BoxF32(1.0f), BoxF32(3.0f), 0ULL),
+                  prism::HelperFpArith(
+                      &cpu_sf, PackFpArg(static_cast<uint8_t>(FpArithOp::DIV), false, kRmRne),
+                      BoxF32(1.0f), BoxF32(3.0f), 0ULL));
+        EXPECT_EQ(prism::HelperFpArith(
+                      &cpu_hf, PackFpArg(static_cast<uint8_t>(FpArithOp::SQRT), false, kRmRne),
+                      BoxF32(3.0f), 0ULL, 0ULL),
+                  prism::HelperFpArith(
+                      &cpu_sf, PackFpArg(static_cast<uint8_t>(FpArithOp::SQRT), false, kRmRne),
+                      BoxF32(3.0f), 0ULL, 0ULL));
+        EXPECT_EQ(prism::HelperFpFma(&cpu_hf,
+                                     PackFpArg(static_cast<uint8_t>(FpFmaOp::MADD), false, kRmRne),
+                                     BoxF32(1.5f), BoxF32(2.25f), BoxF32(-0.125f)),
+                  prism::HelperFpFma(&cpu_sf,
+                                     PackFpArg(static_cast<uint8_t>(FpFmaOp::MADD), false, kRmRne),
+                                     BoxF32(1.5f), BoxF32(2.25f), BoxF32(-0.125f)));
+    }
+
+    // Non-NaN comparisons fast path (`-0.0 == +0.0`, `-Inf < +Inf`) must raise zero flags.
+    CpuState cpu_cmp{};
+    EXPECT_EQ(prism::HelperFpCmp(&cpu_cmp, PackFpArg(static_cast<uint8_t>(FpCmpOp::EQ), true, 0),
+                                 BitsF64(-0.0), BitsF64(0.0), 0ULL),
+              1ULL);
+    EXPECT_EQ(prism::HelperFpCmp(&cpu_cmp, PackFpArg(static_cast<uint8_t>(FpCmpOp::LT), true, 0),
+                                 0xFFF0'0000'0000'0000ULL, 0x7FF0'0000'0000'0000ULL, 0ULL),
+              1ULL);
+    EXPECT_EQ(cpu_cmp.fcsr, 0U);
+
+    // HardFloat fast path must still mark `mstatus.FS` Clean -> Dirty and flush vaddr cache.
+    const IsaConfig isa = IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+    CsrBank csrs(isa);
+    CpuState cpu_fs{};
+    cpu_fs.priv = PrivMode::MACHINE;
+    cpu_fs.fcsr = kFlagNx;
+    cpu_fs.exec_budget = 64;
+    bool context_changed = false;
+    ASSERT_TRUE(
+        csrs.Write(prism::csr::kMstatus, cpu_fs, prism::csr::kMstatusFsClean, context_changed));
+
+    uint32_t vaddr_flushes = 0;
+    RuntimeEnv env{};
+    env.csrs = &csrs;
+    env.on_flush_vaddr_cache = [&]() { ++vaddr_flushes; };
+    cpu_fs.machine_ptr = &env;
+
+    EXPECT_EQ(
+        prism::HelperFpArith(&cpu_fs, PackFpArg(static_cast<uint8_t>(FpArithOp::ADD), true, kRmRne),
+                             BitsF64(1.5), BitsF64(2.25), 0ULL),
+        BitsF64(3.75));
+    EXPECT_EQ(csrs.FsState(), 2U);
+    EXPECT_EQ(vaddr_flushes, 1U);
+    EXPECT_EQ(cpu_fs.exec_budget, 0);
+}
+
 }  // namespace
