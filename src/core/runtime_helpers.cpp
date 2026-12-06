@@ -139,6 +139,12 @@ bool EvalAmoOp(AmoOp op, UInt old_val, UInt src_val, UInt& out_val) noexcept {
     }
 }
 
+// Bits of `mstatus` / `sstatus` that affect address translation or memory
+// access permissions (`SUM`, `MXR`, `MPRV`, `MPP`). Toggling only interrupt
+// enables (`SIE`/`MIE`) does NOT invalidate `SoftTlb` or virtual TB caches.
+constexpr uint64_t kMstatusTranslationMask =
+    csr::kMstatusSum | csr::kMstatusMxr | csr::kMstatusMprv | csr::kMstatusMppMask;
+
 bool IsIrqControlCsr(uint16_t addr) noexcept {
     switch (addr) {
         case csr::kMie:
@@ -253,6 +259,7 @@ uint64_t HelperCsr(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
     }
 
     bool context_changed = false;
+    const uint64_t old_mstatus = env->csrs->Mstatus();
     if (should_write) {
         uint64_t new_val = src_val;
         if (op == CsrOp::SET) {
@@ -277,9 +284,21 @@ uint64_t HelperCsr(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
     }
 
     if (should_write) {
-        if (context_changed) {
-            const bool tlb_affected =
-                (addr == csr::kSatp || addr == csr::kMstatus || addr == csr::kSstatus);
+        if (addr == csr::kMstatus || addr == csr::kSstatus) {
+            const uint64_t new_mstatus = env->csrs->Mstatus();
+            const uint64_t changed_bits = old_mstatus ^ new_mstatus;
+            if ((changed_bits & kMstatusTranslationMask) != 0ULL) {
+                FlushTranslationAndExitSlice(cpu, env, /*flush_tlb=*/true);
+            } else if ((((~old_mstatus) & new_mstatus & (csr::kMstatusMie | csr::kMstatusSie)) !=
+                        0ULL) ||
+                       ((changed_bits & (csr::kMstatusTvm | csr::kMstatusTw | csr::kMstatusTsr)) !=
+                        0ULL)) {
+                // Newly enabled interrupts (`MIE`/`SIE` 0->1) or trap-control
+                // bit updates only need a dispatcher re-check, never a TLB flush.
+                cpu->exec_budget = 0;
+            }
+        } else if (context_changed) {
+            const bool tlb_affected = (addr == csr::kSatp);
             FlushTranslationAndExitSlice(cpu, env, tlb_affected);
         } else if (IsIrqControlCsr(addr)) {
             cpu->exec_budget = 0;
@@ -486,12 +505,21 @@ uint64_t HelperSret(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64
                          insns);
     }
 
+    const PrivMode old_priv = cpu->priv;
+    const uint64_t old_trans = env->csrs->Mstatus() & kMstatusTranslationMask;
     if (!ExecSret(*cpu, *env->csrs)) {
         return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::ILLEGAL_INSTRUCTION, raw), pc,
                          insns);
     }
 
-    FlushTranslationAndExitSlice(cpu, env, /*flush_tlb=*/true);
+    const uint64_t new_trans = env->csrs->Mstatus() & kMstatusTranslationMask;
+    if (cpu->priv != old_priv || new_trans != old_trans) {
+        FlushTranslationAndExitSlice(cpu, env, /*flush_tlb=*/true);
+    } else {
+        // Same-privilege `sret` (e.g., S->S kernel interrupt return) leaves all
+        // virtual mappings intact; only exit the slice so newly enabled IRQs run.
+        cpu->exec_budget = 0;
+    }
     return cpu->pc;
 }
 

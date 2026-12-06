@@ -352,9 +352,16 @@ bool Machine::DeliverPendingIrq() {
         logger_->info("[irq] deliver code={} priv={} pc=0x{:x}", irq->code, PrivModeName(cpu_.priv),
                       cpu_.pc);
     }
+    const PrivMode old_priv = cpu_.priv;
+    const uint64_t old_trans = csrs_.Mstatus() & (csr::kMstatusSum | csr::kMstatusMxr |
+                                                  csr::kMstatusMprv | csr::kMstatusMppMask);
     TakeTrap(cpu_, csrs_, *irq);
-    tlb_.FlushAll();
-    FlushVaddrJit();
+    const uint64_t new_trans = csrs_.Mstatus() & (csr::kMstatusSum | csr::kMstatusMxr |
+                                                  csr::kMstatusMprv | csr::kMstatusMppMask);
+    if (cpu_.priv != old_priv || new_trans != old_trans) {
+        tlb_.FlushAll();
+        FlushVaddrJit();
+    }
     return true;
 }
 
@@ -473,9 +480,16 @@ void Machine::RaiseImmediateTrap(const TrapCause& trap) {
         logger_->info("[trap] is_irq={} code={} tval=0x{:x} pc=0x{:x} priv={}", trap.is_interrupt,
                       trap.code, trap.tval, cpu_.pc, PrivModeName(cpu_.priv));
     }
+    const PrivMode old_priv = cpu_.priv;
+    const uint64_t old_trans = csrs_.Mstatus() & (csr::kMstatusSum | csr::kMstatusMxr |
+                                                  csr::kMstatusMprv | csr::kMstatusMppMask);
     TakeTrap(cpu_, csrs_, trap);
-    tlb_.FlushAll();
-    FlushVaddrJit();
+    const uint64_t new_trans = csrs_.Mstatus() & (csr::kMstatusSum | csr::kMstatusMxr |
+                                                  csr::kMstatusMprv | csr::kMstatusMppMask);
+    if (cpu_.priv != old_priv || new_trans != old_trans) {
+        tlb_.FlushAll();
+        FlushVaddrJit();
+    }
 }
 
 void Machine::RunIrInterpStep() {

@@ -963,4 +963,66 @@ TEST(TranslatorTbTest, MaxTbInsnsLimitNonFirstFetchFaultAndReadOnlyAmoTrap) {
     }
 }
 
+TEST(TranslatorTbTest, SstatusSieToggleAndSamePrivSretPreserveTlbAndVaddrCache) {
+    TestHarness h;
+    constexpr uint64_t kDataPage = kDramBase + 0x3000ULL;
+    uint8_t dummy_page[prism::kPageSize]{};
+
+    // Program in S-mode:
+    //   +0:  csrrci x0, sstatus, 2     (disable SIE: no TLB flush, no vaddr flush, keeps budget)
+    //   +4:  csrrsi x0, sstatus, 2     (enable  SIE: no TLB flush, no vaddr flush, zeroes budget)
+    //   +8:  csrrs  x0, sstatus, x10   (set SUM: translation bit changed -> flushes TLB & vaddr!)
+    //   +12: sret                      (SPP=S -> S->S return: preserves TLB & vaddr, zeroes budget)
+    CodeStreamWriter code(h.bus, kDramBase);
+    code.Emit32(EncodeI(static_cast<int32_t>(prism::csr::kSstatus), 2, 7U, 0, 0x73U));  // csrrci
+    code.Emit32(EncodeI(static_cast<int32_t>(prism::csr::kSstatus), 2, 6U, 0, 0x73U));  // csrrsi
+    code.Emit32(EncodeCsrrs(0, prism::csr::kSstatus, 10));                              // csrrs SUM
+    code.Emit32(0x10200073U);                                                           // sret
+
+    bool changed = false;
+    h.cpu.priv = PrivMode::SUPERVISOR;
+    h.cpu.pc = kDramBase;
+    h.cpu.gpr[10] = prism::csr::kSstatusSum;
+    ASSERT_TRUE(h.csrs.Write(prism::csr::kSstatus, h.cpu,
+                             prism::csr::kSstatusSie | prism::csr::kSstatusSpp, changed));
+    ASSERT_TRUE(h.csrs.Write(prism::csr::kSepc, h.cpu, kDramBase + 0x100ULL, changed));
+
+    // 1. `csrci sstatus, 2` (SIE 1 -> 0): preserves SoftTLB, vaddr cache, and exec_budget.
+    h.tlb.InstallRead(kDataPage, dummy_page);
+    const int flushes0 = h.vaddr_cache_flushes;
+    h.cpu.exec_budget = 100;
+    h.StepOneTb();
+    EXPECT_EQ(h.tlb.EntryFor(kDataPage).read_tag, kDataPage);
+    EXPECT_EQ(h.vaddr_cache_flushes, flushes0);
+    EXPECT_EQ(h.cpu.exec_budget, 100);
+
+    // 2. `csrsi sstatus, 2` (SIE 0 -> 1): preserves SoftTLB & vaddr cache, zeroes exec_budget.
+    h.cpu.exec_budget = 100;
+    h.StepOneTb();
+    EXPECT_EQ(h.tlb.EntryFor(kDataPage).read_tag, kDataPage);
+    EXPECT_EQ(h.vaddr_cache_flushes, flushes0);
+    EXPECT_EQ(h.cpu.exec_budget, 0);
+
+    // 3. `csrs sstatus, SUM`: translation bit changed -> MUST flush SoftTLB & vaddr cache!
+    h.cpu.exec_budget = 100;
+    h.StepOneTb();
+    EXPECT_EQ(h.tlb.EntryFor(kDataPage).read_tag, prism::kInvalidTlbTag);
+    EXPECT_EQ(h.vaddr_cache_flushes, flushes0 + 1);
+    EXPECT_EQ(h.cpu.exec_budget, 0);
+
+    // 4. Same-privilege `sret` (S -> S): preserves SoftTLB & vaddr cache, zeroes exec_budget.
+    // Sync MMU's cached TLB context for `SUM == 1` before installing the probe entry.
+    uint64_t ignored_fetch = 0;
+    ASSERT_TRUE(h.mmu.Fetch(h.cpu, h.csrs, h.cpu.pc, 4, ignored_fetch));
+    h.tlb.InstallRead(kDataPage, dummy_page);
+    const int flushes_before_sret = h.vaddr_cache_flushes;
+    h.cpu.exec_budget = 100;
+    h.StepOneTb();
+    EXPECT_EQ(h.cpu.priv, PrivMode::SUPERVISOR);
+    EXPECT_EQ(h.cpu.pc, kDramBase + 0x100ULL);
+    EXPECT_EQ(h.tlb.EntryFor(kDataPage).read_tag, kDataPage);
+    EXPECT_EQ(h.vaddr_cache_flushes, flushes_before_sret);
+    EXPECT_EQ(h.cpu.exec_budget, 0);
+}
+
 }  // namespace
