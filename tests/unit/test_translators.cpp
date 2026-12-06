@@ -1334,8 +1334,17 @@ TEST(TranslatorExtTest, Rv64fdNativeLoadStoreFmvFsgnjUnboxAndFsLifecycle) {
         env.csrs = &csrs;
         cpu.machine_ptr = &env;
 
-        // Faulting `FLW` (no guest_load hook -> raises `LOAD_ACCESS_FAULT`): `FS` stays `Clean`.
+        // Faulting `FLW` and `FLD` (no guest_load hook -> raises `LOAD_ACCESS_FAULT`):
+        // `FS` must stay `Clean` for both single- and double-precision faulting loads.
         EXPECT_EQ(translate_run(EncodeI(0, 10, 2U, 0, 0x07U), cpu, 1U, false, IrRuntimeHooks{}),
+                  TransStatus::END_BLOCK);
+        EXPECT_TRUE(cpu.trap_pending);
+        EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::LOAD_ACCESS_FAULT));
+        EXPECT_EQ(csrs.FsState(), 1U);
+
+        cpu.trap_pending = false;
+        cpu.pending_trap = {};
+        EXPECT_EQ(translate_run(EncodeI(0, 10, 3U, 0, 0x07U), cpu, 1U, false, IrRuntimeHooks{}),
                   TransStatus::END_BLOCK);
         EXPECT_TRUE(cpu.trap_pending);
         EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::LOAD_ACCESS_FAULT));

@@ -192,13 +192,14 @@ TransStatus TranslateRvf(TransContext& ctx, const DecodedInst& inst) {
             const IrTemp ua = EmitUnboxF32(ir, ir.EmitReadFpr(inst.rs1));
             const IrTemp ub =
                 (inst.rs2 == inst.rs1) ? ua : EmitUnboxF32(ir, ir.EmitReadFpr(inst.rs2));
-            const IrTemp mag = ir.EmitAlu(IrOp::AND, ua, ir.EmitConst(kMagMaskF32));
             const IrTemp sgn_b = ir.EmitAlu(IrOp::AND, ub, ir.EmitConst(kSignMaskF32));
 
             IrTemp res32 = kInvalidTemp;
             if (inst.op == RvOpcode::FSGNJ_S) {
+                const IrTemp mag = ir.EmitAlu(IrOp::AND, ua, ir.EmitConst(kMagMaskF32));
                 res32 = ir.EmitAlu(IrOp::OR, mag, sgn_b);
             } else if (inst.op == RvOpcode::FSGNJN_S) {
+                const IrTemp mag = ir.EmitAlu(IrOp::AND, ua, ir.EmitConst(kMagMaskF32));
                 const IrTemp inv_sgn = ir.EmitAlu(IrOp::XOR, sgn_b, ir.EmitConst(kSignMaskF32));
                 res32 = ir.EmitAlu(IrOp::OR, mag, inv_sgn);
             } else {

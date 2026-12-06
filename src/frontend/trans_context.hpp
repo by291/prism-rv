@@ -5,8 +5,8 @@
 // =============================================================================
 //
 // Defines `TransStatus`, `TransContext`, the per-extension RISC-V IR translator
-// entry points (`translate_{rvi,rvm,rva,zicsr,priv}`), the shared `emit_trap_exit`
-// helper, and the top-level `translate_instruction` dispatcher.
+// entry points (`Translate{Rvi,Rvm,Rva,Rvf,Rvd,Zicsr,Priv}`), the shared
+// `EmitTrapExit` helper, and the top-level `TranslateInstruction` dispatcher.
 //
 // ARCHITECTURAL INVARIANTS:
 // 1. Every translator appends IR ops for a single `DecodedInst` at `ctx.pc`

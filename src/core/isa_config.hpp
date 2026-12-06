@@ -7,8 +7,8 @@
 // Models enabled RISC-V ISA extensions explicitly as a bitmask (`IsaExt`) so
 // decoder tables, CSR descriptors, and `misa` generation stay decoupled and
 // extensible:
-//   - Phase 1 default profile: `rv64imac_zicsr_zifencei_zicntr_sstc`.
-//   - Reserved Phase 2+ slots: `F`, `D`, `Zbb`, and `V`.
+//   - Default profile: `rv64gc_zicntr_sstc` (`IMAFDC + Zicsr + Zifencei + Zicntr + Sstc`).
+//   - Reserved future slots: `Zbb` and `V`.
 //   - Any instruction or CSR belonging to a disabled extension traps cleanly
 //     with `IllegalInstruction` rather than relying on scattered ad-hoc checks.
 // =============================================================================
@@ -22,9 +22,9 @@ namespace prism {
 
 // Individual RISC-V ISA extensions gated explicitly by `IsaConfig`.
 //
-// Phase 1 implements `I`, `M`, `A`, `C`, `Zicsr`, `Zifencei`, `Zicntr`, and
-// `Sstc`. `F`, `D`, `Zbb`, and `V` are reserved here so decoder tables, CSR
-// descriptors, and `misa` generation stay extensible for Phase 2+.
+// Implemented extensions: `I`, `M`, `A`, `C`, `F`, `D`, `Zicsr`, `Zifencei`,
+// `Zicntr`, and `Sstc`. `Zbb` and `V` are reserved here so decoder tables, CSR
+// descriptors, and `misa` generation stay extensible for future phases.
 enum class IsaExt : uint32_t {
     I = 0,
     M = 1,

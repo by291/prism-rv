@@ -885,6 +885,26 @@ TEST(IrTest, ReadWriteFprVerifierPrinterInterpreterAndOptimizerIncludingF0) {
     EXPECT_EQ(cpu_opt.fpr[0], cpu_unopt.fpr[0]);
     EXPECT_EQ(cpu_opt.fpr[1], cpu_unopt.fpr[1]);
     EXPECT_EQ(cpu_opt.fpr[31], cpu_unopt.fpr[31]);
+
+    // 3. Dirty `f0` must flush before trapping `GUEST_LOAD` / `GUEST_STORE` barriers
+    //    so a mid-TB memory fault preserves the updated `cpu.fpr[0]` value.
+    {
+        prism::IrBuilder mb(0x80000000ULL);
+        const prism::IrTemp v = mb.EmitConst(0x4009'21FB'5444'2D18ULL);
+        mb.EmitWriteFpr(0, v);
+        const prism::IrTemp bad_addr = mb.EmitConst(0xDEAD'BEEFULL);
+        (void)mb.EmitGuestLoad(prism::MemWidth::U64, bad_addr);
+        mb.EmitExitDirect(0, 0x80000008ULL, 2);
+
+        prism::IrBlock mopt = mb.TakeBlock();
+        prism::OptimizeIr(mopt);
+        ASSERT_TRUE(prism::VerifyIr(mopt, &err)) << err;
+
+        prism::CpuState cpu_fault{};
+        prism::RunIrBlock(mopt, cpu_fault, prism::IrRuntimeHooks{});
+        EXPECT_TRUE(cpu_fault.trap_pending);
+        EXPECT_EQ(cpu_fault.fpr[0], 0x4009'21FB'5444'2D18ULL);
+    }
 }
 
 }  // namespace

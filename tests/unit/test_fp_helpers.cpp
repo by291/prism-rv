@@ -258,13 +258,22 @@ TEST(FpHelpersTest, ConversionsSaturationAndRv64SignExtension) {
               0xFFFF'FFFF'FFFF'FFFFULL);
     EXPECT_EQ(cpu.fcsr & 0x1FU, kFlagNv);
 
-    // Negative overflow into unsigned saturates to `0` and raises `NV`.
+    // Negative overflow into unsigned saturates to `0` and raises `NV`; `FCVT.WU.S`
+    // also sign-extends bit 31 into `[63:32]` for `>= 2^31` and NaN saturation.
     cpu.fcsr = 0;
     EXPECT_EQ(
         prism::HelperFpCvt(&cpu, PackFpArg(static_cast<uint8_t>(FpCvtOp::WU_S), false, kRmRne),
                            BoxF32(-5.0f), 0ULL, 0ULL),
         0ULL);
     EXPECT_EQ(cpu.fcsr & 0x1FU, kFlagNv);
+    EXPECT_EQ(
+        prism::HelperFpCvt(&cpu, PackFpArg(static_cast<uint8_t>(FpCvtOp::WU_S), false, kRmRne),
+                           BoxF32(2147483648.0f), 0ULL, 0ULL),
+        0xFFFF'FFFF'8000'0000ULL);
+    EXPECT_EQ(
+        prism::HelperFpCvt(&cpu, PackFpArg(static_cast<uint8_t>(FpCvtOp::WU_S), false, kRmRne),
+                           kCanonNanF32, 0ULL, 0ULL),
+        0xFFFF'FFFF'FFFF'FFFFULL);
 
     // Signed 32-bit/64-bit NaN and `-Inf` saturation.
     cpu.fcsr = 0;
