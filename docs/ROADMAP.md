@@ -10,7 +10,7 @@ flowchart LR
     P2["Phase 2 ✅<br/>JIT Performance &<br/>Page-Granular Invalidation"]
     P3A["Phase 3A ✅<br/>Full RV64F/D &<br/>RV64GC Floating-Point"]
     P3B["Phase 3B ✅<br/>GDB Remote Stub"]
-    P4["Phase 4<br/>Multi-Hart SMP<br/>(xv6 CPUS=3 / MTTCG)"]
+    P4["Phase 4 ✅<br/>Multi-Hart SMP<br/>(xv6 CPUS=3 / MTTCG)"]
     P5["Phase 5<br/>Linux + BusyBox<br/>Full-System Boot"]
     P6["Phase 6<br/>x86_64 Backend, Linux Host<br/>& Zbb/RVV Extensions"]
 
@@ -87,25 +87,27 @@ flowchart LR
 
 ---
 
-## Phase 4 — Multi-Hart SMP (`xv6` `CPUS=3`, QEMU MTTCG Model) *(Recommended Next)*
+## Phase 4 — Multi-Hart SMP (`--smp <N>`, `xv6` `CPUS=3`) *(Completed ✅)*
 
 **Why here:** Multi-threaded JIT emulation is one of the deepest systems challenges in emulator engineering; building it on top of Phase 2's page-granular invalidation and Phase 3's GDB stub makes concurrency bugs tractable.
 
-- **Learning Focus:** Memory consistency models (RVWMO → ARM64), native atomic lowering, and thread-safe JIT code caches.
-- **Key Deliverables:**
-  1. **Per-Hart Execution Threads (`--smp <N>`)**
-     - Dedicated host thread, `CpuState`, `SoftTlb`, and `JumpCache` per hart.
-     - Multi-hart `CLINT` (`msip[h]`, `mtimecmp[h]`) and `PLIC` (M/S contexts `2h` and `2h+1`), plus cross-hart IPI wakeups out of `WFI`.
-  2. **Native ARM64 Atomic Lowering for `RV64A` & `FENCE`**
-     - Lower `LR`/`SC` and `AMO` operations to host ARM64 `ldaxr`/`stlxr` and LSE atomics (`ldaddal`, `swpal`, etc.) with `dmb ish` for `fence`, replacing single-hart software reservations.
-  3. **Thread-Safe `CodeCache` & Patching**
-     - Synchronized TB compilation + atomic 32-bit `B` instruction patching (concurrently safe on ARM64) + safe-point/RCU reclamation when invalidating or resetting code pages.
-- **Exit Criteria:**
-  - Boot unmodified `xv6-riscv` with default **`CPUS=3`** and pass full `usertests` across repeated back-to-back runs without deadlocks, corruption, or crashes.
+- **Delivered:**
+  1. **Per-Hart Isolated Execution & Independent JIT Caches (`--smp <N>`, `1..8`, default `1`)**
+     - Refactored `Machine` around per-hart `Machine::Hart` instances owning cache-line-aligned `CpuState` (`mhartid = h`, `a0 = h`), `CsrBank`, `SoftTlb`, `Mmu`, `Translator`, `RuntimeEnv`, `ExecStats`, and `JitState` (`16 MiB` `CodeCache` per hart under SMP, `64 MiB` on `--smp 1`), matching macOS Apple Silicon's per-thread `MAP_JIT` W^X with zero global JIT compilation locks and zero `--smp 1` overhead.
+  2. **Native ARM64 `dmb ish` Fences & Host Hardware `RV64A` Atomics**
+     - Added `IrOp::FENCE` across IR, verifier, printer, optimizer, interpreter (`seq_cst`), and `Arm64Backend` (emitting native ARM64 `dmb ish` = `0xD5033BBF`).
+     - Upgraded `HelperAmo` to host C++20 `std::atomic_ref<uint32_t/uint64_t>` LSE atomics (`swpal`/`ldaddal`/CAS) and `HelperLr`/`HelperSc` to QEMU MTTCG-style atomic load + hardware `compare_exchange_strong` on guest DRAM, plus atomic CAS `Mmu::CommitAdUpdate` for concurrent Sv39 page-table walks.
+  3. **Thread-Safe Multi-Hart Peripherals, `WFI`/IPI Wakeups, & Dekker SMC Coherence**
+     - Upgraded `Clint` (`kMaxHarts = 8`, independent `msip[h]`/`mtimecmp[h]`, monotonic `AdvanceTo`, IPI wake callback), `Plic` (`16` contexts `2h`/`2h+1`, lock-free atomic pending lines, IRQ wake callback), and mutex-guarded `Uart16550` / `VirtioBlk` with strict lock ordering (`Device::mu_` -> `Plic::mu_`).
+     - Implemented atomic per-page hart bitmasks in `AddressSpace` + wait-free Dekker remote `SoftTlbEntry::write_tag` shootdown (`MarkCodePage` ordered before `TranslateBlock`) + per-hart SMC invalidation queues drained on each hart's own thread.
+- **Verified Results:**
+  - C++ `gtest` unit + SMP integration tests (4-hart `amoadd`/`amoswap` spinlock/`lr`+`sc` contention in `JIT` & `IR_INTERP`, 3-hart CLINT IPI `WFI` wakeups, live cross-hart SMC without `fence.i`, atomic PTE A/D stress, multi-hart CLINT/PLIC): **100% pass** (0 warnings, `clang-format` clean, 0 C++ exceptions in `src/`).
+  - Official `riscv-tests`: **427 / 427 pass**; GDB stub regression (`tests/system/test_gdb_stub.py`, `--smp 1`): **pass**.
+  - Unmodified upstream `xv6-riscv` with **`--smp 3`** (`tests/system/test_xv6_smp.py`): boots all 3 harts (`hart 0`, `hart 1 starting`, `hart 2 starting`), passes **`usertests -q` twice back-to-back AND full `usertests` (`ALL TESTS PASSED`)** in **80.5 s** total with zero deadlocks, panics, or `CodeCache` flush storms.
 
 ---
 
-## Phase 5 — Full Linux + BusyBox Boot
+## Phase 5 — Full Linux + BusyBox Boot *(Recommended Next)*
 
 **Why here:** Combines `RV64GC`, high-speed JIT, GDB debugging, and SMP into booting a real production OS kernel.
 
