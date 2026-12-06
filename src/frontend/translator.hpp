@@ -32,22 +32,22 @@ namespace prism {
 
 // Frontend Translation Block driver producing verified, optimized `IrBlock`s.
 class Translator {
-  public:
-    Translator(const IsaConfig& isa, const RuntimeHelperTable& helpers, uint32_t max_tb_insns = 64);
+ public:
+  Translator(const IsaConfig& isa, const RuntimeHelperTable& helpers, uint32_t max_tb_insns = 64);
 
-    // Translates one guest Translation Block starting at `start_pc`.
-    // Fetch faults on instruction #0 yield an `IrBlock` that raises the exact
-    // synchronous fault when executed (`cpu.trap_pending` is NOT left set by
-    // `translate_block` itself); fetch failures on later instructions cleanly
-    // terminate the TB at `pc` without speculative faulting.
-    IrBlock TranslateBlock(CpuState& cpu, const CsrBank& csrs, Mmu& mmu, Addr start_pc);
+  // Translates one guest Translation Block starting at `start_pc`.
+  // Fetch faults on instruction #0 yield an `IrBlock` that raises the exact
+  // synchronous fault when executed (`cpu.trap_pending` is NOT left set by
+  // `translate_block` itself); fetch failures on later instructions cleanly
+  // terminate the TB at `pc` without speculative faulting.
+  IrBlock TranslateBlock(CpuState& cpu, const CsrBank& csrs, Mmu& mmu, Addr start_pc);
 
-    uint32_t MaxTbInsns() const noexcept { return max_tb_insns_; }
+  uint32_t MaxTbInsns() const noexcept { return max_tb_insns_; }
 
-  private:
-    IsaConfig isa_;
-    RuntimeHelperTable helpers_;
-    uint32_t max_tb_insns_;
+ private:
+  IsaConfig isa_;
+  RuntimeHelperTable helpers_;
+  uint32_t max_tb_insns_;
 };
 
 }  // namespace prism

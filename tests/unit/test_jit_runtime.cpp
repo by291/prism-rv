@@ -29,602 +29,602 @@ namespace {
 // Helper to emit a full 64-bit constant into `rd` via `movz`/`movk` using
 // `asmjit::a64::Assembler` (never `Compiler`).
 void EmitMovU64(asmjit::a64::Assembler& a, const asmjit::a64::GpX& rd, uint64_t val) {
-    a.movz(rd, static_cast<uint32_t>(val & 0xFFFFULL), 0);
-    if ((val >> 16) != 0) {
-        a.movk(rd, static_cast<uint32_t>((val >> 16) & 0xFFFFULL), 16);
-    }
-    if ((val >> 32) != 0) {
-        a.movk(rd, static_cast<uint32_t>((val >> 32) & 0xFFFFULL), 32);
-    }
-    if ((val >> 48) != 0) {
-        a.movk(rd, static_cast<uint32_t>((val >> 48) & 0xFFFFULL), 48);
-    }
+  a.movz(rd, static_cast<uint32_t>(val & 0xFFFFULL), 0);
+  if ((val >> 16) != 0) {
+    a.movk(rd, static_cast<uint32_t>((val >> 16) & 0xFFFFULL), 16);
+  }
+  if ((val >> 32) != 0) {
+    a.movk(rd, static_cast<uint32_t>((val >> 32) & 0xFFFFULL), 32);
+  }
+  if ((val >> 48) != 0) {
+    a.movk(rd, static_cast<uint32_t>((val >> 48) & 0xFFFFULL), 48);
+  }
 }
 
 // Emits an `extern` sequence that jumps to `trampoline.exit_epilogue_addr()` via `x16`.
 void EmitJumpToExit(asmjit::a64::Assembler& a, const prism::Arm64Trampoline& trampoline) {
-    const uint64_t exit_addr = reinterpret_cast<uint64_t>(trampoline.ExitEpilogueAddr());
-    EmitMovU64(a, asmjit::a64::x16, exit_addr);
-    a.br(asmjit::a64::x16);
+  const uint64_t exit_addr = reinterpret_cast<uint64_t>(trampoline.ExitEpilogueAddr());
+  EmitMovU64(a, asmjit::a64::x16, exit_addr);
+  a.br(asmjit::a64::x16);
 }
 
 // Assembles `a` cleanly into a contiguous byte vector ready for `CodeCache::emit`.
 std::vector<uint8_t> FinalizeBytes(asmjit::CodeHolder& code) {
-    EXPECT_EQ(code.flatten(), asmjit::kErrorOk);
-    EXPECT_EQ(code.resolveUnresolvedLinks(), asmjit::kErrorOk);
-    const size_t size = code.codeSize();
-    std::vector<uint8_t> bytes(size);
-    EXPECT_EQ(code.copyFlattenedData(bytes.data(), size), asmjit::kErrorOk);
-    return bytes;
+  EXPECT_EQ(code.flatten(), asmjit::kErrorOk);
+  EXPECT_EQ(code.resolveUnresolvedLinks(), asmjit::kErrorOk);
+  const size_t size = code.codeSize();
+  std::vector<uint8_t> bytes(size);
+  EXPECT_EQ(code.copyFlattenedData(bytes.data(), size), asmjit::kErrorOk);
+  return bytes;
 }
 
 // Shared observation record filled by `extern "C"` callback invoked from JIT code.
 struct AbiCallbackLog {
-    uint32_t call_count = 0;
-    prism::CpuState* seen_cpu = nullptr;
-    uint64_t seen_arg1 = 0;
-    uintptr_t seen_frame_addr = 0;
-    uintptr_t seen_sp = 0;
-    bool frame_aligned_16 = false;
-    bool sp_aligned_16 = false;
+  uint32_t call_count = 0;
+  prism::CpuState* seen_cpu = nullptr;
+  uint64_t seen_arg1 = 0;
+  uintptr_t seen_frame_addr = 0;
+  uintptr_t seen_sp = 0;
+  bool frame_aligned_16 = false;
+  bool sp_aligned_16 = false;
 };
 
 AbiCallbackLog g_abi_log{};
 
 extern "C" uint64_t VerifyAbiAndAlignmentCb(prism::CpuState* cpu, uint64_t arg1) {
-    uintptr_t frame_addr = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
-    uintptr_t sp_val = 0;
-    asm volatile("mov %0, sp" : "=r"(sp_val));
+  uintptr_t frame_addr = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+  uintptr_t sp_val = 0;
+  asm volatile("mov %0, sp" : "=r"(sp_val));
 
-    // Clobber volatile / caller-saved registers and apply stack pressure in C++
-    // while leaving AAPCS64 callee-saved registers (`x19`–`x28`) and the caller's
-    // 512-byte spill area untouched.
-    volatile uint64_t scratch_locals[8] = {1, 2, 3, 4, 5, 6, 7, 8};
-    uint64_t mix = 0;
-    for (uint64_t v : scratch_locals) {
-        mix ^= v * 0x9E3779B97F4A7C15ULL;
-    }
+  // Clobber volatile / caller-saved registers and apply stack pressure in C++
+  // while leaving AAPCS64 callee-saved registers (`x19`–`x28`) and the caller's
+  // 512-byte spill area untouched.
+  volatile uint64_t scratch_locals[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+  uint64_t mix = 0;
+  for (uint64_t v : scratch_locals) {
+    mix ^= v * 0x9E3779B97F4A7C15ULL;
+  }
 
-    g_abi_log.call_count += 1;
-    g_abi_log.seen_cpu = cpu;
-    g_abi_log.seen_arg1 = arg1;
-    g_abi_log.seen_frame_addr = frame_addr;
-    g_abi_log.seen_sp = sp_val;
-    g_abi_log.frame_aligned_16 = (frame_addr % 16U) == 0U;
-    g_abi_log.sp_aligned_16 = (sp_val % 16U) == 0U;
+  g_abi_log.call_count += 1;
+  g_abi_log.seen_cpu = cpu;
+  g_abi_log.seen_arg1 = arg1;
+  g_abi_log.seen_frame_addr = frame_addr;
+  g_abi_log.seen_sp = sp_val;
+  g_abi_log.frame_aligned_16 = (frame_addr % 16U) == 0U;
+  g_abi_log.sp_aligned_16 = (sp_val % 16U) == 0U;
 
-    return arg1 + 0x100ULL + (mix & 0ULL);
+  return arg1 + 0x100ULL + (mix & 0ULL);
 }
 
 class MockJitBackend final : public prism::JitBackend {
-  public:
-    prism::Result<prism::CompiledTb> Compile(const prism::IrBlock& block,
-                                             prism::CodeCache& cache) override {
-        prism::CompiledTb tb{};
-        const uint32_t nop_insn = 0xD503201FU;
-        tb.entry = cache.Emit(reinterpret_cast<const uint8_t*>(&nop_insn), sizeof(nop_insn), 16);
-        tb.code_size = sizeof(nop_insn);
-        tb.start_pc = block.start_pc;
-        tb.guest_insns = block.guest_insn_count;
-        return tb;
-    }
+ public:
+  prism::Result<prism::CompiledTb> Compile(const prism::IrBlock& block,
+                                           prism::CodeCache& cache) override {
+    prism::CompiledTb tb{};
+    const uint32_t nop_insn = 0xD503201FU;
+    tb.entry = cache.Emit(reinterpret_cast<const uint8_t*>(&nop_insn), sizeof(nop_insn), 16);
+    tb.code_size = sizeof(nop_insn);
+    tb.start_pc = block.start_pc;
+    tb.guest_insns = block.guest_insn_count;
+    return tb;
+  }
 
-    prism::Status PatchDirectJump(prism::CodeCache& cache, void* patch_addr,
-                                  void* target_entry) override {
-        (void)target_entry;
-        const uint32_t nop_insn = 0xD503201FU;
-        return cache.PatchU32(patch_addr, nop_insn);
-    }
+  prism::Status PatchDirectJump(prism::CodeCache& cache, void* patch_addr,
+                                void* target_entry) override {
+    (void)target_entry;
+    const uint32_t nop_insn = 0xD503201FU;
+    return cache.PatchU32(patch_addr, nop_insn);
+  }
 };
 
 TEST(JitRuntimeTest, JitMemoryAllocationNestedWriteScopeAndMoveSemantics) {
-    // Zero-byte allocation produces an empty region cleanly.
+  // Zero-byte allocation produces an empty region cleanly.
+  {
+    auto empty_res = prism::JitMemory::Create(0);
+    ASSERT_TRUE(empty_res.IsOk()) << empty_res.GetStatus().Message();
+    const prism::JitMemory& empty = empty_res.Value();
+    EXPECT_EQ(empty.Base(), nullptr);
+    EXPECT_EQ(empty.Size(), 0U);
+  }
+
+  const long raw_page = ::sysconf(_SC_PAGESIZE);
+  ASSERT_GT(raw_page, 0L);
+  const size_t page_size = static_cast<size_t>(raw_page);
+
+  // Small allocation rounds up to host OS page size (16 KiB on Apple Silicon).
+  auto mem_res = prism::JitMemory::Create(64);
+  ASSERT_TRUE(mem_res.IsOk()) << mem_res.GetStatus().Message();
+  prism::JitMemory mem = std::move(mem_res).Value();
+  ASSERT_NE(mem.Base(), nullptr);
+  EXPECT_GE(mem.Size(), 64U);
+  EXPECT_EQ(mem.Size() % page_size, 0U);
+
+  // Nested `WriteScope`: exiting inner scope must NOT re-enable write-protect
+  // while outer scope is still active.
+  asmjit::CodeHolder code;
+  ASSERT_EQ(code.init(asmjit::Environment::host()), asmjit::kErrorOk);
+  asmjit::a64::Assembler a(&code);
+  a.movz(asmjit::a64::x0, 42);
+  a.ret(asmjit::a64::x30);
+  const std::vector<uint8_t> fn_bytes = FinalizeBytes(code);
+  ASSERT_EQ(fn_bytes.size(), 8U);
+
+  {
+    prism::JitMemory::WriteScope outer;
     {
-        auto empty_res = prism::JitMemory::Create(0);
-        ASSERT_TRUE(empty_res.IsOk()) << empty_res.GetStatus().Message();
-        const prism::JitMemory& empty = empty_res.Value();
-        EXPECT_EQ(empty.Base(), nullptr);
-        EXPECT_EQ(empty.Size(), 0U);
+      prism::JitMemory::WriteScope inner;
+      std::memcpy(mem.Base(), fn_bytes.data(), 4);
     }
+    // Outer scope is STILL open: writing the second instruction must succeed.
+    std::memcpy(mem.Base() + 4, fn_bytes.data() + 4, 4);
+  }
+  prism::JitMemory::InvalidateIcache(mem.Base(), fn_bytes.size());
 
-    const long raw_page = ::sysconf(_SC_PAGESIZE);
-    ASSERT_GT(raw_page, 0L);
-    const size_t page_size = static_cast<size_t>(raw_page);
+  using Fn = uint64_t (*)();
+  Fn fn = reinterpret_cast<Fn>(mem.Base());
+  EXPECT_EQ(fn(), 42ULL);
 
-    // Small allocation rounds up to host OS page size (16 KiB on Apple Silicon).
-    auto mem_res = prism::JitMemory::Create(64);
-    ASSERT_TRUE(mem_res.IsOk()) << mem_res.GetStatus().Message();
-    prism::JitMemory mem = std::move(mem_res).Value();
-    ASSERT_NE(mem.Base(), nullptr);
-    EXPECT_GE(mem.Size(), 64U);
-    EXPECT_EQ(mem.Size() % page_size, 0U);
+  // Move constructor and move assignment transfer ownership cleanly.
+  uint8_t* const expected_base = mem.Base();
+  const size_t expected_size = mem.Size();
+  prism::JitMemory moved(std::move(mem));
+  EXPECT_EQ(mem.Base(), nullptr);
+  EXPECT_EQ(mem.Size(), 0U);
+  EXPECT_EQ(moved.Base(), expected_base);
+  EXPECT_EQ(moved.Size(), expected_size);
 
-    // Nested `WriteScope`: exiting inner scope must NOT re-enable write-protect
-    // while outer scope is still active.
-    asmjit::CodeHolder code;
-    ASSERT_EQ(code.init(asmjit::Environment::host()), asmjit::kErrorOk);
-    asmjit::a64::Assembler a(&code);
-    a.movz(asmjit::a64::x0, 42);
-    a.ret(asmjit::a64::x30);
-    const std::vector<uint8_t> fn_bytes = FinalizeBytes(code);
-    ASSERT_EQ(fn_bytes.size(), 8U);
-
-    {
-        prism::JitMemory::WriteScope outer;
-        {
-            prism::JitMemory::WriteScope inner;
-            std::memcpy(mem.Base(), fn_bytes.data(), 4);
-        }
-        // Outer scope is STILL open: writing the second instruction must succeed.
-        std::memcpy(mem.Base() + 4, fn_bytes.data() + 4, 4);
-    }
-    prism::JitMemory::InvalidateIcache(mem.Base(), fn_bytes.size());
-
-    using Fn = uint64_t (*)();
-    Fn fn = reinterpret_cast<Fn>(mem.Base());
-    EXPECT_EQ(fn(), 42ULL);
-
-    // Move constructor and move assignment transfer ownership cleanly.
-    uint8_t* const expected_base = mem.Base();
-    const size_t expected_size = mem.Size();
-    prism::JitMemory moved(std::move(mem));
-    EXPECT_EQ(mem.Base(), nullptr);
-    EXPECT_EQ(mem.Size(), 0U);
-    EXPECT_EQ(moved.Base(), expected_base);
-    EXPECT_EQ(moved.Size(), expected_size);
-
-    auto moved_into_res = prism::JitMemory::Create(1);
-    ASSERT_TRUE(moved_into_res.IsOk()) << moved_into_res.GetStatus().Message();
-    prism::JitMemory moved_into = std::move(moved_into_res).Value();
-    moved_into = std::move(moved);
-    EXPECT_EQ(moved.Base(), nullptr);
-    EXPECT_EQ(moved.Size(), 0U);
-    EXPECT_EQ(moved_into.Base(), expected_base);
-    EXPECT_EQ(moved_into.Size(), expected_size);
+  auto moved_into_res = prism::JitMemory::Create(1);
+  ASSERT_TRUE(moved_into_res.IsOk()) << moved_into_res.GetStatus().Message();
+  prism::JitMemory moved_into = std::move(moved_into_res).Value();
+  moved_into = std::move(moved);
+  EXPECT_EQ(moved.Base(), nullptr);
+  EXPECT_EQ(moved.Size(), 0U);
+  EXPECT_EQ(moved_into.Base(), expected_base);
+  EXPECT_EQ(moved_into.Size(), expected_size);
 }
 
 TEST(JitRuntimeTest, CodeCacheEmitAlignmentCapacityAndPatchGuards) {
-    auto cache_res = prism::CodeCache::Create(64);
-    ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
-    prism::CodeCache cache = std::move(cache_res).Value();
-    EXPECT_EQ(cache.CapacityBytes(), 64U);
-    EXPECT_EQ(cache.UsedBytes(), 0U);
-    EXPECT_EQ(cache.RemainingBytes(), 64U);
+  auto cache_res = prism::CodeCache::Create(64);
+  ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
+  prism::CodeCache cache = std::move(cache_res).Value();
+  EXPECT_EQ(cache.CapacityBytes(), 64U);
+  EXPECT_EQ(cache.UsedBytes(), 0U);
+  EXPECT_EQ(cache.RemainingBytes(), 64U);
 
-    const std::array<uint8_t, 4> insn_a{0x1F, 0x20, 0x03, 0xD5};  // NOP
-    uint8_t* p0 = cache.Emit(insn_a.data(), insn_a.size(), 16);
-    ASSERT_NE(p0, nullptr);
-    EXPECT_EQ(reinterpret_cast<uintptr_t>(p0) % 16U, 0U);
-    EXPECT_EQ(cache.UsedBytes(), 4U);
-    EXPECT_TRUE(cache.Contains(p0));
+  const std::array<uint8_t, 4> insn_a{0x1F, 0x20, 0x03, 0xD5};  // NOP
+  uint8_t* p0 = cache.Emit(insn_a.data(), insn_a.size(), 16);
+  ASSERT_NE(p0, nullptr);
+  EXPECT_EQ(reinterpret_cast<uintptr_t>(p0) % 16U, 0U);
+  EXPECT_EQ(cache.UsedBytes(), 4U);
+  EXPECT_TRUE(cache.Contains(p0));
 
-    // Emitting with `align = 32` pads `used_` from 4 to 32, then appends 4 -> 36.
-    uint8_t* p1 = cache.Emit(insn_a.data(), insn_a.size(), 32);
-    ASSERT_NE(p1, nullptr);
-    EXPECT_EQ(reinterpret_cast<uintptr_t>(p1) % 32U, 0U);
-    EXPECT_EQ(p1 - p0, 32);
-    EXPECT_EQ(cache.UsedBytes(), 36U);
+  // Emitting with `align = 32` pads `used_` from 4 to 32, then appends 4 -> 36.
+  uint8_t* p1 = cache.Emit(insn_a.data(), insn_a.size(), 32);
+  ASSERT_NE(p1, nullptr);
+  EXPECT_EQ(reinterpret_cast<uintptr_t>(p1) % 32U, 0U);
+  EXPECT_EQ(p1 - p0, 32);
+  EXPECT_EQ(cache.UsedBytes(), 36U);
 
-    // Exceeding remaining capacity (`28` bytes) returns `nullptr` without mutation.
-    const std::vector<uint8_t> too_big(32, 0x00);
-    EXPECT_EQ(cache.Emit(too_big.data(), too_big.size(), 16), nullptr);
-    EXPECT_EQ(cache.UsedBytes(), 36U);
+  // Exceeding remaining capacity (`28` bytes) returns `nullptr` without mutation.
+  const std::vector<uint8_t> too_big(32, 0x00);
+  EXPECT_EQ(cache.Emit(too_big.data(), too_big.size(), 16), nullptr);
+  EXPECT_EQ(cache.UsedBytes(), 36U);
 
-    // `PatchU32` rejects null, misaligned, and out-of-range addresses.
-    const prism::Status null_st = cache.PatchU32(nullptr, 0xD503201FU);
-    EXPECT_FALSE(null_st.IsOk());
-    EXPECT_EQ(null_st.Code(), prism::ErrorCode::INVALID_ARGUMENT);
+  // `PatchU32` rejects null, misaligned, and out-of-range addresses.
+  const prism::Status null_st = cache.PatchU32(nullptr, 0xD503201FU);
+  EXPECT_FALSE(null_st.IsOk());
+  EXPECT_EQ(null_st.Code(), prism::ErrorCode::INVALID_ARGUMENT);
 
-    const prism::Status unaligned_st = cache.PatchU32(p0 + 1, 0xD503201FU);
-    EXPECT_FALSE(unaligned_st.IsOk());
-    EXPECT_EQ(unaligned_st.Code(), prism::ErrorCode::INVALID_ARGUMENT);
+  const prism::Status unaligned_st = cache.PatchU32(p0 + 1, 0xD503201FU);
+  EXPECT_FALSE(unaligned_st.IsOk());
+  EXPECT_EQ(unaligned_st.Code(), prism::ErrorCode::INVALID_ARGUMENT);
 
-    const prism::Status beyond_used_st = cache.PatchU32(p1 + 4, 0xD503201FU);
-    EXPECT_FALSE(beyond_used_st.IsOk());
-    EXPECT_EQ(beyond_used_st.Code(), prism::ErrorCode::OUT_OF_RANGE);
+  const prism::Status beyond_used_st = cache.PatchU32(p1 + 4, 0xD503201FU);
+  EXPECT_FALSE(beyond_used_st.IsOk());
+  EXPECT_EQ(beyond_used_st.Code(), prism::ErrorCode::OUT_OF_RANGE);
 
-    uint8_t outside_buf[8]{};
-    const prism::Status outside_st = cache.PatchU32(outside_buf, 0xD503201FU);
-    EXPECT_FALSE(outside_st.IsOk());
-    EXPECT_EQ(outside_st.Code(), prism::ErrorCode::OUT_OF_RANGE);
+  uint8_t outside_buf[8]{};
+  const prism::Status outside_st = cache.PatchU32(outside_buf, 0xD503201FU);
+  EXPECT_FALSE(outside_st.IsOk());
+  EXPECT_EQ(outside_st.Code(), prism::ErrorCode::OUT_OF_RANGE);
 }
 
 TEST(JitRuntimeTest, TrampolineAbiAlignmentSpillSlotsAndCallback) {
-    auto trampoline_res = prism::Arm64Trampoline::Create();
-    ASSERT_TRUE(trampoline_res.IsOk()) << trampoline_res.GetStatus().Message();
-    prism::Arm64Trampoline trampoline = std::move(trampoline_res).Value();
-    auto cache_res = prism::CodeCache::Create(1024 * 1024);
-    ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
-    prism::CodeCache cache = std::move(cache_res).Value();
+  auto trampoline_res = prism::Arm64Trampoline::Create();
+  ASSERT_TRUE(trampoline_res.IsOk()) << trampoline_res.GetStatus().Message();
+  prism::Arm64Trampoline trampoline = std::move(trampoline_res).Value();
+  auto cache_res = prism::CodeCache::Create(1024 * 1024);
+  ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
+  prism::CodeCache cache = std::move(cache_res).Value();
 
-    g_abi_log = AbiCallbackLog{};
+  g_abi_log = AbiCallbackLog{};
 
-    prism::CpuState cpu{};
-    cpu.gpr[1] = 0x1000ULL;
-    cpu.exec_budget = 50ULL;
+  prism::CpuState cpu{};
+  cpu.gpr[1] = 0x1000ULL;
+  cpu.exec_budget = 50ULL;
 
-    // Build an ARM64 snippet that:
-    // 1. Populates callee-saved registers `x21..x27` with sentinel constants.
-    // 2. Writes sentinel values to the bottom `[sp, #0]` and top
-    //    `[sp, #kSpillFrameBytes - 8]` (`[sp, #504]`) of the trampoline spill area.
-    // 3. Reads `cpu.gpr[1]` from `[x19, #8]`, adds `0x23`, passes `(x19, x1)` to
-    //    `verify_abi_and_alignment_cb` via `blr x16`.
-    // 4. Verifies `x21..x27` and spill slots `[sp, #0]` & `[sp, #504]` survived
-    //    the C++ call intact, storing diagnostics into `cpu.gpr[2]` & `cpu.gpr[3]`.
-    // 5. Mutates `cpu.gpr[1]` via `[x19, #8]`, decrements `x20` (`exec_budget`)
-    //    by 7, and branches to `trampoline.exit_epilogue_addr()`.
-    asmjit::CodeHolder code;
-    ASSERT_EQ(code.init(asmjit::Environment::host()), asmjit::kErrorOk);
-    asmjit::a64::Assembler a(&code);
+  // Build an ARM64 snippet that:
+  // 1. Populates callee-saved registers `x21..x27` with sentinel constants.
+  // 2. Writes sentinel values to the bottom `[sp, #0]` and top
+  //    `[sp, #kSpillFrameBytes - 8]` (`[sp, #504]`) of the trampoline spill area.
+  // 3. Reads `cpu.gpr[1]` from `[x19, #8]`, adds `0x23`, passes `(x19, x1)` to
+  //    `verify_abi_and_alignment_cb` via `blr x16`.
+  // 4. Verifies `x21..x27` and spill slots `[sp, #0]` & `[sp, #504]` survived
+  //    the C++ call intact, storing diagnostics into `cpu.gpr[2]` & `cpu.gpr[3]`.
+  // 5. Mutates `cpu.gpr[1]` via `[x19, #8]`, decrements `x20` (`exec_budget`)
+  //    by 7, and branches to `trampoline.exit_epilogue_addr()`.
+  asmjit::CodeHolder code;
+  ASSERT_EQ(code.init(asmjit::Environment::host()), asmjit::kErrorOk);
+  asmjit::a64::Assembler a(&code);
 
-    const asmjit::a64::GpX callee_regs[] = {
-        asmjit::a64::x21, asmjit::a64::x22, asmjit::a64::x23, asmjit::a64::x24,
-        asmjit::a64::x25, asmjit::a64::x26, asmjit::a64::x27,
-    };
-    for (size_t i = 0; i < 7; ++i) {
-        EmitMovU64(a, callee_regs[i], 0xAA00000000000010ULL + i);
-    }
+  const asmjit::a64::GpX callee_regs[] = {
+      asmjit::a64::x21, asmjit::a64::x22, asmjit::a64::x23, asmjit::a64::x24,
+      asmjit::a64::x25, asmjit::a64::x26, asmjit::a64::x27,
+  };
+  for (size_t i = 0; i < 7; ++i) {
+    EmitMovU64(a, callee_regs[i], 0xAA00000000000010ULL + i);
+  }
 
-    constexpr uint64_t kSpillLowMagic = 0x1122334455667788ULL;
-    constexpr uint64_t kSpillHighMagic = 0x8877665544332211ULL;
-    constexpr int32_t kMaxSpillOffset =
-        static_cast<int32_t>(prism::Arm64Trampoline::kSpillFrameBytes) - 8;
-    static_assert(kMaxSpillOffset == 504, "Expected 512-byte spill frame top slot at #504");
+  constexpr uint64_t kSpillLowMagic = 0x1122334455667788ULL;
+  constexpr uint64_t kSpillHighMagic = 0x8877665544332211ULL;
+  constexpr int32_t kMaxSpillOffset =
+      static_cast<int32_t>(prism::Arm64Trampoline::kSpillFrameBytes) - 8;
+  static_assert(kMaxSpillOffset == 504, "Expected 512-byte spill frame top slot at #504");
 
-    EmitMovU64(a, asmjit::a64::x9, kSpillLowMagic);
-    a.str(asmjit::a64::x9, asmjit::a64::ptr(asmjit::a64::sp, 0));
-    EmitMovU64(a, asmjit::a64::x10, kSpillHighMagic);
-    a.str(asmjit::a64::x10, asmjit::a64::ptr(asmjit::a64::sp, kMaxSpillOffset));
+  EmitMovU64(a, asmjit::a64::x9, kSpillLowMagic);
+  a.str(asmjit::a64::x9, asmjit::a64::ptr(asmjit::a64::sp, 0));
+  EmitMovU64(a, asmjit::a64::x10, kSpillHighMagic);
+  a.str(asmjit::a64::x10, asmjit::a64::ptr(asmjit::a64::sp, kMaxSpillOffset));
 
-    // Read `cpu.gpr[1]` via `x19` (`[x19, #8]`), prepare C-ABI args `(x0 = x19, x1 = gpr[1] +
-    // 0x23)`.
-    a.ldr(asmjit::a64::x1, asmjit::a64::ptr(asmjit::a64::x19, 8));
-    a.add(asmjit::a64::x1, asmjit::a64::x1, 0x23);
-    a.mov(asmjit::a64::x0, asmjit::a64::x19);
-    EmitMovU64(a, asmjit::a64::x16, reinterpret_cast<uint64_t>(&VerifyAbiAndAlignmentCb));
-    a.blr(asmjit::a64::x16);
+  // Read `cpu.gpr[1]` via `x19` (`[x19, #8]`), prepare C-ABI args `(x0 = x19, x1 = gpr[1] +
+  // 0x23)`.
+  a.ldr(asmjit::a64::x1, asmjit::a64::ptr(asmjit::a64::x19, 8));
+  a.add(asmjit::a64::x1, asmjit::a64::x1, 0x23);
+  a.mov(asmjit::a64::x0, asmjit::a64::x19);
+  EmitMovU64(a, asmjit::a64::x16, reinterpret_cast<uint64_t>(&VerifyAbiAndAlignmentCb));
+  a.blr(asmjit::a64::x16);
 
-    // Persist callback return value (`x0`) into `cpu.gpr[1]` (`[x19, #8]`).
-    a.str(asmjit::a64::x0, asmjit::a64::ptr(asmjit::a64::x19, 8));
+  // Persist callback return value (`x0`) into `cpu.gpr[1]` (`[x19, #8]`).
+  a.str(asmjit::a64::x0, asmjit::a64::ptr(asmjit::a64::x19, 8));
 
-    // Combine `[sp, #0] ^ [sp, #504]` into `cpu.gpr[2]` (`[x19, #16]`) to prove
-    // the spill frame was preserved across the C++ callback.
-    a.ldr(asmjit::a64::x9, asmjit::a64::ptr(asmjit::a64::sp, 0));
-    a.ldr(asmjit::a64::x10, asmjit::a64::ptr(asmjit::a64::sp, kMaxSpillOffset));
-    a.eor(asmjit::a64::x11, asmjit::a64::x9, asmjit::a64::x10);
-    a.str(asmjit::a64::x11, asmjit::a64::ptr(asmjit::a64::x19, 16));
+  // Combine `[sp, #0] ^ [sp, #504]` into `cpu.gpr[2]` (`[x19, #16]`) to prove
+  // the spill frame was preserved across the C++ callback.
+  a.ldr(asmjit::a64::x9, asmjit::a64::ptr(asmjit::a64::sp, 0));
+  a.ldr(asmjit::a64::x10, asmjit::a64::ptr(asmjit::a64::sp, kMaxSpillOffset));
+  a.eor(asmjit::a64::x11, asmjit::a64::x9, asmjit::a64::x10);
+  a.str(asmjit::a64::x11, asmjit::a64::ptr(asmjit::a64::x19, 16));
 
-    // XOR `x21..x27` together into `cpu.gpr[3]` (`[x19, #24]`) to verify all 7
-    // allocatable callee-saved registers survived the C++ call.
-    a.eor(asmjit::a64::x12, asmjit::a64::x21, asmjit::a64::x22);
-    a.eor(asmjit::a64::x12, asmjit::a64::x12, asmjit::a64::x23);
-    a.eor(asmjit::a64::x12, asmjit::a64::x12, asmjit::a64::x24);
-    a.eor(asmjit::a64::x12, asmjit::a64::x12, asmjit::a64::x25);
-    a.eor(asmjit::a64::x12, asmjit::a64::x12, asmjit::a64::x26);
-    a.eor(asmjit::a64::x12, asmjit::a64::x12, asmjit::a64::x27);
-    a.str(asmjit::a64::x12, asmjit::a64::ptr(asmjit::a64::x19, 24));
+  // XOR `x21..x27` together into `cpu.gpr[3]` (`[x19, #24]`) to verify all 7
+  // allocatable callee-saved registers survived the C++ call.
+  a.eor(asmjit::a64::x12, asmjit::a64::x21, asmjit::a64::x22);
+  a.eor(asmjit::a64::x12, asmjit::a64::x12, asmjit::a64::x23);
+  a.eor(asmjit::a64::x12, asmjit::a64::x12, asmjit::a64::x24);
+  a.eor(asmjit::a64::x12, asmjit::a64::x12, asmjit::a64::x25);
+  a.eor(asmjit::a64::x12, asmjit::a64::x12, asmjit::a64::x26);
+  a.eor(asmjit::a64::x12, asmjit::a64::x12, asmjit::a64::x27);
+  a.str(asmjit::a64::x12, asmjit::a64::ptr(asmjit::a64::x19, 24));
 
-    // Decrement `x20` (`exec_budget`) by 7 and jump to shared `exit_epilogue`.
-    a.sub(asmjit::a64::x20, asmjit::a64::x20, 7);
-    EmitJumpToExit(a, trampoline);
+  // Decrement `x20` (`exec_budget`) by 7 and jump to shared `exit_epilogue`.
+  a.sub(asmjit::a64::x20, asmjit::a64::x20, 7);
+  EmitJumpToExit(a, trampoline);
 
-    const std::vector<uint8_t> bytes = FinalizeBytes(code);
-    uint8_t* entry = cache.Emit(bytes.data(), bytes.size(), 16);
-    ASSERT_NE(entry, nullptr);
+  const std::vector<uint8_t> bytes = FinalizeBytes(code);
+  uint8_t* entry = cache.Emit(bytes.data(), bytes.size(), 16);
+  ASSERT_NE(entry, nullptr);
 
-    const prism::Status bad_enter = trampoline.Enter(cpu, nullptr);
-    EXPECT_FALSE(bad_enter.IsOk());
-    EXPECT_EQ(bad_enter.Code(), prism::ErrorCode::INVALID_ARGUMENT);
+  const prism::Status bad_enter = trampoline.Enter(cpu, nullptr);
+  EXPECT_FALSE(bad_enter.IsOk());
+  EXPECT_EQ(bad_enter.Code(), prism::ErrorCode::INVALID_ARGUMENT);
 
-    ASSERT_TRUE(trampoline.Enter(cpu, entry).IsOk());
+  ASSERT_TRUE(trampoline.Enter(cpu, entry).IsOk());
 
-    EXPECT_EQ(g_abi_log.call_count, 1U);
-    EXPECT_EQ(g_abi_log.seen_cpu, &cpu);
-    EXPECT_EQ(g_abi_log.seen_arg1, 0x1023ULL);
-    EXPECT_TRUE(g_abi_log.frame_aligned_16)
-        << "frame address 0x" << std::hex << g_abi_log.seen_frame_addr << " is not 16-byte aligned";
-    EXPECT_TRUE(g_abi_log.sp_aligned_16)
-        << "sp 0x" << std::hex << g_abi_log.seen_sp << " is not 16-byte aligned";
+  EXPECT_EQ(g_abi_log.call_count, 1U);
+  EXPECT_EQ(g_abi_log.seen_cpu, &cpu);
+  EXPECT_EQ(g_abi_log.seen_arg1, 0x1023ULL);
+  EXPECT_TRUE(g_abi_log.frame_aligned_16)
+      << "frame address 0x" << std::hex << g_abi_log.seen_frame_addr << " is not 16-byte aligned";
+  EXPECT_TRUE(g_abi_log.sp_aligned_16)
+      << "sp 0x" << std::hex << g_abi_log.seen_sp << " is not 16-byte aligned";
 
-    EXPECT_EQ(cpu.gpr[1], 0x1123ULL);
-    EXPECT_EQ(cpu.gpr[2], kSpillLowMagic ^ kSpillHighMagic);
-    uint64_t expected_callee_xor = 0;
-    for (size_t i = 0; i < 7; ++i) {
-        expected_callee_xor ^= (0xAA00000000000010ULL + i);
-    }
-    EXPECT_EQ(cpu.gpr[3], expected_callee_xor);
-    EXPECT_EQ(cpu.exec_budget, 43ULL);
+  EXPECT_EQ(cpu.gpr[1], 0x1123ULL);
+  EXPECT_EQ(cpu.gpr[2], kSpillLowMagic ^ kSpillHighMagic);
+  uint64_t expected_callee_xor = 0;
+  for (size_t i = 0; i < 7; ++i) {
+    expected_callee_xor ^= (0xAA00000000000010ULL + i);
+  }
+  EXPECT_EQ(cpu.gpr[3], expected_callee_xor);
+  EXPECT_EQ(cpu.exec_budget, 43ULL);
 }
 
 TEST(JitRuntimeTest, PatchU32UpdatesExecutedCodeWithICacheInvalidation) {
-    auto trampoline_res = prism::Arm64Trampoline::Create();
-    ASSERT_TRUE(trampoline_res.IsOk()) << trampoline_res.GetStatus().Message();
-    prism::Arm64Trampoline trampoline = std::move(trampoline_res).Value();
-    auto cache_res = prism::CodeCache::Create(1024 * 1024);
-    ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
-    prism::CodeCache cache = std::move(cache_res).Value();
+  auto trampoline_res = prism::Arm64Trampoline::Create();
+  ASSERT_TRUE(trampoline_res.IsOk()) << trampoline_res.GetStatus().Message();
+  prism::Arm64Trampoline trampoline = std::move(trampoline_res).Value();
+  auto cache_res = prism::CodeCache::Create(1024 * 1024);
+  ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
+  prism::CodeCache cache = std::move(cache_res).Value();
 
-    asmjit::CodeHolder code;
-    ASSERT_EQ(code.init(asmjit::Environment::host()), asmjit::kErrorOk);
-    asmjit::a64::Assembler a(&code);
+  asmjit::CodeHolder code;
+  ASSERT_EQ(code.init(asmjit::Environment::host()), asmjit::kErrorOk);
+  asmjit::a64::Assembler a(&code);
 
-    const asmjit::Label patch_label = a.newLabel();
-    a.bind(patch_label);
-    a.movz(asmjit::a64::x0, 1);  // Encodes as `0xD2800020`
-    a.str(asmjit::a64::x0, asmjit::a64::ptr(asmjit::a64::x19, 8));
-    a.sub(asmjit::a64::x20, asmjit::a64::x20, 1);
-    EmitJumpToExit(a, trampoline);
+  const asmjit::Label patch_label = a.newLabel();
+  a.bind(patch_label);
+  a.movz(asmjit::a64::x0, 1);  // Encodes as `0xD2800020`
+  a.str(asmjit::a64::x0, asmjit::a64::ptr(asmjit::a64::x19, 8));
+  a.sub(asmjit::a64::x20, asmjit::a64::x20, 1);
+  EmitJumpToExit(a, trampoline);
 
-    const std::vector<uint8_t> bytes = FinalizeBytes(code);
-    const size_t patch_offset = static_cast<size_t>(code.labelOffsetFromBase(patch_label));
-    uint8_t* entry = cache.Emit(bytes.data(), bytes.size(), 16);
-    ASSERT_NE(entry, nullptr);
+  const std::vector<uint8_t> bytes = FinalizeBytes(code);
+  const size_t patch_offset = static_cast<size_t>(code.labelOffsetFromBase(patch_label));
+  uint8_t* entry = cache.Emit(bytes.data(), bytes.size(), 16);
+  ASSERT_NE(entry, nullptr);
 
-    uint32_t original_insn = 0;
-    std::memcpy(&original_insn, entry + patch_offset, sizeof(original_insn));
-    EXPECT_EQ(original_insn, 0xD2800020U);  // `MOVZ x0, #1`
+  uint32_t original_insn = 0;
+  std::memcpy(&original_insn, entry + patch_offset, sizeof(original_insn));
+  EXPECT_EQ(original_insn, 0xD2800020U);  // `MOVZ x0, #1`
 
-    prism::CpuState cpu{};
-    cpu.exec_budget = 100ULL;
-    ASSERT_TRUE(trampoline.Enter(cpu, entry).IsOk());
-    EXPECT_EQ(cpu.gpr[1], 1ULL);
-    EXPECT_EQ(cpu.exec_budget, 99ULL);
+  prism::CpuState cpu{};
+  cpu.exec_budget = 100ULL;
+  ASSERT_TRUE(trampoline.Enter(cpu, entry).IsOk());
+  EXPECT_EQ(cpu.gpr[1], 1ULL);
+  EXPECT_EQ(cpu.exec_budget, 99ULL);
 
-    // Patch `MOVZ x0, #1` -> `MOVZ x0, #2` (`0xD2800040`) in place under W^X + icache flush.
-    constexpr uint32_t kMovzX0Imm2 = 0xD2800040U;
-    ASSERT_TRUE(cache.PatchU32(entry + patch_offset, kMovzX0Imm2).IsOk());
+  // Patch `MOVZ x0, #1` -> `MOVZ x0, #2` (`0xD2800040`) in place under W^X + icache flush.
+  constexpr uint32_t kMovzX0Imm2 = 0xD2800040U;
+  ASSERT_TRUE(cache.PatchU32(entry + patch_offset, kMovzX0Imm2).IsOk());
 
-    ASSERT_TRUE(trampoline.Enter(cpu, entry).IsOk());
-    EXPECT_EQ(cpu.gpr[1], 2ULL);
-    EXPECT_EQ(cpu.exec_budget, 98ULL);
+  ASSERT_TRUE(trampoline.Enter(cpu, entry).IsOk());
+  EXPECT_EQ(cpu.gpr[1], 2ULL);
+  EXPECT_EQ(cpu.exec_budget, 98ULL);
 }
 
 TEST(JitRuntimeTest, CodeCacheResetPreservesDedicatedTrampolineMemory) {
-    auto trampoline_res = prism::Arm64Trampoline::Create();
-    ASSERT_TRUE(trampoline_res.IsOk()) << trampoline_res.GetStatus().Message();
-    prism::Arm64Trampoline trampoline = std::move(trampoline_res).Value();
-    auto cache_res = prism::CodeCache::Create(1024 * 1024);
-    ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
-    prism::CodeCache cache = std::move(cache_res).Value();
+  auto trampoline_res = prism::Arm64Trampoline::Create();
+  ASSERT_TRUE(trampoline_res.IsOk()) << trampoline_res.GetStatus().Message();
+  prism::Arm64Trampoline trampoline = std::move(trampoline_res).Value();
+  auto cache_res = prism::CodeCache::Create(1024 * 1024);
+  ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
+  prism::CodeCache cache = std::move(cache_res).Value();
 
-    EXPECT_FALSE(cache.Contains(trampoline.ExitEpilogueAddr()));
+  EXPECT_FALSE(cache.Contains(trampoline.ExitEpilogueAddr()));
 
-    auto emit_set_x1_and_exit = [&](uint16_t val, uint16_t budget_cost) -> uint8_t* {
-        asmjit::CodeHolder code;
-        EXPECT_EQ(code.init(asmjit::Environment::host()), asmjit::kErrorOk);
-        asmjit::a64::Assembler a(&code);
-        a.movz(asmjit::a64::x0, val);
-        a.str(asmjit::a64::x0, asmjit::a64::ptr(asmjit::a64::x19, 8));
-        a.sub(asmjit::a64::x20, asmjit::a64::x20, budget_cost);
-        EmitJumpToExit(a, trampoline);
-        const std::vector<uint8_t> bytes = FinalizeBytes(code);
-        return cache.Emit(bytes.data(), bytes.size(), 16);
-    };
+  auto emit_set_x1_and_exit = [&](uint16_t val, uint16_t budget_cost) -> uint8_t* {
+    asmjit::CodeHolder code;
+    EXPECT_EQ(code.init(asmjit::Environment::host()), asmjit::kErrorOk);
+    asmjit::a64::Assembler a(&code);
+    a.movz(asmjit::a64::x0, val);
+    a.str(asmjit::a64::x0, asmjit::a64::ptr(asmjit::a64::x19, 8));
+    a.sub(asmjit::a64::x20, asmjit::a64::x20, budget_cost);
+    EmitJumpToExit(a, trampoline);
+    const std::vector<uint8_t> bytes = FinalizeBytes(code);
+    return cache.Emit(bytes.data(), bytes.size(), 16);
+  };
 
-    prism::CpuState cpu{};
-    cpu.exec_budget = 30ULL;
+  prism::CpuState cpu{};
+  cpu.exec_budget = 30ULL;
 
-    uint8_t* tb_a = emit_set_x1_and_exit(111, 3);
-    ASSERT_NE(tb_a, nullptr);
-    EXPECT_GT(cache.UsedBytes(), 0U);
-    ASSERT_TRUE(trampoline.Enter(cpu, tb_a).IsOk());
-    EXPECT_EQ(cpu.gpr[1], 111ULL);
-    EXPECT_EQ(cpu.exec_budget, 27ULL);
+  uint8_t* tb_a = emit_set_x1_and_exit(111, 3);
+  ASSERT_NE(tb_a, nullptr);
+  EXPECT_GT(cache.UsedBytes(), 0U);
+  ASSERT_TRUE(trampoline.Enter(cpu, tb_a).IsOk());
+  EXPECT_EQ(cpu.gpr[1], 111ULL);
+  EXPECT_EQ(cpu.exec_budget, 27ULL);
 
-    // Reset `CodeCache` (simulating `fence.i` / SMC flush). Trampoline remains valid!
-    cache.Reset();
-    EXPECT_EQ(cache.UsedBytes(), 0U);
+  // Reset `CodeCache` (simulating `fence.i` / SMC flush). Trampoline remains valid!
+  cache.Reset();
+  EXPECT_EQ(cache.UsedBytes(), 0U);
 
-    uint8_t* tb_b = emit_set_x1_and_exit(222, 5);
-    ASSERT_NE(tb_b, nullptr);
-    EXPECT_EQ(tb_b, tb_a);  // Cache bumped back to base offset 0.
-    ASSERT_TRUE(trampoline.Enter(cpu, tb_b).IsOk());
-    EXPECT_EQ(cpu.gpr[1], 222ULL);
-    EXPECT_EQ(cpu.exec_budget, 22ULL);
+  uint8_t* tb_b = emit_set_x1_and_exit(222, 5);
+  ASSERT_NE(tb_b, nullptr);
+  EXPECT_EQ(tb_b, tb_a);  // Cache bumped back to base offset 0.
+  ASSERT_TRUE(trampoline.Enter(cpu, tb_b).IsOk());
+  EXPECT_EQ(cpu.gpr[1], 222ULL);
+  EXPECT_EQ(cpu.exec_budget, 22ULL);
 }
 
 TEST(JitRuntimeTest, CompiledTbAndJitBackendInterface) {
-    auto cache_res = prism::CodeCache::Create(4096);
-    ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
-    prism::CodeCache cache = std::move(cache_res).Value();
-    MockJitBackend backend;
+  auto cache_res = prism::CodeCache::Create(4096);
+  ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
+  prism::CodeCache cache = std::move(cache_res).Value();
+  MockJitBackend backend;
 
-    prism::IrBlock block{};
-    block.start_pc = 0x80000000ULL;
-    block.guest_insn_count = 4;
+  prism::IrBlock block{};
+  block.start_pc = 0x80000000ULL;
+  block.guest_insn_count = 4;
 
-    const auto tb_res = backend.Compile(block, cache);
-    ASSERT_TRUE(tb_res.IsOk()) << tb_res.GetStatus().Message();
-    const prism::CompiledTb& tb = tb_res.Value();
-    EXPECT_NE(tb.entry, nullptr);
-    EXPECT_EQ(tb.code_size, 4U);
-    EXPECT_EQ(tb.start_pc, 0x80000000ULL);
-    EXPECT_EQ(tb.guest_insns, 4U);
-    EXPECT_EQ(tb.exit_patch_addrs[0], nullptr);
-    EXPECT_EQ(tb.exit_patch_addrs[1], nullptr);
+  const auto tb_res = backend.Compile(block, cache);
+  ASSERT_TRUE(tb_res.IsOk()) << tb_res.GetStatus().Message();
+  const prism::CompiledTb& tb = tb_res.Value();
+  EXPECT_NE(tb.entry, nullptr);
+  EXPECT_EQ(tb.code_size, 4U);
+  EXPECT_EQ(tb.start_pc, 0x80000000ULL);
+  EXPECT_EQ(tb.guest_insns, 4U);
+  EXPECT_EQ(tb.exit_patch_addrs[0], nullptr);
+  EXPECT_EQ(tb.exit_patch_addrs[1], nullptr);
 
-    ASSERT_TRUE(backend.PatchDirectJump(cache, tb.entry, tb.entry).IsOk());
+  ASSERT_TRUE(backend.PatchDirectJump(cache, tb.entry, tb.entry).IsOk());
 }
 
 TEST(JitRuntimeTest, TrampolinePreservesAllCallerCalleeSavedRegisters) {
-    auto trampoline_res = prism::Arm64Trampoline::Create();
-    ASSERT_TRUE(trampoline_res.IsOk()) << trampoline_res.GetStatus().Message();
-    prism::Arm64Trampoline trampoline = std::move(trampoline_res).Value();
-    auto cache_res = prism::CodeCache::Create(1024 * 1024);
-    ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
-    prism::CodeCache cache = std::move(cache_res).Value();
+  auto trampoline_res = prism::Arm64Trampoline::Create();
+  ASSERT_TRUE(trampoline_res.IsOk()) << trampoline_res.GetStatus().Message();
+  prism::Arm64Trampoline trampoline = std::move(trampoline_res).Value();
+  auto cache_res = prism::CodeCache::Create(1024 * 1024);
+  ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
+  prism::CodeCache cache = std::move(cache_res).Value();
 
-    // Target TB snippet that intentionally overwrites every allocatable
-    // callee-saved register (`x21`–`x27`) plus reserved `x28` and scratch/caller
-    // registers (`x0`–`x17`), decrements `x20`, and exits via `exit_epilogue_addr()`.
-    asmjit::CodeHolder tb_code;
-    ASSERT_EQ(tb_code.init(asmjit::Environment::host()), asmjit::kErrorOk);
-    asmjit::a64::Assembler tb_a(&tb_code);
-    for (uint32_t r = 0; r <= 15; ++r) {
-        tb_a.movz(asmjit::a64::x(r), static_cast<uint32_t>(0xBEEF + r));
-    }
-    for (uint32_t r = 21; r <= 28; ++r) {
-        EmitMovU64(tb_a, asmjit::a64::x(r), 0xDEAD000000000000ULL + r);
-    }
-    tb_a.sub(asmjit::a64::x20, asmjit::a64::x20, 1);
-    EmitJumpToExit(tb_a, trampoline);
-    const std::vector<uint8_t> tb_bytes = FinalizeBytes(tb_code);
-    uint8_t* const tb_entry = cache.Emit(tb_bytes.data(), tb_bytes.size(), 16);
-    ASSERT_NE(tb_entry, nullptr);
+  // Target TB snippet that intentionally overwrites every allocatable
+  // callee-saved register (`x21`–`x27`) plus reserved `x28` and scratch/caller
+  // registers (`x0`–`x17`), decrements `x20`, and exits via `exit_epilogue_addr()`.
+  asmjit::CodeHolder tb_code;
+  ASSERT_EQ(tb_code.init(asmjit::Environment::host()), asmjit::kErrorOk);
+  asmjit::a64::Assembler tb_a(&tb_code);
+  for (uint32_t r = 0; r <= 15; ++r) {
+    tb_a.movz(asmjit::a64::x(r), static_cast<uint32_t>(0xBEEF + r));
+  }
+  for (uint32_t r = 21; r <= 28; ++r) {
+    EmitMovU64(tb_a, asmjit::a64::x(r), 0xDEAD000000000000ULL + r);
+  }
+  tb_a.sub(asmjit::a64::x20, asmjit::a64::x20, 1);
+  EmitJumpToExit(tb_a, trampoline);
+  const std::vector<uint8_t> tb_bytes = FinalizeBytes(tb_code);
+  uint8_t* const tb_entry = cache.Emit(tb_bytes.data(), tb_bytes.size(), 16);
+  ASSERT_NE(tb_entry, nullptr);
 
-    // AsmJit caller harness that preloads `x19`–`x28` with deterministic sentinel
-    // values, calls `trampoline.enter_entry_addr()` (`x0 = &cpu`, `x1 = tb_entry`),
-    // and verifies that every single register `x19`–`x28` comes back intact,
-    // returning a bitmask of corrupted registers (`0` means all preserved).
-    asmjit::CodeHolder caller_code;
-    ASSERT_EQ(caller_code.init(asmjit::Environment::host()), asmjit::kErrorOk);
-    asmjit::a64::Assembler a(&caller_code);
+  // AsmJit caller harness that preloads `x19`–`x28` with deterministic sentinel
+  // values, calls `trampoline.enter_entry_addr()` (`x0 = &cpu`, `x1 = tb_entry`),
+  // and verifies that every single register `x19`–`x28` comes back intact,
+  // returning a bitmask of corrupted registers (`0` means all preserved).
+  asmjit::CodeHolder caller_code;
+  ASSERT_EQ(caller_code.init(asmjit::Environment::host()), asmjit::kErrorOk);
+  asmjit::a64::Assembler a(&caller_code);
 
-    a.stp(asmjit::a64::x29, asmjit::a64::x30, asmjit::a64::ptr_pre(asmjit::a64::sp, -96));
-    a.mov(asmjit::a64::x29, asmjit::a64::sp);
-    a.stp(asmjit::a64::x19, asmjit::a64::x20, asmjit::a64::ptr(asmjit::a64::sp, 16));
-    a.stp(asmjit::a64::x21, asmjit::a64::x22, asmjit::a64::ptr(asmjit::a64::sp, 32));
-    a.stp(asmjit::a64::x23, asmjit::a64::x24, asmjit::a64::ptr(asmjit::a64::sp, 48));
-    a.stp(asmjit::a64::x25, asmjit::a64::x26, asmjit::a64::ptr(asmjit::a64::sp, 64));
-    a.stp(asmjit::a64::x27, asmjit::a64::x28, asmjit::a64::ptr(asmjit::a64::sp, 80));
+  a.stp(asmjit::a64::x29, asmjit::a64::x30, asmjit::a64::ptr_pre(asmjit::a64::sp, -96));
+  a.mov(asmjit::a64::x29, asmjit::a64::sp);
+  a.stp(asmjit::a64::x19, asmjit::a64::x20, asmjit::a64::ptr(asmjit::a64::sp, 16));
+  a.stp(asmjit::a64::x21, asmjit::a64::x22, asmjit::a64::ptr(asmjit::a64::sp, 32));
+  a.stp(asmjit::a64::x23, asmjit::a64::x24, asmjit::a64::ptr(asmjit::a64::sp, 48));
+  a.stp(asmjit::a64::x25, asmjit::a64::x26, asmjit::a64::ptr(asmjit::a64::sp, 64));
+  a.stp(asmjit::a64::x27, asmjit::a64::x28, asmjit::a64::ptr(asmjit::a64::sp, 80));
 
-    for (uint32_t r = 19; r <= 28; ++r) {
-        EmitMovU64(a, asmjit::a64::x(r), 0xCA11EE0000000000ULL + r);
-    }
-    // `x0 = &cpu`, `x1 = tb_entry` stay untouched across our loads above.
-    EmitMovU64(a, asmjit::a64::x16, reinterpret_cast<uint64_t>(trampoline.EnterEntryAddr()));
-    a.blr(asmjit::a64::x16);
+  for (uint32_t r = 19; r <= 28; ++r) {
+    EmitMovU64(a, asmjit::a64::x(r), 0xCA11EE0000000000ULL + r);
+  }
+  // `x0 = &cpu`, `x1 = tb_entry` stay untouched across our loads above.
+  EmitMovU64(a, asmjit::a64::x16, reinterpret_cast<uint64_t>(trampoline.EnterEntryAddr()));
+  a.blr(asmjit::a64::x16);
 
-    // Accumulate mismatch bitmask into `x0`.
-    a.movz(asmjit::a64::x0, 0);
-    for (uint32_t r = 19; r <= 28; ++r) {
-        const asmjit::Label ok_label = a.newLabel();
-        EmitMovU64(a, asmjit::a64::x9, 0xCA11EE0000000000ULL + r);
-        a.cmp(asmjit::a64::x(r), asmjit::a64::x9);
-        a.b_eq(ok_label);
-        a.orr(asmjit::a64::x0, asmjit::a64::x0, uint64_t{1} << r);
-        a.bind(ok_label);
-    }
+  // Accumulate mismatch bitmask into `x0`.
+  a.movz(asmjit::a64::x0, 0);
+  for (uint32_t r = 19; r <= 28; ++r) {
+    const asmjit::Label ok_label = a.newLabel();
+    EmitMovU64(a, asmjit::a64::x9, 0xCA11EE0000000000ULL + r);
+    a.cmp(asmjit::a64::x(r), asmjit::a64::x9);
+    a.b_eq(ok_label);
+    a.orr(asmjit::a64::x0, asmjit::a64::x0, uint64_t{1} << r);
+    a.bind(ok_label);
+  }
 
-    a.ldp(asmjit::a64::x19, asmjit::a64::x20, asmjit::a64::ptr(asmjit::a64::sp, 16));
-    a.ldp(asmjit::a64::x21, asmjit::a64::x22, asmjit::a64::ptr(asmjit::a64::sp, 32));
-    a.ldp(asmjit::a64::x23, asmjit::a64::x24, asmjit::a64::ptr(asmjit::a64::sp, 48));
-    a.ldp(asmjit::a64::x25, asmjit::a64::x26, asmjit::a64::ptr(asmjit::a64::sp, 64));
-    a.ldp(asmjit::a64::x27, asmjit::a64::x28, asmjit::a64::ptr(asmjit::a64::sp, 80));
-    a.ldp(asmjit::a64::x29, asmjit::a64::x30, asmjit::a64::ptr_post(asmjit::a64::sp, 96));
-    a.ret(asmjit::a64::x30);
+  a.ldp(asmjit::a64::x19, asmjit::a64::x20, asmjit::a64::ptr(asmjit::a64::sp, 16));
+  a.ldp(asmjit::a64::x21, asmjit::a64::x22, asmjit::a64::ptr(asmjit::a64::sp, 32));
+  a.ldp(asmjit::a64::x23, asmjit::a64::x24, asmjit::a64::ptr(asmjit::a64::sp, 48));
+  a.ldp(asmjit::a64::x25, asmjit::a64::x26, asmjit::a64::ptr(asmjit::a64::sp, 64));
+  a.ldp(asmjit::a64::x27, asmjit::a64::x28, asmjit::a64::ptr(asmjit::a64::sp, 80));
+  a.ldp(asmjit::a64::x29, asmjit::a64::x30, asmjit::a64::ptr_post(asmjit::a64::sp, 96));
+  a.ret(asmjit::a64::x30);
 
-    const std::vector<uint8_t> caller_bytes = FinalizeBytes(caller_code);
-    uint8_t* const caller_fn_addr = cache.Emit(caller_bytes.data(), caller_bytes.size(), 16);
-    ASSERT_NE(caller_fn_addr, nullptr);
+  const std::vector<uint8_t> caller_bytes = FinalizeBytes(caller_code);
+  uint8_t* const caller_fn_addr = cache.Emit(caller_bytes.data(), caller_bytes.size(), 16);
+  ASSERT_NE(caller_fn_addr, nullptr);
 
-    prism::CpuState cpu{};
-    cpu.exec_budget = 10ULL;
+  prism::CpuState cpu{};
+  cpu.exec_budget = 10ULL;
 
-    using HarnessFn = uint64_t (*)(prism::CpuState*, void*);
-    const auto harness = reinterpret_cast<HarnessFn>(caller_fn_addr);
-    const uint64_t corrupted_mask = harness(&cpu, tb_entry);
-    EXPECT_EQ(corrupted_mask, 0ULL);
-    EXPECT_EQ(cpu.exec_budget, 9);
+  using HarnessFn = uint64_t (*)(prism::CpuState*, void*);
+  const auto harness = reinterpret_cast<HarnessFn>(caller_fn_addr);
+  const uint64_t corrupted_mask = harness(&cpu, tb_entry);
+  EXPECT_EQ(corrupted_mask, 0ULL);
+  EXPECT_EQ(cpu.exec_budget, 9);
 }
 
 TEST(JitRuntimeTest, TrampolinePinsX21TlbPtrWithNullFallbackAndLazyInstretOvershoot) {
-    auto trampoline_res = prism::Arm64Trampoline::Create();
-    ASSERT_TRUE(trampoline_res.IsOk()) << trampoline_res.GetStatus().Message();
-    prism::Arm64Trampoline trampoline = std::move(trampoline_res).Value();
-    auto cache_res = prism::CodeCache::Create(1024 * 1024);
-    ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
-    prism::CodeCache cache = std::move(cache_res).Value();
+  auto trampoline_res = prism::Arm64Trampoline::Create();
+  ASSERT_TRUE(trampoline_res.IsOk()) << trampoline_res.GetStatus().Message();
+  prism::Arm64Trampoline trampoline = std::move(trampoline_res).Value();
+  auto cache_res = prism::CodeCache::Create(1024 * 1024);
+  ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
+  prism::CodeCache cache = std::move(cache_res).Value();
 
-    // Emit a tiny TB snippet that records pinned `x21` (`tlb_ptr`) into
-    // `cpu.gpr[5]` (`[x19, #40]`), subtracts `4` from signed `x20`
-    // (`exec_budget`) without clamping, and exits to `exit_epilogue_addr()`.
-    asmjit::CodeHolder code;
-    ASSERT_EQ(code.init(asmjit::Environment::host()), asmjit::kErrorOk);
-    asmjit::a64::Assembler a(&code);
-    a.str(asmjit::a64::x21, asmjit::a64::ptr(asmjit::a64::x19, 40));
-    a.subs(asmjit::a64::x20, asmjit::a64::x20, 4);
-    EmitJumpToExit(a, trampoline);
+  // Emit a tiny TB snippet that records pinned `x21` (`tlb_ptr`) into
+  // `cpu.gpr[5]` (`[x19, #40]`), subtracts `4` from signed `x20`
+  // (`exec_budget`) without clamping, and exits to `exit_epilogue_addr()`.
+  asmjit::CodeHolder code;
+  ASSERT_EQ(code.init(asmjit::Environment::host()), asmjit::kErrorOk);
+  asmjit::a64::Assembler a(&code);
+  a.str(asmjit::a64::x21, asmjit::a64::ptr(asmjit::a64::x19, 40));
+  a.subs(asmjit::a64::x20, asmjit::a64::x20, 4);
+  EmitJumpToExit(a, trampoline);
 
-    const std::vector<uint8_t> bytes = FinalizeBytes(code);
-    uint8_t* const entry = cache.Emit(bytes.data(), bytes.size(), 16);
-    ASSERT_NE(entry, nullptr);
+  const std::vector<uint8_t> bytes = FinalizeBytes(code);
+  uint8_t* const entry = cache.Emit(bytes.data(), bytes.size(), 16);
+  ASSERT_NE(entry, nullptr);
 
-    // 1. Non-null `cpu.tlb_ptr`: `x21` equals `cpu.tlb_ptr`, and negative `x20`
-    //    overshoot (`1 - 4 = -3`) advances `cpu.instret` by exact `4` while
-    //    clamping `cpu.exec_budget` to `0`.
-    alignas(32) std::array<uint8_t, 64> fake_tlb{};
-    prism::CpuState cpu{};
-    cpu.tlb_ptr = fake_tlb.data();
-    cpu.exec_budget = 1;
-    cpu.instret = 100;
+  // 1. Non-null `cpu.tlb_ptr`: `x21` equals `cpu.tlb_ptr`, and negative `x20`
+  //    overshoot (`1 - 4 = -3`) advances `cpu.instret` by exact `4` while
+  //    clamping `cpu.exec_budget` to `0`.
+  alignas(32) std::array<uint8_t, 64> fake_tlb{};
+  prism::CpuState cpu{};
+  cpu.tlb_ptr = fake_tlb.data();
+  cpu.exec_budget = 1;
+  cpu.instret = 100;
 
-    ASSERT_TRUE(trampoline.Enter(cpu, entry).IsOk());
-    EXPECT_EQ(cpu.gpr[5], reinterpret_cast<uint64_t>(fake_tlb.data()));
-    EXPECT_EQ(cpu.instret, 104ULL);
-    EXPECT_EQ(cpu.exec_budget, 0);
-    EXPECT_EQ(cpu.slice_start_budget, 0);
+  ASSERT_TRUE(trampoline.Enter(cpu, entry).IsOk());
+  EXPECT_EQ(cpu.gpr[5], reinterpret_cast<uint64_t>(fake_tlb.data()));
+  EXPECT_EQ(cpu.instret, 104ULL);
+  EXPECT_EQ(cpu.exec_budget, 0);
+  EXPECT_EQ(cpu.slice_start_budget, 0);
 
-    // 2. Null `cpu.tlb_ptr`: `x21` must receive a non-null static all-invalid
-    //    fallback SoftTLB table (first word == `~0ULL`), while `cpu.tlb_ptr`
-    //    remains `nullptr` and `instret` advances accurately again.
-    cpu.tlb_ptr = nullptr;
-    cpu.gpr[5] = 0;
-    cpu.exec_budget = 10;
-    ASSERT_TRUE(trampoline.Enter(cpu, entry).IsOk());
-    EXPECT_EQ(cpu.tlb_ptr, nullptr);
-    ASSERT_NE(cpu.gpr[5], 0ULL);
-    const auto* fallback_words = reinterpret_cast<const uint64_t*>(cpu.gpr[5]);
-    EXPECT_EQ(fallback_words[0], ~uint64_t{0});  // read_tag == kInvalidTlbTag
-    EXPECT_EQ(fallback_words[1], ~uint64_t{0});  // write_tag == kInvalidTlbTag
-    EXPECT_EQ(cpu.instret, 108ULL);
-    EXPECT_EQ(cpu.exec_budget, 6);
+  // 2. Null `cpu.tlb_ptr`: `x21` must receive a non-null static all-invalid
+  //    fallback SoftTLB table (first word == `~0ULL`), while `cpu.tlb_ptr`
+  //    remains `nullptr` and `instret` advances accurately again.
+  cpu.tlb_ptr = nullptr;
+  cpu.gpr[5] = 0;
+  cpu.exec_budget = 10;
+  ASSERT_TRUE(trampoline.Enter(cpu, entry).IsOk());
+  EXPECT_EQ(cpu.tlb_ptr, nullptr);
+  ASSERT_NE(cpu.gpr[5], 0ULL);
+  const auto* fallback_words = reinterpret_cast<const uint64_t*>(cpu.gpr[5]);
+  EXPECT_EQ(fallback_words[0], ~uint64_t{0});  // read_tag == kInvalidTlbTag
+  EXPECT_EQ(fallback_words[1], ~uint64_t{0});  // write_tag == kInvalidTlbTag
+  EXPECT_EQ(cpu.instret, 108ULL);
+  EXPECT_EQ(cpu.exec_budget, 6);
 }
 
 TEST(JitRuntimeTest, Arm64BackendReadWriteFprAndLiveNzcvPreservation) {
-    auto trampoline_res = prism::Arm64Trampoline::Create();
-    ASSERT_TRUE(trampoline_res.IsOk()) << trampoline_res.GetStatus().Message();
-    prism::Arm64Trampoline trampoline = std::move(trampoline_res).Value();
+  auto trampoline_res = prism::Arm64Trampoline::Create();
+  ASSERT_TRUE(trampoline_res.IsOk()) << trampoline_res.GetStatus().Message();
+  prism::Arm64Trampoline trampoline = std::move(trampoline_res).Value();
 
-    auto cache_res = prism::CodeCache::Create(1024 * 1024);
-    ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
-    prism::CodeCache cache = std::move(cache_res).Value();
+  auto cache_res = prism::CodeCache::Create(1024 * 1024);
+  ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
+  prism::CodeCache cache = std::move(cache_res).Value();
 
-    const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
-    prism::Arm64Backend backend(trampoline, helpers);
+  const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
+  prism::Arm64Backend backend(trampoline, helpers);
 
-    // Build an IR block that reads `f0` (non-zero!), writes `f31`, computes a
-    // `SET_COND` comparison, writes `f0` (must preserve live NZCV flags!), and
-    // branches on `SET_COND` dst == 1 to slot 1 (`0x80000020`).
-    prism::IrBuilder b(0x80000000ULL);
-    const prism::IrTemp v0 = b.EmitReadFpr(0);
-    b.EmitWriteFpr(31, v0);
-    const prism::IrTemp c1 = b.EmitConst(10ULL);
-    const prism::IrTemp c2 = b.EmitConst(20ULL);
-    const prism::IrTemp cmp = b.EmitSetCond(prism::CondCode::LT, c1, c2);
-    const prism::IrTemp new_f0 = b.EmitConst(0x4009'21FB'5444'2D18ULL);  // pi (f64)
-    b.EmitWriteFpr(0, new_f0);
-    const prism::IrTemp zero = b.EmitConst(0ULL);
-    const size_t br = b.EmitBranchCond(prism::CondCode::NE, cmp, zero, 0);
-    b.EmitExitDirect(0, 0x80000010ULL, 1);
-    const size_t taken = b.NextInstIndex();
-    b.EmitExitDirect(1, 0x80000020ULL, 1);
-    b.PatchBranchTarget(br, taken);
+  // Build an IR block that reads `f0` (non-zero!), writes `f31`, computes a
+  // `SET_COND` comparison, writes `f0` (must preserve live NZCV flags!), and
+  // branches on `SET_COND` dst == 1 to slot 1 (`0x80000020`).
+  prism::IrBuilder b(0x80000000ULL);
+  const prism::IrTemp v0 = b.EmitReadFpr(0);
+  b.EmitWriteFpr(31, v0);
+  const prism::IrTemp c1 = b.EmitConst(10ULL);
+  const prism::IrTemp c2 = b.EmitConst(20ULL);
+  const prism::IrTemp cmp = b.EmitSetCond(prism::CondCode::LT, c1, c2);
+  const prism::IrTemp new_f0 = b.EmitConst(0x4009'21FB'5444'2D18ULL);  // pi (f64)
+  b.EmitWriteFpr(0, new_f0);
+  const prism::IrTemp zero = b.EmitConst(0ULL);
+  const size_t br = b.EmitBranchCond(prism::CondCode::NE, cmp, zero, 0);
+  b.EmitExitDirect(0, 0x80000010ULL, 1);
+  const size_t taken = b.NextInstIndex();
+  b.EmitExitDirect(1, 0x80000020ULL, 1);
+  b.PatchBranchTarget(br, taken);
 
-    std::string err;
-    ASSERT_TRUE(prism::VerifyIr(b.Block(), &err)) << err;
+  std::string err;
+  ASSERT_TRUE(prism::VerifyIr(b.Block(), &err)) << err;
 
-    auto compiled_res = backend.Compile(b.Block(), cache);
-    ASSERT_TRUE(compiled_res.IsOk()) << compiled_res.GetStatus().Message();
+  auto compiled_res = backend.Compile(b.Block(), cache);
+  ASSERT_TRUE(compiled_res.IsOk()) << compiled_res.GetStatus().Message();
 
-    prism::CpuState cpu{};
-    cpu.fpr[0] = 0xFFFF'FFFF'3F80'0000ULL;
-    cpu.exec_budget = 10;
-    ASSERT_TRUE(trampoline.Enter(cpu, compiled_res.Value().entry).IsOk());
+  prism::CpuState cpu{};
+  cpu.fpr[0] = 0xFFFF'FFFF'3F80'0000ULL;
+  cpu.exec_budget = 10;
+  ASSERT_TRUE(trampoline.Enter(cpu, compiled_res.Value().entry).IsOk());
 
-    EXPECT_EQ(cpu.fpr[31], 0xFFFF'FFFF'3F80'0000ULL);
-    EXPECT_EQ(cpu.fpr[0], 0x4009'21FB'5444'2D18ULL);
-    EXPECT_EQ(cpu.pc, 0x80000020ULL);
+  EXPECT_EQ(cpu.fpr[31], 0xFFFF'FFFF'3F80'0000ULL);
+  EXPECT_EQ(cpu.fpr[0], 0x4009'21FB'5444'2D18ULL);
+  EXPECT_EQ(cpu.pc, 0x80000020ULL);
 }
 
 }  // namespace

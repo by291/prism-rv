@@ -37,76 +37,76 @@ namespace prism {
 
 // Registered memory-mapped I/O window forwarding physical accesses to `dev`.
 struct MmioRegion {
-    uint64_t base = 0;
-    uint64_t size = 0;
-    Device* dev = nullptr;
+  uint64_t base = 0;
+  uint64_t size = 0;
+  Device* dev = nullptr;
 };
 
 // Guest physical bus owning main DRAM, MMIO device windows, and the compiled
 // code-page bitmap.
 class AddressSpace {
-  public:
-    static Result<AddressSpace> Create(uint64_t dram_base, size_t dram_size);
+ public:
+  static Result<AddressSpace> Create(uint64_t dram_base, size_t dram_size);
 
-    explicit AddressSpace(uint64_t dram_base, size_t dram_size);
+  explicit AddressSpace(uint64_t dram_base, size_t dram_size);
 
-    // Attaches a non-null MMIO `Device` covering `[base, base + size)`.
-    Status RegisterMmio(uint64_t base, uint64_t size, Device* dev);
+  // Attaches a non-null MMIO `Device` covering `[base, base + size)`.
+  Status RegisterMmio(uint64_t base, uint64_t size, Device* dev);
 
-    // Returns a host pointer into guest DRAM if `[paddr, paddr + len)` lies
-    // completely within DRAM, or `nullptr` otherwise (never returns a pointer
-    // for MMIO or unmapped physical addresses).
-    uint8_t* DramHostPtr(uint64_t paddr, size_t len) const;
+  // Returns a host pointer into guest DRAM if `[paddr, paddr + len)` lies
+  // completely within DRAM, or `nullptr` otherwise (never returns a pointer
+  // for MMIO or unmapped physical addresses).
+  uint8_t* DramHostPtr(uint64_t paddr, size_t len) const;
 
-    // Returns `true` if `[paddr, paddr + len)` is backed completely by DRAM or by
-    // a single registered MMIO window.
-    bool IsPhysMapped(uint64_t paddr, size_t len) const;
+  // Returns `true` if `[paddr, paddr + len)` is backed completely by DRAM or by
+  // a single registered MMIO window.
+  bool IsPhysMapped(uint64_t paddr, size_t len) const;
 
-    // Reads `size` (`1`, `2`, `4`, or `8`) little-endian bytes from physical
-    // address `paddr` into `out` (zero-extended). Returns `false` if unmapped or
-    // `size` is unsupported.
-    bool ReadPhys(uint64_t paddr, uint8_t size, uint64_t& out);
+  // Reads `size` (`1`, `2`, `4`, or `8`) little-endian bytes from physical
+  // address `paddr` into `out` (zero-extended). Returns `false` if unmapped or
+  // `size` is unsupported.
+  bool ReadPhys(uint64_t paddr, uint8_t size, uint64_t& out);
 
-    // Writes the low `size` (`1`, `2`, `4`, or `8`) little-endian bytes of `val`
-    // to physical address `paddr`. Returns `false` if unmapped or `size` is
-    // unsupported.
-    bool WritePhys(uint64_t paddr, uint8_t size, uint64_t val);
+  // Writes the low `size` (`1`, `2`, `4`, or `8`) little-endian bytes of `val`
+  // to physical address `paddr`. Returns `false` if unmapped or `size` is
+  // unsupported.
+  bool WritePhys(uint64_t paddr, uint8_t size, uint64_t val);
 
-    // Marks the 4 KiB physical DRAM page containing `paddr` as containing
-    // translated guest code so writes never bypass invalidation via SoftTLB.
-    void MarkCodePage(uint64_t paddr);
+  // Marks the 4 KiB physical DRAM page containing `paddr` as containing
+  // translated guest code so writes never bypass invalidation via SoftTLB.
+  void MarkCodePage(uint64_t paddr);
 
-    // Clears the compiled code-page marker for the single 4 KiB physical DRAM
-    // page containing `paddr` after all TBs on that page have been invalidated.
-    // Reused data/stack pages then regain native SoftTLB write fast paths.
-    void UnmarkCodePage(uint64_t paddr) noexcept;
+  // Clears the compiled code-page marker for the single 4 KiB physical DRAM
+  // page containing `paddr` after all TBs on that page have been invalidated.
+  // Reused data/stack pages then regain native SoftTLB write fast paths.
+  void UnmarkCodePage(uint64_t paddr) noexcept;
 
-    // Returns `true` if the 4 KiB physical DRAM page containing `paddr` is marked
-    // as a compiled code page.
-    bool IsCodePage(uint64_t paddr) const;
+  // Returns `true` if the 4 KiB physical DRAM page containing `paddr` is marked
+  // as a compiled code page.
+  bool IsCodePage(uint64_t paddr) const;
 
-    // Clears all compiled code-page markers (typically after flushing the entire
-    // JIT translation-block cache).
-    void ClearAllCodePages();
+  // Clears all compiled code-page markers (typically after flushing the entire
+  // JIT translation-block cache).
+  void ClearAllCodePages();
 
-    uint64_t DramBase() const noexcept { return dram_base_; }
-    size_t DramSize() const noexcept { return dram_.size(); }
+  uint64_t DramBase() const noexcept { return dram_base_; }
+  size_t DramSize() const noexcept { return dram_.size(); }
 
-  private:
-    const MmioRegion* FindMmioRegion(uint64_t paddr, size_t len) const noexcept;
-    bool CodePageSlot(uint64_t paddr, size_t& word_idx, uint64_t& bit_mask) const noexcept;
+ private:
+  const MmioRegion* FindMmioRegion(uint64_t paddr, size_t len) const noexcept;
+  bool CodePageSlot(uint64_t paddr, size_t& word_idx, uint64_t& bit_mask) const noexcept;
 
-    uint64_t dram_base_ = 0;
-    // `mutable` allows `dram_host_ptr(...) const` to hand out writable guest RAM
-    // pointers for SoftTLB fast paths and DMA without mutating bus topology.
-    mutable std::vector<uint8_t> dram_;
+  uint64_t dram_base_ = 0;
+  // `mutable` allows `dram_host_ptr(...) const` to hand out writable guest RAM
+  // pointers for SoftTLB fast paths and DMA without mutating bus topology.
+  mutable std::vector<uint8_t> dram_;
 
-    std::vector<MmioRegion> mmio_regions_;
+  std::vector<MmioRegion> mmio_regions_;
 
-    // Flat 1-bit-per-4-KiB-page bitmap over `[base_page_, base_page_ + num_pages_)`.
-    uint64_t base_page_ = 0;
-    size_t num_pages_ = 0;
-    std::vector<uint64_t> code_page_words_;
+  // Flat 1-bit-per-4-KiB-page bitmap over `[base_page_, base_page_ + num_pages_)`.
+  uint64_t base_page_ = 0;
+  size_t num_pages_ = 0;
+  std::vector<uint64_t> code_page_words_;
 };
 
 }  // namespace prism

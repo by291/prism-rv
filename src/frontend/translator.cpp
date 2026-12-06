@@ -27,29 +27,29 @@ constexpr uint64_t kStraddlePageOffset = kPageSize - 2ULL;  // `0xFFE`
 // never leaves `cpu.trap_pending == true`, and either emits a fault-raising TB
 // (when instruction #0 faulted) or ends the TB cleanly before the faulting PC.
 void HandleFetchFailure(CpuState& cpu, IrBuilder& builder, TransContext& ctx, uint16_t insns) {
-    const TrapCause fault = cpu.pending_trap;
-    cpu.trap_pending = false;
-    cpu.pending_trap = {};
+  const TrapCause fault = cpu.pending_trap;
+  cpu.trap_pending = false;
+  cpu.pending_trap = {};
 
-    if (insns == 0U) {
-        (void)EmitTrapExit(ctx, fault.code, fault.tval);
-    } else {
-        builder.EmitExitDirect(0, ctx.pc, insns);
-    }
+  if (insns == 0U) {
+    (void)EmitTrapExit(ctx, fault.code, fault.tval);
+  } else {
+    builder.EmitExitDirect(0, ctx.pc, insns);
+  }
 }
 
 IrBlock FinalizeBlock(IrBuilder& builder) {
-    IrBlock block = builder.TakeBlock();
+  IrBlock block = builder.TakeBlock();
 #ifndef NDEBUG
-    std::string pre_err;
-    assert(verify_ir(block, &pre_err) && "IR verification failed before optimization");
+  std::string pre_err;
+  assert(verify_ir(block, &pre_err) && "IR verification failed before optimization");
 #endif
-    OptimizeIr(block);
+  OptimizeIr(block);
 #ifndef NDEBUG
-    std::string post_err;
-    assert(verify_ir(block, &post_err) && "IR verification failed after optimization");
+  std::string post_err;
+  assert(verify_ir(block, &post_err) && "IR verification failed after optimization");
 #endif
-    return block;
+  return block;
 }
 
 }  // namespace
@@ -61,74 +61,74 @@ Translator::Translator(const IsaConfig& isa, const RuntimeHelperTable& helpers,
       max_tb_insns_(std::clamp<uint32_t>(max_tb_insns, 1U, std::numeric_limits<uint16_t>::max())) {}
 
 IrBlock Translator::TranslateBlock(CpuState& cpu, const CsrBank& csrs, Mmu& mmu, Addr start_pc) {
-    IrBuilder builder(start_pc);
-    const uint8_t fs_state = csrs.FsState();
-    const bool frm_invalid = (((cpu.fcsr >> csr::kFrmShift) & csr::kFrmMask) >= 5ULL);
-    TransContext ctx{builder, helpers_, start_pc, 0, fs_state, frm_invalid};
-    Addr pc = start_pc;
-    uint16_t insns = 0;
+  IrBuilder builder(start_pc);
+  const uint8_t fs_state = csrs.FsState();
+  const bool frm_invalid = (((cpu.fcsr >> csr::kFrmShift) & csr::kFrmMask) >= 5ULL);
+  TransContext ctx{builder, helpers_, start_pc, 0, fs_state, frm_invalid};
+  Addr pc = start_pc;
+  uint16_t insns = 0;
 
-    // Enforce architectural IALIGN (`2` bytes with `C`, `4` bytes without `C`)
-    // before touching instruction memory.
-    const uint64_t align_mask = isa_.Has(IsaExt::C) ? 1ULL : 3ULL;
-    if ((start_pc & align_mask) != 0ULL) {
-        builder.SetCurrentGuestPc(start_pc, 0);
-        (void)EmitTrapExit(
-            ctx, static_cast<uint64_t>(ExceptionCode::INSTRUCTION_ADDRESS_MISALIGNED), start_pc);
-        return FinalizeBlock(builder);
-    }
-
-    while (insns < max_tb_insns_) {
-        ctx.pc = pc;
-        ctx.insns_so_far = insns;
-        builder.SetCurrentGuestPc(pc, insns);
-
-        // Fetch the initial 16-bit parcel to distinguish 16-bit RVC vs 32-bit RV32.
-        uint64_t lo_val = 0;
-        if (!mmu.Fetch(cpu, csrs, pc, 2, lo_val)) {
-            HandleFetchFailure(cpu, builder, ctx, insns);
-            break;
-        }
-
-        const uint16_t lo16 = static_cast<uint16_t>(lo_val);
-        uint32_t raw_bytes = lo16;
-        bool straddled_page = false;
-
-        if ((lo16 & 0x3U) == 0x3U) {
-            if ((pc & kPageMask) == kStraddlePageOffset) {
-                if (insns > 0U) {
-                    // Stop multi-instruction TBs strictly before a 4 KiB page boundary so
-                    // a subsequent page fault never hides behind an earlier instruction.
-                    builder.EmitExitDirect(0, pc, insns);
-                    break;
-                }
-                straddled_page = true;
-            }
-
-            uint64_t hi_val = 0;
-            if (!mmu.Fetch(cpu, csrs, pc + 2ULL, 2, hi_val)) {
-                HandleFetchFailure(cpu, builder, ctx, insns);
-                break;
-            }
-
-            raw_bytes |= (static_cast<uint32_t>(static_cast<uint16_t>(hi_val)) << 16);
-        }
-
-        const DecodedInst inst = DecodeInstruction(raw_bytes, isa_);
-        if (TranslateInstruction(ctx, inst) == TransStatus::END_BLOCK) {
-            break;
-        }
-
-        ++insns;
-        pc += inst.len;
-
-        if (insns >= max_tb_insns_ || straddled_page || (pc & kPageMask) == 0ULL) {
-            builder.EmitExitDirect(0, pc, insns);
-            break;
-        }
-    }
-
+  // Enforce architectural IALIGN (`2` bytes with `C`, `4` bytes without `C`)
+  // before touching instruction memory.
+  const uint64_t align_mask = isa_.Has(IsaExt::C) ? 1ULL : 3ULL;
+  if ((start_pc & align_mask) != 0ULL) {
+    builder.SetCurrentGuestPc(start_pc, 0);
+    (void)EmitTrapExit(ctx, static_cast<uint64_t>(ExceptionCode::INSTRUCTION_ADDRESS_MISALIGNED),
+                       start_pc);
     return FinalizeBlock(builder);
+  }
+
+  while (insns < max_tb_insns_) {
+    ctx.pc = pc;
+    ctx.insns_so_far = insns;
+    builder.SetCurrentGuestPc(pc, insns);
+
+    // Fetch the initial 16-bit parcel to distinguish 16-bit RVC vs 32-bit RV32.
+    uint64_t lo_val = 0;
+    if (!mmu.Fetch(cpu, csrs, pc, 2, lo_val)) {
+      HandleFetchFailure(cpu, builder, ctx, insns);
+      break;
+    }
+
+    const uint16_t lo16 = static_cast<uint16_t>(lo_val);
+    uint32_t raw_bytes = lo16;
+    bool straddled_page = false;
+
+    if ((lo16 & 0x3U) == 0x3U) {
+      if ((pc & kPageMask) == kStraddlePageOffset) {
+        if (insns > 0U) {
+          // Stop multi-instruction TBs strictly before a 4 KiB page boundary so
+          // a subsequent page fault never hides behind an earlier instruction.
+          builder.EmitExitDirect(0, pc, insns);
+          break;
+        }
+        straddled_page = true;
+      }
+
+      uint64_t hi_val = 0;
+      if (!mmu.Fetch(cpu, csrs, pc + 2ULL, 2, hi_val)) {
+        HandleFetchFailure(cpu, builder, ctx, insns);
+        break;
+      }
+
+      raw_bytes |= (static_cast<uint32_t>(static_cast<uint16_t>(hi_val)) << 16);
+    }
+
+    const DecodedInst inst = DecodeInstruction(raw_bytes, isa_);
+    if (TranslateInstruction(ctx, inst) == TransStatus::END_BLOCK) {
+      break;
+    }
+
+    ++insns;
+    pc += inst.len;
+
+    if (insns >= max_tb_insns_ || straddled_page || (pc & kPageMask) == 0ULL) {
+      builder.EmitExitDirect(0, pc, insns);
+      break;
+    }
+  }
+
+  return FinalizeBlock(builder);
 }
 
 }  // namespace prism

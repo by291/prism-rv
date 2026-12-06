@@ -26,11 +26,11 @@ namespace prism {
 // Reason code written to `CpuState::exit_reason` by compiled TBs before
 // branching to the shared trampoline exit epilogue.
 enum class JitExitReason : uint64_t {
-    NONE = 0,
-    BUDGET_EXPIRED = 1,
-    DIRECT_UNCHAINED = 2,
-    INDIRECT_MISS = 3,
-    TRAP = 4,
+  NONE = 0,
+  BUDGET_EXPIRED = 1,
+  DIRECT_UNCHAINED = 2,
+  INDIRECT_MISS = 3,
+  TRAP = 4,
 };
 
 // Sentinel physical page address indicating no second physical page is spanned.
@@ -38,28 +38,28 @@ inline constexpr uint64_t kInvalidPhysPage = ~uint64_t{0};
 
 // Host machine code descriptor produced by `JitBackend::Compile`.
 struct CompiledTb {
-    void* entry = nullptr;     // Host entry pointer (starts with budget check)
-    size_t code_size = 0;      // Total emitted host bytes in `CodeCache`
-    Addr start_pc = 0;         // Guest virtual start PC of this TB
-    uint32_t guest_insns = 0;  // Retired guest instruction budget cost
-    void* exit_patch_addrs[2] = {nullptr, nullptr};  // Host `B` patch slots for direct exits
-    Addr exit_targets[2] = {0, 0};           // Corresponding guest target PCs (`0` if unused)
-    uint64_t phys_page0 = kInvalidPhysPage;  // Primary 4 KiB physical page of this TB
-    uint64_t phys_page1 = kInvalidPhysPage;  // Secondary page for `0x...FFE` straddling TBs
-    bool invalidated = false;                // True once evicted by `InvalidatePhysPage`
+  void* entry = nullptr;                           // Host entry pointer (starts with budget check)
+  size_t code_size = 0;                            // Total emitted host bytes in `CodeCache`
+  Addr start_pc = 0;                               // Guest virtual start PC of this TB
+  uint32_t guest_insns = 0;                        // Retired guest instruction budget cost
+  void* exit_patch_addrs[2] = {nullptr, nullptr};  // Host `B` patch slots for direct exits
+  Addr exit_targets[2] = {0, 0};                   // Corresponding guest target PCs (`0` if unused)
+  uint64_t phys_page0 = kInvalidPhysPage;          // Primary 4 KiB physical page of this TB
+  uint64_t phys_page1 = kInvalidPhysPage;          // Secondary page for `0x...FFE` straddling TBs
+  bool invalidated = false;                        // True once evicted by `InvalidatePhysPage`
 };
 
 // Target-specific JIT compiler backend interface.
 class JitBackend {
-  public:
-    virtual ~JitBackend() = default;
+ public:
+  virtual ~JitBackend() = default;
 
-    // Lowers `block` into executable host machine code inside `cache`.
-    virtual Result<CompiledTb> Compile(const IrBlock& block, CodeCache& cache) = 0;
+  // Lowers `block` into executable host machine code inside `cache`.
+  virtual Result<CompiledTb> Compile(const IrBlock& block, CodeCache& cache) = 0;
 
-    // Overwrites the direct exit slot at `patch_addr` in `cache` with an
-    // unconditional direct jump to `target_entry`.
-    virtual Status PatchDirectJump(CodeCache& cache, void* patch_addr, void* target_entry) = 0;
+  // Overwrites the direct exit slot at `patch_addr` in `cache` with an
+  // unconditional direct jump to `target_entry`.
+  virtual Status PatchDirectJump(CodeCache& cache, void* patch_addr, void* target_entry) = 0;
 };
 
 }  // namespace prism

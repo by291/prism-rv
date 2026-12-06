@@ -26,52 +26,52 @@ namespace prism {
 // `Zicntr`, and `Sstc`. `Zbb` and `V` are reserved here so decoder tables, CSR
 // descriptors, and `misa` generation stay extensible for future phases.
 enum class IsaExt : uint32_t {
-    I = 0,
-    M = 1,
-    A = 2,
-    C = 3,
-    ZICSR = 4,
-    ZIFENCEI = 5,
-    ZICNTR = 6,
-    SSTC = 7,
-    F = 8,
-    D = 9,
-    ZBB = 10,
-    V = 11,
+  I = 0,
+  M = 1,
+  A = 2,
+  C = 3,
+  ZICSR = 4,
+  ZIFENCEI = 5,
+  ZICNTR = 6,
+  SSTC = 7,
+  F = 8,
+  D = 9,
+  ZBB = 10,
+  V = 11,
 };
 
 // Parsed RISC-V ISA configuration controlling instruction decoding, CSR access
 // gating, and the read-only `misa` CSR value.
 class IsaConfig {
-  public:
-    IsaConfig() = default;
+ public:
+  IsaConfig() = default;
 
-    // Parses a canonical RV64 ISA string such as:
-    //   "rv64imac_zicsr_zifencei_zicntr_sstc"
-    // Parsing is case-insensitive and returns `ErrorCode::INVALID_ARGUMENT` if
-    // the string lacks an `rv64` base (`I` or `G`) or names an unknown extension.
-    static Result<IsaConfig> Parse(std::string_view isa_str);
+  // Parses a canonical RV64 ISA string such as:
+  //   "rv64imac_zicsr_zifencei_zicntr_sstc"
+  // Parsing is case-insensitive and returns `ErrorCode::INVALID_ARGUMENT` if
+  // the string lacks an `rv64` base (`I` or `G`) or names an unknown extension.
+  static Result<IsaConfig> Parse(std::string_view isa_str);
 
-    bool Has(IsaExt ext) const noexcept;
-    void Set(IsaExt ext, bool enabled = true) noexcept;
-    void Enable(IsaExt ext) noexcept { Set(ext, true); }
-    void Disable(IsaExt ext) noexcept { Set(ext, false); }
+  bool Has(IsaExt ext) const noexcept;
+  void Set(IsaExt ext, bool enabled = true) noexcept;
+  void Enable(IsaExt ext) noexcept { Set(ext, true); }
+  void Disable(IsaExt ext) noexcept { Set(ext, false); }
 
-    // Computes the RV64 `misa` CSR value:
-    // - Bits [63:62]: `MXL = 2` (64-bit XLEN)
-    // - Bits [25:0]:  1-bit-per-letter standard extension flags (`A`..`Z`), plus
-    //                 `S` (Supervisor) and `U` (User) mode capability bits.
-    // Multi-letter `Z*`/`S*` extensions do not occupy bits in `misa`.
-    uint64_t MisaValue() const noexcept;
+  // Computes the RV64 `misa` CSR value:
+  // - Bits [63:62]: `MXL = 2` (64-bit XLEN)
+  // - Bits [25:0]:  1-bit-per-letter standard extension flags (`A`..`Z`), plus
+  //                 `S` (Supervisor) and `U` (User) mode capability bits.
+  // Multi-letter `Z*`/`S*` extensions do not occupy bits in `misa`.
+  uint64_t MisaValue() const noexcept;
 
-    bool HasSupervisor() const noexcept { return has_supervisor_; }
-    bool HasUser() const noexcept { return has_user_; }
-    uint64_t ExtensionMask() const noexcept { return ext_mask_; }
+  bool HasSupervisor() const noexcept { return has_supervisor_; }
+  bool HasUser() const noexcept { return has_user_; }
+  uint64_t ExtensionMask() const noexcept { return ext_mask_; }
 
-  private:
-    uint64_t ext_mask_ = 0;
-    bool has_supervisor_ = true;
-    bool has_user_ = true;
+ private:
+  uint64_t ext_mask_ = 0;
+  bool has_supervisor_ = true;
+  bool has_user_ = true;
 };
 
 }  // namespace prism

@@ -30,31 +30,31 @@ namespace prism {
 
 // QEMU `virt` Core Local Interruptor driving `MSIP` and `MTIP` for hart 0.
 class Clint final : public Device {
-  public:
-    static constexpr uint64_t kBaseAddr = 0x0200'0000ULL;
-    static constexpr uint64_t kSize = 0x10000ULL;
+ public:
+  static constexpr uint64_t kBaseAddr = 0x0200'0000ULL;
+  static constexpr uint64_t kSize = 0x10000ULL;
 
-    static constexpr uint64_t kMsipOffset = 0x0000ULL;
-    static constexpr uint64_t kMtimecmpOffset = 0x4000ULL;
-    static constexpr uint64_t kMtimeOffset = 0xBFF8ULL;
+  static constexpr uint64_t kMsipOffset = 0x0000ULL;
+  static constexpr uint64_t kMtimecmpOffset = 0x4000ULL;
+  static constexpr uint64_t kMtimeOffset = 0xBFF8ULL;
 
-    Clint() = default;
+  Clint() = default;
 
-    // Advances the shared `mtime` counter by `ticks` cycles.
-    void AdvanceTicks(uint64_t ticks) noexcept;
+  // Advances the shared `mtime` counter by `ticks` cycles.
+  void AdvanceTicks(uint64_t ticks) noexcept;
 
-    uint64_t Mtime() const noexcept { return mtime_; }
-    uint64_t Mtimecmp() const noexcept { return mtimecmp_; }
-    bool MtipPending() const noexcept { return mtime_ >= mtimecmp_; }
-    bool MsipPending() const noexcept { return (msip_ & 1U) != 0U; }
+  uint64_t Mtime() const noexcept { return mtime_; }
+  uint64_t Mtimecmp() const noexcept { return mtimecmp_; }
+  bool MtipPending() const noexcept { return mtime_ >= mtimecmp_; }
+  bool MsipPending() const noexcept { return (msip_ & 1U) != 0U; }
 
-    uint64_t Read(uint64_t offset, uint8_t size) override;
-    void Write(uint64_t offset, uint8_t size, uint64_t value) override;
+  uint64_t Read(uint64_t offset, uint8_t size) override;
+  void Write(uint64_t offset, uint8_t size, uint64_t value) override;
 
-  private:
-    uint32_t msip_ = 0U;
-    uint64_t mtimecmp_ = std::numeric_limits<uint64_t>::max();
-    uint64_t mtime_ = 0ULL;
+ private:
+  uint32_t msip_ = 0U;
+  uint64_t mtimecmp_ = std::numeric_limits<uint64_t>::max();
+  uint64_t mtime_ = 0ULL;
 };
 
 }  // namespace prism

@@ -37,62 +37,62 @@ namespace prism {
 
 // QEMU `virt` NS16550A-compatible serial controller attached to a `Plic` IRQ.
 class Uart16550 final : public Device {
-  public:
-    static constexpr uint64_t kBaseAddr = 0x1000'0000ULL;
-    static constexpr uint64_t kSize = 0x100ULL;
-    static constexpr uint32_t kDefaultIrq = 10U;
+ public:
+  static constexpr uint64_t kBaseAddr = 0x1000'0000ULL;
+  static constexpr uint64_t kSize = 0x100ULL;
+  static constexpr uint32_t kDefaultIrq = 10U;
 
-    // Standard 16550A register offsets (`+0..+7`).
-    static constexpr uint64_t kRegRbrThrDll = 0ULL;
-    static constexpr uint64_t kRegIerDlm = 1ULL;
-    static constexpr uint64_t kRegIirFcr = 2ULL;
-    static constexpr uint64_t kRegLcr = 3ULL;
-    static constexpr uint64_t kRegMcr = 4ULL;
-    static constexpr uint64_t kRegLsr = 5ULL;
-    static constexpr uint64_t kRegMsr = 6ULL;
-    static constexpr uint64_t kRegScr = 7ULL;
+  // Standard 16550A register offsets (`+0..+7`).
+  static constexpr uint64_t kRegRbrThrDll = 0ULL;
+  static constexpr uint64_t kRegIerDlm = 1ULL;
+  static constexpr uint64_t kRegIirFcr = 2ULL;
+  static constexpr uint64_t kRegLcr = 3ULL;
+  static constexpr uint64_t kRegMcr = 4ULL;
+  static constexpr uint64_t kRegLsr = 5ULL;
+  static constexpr uint64_t kRegMsr = 6ULL;
+  static constexpr uint64_t kRegScr = 7ULL;
 
-    // Key register field masks.
-    static constexpr uint8_t kIerRxEnable = 1U << 0;
-    static constexpr uint8_t kIerTxEnable = 1U << 1;
-    static constexpr uint8_t kFcrFifoEnable = 1U << 0;
-    static constexpr uint8_t kFcrClearRx = 1U << 1;
-    static constexpr uint8_t kLcrDlab = 1U << 7;
-    static constexpr uint8_t kLsrDataReady = 1U << 0;
-    static constexpr uint8_t kLsrThre = 1U << 5;
-    static constexpr uint8_t kLsrTemt = 1U << 6;
+  // Key register field masks.
+  static constexpr uint8_t kIerRxEnable = 1U << 0;
+  static constexpr uint8_t kIerTxEnable = 1U << 1;
+  static constexpr uint8_t kFcrFifoEnable = 1U << 0;
+  static constexpr uint8_t kFcrClearRx = 1U << 1;
+  static constexpr uint8_t kLcrDlab = 1U << 7;
+  static constexpr uint8_t kLsrDataReady = 1U << 0;
+  static constexpr uint8_t kLsrThre = 1U << 5;
+  static constexpr uint8_t kLsrTemt = 1U << 6;
 
-    explicit Uart16550(Plic& plic, uint32_t irq = kDefaultIrq);
+  explicit Uart16550(Plic& plic, uint32_t irq = kDefaultIrq);
 
-    // Registers the host output callback invoked synchronously on every `THR` write.
-    void SetTxCallback(std::function<void(uint8_t)> cb);
+  // Registers the host output callback invoked synchronously on every `THR` write.
+  void SetTxCallback(std::function<void(uint8_t)> cb);
 
-    // Enqueues an incoming host/keyboard byte and raises the PLIC IRQ if RX is enabled.
-    void PushRxByte(uint8_t byte);
+  // Enqueues an incoming host/keyboard byte and raises the PLIC IRQ if RX is enabled.
+  void PushRxByte(uint8_t byte);
 
-    uint64_t Read(uint64_t offset, uint8_t size) override;
-    void Write(uint64_t offset, uint8_t size, uint64_t value) override;
+  uint64_t Read(uint64_t offset, uint8_t size) override;
+  void Write(uint64_t offset, uint8_t size, uint64_t value) override;
 
-  private:
-    bool DlabEnabled() const noexcept { return (lcr_ & kLcrDlab) != 0U; }
-    bool RxIrqPending() const noexcept { return (ier_ & kIerRxEnable) != 0U && !rx_fifo_.empty(); }
-    bool TxIrqPending() const noexcept { return (ier_ & kIerTxEnable) != 0U && thre_ip_; }
-    void UpdateIrq() noexcept;
+ private:
+  bool DlabEnabled() const noexcept { return (lcr_ & kLcrDlab) != 0U; }
+  bool RxIrqPending() const noexcept { return (ier_ & kIerRxEnable) != 0U && !rx_fifo_.empty(); }
+  bool TxIrqPending() const noexcept { return (ier_ & kIerTxEnable) != 0U && thre_ip_; }
+  void UpdateIrq() noexcept;
 
-    Plic& plic_;
-    uint32_t irq_ = kDefaultIrq;
-    std::function<void(uint8_t)> tx_callback_;
+  Plic& plic_;
+  uint32_t irq_ = kDefaultIrq;
+  std::function<void(uint8_t)> tx_callback_;
 
-    std::deque<uint8_t> rx_fifo_;
-    uint8_t ier_ = 0U;
-    uint8_t lcr_ = 0U;
-    uint8_t mcr_ = 0U;
-    uint8_t msr_ = 0U;
-    uint8_t scr_ = 0U;
-    uint8_t dll_ = 0U;
-    uint8_t dlm_ = 0U;
-    bool fifo_enabled_ = false;
-    bool thre_ip_ = false;
+  std::deque<uint8_t> rx_fifo_;
+  uint8_t ier_ = 0U;
+  uint8_t lcr_ = 0U;
+  uint8_t mcr_ = 0U;
+  uint8_t msr_ = 0U;
+  uint8_t scr_ = 0U;
+  uint8_t dll_ = 0U;
+  uint8_t dlm_ = 0U;
+  bool fifo_enabled_ = false;
+  bool thre_ip_ = false;
 };
 
 }  // namespace prism

@@ -39,33 +39,33 @@ namespace prism {
 //    field is reachable via a single `ldr`/`str` `[x19, #offset]` instruction
 //    and every `bool` / `uint8_t` flag is reachable via `ldrb`/`strb`.
 struct CpuState {
-    uint64_t gpr[kNumGprs]{};           // RISC-V integer registers x0..x31 (`gpr[0]` always 0)
-    uint64_t pc = 0;                    // Next guest PC, or faulting PC on synchronous trap
-    PrivMode priv = PrivMode::MACHINE;  // Current privilege mode (U=0, S=1, M=3)
-    int64_t exec_budget = 0;            // Signed JIT slice budget (mirrored in ARM64 `x20`)
-    int64_t slice_start_budget = 0;     // Anchor budget for lazy `instret` delta accounting
-    uint64_t instret = 0;               // Total retired guest instructions (`minstret`/`instret`)
-    uint64_t mhartid = 0;               // Hardware thread ID (always 0 in Phase 1)
+  uint64_t gpr[kNumGprs]{};           // RISC-V integer registers x0..x31 (`gpr[0]` always 0)
+  uint64_t pc = 0;                    // Next guest PC, or faulting PC on synchronous trap
+  PrivMode priv = PrivMode::MACHINE;  // Current privilege mode (U=0, S=1, M=3)
+  int64_t exec_budget = 0;            // Signed JIT slice budget (mirrored in ARM64 `x20`)
+  int64_t slice_start_budget = 0;     // Anchor budget for lazy `instret` delta accounting
+  uint64_t instret = 0;               // Total retired guest instructions (`minstret`/`instret`)
+  uint64_t mhartid = 0;               // Hardware thread ID (always 0 in Phase 1)
 
-    bool reservation_valid = false;     // Single-hart LR/SC reservation valid flag
-    uint64_t reservation_paddr = 0;     // Physical address reserved by `lr.w`/`lr.d`
+  bool reservation_valid = false;     // Single-hart LR/SC reservation valid flag
+  uint64_t reservation_paddr = 0;     // Physical address reserved by `lr.w`/`lr.d`
 
-    bool trap_pending = false;          // Set by slow-path/helper on synchronous trap
-    TrapCause pending_trap{};           // Trap cause/tval handed off to dispatcher
+  bool trap_pending = false;          // Set by slow-path/helper on synchronous trap
+  TrapCause pending_trap{};           // Trap cause/tval handed off to dispatcher
 
-    void* tlb_ptr = nullptr;            // `SoftTlbEntry*` direct-mapped SoftTLB table
-    void* jump_cache_ptr = nullptr;     // `JumpCacheEntry*` indirect-branch jump cache
-    void* machine_ptr = nullptr;        // Owning `RuntimeEnv*` for C-ABI helpers
+  void* tlb_ptr = nullptr;            // `SoftTlbEntry*` direct-mapped SoftTLB table
+  void* jump_cache_ptr = nullptr;     // `JumpCacheEntry*` indirect-branch jump cache
+  void* machine_ptr = nullptr;        // Owning `RuntimeEnv*` for C-ABI helpers
 
-    uint64_t exit_reason = 0;           // `JitExitReason` written by TB exit stub
-    uint64_t exit_slot_addr = 0;        // Host addr of patchable `B` slot for direct chaining
-    uint64_t next_pc = 0;               // Guest target PC to resume or chain toward
+  uint64_t exit_reason = 0;           // `JitExitReason` written by TB exit stub
+  uint64_t exit_slot_addr = 0;        // Host addr of patchable `B` slot for direct chaining
+  uint64_t next_pc = 0;               // Guest target PC to resume or chain toward
 
-    uint64_t tlb_hits = 0;              // Inline ARM64 SoftTLB fast-path hit counter
-    uint64_t indirect_cache_hits = 0;   // Inline ARM64 `JumpCache` fast-path hit counter
+  uint64_t tlb_hits = 0;              // Inline ARM64 SoftTLB fast-path hit counter
+  uint64_t indirect_cache_hits = 0;   // Inline ARM64 `JumpCache` fast-path hit counter
 
-    uint64_t fpr[kNumFprs]{};           // RISC-V FP registers f0..f31 (F values NaN-boxed)
-    uint32_t fcsr = 0;                  // FP control/status: `frm[7:5] | fflags[4:0]`
+  uint64_t fpr[kNumFprs]{};           // RISC-V FP registers f0..f31 (F values NaN-boxed)
+  uint32_t fcsr = 0;                  // FP control/status: `frm[7:5] | fflags[4:0]`
 };
 
 static_assert(std::is_standard_layout_v<CpuState>,

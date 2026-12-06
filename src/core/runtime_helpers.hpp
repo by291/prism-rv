@@ -39,13 +39,13 @@ enum class MemWidth : uint8_t;
 // C-ABI helpers uniform access to CSRs, Sv39 MMU, SoftTLB, stats, and cache
 // invalidation hooks across both `IrInterpreter` and compiled ARM64 JIT code.
 struct RuntimeEnv {
-    CsrBank* csrs = nullptr;
-    Mmu* mmu = nullptr;
-    SoftTlb* tlb = nullptr;
-    ExecStats* stats = nullptr;
-    std::function<void()> on_flush_vaddr_cache;
-    std::function<void()> on_flush_all_tbs;
-    bool wfi_requested = false;
+  CsrBank* csrs = nullptr;
+  Mmu* mmu = nullptr;
+  SoftTlb* tlb = nullptr;
+  ExecStats* stats = nullptr;
+  std::function<void()> on_flush_vaddr_cache;
+  std::function<void()> on_flush_all_tbs;
+  bool wfi_requested = false;
 };
 
 // Unified C-ABI signature shared by every runtime helper callable from both
@@ -59,73 +59,73 @@ inline constexpr uint64_t kTrapCauseEcall = ~uint64_t{0};
 
 // CSR read-modify-write operation kind passed to `RuntimeHelperTable::csr`.
 enum class CsrOp : uint8_t {
-    WRITE = 0,  // `CSRRW` / `CSRRWI` (skip read side-effects iff `rd == 0`)
-    SET = 1,    // `CSRRS` / `CSRRSI` (skip write side-effects iff `rs1/zimm == 0`)
-    CLEAR = 2,  // `CSRRC` / `CSRRCI` (skip write side-effects iff `rs1/zimm == 0`)
+  WRITE = 0,  // `CSRRW` / `CSRRWI` (skip read side-effects iff `rd == 0`)
+  SET = 1,    // `CSRRS` / `CSRRSI` (skip write side-effects iff `rs1/zimm == 0`)
+  CLEAR = 2,  // `CSRRC` / `CSRRCI` (skip write side-effects iff `rs1/zimm == 0`)
 };
 
 // RV64A atomic operation kind passed to `RuntimeHelperTable::{lr,sc,amo}`.
 enum class AmoOp : uint8_t {
-    LR = 0,
-    SC,
-    SWAP,
-    ADD,
-    XOR,
-    AND,
-    OR,
-    MIN,
-    MAX,
-    MIN_U,
-    MAX_U,
+  LR = 0,
+  SC,
+  SWAP,
+  ADD,
+  XOR,
+  AND,
+  OR,
+  MIN,
+  MAX,
+  MIN_U,
+  MAX_U,
 };
 
 // RV64F/D floating-point arithmetic & min/max operation kinds (`fp_arith`).
 enum class FpArithOp : uint8_t {
-    ADD = 0,  // `FADD.{S,D}`
-    SUB,      // `FSUB.{S,D}`
-    MUL,      // `FMUL.{S,D}`
-    DIV,      // `FDIV.{S,D}`
-    SQRT,     // `FSQRT.{S,D}` (unary; ignores `rs2`)
-    MIN,      // `FMIN.{S,D}` (IEEE 754-2008 `minNum` with `-0.0 < +0.0`)
-    MAX,      // `FMAX.{S,D}` (IEEE 754-2008 `maxNum` with `-0.0 < +0.0`)
+  ADD = 0,  // `FADD.{S,D}`
+  SUB,      // `FSUB.{S,D}`
+  MUL,      // `FMUL.{S,D}`
+  DIV,      // `FDIV.{S,D}`
+  SQRT,     // `FSQRT.{S,D}` (unary; ignores `rs2`)
+  MIN,      // `FMIN.{S,D}` (IEEE 754-2008 `minNum` with `-0.0 < +0.0`)
+  MAX,      // `FMAX.{S,D}` (IEEE 754-2008 `maxNum` with `-0.0 < +0.0`)
 };
 
 // RV64F/D fused multiply-add operation kinds (`fp_fma`).
 enum class FpFmaOp : uint8_t {
-    MADD = 0,  // `+(rs1 * rs2) + rs3`
-    MSUB,      // `+(rs1 * rs2) - rs3`
-    NMSUB,     // `-(rs1 * rs2) + rs3`
-    NMADD,     // `-(rs1 * rs2) - rs3`
+  MADD = 0,  // `+(rs1 * rs2) + rs3`
+  MSUB,      // `+(rs1 * rs2) - rs3`
+  NMSUB,     // `-(rs1 * rs2) + rs3`
+  NMADD,     // `-(rs1 * rs2) - rs3`
 };
 
 // RV64F/D comparison & classification operation kinds (`fp_cmp`).
 enum class FpCmpOp : uint8_t {
-    EQ = 0,  // `FEQ.{S,D}` (quiet equality; signals `NV` only on sNaN)
-    LT,      // `FLT.{S,D}` (signaling `<`; signals `NV` on any NaN)
-    LE,      // `FLE.{S,D}` (signaling `<=`; signals `NV` on any NaN)
-    CLASS,   // `FCLASS.{S,D}` (10-bit one-hot IEEE category; no flags, no FS dirty)
+  EQ = 0,  // `FEQ.{S,D}` (quiet equality; signals `NV` only on sNaN)
+  LT,      // `FLT.{S,D}` (signaling `<`; signals `NV` on any NaN)
+  LE,      // `FLE.{S,D}` (signaling `<=`; signals `NV` on any NaN)
+  CLASS,   // `FCLASS.{S,D}` (10-bit one-hot IEEE category; no flags, no FS dirty)
 };
 
 // RV64F/D conversion operation kinds (`fp_cvt`).
 enum class FpCvtOp : uint8_t {
-    W_S = 0,  // `FCVT.W.S`  (f32 -> i32, sign-extended to 64-bit)
-    WU_S,     // `FCVT.WU.S` (f32 -> u32, sign-extended from bit 31 to 64-bit)
-    L_S,      // `FCVT.L.S`  (f32 -> i64)
-    LU_S,     // `FCVT.LU.S` (f32 -> u64)
-    S_W,      // `FCVT.S.W`  (i32 -> NaN-boxed f32)
-    S_WU,     // `FCVT.S.WU` (u32 -> NaN-boxed f32)
-    S_L,      // `FCVT.S.L`  (i64 -> NaN-boxed f32)
-    S_LU,     // `FCVT.S.LU` (u64 -> NaN-boxed f32)
-    W_D,      // `FCVT.W.D`  (f64 -> i32, sign-extended to 64-bit)
-    WU_D,     // `FCVT.WU.D` (f64 -> u32, sign-extended from bit 31 to 64-bit)
-    L_D,      // `FCVT.L.D`  (f64 -> i64)
-    LU_D,     // `FCVT.LU.D` (f64 -> u64)
-    D_W,      // `FCVT.D.W`  (i32 -> f64)
-    D_WU,     // `FCVT.D.WU` (u32 -> f64)
-    D_L,      // `FCVT.D.L`  (i64 -> f64)
-    D_LU,     // `FCVT.D.LU` (u64 -> f64)
-    S_D,      // `FCVT.S.D`  (f64 -> NaN-boxed f32)
-    D_S,      // `FCVT.D.S`  (NaN-unboxed f32 -> f64)
+  W_S = 0,  // `FCVT.W.S`  (f32 -> i32, sign-extended to 64-bit)
+  WU_S,     // `FCVT.WU.S` (f32 -> u32, sign-extended from bit 31 to 64-bit)
+  L_S,      // `FCVT.L.S`  (f32 -> i64)
+  LU_S,     // `FCVT.LU.S` (f32 -> u64)
+  S_W,      // `FCVT.S.W`  (i32 -> NaN-boxed f32)
+  S_WU,     // `FCVT.S.WU` (u32 -> NaN-boxed f32)
+  S_L,      // `FCVT.S.L`  (i64 -> NaN-boxed f32)
+  S_LU,     // `FCVT.S.LU` (u64 -> NaN-boxed f32)
+  W_D,      // `FCVT.W.D`  (f64 -> i32, sign-extended to 64-bit)
+  WU_D,     // `FCVT.WU.D` (f64 -> u32, sign-extended from bit 31 to 64-bit)
+  L_D,      // `FCVT.L.D`  (f64 -> i64)
+  LU_D,     // `FCVT.LU.D` (f64 -> u64)
+  D_W,      // `FCVT.D.W`  (i32 -> f64)
+  D_WU,     // `FCVT.D.WU` (u32 -> f64)
+  D_L,      // `FCVT.D.L`  (i64 -> f64)
+  D_LU,     // `FCVT.D.LU` (u64 -> f64)
+  S_D,      // `FCVT.S.D`  (f64 -> NaN-boxed f32)
+  D_S,      // `FCVT.D.S`  (NaN-unboxed f32 -> f64)
 };
 
 // -----------------------------------------------------------------------------
@@ -138,20 +138,20 @@ enum class FpCvtOp : uint8_t {
 // -----------------------------------------------------------------------------
 
 constexpr uint64_t PackFpArg(uint8_t op, bool is_double, uint8_t rm) noexcept {
-    return (static_cast<uint64_t>(op) & 0xFFULL) | (is_double ? (uint64_t{1} << 8) : 0ULL) |
-           ((static_cast<uint64_t>(rm) & 0x7ULL) << 9);
+  return (static_cast<uint64_t>(op) & 0xFFULL) | (is_double ? (uint64_t{1} << 8) : 0ULL) |
+         ((static_cast<uint64_t>(rm) & 0x7ULL) << 9);
 }
 
 constexpr uint8_t UnpackFpOp(uint64_t packed) noexcept {
-    return static_cast<uint8_t>(packed & 0xFFULL);
+  return static_cast<uint8_t>(packed & 0xFFULL);
 }
 
 constexpr bool UnpackFpIsDouble(uint64_t packed) noexcept {
-    return ((packed >> 8) & 0x1ULL) != 0ULL;
+  return ((packed >> 8) & 0x1ULL) != 0ULL;
 }
 
 constexpr uint8_t UnpackFpRm(uint64_t packed) noexcept {
-    return static_cast<uint8_t>((packed >> 9) & 0x7ULL);
+  return static_cast<uint8_t>((packed >> 9) & 0x7ULL);
 }
 
 // -----------------------------------------------------------------------------
@@ -166,15 +166,15 @@ constexpr uint8_t UnpackFpRm(uint64_t packed) noexcept {
 // -----------------------------------------------------------------------------
 
 constexpr uint64_t PackMemArg(MemWidth width, uint16_t insns_so_far = 0) noexcept {
-    return (static_cast<uint64_t>(width) & 0xFFULL) | (static_cast<uint64_t>(insns_so_far) << 8);
+  return (static_cast<uint64_t>(width) & 0xFFULL) | (static_cast<uint64_t>(insns_so_far) << 8);
 }
 
 constexpr MemWidth UnpackMemWidth(uint64_t packed) noexcept {
-    return static_cast<MemWidth>(packed & 0xFFULL);
+  return static_cast<MemWidth>(packed & 0xFFULL);
 }
 
 constexpr uint16_t UnpackMemInsns(uint64_t packed) noexcept {
-    return static_cast<uint16_t>((packed >> 8) & 0xFFFFULL);
+  return static_cast<uint16_t>((packed >> 8) & 0xFFFFULL);
 }
 
 // -----------------------------------------------------------------------------
@@ -192,30 +192,30 @@ constexpr uint16_t UnpackMemInsns(uint64_t packed) noexcept {
 
 constexpr uint64_t PackCsrArg(CsrOp op, uint16_t addr, RegIdx rd, RegIdx rs1,
                               uint16_t insns_so_far = 0) noexcept {
-    return (static_cast<uint64_t>(op) & 0x3ULL) | ((static_cast<uint64_t>(addr) & 0xFFFULL) << 8) |
-           ((static_cast<uint64_t>(rd) & 0x1FULL) << 20) |
-           ((static_cast<uint64_t>(rs1) & 0x1FULL) << 25) |
-           (static_cast<uint64_t>(insns_so_far) << 32);
+  return (static_cast<uint64_t>(op) & 0x3ULL) | ((static_cast<uint64_t>(addr) & 0xFFFULL) << 8) |
+         ((static_cast<uint64_t>(rd) & 0x1FULL) << 20) |
+         ((static_cast<uint64_t>(rs1) & 0x1FULL) << 25) |
+         (static_cast<uint64_t>(insns_so_far) << 32);
 }
 
 constexpr CsrOp UnpackCsrOp(uint64_t packed) noexcept {
-    return static_cast<CsrOp>(packed & 0x3ULL);
+  return static_cast<CsrOp>(packed & 0x3ULL);
 }
 
 constexpr uint16_t UnpackCsrAddr(uint64_t packed) noexcept {
-    return static_cast<uint16_t>((packed >> 8) & 0xFFFULL);
+  return static_cast<uint16_t>((packed >> 8) & 0xFFFULL);
 }
 
 constexpr RegIdx UnpackCsrRd(uint64_t packed) noexcept {
-    return static_cast<RegIdx>((packed >> 20) & 0x1FULL);
+  return static_cast<RegIdx>((packed >> 20) & 0x1FULL);
 }
 
 constexpr RegIdx UnpackCsrRs1(uint64_t packed) noexcept {
-    return static_cast<RegIdx>((packed >> 25) & 0x1FULL);
+  return static_cast<RegIdx>((packed >> 25) & 0x1FULL);
 }
 
 constexpr uint16_t UnpackCsrInsns(uint64_t packed) noexcept {
-    return static_cast<uint16_t>((packed >> 32) & 0xFFFFULL);
+  return static_cast<uint16_t>((packed >> 32) & 0xFFFFULL);
 }
 
 // -----------------------------------------------------------------------------
@@ -235,29 +235,29 @@ constexpr uint16_t UnpackCsrInsns(uint64_t packed) noexcept {
 
 constexpr uint64_t PackAmoArg(AmoOp op, MemWidth width, bool aq, bool rl,
                               uint16_t insns_so_far = 0) noexcept {
-    return (static_cast<uint64_t>(op) & 0xFFULL) | ((static_cast<uint64_t>(width) & 0xFFULL) << 8) |
-           (aq ? (uint64_t{1} << 16) : 0ULL) | (rl ? (uint64_t{1} << 17) : 0ULL) |
-           (static_cast<uint64_t>(insns_so_far) << 32);
+  return (static_cast<uint64_t>(op) & 0xFFULL) | ((static_cast<uint64_t>(width) & 0xFFULL) << 8) |
+         (aq ? (uint64_t{1} << 16) : 0ULL) | (rl ? (uint64_t{1} << 17) : 0ULL) |
+         (static_cast<uint64_t>(insns_so_far) << 32);
 }
 
 constexpr AmoOp UnpackAmoOp(uint64_t packed) noexcept {
-    return static_cast<AmoOp>(packed & 0xFFULL);
+  return static_cast<AmoOp>(packed & 0xFFULL);
 }
 
 constexpr MemWidth UnpackAmoWidth(uint64_t packed) noexcept {
-    return static_cast<MemWidth>((packed >> 8) & 0xFFULL);
+  return static_cast<MemWidth>((packed >> 8) & 0xFFULL);
 }
 
 constexpr bool UnpackAmoAq(uint64_t packed) noexcept {
-    return ((packed >> 16) & 0x1ULL) != 0ULL;
+  return ((packed >> 16) & 0x1ULL) != 0ULL;
 }
 
 constexpr bool UnpackAmoRl(uint64_t packed) noexcept {
-    return ((packed >> 17) & 0x1ULL) != 0ULL;
+  return ((packed >> 17) & 0x1ULL) != 0ULL;
 }
 
 constexpr uint16_t UnpackAmoInsns(uint64_t packed) noexcept {
-    return static_cast<uint16_t>((packed >> 32) & 0xFFFFULL);
+  return static_cast<uint16_t>((packed >> 32) & 0xFFFFULL);
 }
 
 // -----------------------------------------------------------------------------
@@ -276,24 +276,24 @@ constexpr uint16_t UnpackAmoInsns(uint64_t packed) noexcept {
 
 constexpr uint64_t PackSfenceArg(RegIdx rs1, RegIdx rs2, uint16_t insns_so_far,
                                  uint32_t raw) noexcept {
-    return (static_cast<uint64_t>(rs1) & 0x1FULL) | ((static_cast<uint64_t>(rs2) & 0x1FULL) << 5) |
-           (static_cast<uint64_t>(insns_so_far) << 10) | (static_cast<uint64_t>(raw) << 32);
+  return (static_cast<uint64_t>(rs1) & 0x1FULL) | ((static_cast<uint64_t>(rs2) & 0x1FULL) << 5) |
+         (static_cast<uint64_t>(insns_so_far) << 10) | (static_cast<uint64_t>(raw) << 32);
 }
 
 constexpr RegIdx UnpackSfenceRs1(uint64_t packed) noexcept {
-    return static_cast<RegIdx>(packed & 0x1FULL);
+  return static_cast<RegIdx>(packed & 0x1FULL);
 }
 
 constexpr RegIdx UnpackSfenceRs2(uint64_t packed) noexcept {
-    return static_cast<RegIdx>((packed >> 5) & 0x1FULL);
+  return static_cast<RegIdx>((packed >> 5) & 0x1FULL);
 }
 
 constexpr uint16_t UnpackSfenceInsns(uint64_t packed) noexcept {
-    return static_cast<uint16_t>((packed >> 10) & 0xFFFFULL);
+  return static_cast<uint16_t>((packed >> 10) & 0xFFFFULL);
 }
 
 constexpr uint32_t UnpackSfenceRaw(uint64_t packed) noexcept {
-    return static_cast<uint32_t>(packed >> 32);
+  return static_cast<uint32_t>(packed >> 32);
 }
 
 // -----------------------------------------------------------------------------
@@ -307,23 +307,23 @@ constexpr uint32_t UnpackSfenceRaw(uint64_t packed) noexcept {
 //   - `wfi`:        `(cpu, next_pc, pc, insns_so_far, raw) -> 0`
 // -----------------------------------------------------------------------------
 struct RuntimeHelperTable {
-    HelperFn load_slow = nullptr;
-    HelperFn store_slow = nullptr;
-    HelperFn csr = nullptr;
-    HelperFn amo = nullptr;
-    HelperFn lr = nullptr;
-    HelperFn sc = nullptr;
-    HelperFn trap = nullptr;
-    HelperFn mret = nullptr;
-    HelperFn sret = nullptr;
-    HelperFn sfence_vma = nullptr;
-    HelperFn fence_i = nullptr;
-    HelperFn wfi = nullptr;
-    HelperFn fp_arith = nullptr;
-    HelperFn fp_fma = nullptr;
-    HelperFn fp_cmp = nullptr;
-    HelperFn fp_cvt = nullptr;
-    HelperFn fp_mark_dirty = nullptr;
+  HelperFn load_slow = nullptr;
+  HelperFn store_slow = nullptr;
+  HelperFn csr = nullptr;
+  HelperFn amo = nullptr;
+  HelperFn lr = nullptr;
+  HelperFn sc = nullptr;
+  HelperFn trap = nullptr;
+  HelperFn mret = nullptr;
+  HelperFn sret = nullptr;
+  HelperFn sfence_vma = nullptr;
+  HelperFn fence_i = nullptr;
+  HelperFn wfi = nullptr;
+  HelperFn fp_arith = nullptr;
+  HelperFn fp_fma = nullptr;
+  HelperFn fp_cmp = nullptr;
+  HelperFn fp_cvt = nullptr;
+  HelperFn fp_mark_dirty = nullptr;
 };
 
 // Default C-ABI runtime helper functions (implemented in `runtime_helpers.cpp`

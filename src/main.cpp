@@ -12,54 +12,53 @@
 #include "core/machine.hpp"
 
 int main(int argc, char** argv) {
-    CLI::App app{"prism-rv — RISC-V RV64 full-system QEMU-inspired JIT emulator", "prism-rv"};
+  CLI::App app{"prism-rv — RISC-V RV64 full-system QEMU-inspired JIT emulator", "prism-rv"};
 
-    prism::MachineConfig cfg;
-    std::string exec_mode = "jit";
+  prism::MachineConfig cfg;
+  std::string exec_mode = "jit";
 
-    app.add_option("--kernel", cfg.kernel_path, "Path to RV64 ELF64 kernel binary")
-        ->required()
-        ->check(CLI::ExistingFile);
-    app.add_option("--drive", cfg.disk_path, "Path to VirtIO-blk raw disk image")
-        ->check(CLI::ExistingFile);
-    app.add_option("--ram-mb", cfg.ram_mb, "Guest DRAM size in MiB (default: 128)")
-        ->default_val(128)
-        ->check(CLI::PositiveNumber);
-    app.add_option("--isa", cfg.isa_str, "RV64 ISA string")->default_val("rv64gc_zicntr_sstc");
-    app.add_option("--exec", exec_mode, "Execution mode: jit or ir-interp")
-        ->default_val("jit")
-        ->check(CLI::IsMember({"jit", "ir-interp"}));
-    app.add_flag("--htif", cfg.enable_htif, "Enable HTIF tohost exit handling for riscv-tests");
-    app.add_flag("--dump-ir", cfg.dump_ir, "Dump translated flat IR blocks to stderr");
-    app.add_flag("--dump-asm", cfg.dump_asm, "Dump compiled ARM64 machine code to stderr");
-    app.add_option("--trace", cfg.trace_channels,
-                   "Comma-separated trace channels (tb,trap,irq,all)");
-    app.add_flag("--stats", cfg.print_stats, "Print execution statistics summary to stderr");
-    app.add_flag("--inline-stats", cfg.enable_inline_stats,
-                 "Emit inline JIT SoftTLB/JumpCache hit counters (implies --stats)");
-    app.add_option("--max-insns", cfg.max_insns,
-                   "Maximum guest instructions to execute before halting (0 = unlimited)")
-        ->default_val(0);
+  app.add_option("--kernel", cfg.kernel_path, "Path to RV64 ELF64 kernel binary")
+      ->required()
+      ->check(CLI::ExistingFile);
+  app.add_option("--drive", cfg.disk_path, "Path to VirtIO-blk raw disk image")
+      ->check(CLI::ExistingFile);
+  app.add_option("--ram-mb", cfg.ram_mb, "Guest DRAM size in MiB (default: 128)")
+      ->default_val(128)
+      ->check(CLI::PositiveNumber);
+  app.add_option("--isa", cfg.isa_str, "RV64 ISA string")->default_val("rv64gc_zicntr_sstc");
+  app.add_option("--exec", exec_mode, "Execution mode: jit or ir-interp")
+      ->default_val("jit")
+      ->check(CLI::IsMember({"jit", "ir-interp"}));
+  app.add_flag("--htif", cfg.enable_htif, "Enable HTIF tohost exit handling for riscv-tests");
+  app.add_flag("--dump-ir", cfg.dump_ir, "Dump translated flat IR blocks to stderr");
+  app.add_flag("--dump-asm", cfg.dump_asm, "Dump compiled ARM64 machine code to stderr");
+  app.add_option("--trace", cfg.trace_channels, "Comma-separated trace channels (tb,trap,irq,all)");
+  app.add_flag("--stats", cfg.print_stats, "Print execution statistics summary to stderr");
+  app.add_flag("--inline-stats", cfg.enable_inline_stats,
+               "Emit inline JIT SoftTLB/JumpCache hit counters (implies --stats)");
+  app.add_option("--max-insns", cfg.max_insns,
+                 "Maximum guest instructions to execute before halting (0 = unlimited)")
+      ->default_val(0);
 
-    CLI11_PARSE(app, argc, argv);
+  CLI11_PARSE(app, argc, argv);
 
-    if (cfg.enable_inline_stats) {
-        cfg.print_stats = true;
-    }
+  if (cfg.enable_inline_stats) {
+    cfg.print_stats = true;
+  }
 
-    cfg.exec_mode = (exec_mode == "ir-interp") ? prism::MachineConfig::ExecMode::IR_INTERP
-                                               : prism::MachineConfig::ExecMode::JIT;
+  cfg.exec_mode = (exec_mode == "ir-interp") ? prism::MachineConfig::ExecMode::IR_INTERP
+                                             : prism::MachineConfig::ExecMode::JIT;
 
-    auto machine_res = prism::Machine::Create(cfg);
-    if (!machine_res.IsOk()) {
-        fmt::print(stderr, "Error: {}\n", machine_res.GetStatus().Message());
-        return 1;
-    }
+  auto machine_res = prism::Machine::Create(cfg);
+  if (!machine_res.IsOk()) {
+    fmt::print(stderr, "Error: {}\n", machine_res.GetStatus().Message());
+    return 1;
+  }
 
-    auto rc = machine_res.Value()->Run();
-    if (!rc.IsOk()) {
-        fmt::print(stderr, "Error: {}\n", rc.GetStatus().Message());
-        return 1;
-    }
-    return rc.Value();
+  auto rc = machine_res.Value()->Run();
+  if (!rc.IsOk()) {
+    fmt::print(stderr, "Error: {}\n", rc.GetStatus().Message());
+    return 1;
+  }
+  return rc.Value();
 }

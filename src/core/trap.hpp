@@ -27,31 +27,31 @@ class CsrBank;
 // Synchronous exception cause codes matching RISC-V Privileged Spec Table 3.6
 // (`mcause` / `scause` values when interrupt bit [63] is 0).
 enum class ExceptionCode : uint64_t {
-    INSTRUCTION_ADDRESS_MISALIGNED = 0,
-    INSTRUCTION_ACCESS_FAULT = 1,
-    ILLEGAL_INSTRUCTION = 2,
-    BREAKPOINT = 3,
-    LOAD_ADDRESS_MISALIGNED = 4,
-    LOAD_ACCESS_FAULT = 5,
-    STORE_AMO_ADDRESS_MISALIGNED = 6,
-    STORE_AMO_ACCESS_FAULT = 7,
-    ENVIRONMENT_CALL_FROM_U = 8,
-    ENVIRONMENT_CALL_FROM_S = 9,
-    ENVIRONMENT_CALL_FROM_M = 11,
-    INSTRUCTION_PAGE_FAULT = 12,
-    LOAD_PAGE_FAULT = 13,
-    STORE_AMO_PAGE_FAULT = 15,
+  INSTRUCTION_ADDRESS_MISALIGNED = 0,
+  INSTRUCTION_ACCESS_FAULT = 1,
+  ILLEGAL_INSTRUCTION = 2,
+  BREAKPOINT = 3,
+  LOAD_ADDRESS_MISALIGNED = 4,
+  LOAD_ACCESS_FAULT = 5,
+  STORE_AMO_ADDRESS_MISALIGNED = 6,
+  STORE_AMO_ACCESS_FAULT = 7,
+  ENVIRONMENT_CALL_FROM_U = 8,
+  ENVIRONMENT_CALL_FROM_S = 9,
+  ENVIRONMENT_CALL_FROM_M = 11,
+  INSTRUCTION_PAGE_FAULT = 12,
+  LOAD_PAGE_FAULT = 13,
+  STORE_AMO_PAGE_FAULT = 15,
 };
 
 // Asynchronous interrupt cause codes matching RISC-V Privileged Spec Table 3.6
 // (`mcause` / `scause` values when interrupt bit [63] is 1).
 enum class InterruptCode : uint64_t {
-    SUPERVISOR_SOFTWARE = 1,
-    MACHINE_SOFTWARE = 3,
-    SUPERVISOR_TIMER = 5,
-    MACHINE_TIMER = 7,
-    SUPERVISOR_EXTERNAL = 9,
-    MACHINE_EXTERNAL = 11,
+  SUPERVISOR_SOFTWARE = 1,
+  MACHINE_SOFTWARE = 3,
+  SUPERVISOR_TIMER = 5,
+  MACHINE_TIMER = 7,
+  SUPERVISOR_EXTERNAL = 9,
+  MACHINE_EXTERNAL = 11,
 };
 
 // Architectural trap payload passed between MMU/helpers, JIT exit stubs, and
@@ -60,23 +60,23 @@ enum class InterruptCode : uint64_t {
 // Kept strictly standard-layout and trivially copyable because `TrapCause` is
 // embedded directly inside `CpuState` for offset-based ARM64 JIT inspection.
 struct TrapCause {
-    bool is_interrupt = false;  // True for asynchronous interrupt (mcause[63] = 1)
-    uint64_t code = 0;          // Architectural exception or interrupt code
-    uint64_t tval = 0;          // Faulting address, raw instruction, or 0
+  bool is_interrupt = false;  // True for asynchronous interrupt (mcause[63] = 1)
+  uint64_t code = 0;          // Architectural exception or interrupt code
+  uint64_t tval = 0;          // Faulting address, raw instruction, or 0
 
-    static constexpr TrapCause Exception(ExceptionCode exc, uint64_t trap_val = 0) noexcept {
-        return TrapCause{false, static_cast<uint64_t>(exc), trap_val};
-    }
+  static constexpr TrapCause Exception(ExceptionCode exc, uint64_t trap_val = 0) noexcept {
+    return TrapCause{false, static_cast<uint64_t>(exc), trap_val};
+  }
 
-    static constexpr TrapCause Interrupt(InterruptCode irq) noexcept {
-        return TrapCause{true, static_cast<uint64_t>(irq), 0};
-    }
+  static constexpr TrapCause Interrupt(InterruptCode irq) noexcept {
+    return TrapCause{true, static_cast<uint64_t>(irq), 0};
+  }
 
-    // Encodes the RV64 `mcause` / `scause` register value: bit 63 indicates an
-    // interrupt, and bits [62:0] carry the exception or interrupt code.
-    constexpr uint64_t EncodedCause() const noexcept {
-        return (is_interrupt ? (uint64_t{1} << 63) : 0ULL) | code;
-    }
+  // Encodes the RV64 `mcause` / `scause` register value: bit 63 indicates an
+  // interrupt, and bits [62:0] carry the exception or interrupt code.
+  constexpr uint64_t EncodedCause() const noexcept {
+    return (is_interrupt ? (uint64_t{1} << 63) : 0ULL) | code;
+  }
 };
 
 static_assert(std::is_standard_layout_v<TrapCause>,

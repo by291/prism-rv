@@ -26,21 +26,21 @@ using IrHelperFn = uint64_t (*)(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_
 // Runtime callbacks supplying guest memory translation/access and helper calls
 // to `run_ir_block`.
 struct IrRuntimeHooks {
-    // Reads `width` bytes from guest virtual address `vaddr` into `*out`.
-    // Returns `false` if a synchronous trap occurred (updating `cpu`).
-    std::function<bool(CpuState& cpu, Addr vaddr, MemWidth width, Addr pc, uint16_t insns,
-                       uint64_t& out)>
-        guest_load;
+  // Reads `width` bytes from guest virtual address `vaddr` into `*out`.
+  // Returns `false` if a synchronous trap occurred (updating `cpu`).
+  std::function<bool(CpuState& cpu, Addr vaddr, MemWidth width, Addr pc, uint16_t insns,
+                     uint64_t& out)>
+      guest_load;
 
-    // Writes `width` low bytes of `val` to guest virtual address `vaddr`.
-    // Returns `false` if a synchronous trap occurred (updating `cpu`).
-    std::function<bool(CpuState& cpu, Addr vaddr, uint64_t val, MemWidth width, Addr pc,
-                       uint16_t insns)>
-        guest_store;
+  // Writes `width` low bytes of `val` to guest virtual address `vaddr`.
+  // Returns `false` if a synchronous trap occurred (updating `cpu`).
+  std::function<bool(CpuState& cpu, Addr vaddr, uint64_t val, MemWidth width, Addr pc,
+                     uint16_t insns)>
+      guest_store;
 
-    // Invokes a C-ABI helper `(CpuState*, a0, a1, a2, a3) -> uint64_t`.
-    // When left unset, `run_ir_block` invokes `fn` directly via `IrHelperFn`.
-    std::function<uint64_t(void* fn, CpuState& cpu, const uint64_t args[4])> invoke_helper;
+  // Invokes a C-ABI helper `(CpuState*, a0, a1, a2, a3) -> uint64_t`.
+  // When left unset, `run_ir_block` invokes `fn` directly via `IrHelperFn`.
+  std::function<uint64_t(void* fn, CpuState& cpu, const uint64_t args[4])> invoke_helper;
 };
 
 // Executes `block` once against `cpu`, stopping cleanly on any synchronous trap

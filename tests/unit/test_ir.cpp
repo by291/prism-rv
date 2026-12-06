@@ -20,891 +20,889 @@ namespace {
 
 extern "C" uint64_t TestSum4AndMutateX12(prism::CpuState* cpu, uint64_t a0, uint64_t a1,
                                          uint64_t a2, uint64_t a3) {
-    if (cpu != nullptr) {
-        // Expect prior guest write to x12 to have been flushed before CallHelper.
-        EXPECT_EQ(cpu->gpr[12], 0xABCDULL);
-        cpu->gpr[12] = 0xDEADULL;
-    }
-    return a0 + a1 + a2 + a3;
+  if (cpu != nullptr) {
+    // Expect prior guest write to x12 to have been flushed before CallHelper.
+    EXPECT_EQ(cpu->gpr[12], 0xABCDULL);
+    cpu->gpr[12] = 0xDEADULL;
+  }
+  return a0 + a1 + a2 + a3;
 }
 
 extern "C" uint64_t TestFaultingHelper(prism::CpuState* cpu, uint64_t a0, uint64_t /*a1*/,
                                        uint64_t /*a2*/, uint64_t /*a3*/) {
-    if (cpu != nullptr) {
-        cpu->trap_pending = true;
-        cpu->pending_trap =
-            prism::TrapCause::Exception(prism::ExceptionCode::ILLEGAL_INSTRUCTION, a0);
-        cpu->pc = 0x80000010ULL;
-        cpu->instret += 2;
-    }
-    return 0;
+  if (cpu != nullptr) {
+    cpu->trap_pending = true;
+    cpu->pending_trap = prism::TrapCause::Exception(prism::ExceptionCode::ILLEGAL_INSTRUCTION, a0);
+    cpu->pc = 0x80000010ULL;
+    cpu->instret += 2;
+  }
+  return 0;
 }
 
 TEST(IrTest, VerifierAcceptsValidBlocksAndRejectsInvalid) {
-    // Valid block with BranchCond -> ExitDirect(slot 0) / ExitDirect(slot 1).
-    {
-        prism::IrBuilder b(0x80000000ULL);
-        b.SetCurrentGuestPc(0x80000000ULL, 0);
-        const prism::IrTemp t_a = b.EmitReadGpr(5);
-        const prism::IrTemp t_b = b.EmitConst(10);
-        const prism::IrTemp t_sum = b.EmitAlu(prism::IrOp::ADD, t_a, t_b);
-        b.EmitWriteGpr(6, t_sum);
+  // Valid block with BranchCond -> ExitDirect(slot 0) / ExitDirect(slot 1).
+  {
+    prism::IrBuilder b(0x80000000ULL);
+    b.SetCurrentGuestPc(0x80000000ULL, 0);
+    const prism::IrTemp t_a = b.EmitReadGpr(5);
+    const prism::IrTemp t_b = b.EmitConst(10);
+    const prism::IrTemp t_sum = b.EmitAlu(prism::IrOp::ADD, t_a, t_b);
+    b.EmitWriteGpr(6, t_sum);
 
-        b.SetCurrentGuestPc(0x80000004ULL, 1);
-        const size_t br_idx = b.EmitBranchCond(prism::CondCode::EQ, t_a, t_b, 0);
-        b.EmitExitDirect(0, 0x80000008ULL, 2);
-        const size_t taken_idx = b.NextInstIndex();
-        b.EmitExitDirect(1, 0x80000100ULL, 2);
-        b.PatchBranchTarget(br_idx, taken_idx);
+    b.SetCurrentGuestPc(0x80000004ULL, 1);
+    const size_t br_idx = b.EmitBranchCond(prism::CondCode::EQ, t_a, t_b, 0);
+    b.EmitExitDirect(0, 0x80000008ULL, 2);
+    const size_t taken_idx = b.NextInstIndex();
+    b.EmitExitDirect(1, 0x80000100ULL, 2);
+    b.PatchBranchTarget(br_idx, taken_idx);
 
-        std::string err;
-        EXPECT_TRUE(prism::VerifyIr(b.Block(), &err)) << err;
-    }
+    std::string err;
+    EXPECT_TRUE(prism::VerifyIr(b.Block(), &err)) << err;
+  }
 
-    // Valid block with CallHelper and ExitIndirect.
-    {
-        prism::IrBuilder b(0x80000000ULL);
-        b.SetCurrentGuestPc(0x80000000ULL, 0);
-        const prism::IrTemp t0 = b.EmitConst(1);
-        const prism::IrTemp t1 = b.EmitConst(2);
-        const prism::IrTemp res =
-            b.EmitCallHelper(reinterpret_cast<void*>(&TestSum4AndMutateX12), {t0, t1}, true);
-        b.EmitExitIndirect(res, 1);
+  // Valid block with CallHelper and ExitIndirect.
+  {
+    prism::IrBuilder b(0x80000000ULL);
+    b.SetCurrentGuestPc(0x80000000ULL, 0);
+    const prism::IrTemp t0 = b.EmitConst(1);
+    const prism::IrTemp t1 = b.EmitConst(2);
+    const prism::IrTemp res =
+        b.EmitCallHelper(reinterpret_cast<void*>(&TestSum4AndMutateX12), {t0, t1}, true);
+    b.EmitExitIndirect(res, 1);
 
-        std::string err;
-        EXPECT_TRUE(prism::VerifyIr(b.Block(), &err)) << err;
-    }
+    std::string err;
+    EXPECT_TRUE(prism::VerifyIr(b.Block(), &err)) << err;
+  }
 
-    // Empty block rejected.
-    {
-        prism::IrBlock empty{};
-        std::string err;
-        EXPECT_FALSE(prism::VerifyIr(empty, &err));
-        EXPECT_FALSE(err.empty());
-    }
+  // Empty block rejected.
+  {
+    prism::IrBlock empty{};
+    std::string err;
+    EXPECT_FALSE(prism::VerifyIr(empty, &err));
+    EXPECT_FALSE(err.empty());
+  }
 
-    // Missing terminator rejected.
-    {
-        prism::IrBuilder b(0x80000000ULL);
-        const prism::IrTemp t0 = b.EmitConst(42);
-        b.EmitWriteGpr(10, t0);
-        std::string err;
-        EXPECT_FALSE(prism::VerifyIr(b.Block(), &err));
-        EXPECT_FALSE(err.empty());
-    }
+  // Missing terminator rejected.
+  {
+    prism::IrBuilder b(0x80000000ULL);
+    const prism::IrTemp t0 = b.EmitConst(42);
+    b.EmitWriteGpr(10, t0);
+    std::string err;
+    EXPECT_FALSE(prism::VerifyIr(b.Block(), &err));
+    EXPECT_FALSE(err.empty());
+  }
 
-    // Use-before-def rejected (temp referenced before its definition).
-    {
-        prism::IrBlock bad{};
-        bad.start_pc = 0x80000000ULL;
-        bad.temp_count = 2;
-        prism::IrInst add_inst{};
-        add_inst.op = prism::IrOp::ADD;
-        add_inst.dst = 1;
-        add_inst.src1 = 0;  // Not defined yet!
-        add_inst.src2 = 0;
-        bad.insts.push_back(add_inst);
+  // Use-before-def rejected (temp referenced before its definition).
+  {
+    prism::IrBlock bad{};
+    bad.start_pc = 0x80000000ULL;
+    bad.temp_count = 2;
+    prism::IrInst add_inst{};
+    add_inst.op = prism::IrOp::ADD;
+    add_inst.dst = 1;
+    add_inst.src1 = 0;  // Not defined yet!
+    add_inst.src2 = 0;
+    bad.insts.push_back(add_inst);
 
-        prism::IrInst def_inst{};
-        def_inst.op = prism::IrOp::CONST_I64;
-        def_inst.dst = 0;
-        def_inst.imm = 7;
-        bad.insts.push_back(def_inst);
+    prism::IrInst def_inst{};
+    def_inst.op = prism::IrOp::CONST_I64;
+    def_inst.dst = 0;
+    def_inst.imm = 7;
+    bad.insts.push_back(def_inst);
 
-        prism::IrInst exit_inst{};
-        exit_inst.op = prism::IrOp::EXIT_DIRECT;
-        exit_inst.subop = 0;
-        exit_inst.imm = 0x80000004ULL;
-        exit_inst.insns_so_far = 1;
-        bad.insts.push_back(exit_inst);
+    prism::IrInst exit_inst{};
+    exit_inst.op = prism::IrOp::EXIT_DIRECT;
+    exit_inst.subop = 0;
+    exit_inst.imm = 0x80000004ULL;
+    exit_inst.insns_so_far = 1;
+    bad.insts.push_back(exit_inst);
 
-        std::string err;
-        EXPECT_FALSE(prism::VerifyIr(bad, &err));
-        EXPECT_FALSE(err.empty());
-    }
+    std::string err;
+    EXPECT_FALSE(prism::VerifyIr(bad, &err));
+    EXPECT_FALSE(err.empty());
+  }
 
-    // Invalid GPR index rejected.
-    {
-        prism::IrBuilder b(0x80000000ULL);
-        b.EmitReadGpr(32);
-        b.EmitExitDirect(0, 0x80000004ULL, 1);
-        EXPECT_FALSE(prism::VerifyIr(b.Block()));
-    }
+  // Invalid GPR index rejected.
+  {
+    prism::IrBuilder b(0x80000000ULL);
+    b.EmitReadGpr(32);
+    b.EmitExitDirect(0, 0x80000004ULL, 1);
+    EXPECT_FALSE(prism::VerifyIr(b.Block()));
+  }
 
-    // Backward BranchCond target rejected.
-    {
-        prism::IrBuilder b(0x80000000ULL);
-        const prism::IrTemp t0 = b.EmitConst(1);
-        b.EmitBranchCond(prism::CondCode::EQ, t0, t0, 0);
-        b.EmitExitDirect(0, 0x80000004ULL, 1);
-        EXPECT_FALSE(prism::VerifyIr(b.Block()));
-    }
+  // Backward BranchCond target rejected.
+  {
+    prism::IrBuilder b(0x80000000ULL);
+    const prism::IrTemp t0 = b.EmitConst(1);
+    b.EmitBranchCond(prism::CondCode::EQ, t0, t0, 0);
+    b.EmitExitDirect(0, 0x80000004ULL, 1);
+    EXPECT_FALSE(prism::VerifyIr(b.Block()));
+  }
 
-    // Out-of-range BranchCond target, invalid ExitDirect slot, invalid MemWidth,
-    // invalid CondCode, null CallHelper, argc > 4, and unreachable tail rejected.
-    {
-        prism::IrBuilder b(0x80000000ULL);
-        const prism::IrTemp t0 = b.EmitConst(1);
-        b.EmitBranchCond(prism::CondCode::EQ, t0, t0, 99);
-        b.EmitExitDirect(0, 0x80000004ULL, 1);
-        EXPECT_FALSE(prism::VerifyIr(b.Block()));
+  // Out-of-range BranchCond target, invalid ExitDirect slot, invalid MemWidth,
+  // invalid CondCode, null CallHelper, argc > 4, and unreachable tail rejected.
+  {
+    prism::IrBuilder b(0x80000000ULL);
+    const prism::IrTemp t0 = b.EmitConst(1);
+    b.EmitBranchCond(prism::CondCode::EQ, t0, t0, 99);
+    b.EmitExitDirect(0, 0x80000004ULL, 1);
+    EXPECT_FALSE(prism::VerifyIr(b.Block()));
+  }
+  {
+    prism::IrBuilder b(0x80000000ULL);
+    b.EmitExitDirect(2, 0x80000004ULL, 1);
+    EXPECT_FALSE(prism::VerifyIr(b.Block()));
+  }
+  {
+    prism::IrBlock bad{};
+    bad.temp_count = 1;
+    bad.insts.push_back(
+        prism::IrInst{prism::IrOp::CONST_I64, 0, prism::kInvalidTemp, prism::kInvalidTemp, 0x1000});
+    bad.insts.push_back(
+        prism::IrInst{prism::IrOp::GUEST_LOAD, 0, 0, prism::kInvalidTemp, 0, 0, 0, 99});
+    bad.insts.push_back(prism::IrInst{prism::IrOp::EXIT_DIRECT, prism::kInvalidTemp,
+                                      prism::kInvalidTemp, prism::kInvalidTemp, 0x80000004ULL, 0, 1,
+                                      0});
+    EXPECT_FALSE(prism::VerifyIr(bad));
+  }
+  {
+    prism::IrBuilder b(0x80000000ULL);
+    const prism::IrTemp t0 = b.EmitConst(1);
+    b.EmitCallHelper(nullptr, {t0}, false);
+    b.EmitExitDirect(0, 0x80000004ULL, 1);
+    EXPECT_FALSE(prism::VerifyIr(b.Block()));
+  }
+  {
+    prism::IrBuilder b(0x80000000ULL);
+    const prism::IrTemp t0 = b.EmitConst(1);
+    const prism::IrTemp args[5] = {t0, t0, t0, t0, t0};
+    b.EmitCallHelper(reinterpret_cast<void*>(&TestSum4AndMutateX12), args, 5, false);
+    b.EmitExitDirect(0, 0x80000004ULL, 1);
+    EXPECT_FALSE(prism::VerifyIr(b.Block()));
+  }
+  {
+    prism::IrBuilder b(0x80000000ULL);
+    b.EmitExitDirect(0, 0x80000004ULL, 1);
+    b.EmitExitDirect(1, 0x80000008ULL, 1);
+    EXPECT_FALSE(prism::VerifyIr(b.Block()));
+  }
+  // Virtual temporary overflow records HasOverflow(), returns kInvalidTemp, and fails VerifyIr.
+  {
+    prism::IrBuilder b(0x80000000ULL);
+    for (uint32_t i = 0; i < prism::kInvalidTemp; ++i) {
+      EXPECT_EQ(b.AllocTemp(), static_cast<prism::IrTemp>(i));
     }
-    {
-        prism::IrBuilder b(0x80000000ULL);
-        b.EmitExitDirect(2, 0x80000004ULL, 1);
-        EXPECT_FALSE(prism::VerifyIr(b.Block()));
-    }
-    {
-        prism::IrBlock bad{};
-        bad.temp_count = 1;
-        bad.insts.push_back(prism::IrInst{prism::IrOp::CONST_I64, 0, prism::kInvalidTemp,
-                                          prism::kInvalidTemp, 0x1000});
-        bad.insts.push_back(
-            prism::IrInst{prism::IrOp::GUEST_LOAD, 0, 0, prism::kInvalidTemp, 0, 0, 0, 99});
-        bad.insts.push_back(prism::IrInst{prism::IrOp::EXIT_DIRECT, prism::kInvalidTemp,
-                                          prism::kInvalidTemp, prism::kInvalidTemp, 0x80000004ULL,
-                                          0, 1, 0});
-        EXPECT_FALSE(prism::VerifyIr(bad));
-    }
-    {
-        prism::IrBuilder b(0x80000000ULL);
-        const prism::IrTemp t0 = b.EmitConst(1);
-        b.EmitCallHelper(nullptr, {t0}, false);
-        b.EmitExitDirect(0, 0x80000004ULL, 1);
-        EXPECT_FALSE(prism::VerifyIr(b.Block()));
-    }
-    {
-        prism::IrBuilder b(0x80000000ULL);
-        const prism::IrTemp t0 = b.EmitConst(1);
-        const prism::IrTemp args[5] = {t0, t0, t0, t0, t0};
-        b.EmitCallHelper(reinterpret_cast<void*>(&TestSum4AndMutateX12), args, 5, false);
-        b.EmitExitDirect(0, 0x80000004ULL, 1);
-        EXPECT_FALSE(prism::VerifyIr(b.Block()));
-    }
-    {
-        prism::IrBuilder b(0x80000000ULL);
-        b.EmitExitDirect(0, 0x80000004ULL, 1);
-        b.EmitExitDirect(1, 0x80000008ULL, 1);
-        EXPECT_FALSE(prism::VerifyIr(b.Block()));
-    }
-    // Virtual temporary overflow records HasOverflow(), returns kInvalidTemp, and fails VerifyIr.
-    {
-        prism::IrBuilder b(0x80000000ULL);
-        for (uint32_t i = 0; i < prism::kInvalidTemp; ++i) {
-            EXPECT_EQ(b.AllocTemp(), static_cast<prism::IrTemp>(i));
-        }
-        EXPECT_FALSE(b.HasOverflow());
-        EXPECT_EQ(b.AllocTemp(), prism::kInvalidTemp);
-        EXPECT_TRUE(b.HasOverflow());
-        b.EmitExitDirect(0, 0x80000004ULL, 1);
-        std::string err;
-        EXPECT_FALSE(prism::VerifyIr(b.Block(), &err));
-        EXPECT_FALSE(err.empty());
-    }
+    EXPECT_FALSE(b.HasOverflow());
+    EXPECT_EQ(b.AllocTemp(), prism::kInvalidTemp);
+    EXPECT_TRUE(b.HasOverflow());
+    b.EmitExitDirect(0, 0x80000004ULL, 1);
+    std::string err;
+    EXPECT_FALSE(prism::VerifyIr(b.Block(), &err));
+    EXPECT_FALSE(err.empty());
+  }
 }
 
 TEST(IrTest, OptimizerConstantFoldsDceAndCoalescesGprs) {
-    prism::IrBuilder b(0x80000000ULL);
-    b.SetCurrentGuestPc(0x80000000ULL, 0);
-    const prism::IrTemp t_dead = b.EmitConst(9999);
-    (void)t_dead;
+  prism::IrBuilder b(0x80000000ULL);
+  b.SetCurrentGuestPc(0x80000000ULL, 0);
+  const prism::IrTemp t_dead = b.EmitConst(9999);
+  (void)t_dead;
 
-    // WriteGpr(x5, 10) overwritten by WriteGpr(x5, 10) / folded read into x6 = 10 + 32 = 42.
-    const prism::IrTemp t_stale = b.EmitConst(777);
-    b.EmitWriteGpr(5, t_stale);  // Dead store overridden before any barrier.
+  // WriteGpr(x5, 10) overwritten by WriteGpr(x5, 10) / folded read into x6 = 10 + 32 = 42.
+  const prism::IrTemp t_stale = b.EmitConst(777);
+  b.EmitWriteGpr(5, t_stale);  // Dead store overridden before any barrier.
 
-    const prism::IrTemp t10 = b.EmitConst(10);
-    b.EmitWriteGpr(5, t10);
-    const prism::IrTemp t_read_x5 = b.EmitReadGpr(5);
+  const prism::IrTemp t10 = b.EmitConst(10);
+  b.EmitWriteGpr(5, t10);
+  const prism::IrTemp t_read_x5 = b.EmitReadGpr(5);
 
-    b.SetCurrentGuestPc(0x80000004ULL, 1);
-    const prism::IrTemp t32 = b.EmitConst(32);
-    const prism::IrTemp t_sum = b.EmitAlu(prism::IrOp::ADD, t_read_x5, t32);
-    b.EmitWriteGpr(6, t_sum);
+  b.SetCurrentGuestPc(0x80000004ULL, 1);
+  const prism::IrTemp t32 = b.EmitConst(32);
+  const prism::IrTemp t_sum = b.EmitAlu(prism::IrOp::ADD, t_read_x5, t32);
+  b.EmitWriteGpr(6, t_sum);
 
-    // x0 writes must be dropped and x0 reads folded to 0.
-    const prism::IrTemp t_x0 = b.EmitReadGpr(0);
-    const prism::IrTemp t_sum_x0 = b.EmitAlu(prism::IrOp::ADD, t_sum, t_x0);
-    b.EmitWriteGpr(0, t_sum_x0);
-    b.EmitWriteGpr(7, t_sum_x0);
+  // x0 writes must be dropped and x0 reads folded to 0.
+  const prism::IrTemp t_x0 = b.EmitReadGpr(0);
+  const prism::IrTemp t_sum_x0 = b.EmitAlu(prism::IrOp::ADD, t_sum, t_x0);
+  b.EmitWriteGpr(0, t_sum_x0);
+  b.EmitWriteGpr(7, t_sum_x0);
 
-    b.EmitExitDirect(0, 0x80000008ULL, 2);
+  b.EmitExitDirect(0, 0x80000008ULL, 2);
 
-    prism::IrBlock block = b.TakeBlock();
-    ASSERT_TRUE(prism::VerifyIr(block));
+  prism::IrBlock block = b.TakeBlock();
+  ASSERT_TRUE(prism::VerifyIr(block));
 
-    prism::OptimizeIr(block);
-    std::string err;
-    ASSERT_TRUE(prism::VerifyIr(block, &err)) << err;
+  prism::OptimizeIr(block);
+  std::string err;
+  ASSERT_TRUE(prism::VerifyIr(block, &err)) << err;
 
-    bool saw_const_42 = false;
-    bool saw_add = false;
-    bool saw_read_gpr = false;
-    bool saw_write_x0 = false;
-    bool saw_dead_777 = false;
-    bool saw_dead_9999 = false;
-    for (const auto& inst : block.insts) {
-        if (inst.op == prism::IrOp::CONST_I64 && inst.imm == 42) {
-            saw_const_42 = true;
-        }
-        if (inst.op == prism::IrOp::CONST_I64 && inst.imm == 777) {
-            saw_dead_777 = true;
-        }
-        if (inst.op == prism::IrOp::CONST_I64 && inst.imm == 9999) {
-            saw_dead_9999 = true;
-        }
-        if (inst.op == prism::IrOp::ADD) {
-            saw_add = true;
-        }
-        if (inst.op == prism::IrOp::READ_GPR) {
-            saw_read_gpr = true;
-        }
-        if (inst.op == prism::IrOp::WRITE_GPR && inst.subop == 0) {
-            saw_write_x0 = true;
-        }
+  bool saw_const_42 = false;
+  bool saw_add = false;
+  bool saw_read_gpr = false;
+  bool saw_write_x0 = false;
+  bool saw_dead_777 = false;
+  bool saw_dead_9999 = false;
+  for (const auto& inst : block.insts) {
+    if (inst.op == prism::IrOp::CONST_I64 && inst.imm == 42) {
+      saw_const_42 = true;
     }
-    EXPECT_TRUE(saw_const_42);
-    EXPECT_FALSE(saw_add);
-    EXPECT_FALSE(saw_read_gpr);
-    EXPECT_FALSE(saw_write_x0);
-    EXPECT_FALSE(saw_dead_777);
-    EXPECT_FALSE(saw_dead_9999);
+    if (inst.op == prism::IrOp::CONST_I64 && inst.imm == 777) {
+      saw_dead_777 = true;
+    }
+    if (inst.op == prism::IrOp::CONST_I64 && inst.imm == 9999) {
+      saw_dead_9999 = true;
+    }
+    if (inst.op == prism::IrOp::ADD) {
+      saw_add = true;
+    }
+    if (inst.op == prism::IrOp::READ_GPR) {
+      saw_read_gpr = true;
+    }
+    if (inst.op == prism::IrOp::WRITE_GPR && inst.subop == 0) {
+      saw_write_x0 = true;
+    }
+  }
+  EXPECT_TRUE(saw_const_42);
+  EXPECT_FALSE(saw_add);
+  EXPECT_FALSE(saw_read_gpr);
+  EXPECT_FALSE(saw_write_x0);
+  EXPECT_FALSE(saw_dead_777);
+  EXPECT_FALSE(saw_dead_9999);
 
-    prism::CpuState cpu{};
-    cpu.gpr[0] = 123;  // Even if corrupted before, x0 must stay unperturbed / hardwired.
-    prism::IrRuntimeHooks hooks{};
-    prism::RunIrBlock(block, cpu, hooks);
-    EXPECT_EQ(cpu.gpr[5], 10ULL);
-    EXPECT_EQ(cpu.gpr[6], 42ULL);
-    EXPECT_EQ(cpu.gpr[7], 42ULL);
-    EXPECT_EQ(cpu.pc, 0x80000008ULL);
-    EXPECT_EQ(cpu.instret, 2ULL);
+  prism::CpuState cpu{};
+  cpu.gpr[0] = 123;  // Even if corrupted before, x0 must stay unperturbed / hardwired.
+  prism::IrRuntimeHooks hooks{};
+  prism::RunIrBlock(block, cpu, hooks);
+  EXPECT_EQ(cpu.gpr[5], 10ULL);
+  EXPECT_EQ(cpu.gpr[6], 42ULL);
+  EXPECT_EQ(cpu.gpr[7], 42ULL);
+  EXPECT_EQ(cpu.pc, 0x80000008ULL);
+  EXPECT_EQ(cpu.instret, 2ULL);
 }
 
 TEST(IrTest, OptimizerAlgebraicSimplificationPreserves32BitSignExt) {
-    prism::IrBuilder b(0x80000000ULL);
-    b.SetCurrentGuestPc(0x80000000ULL, 0);
-    const prism::IrTemp t_in = b.EmitReadGpr(5);
-    const prism::IrTemp t_zero = b.EmitConst(0);
-    const prism::IrTemp t_addw = b.EmitAlu(prism::IrOp::ADD_W, t_in, t_zero);
-    const prism::IrTemp t_xor_self = b.EmitAlu(prism::IrOp::XOR, t_in, t_in);
-    b.EmitWriteGpr(6, t_addw);
-    b.EmitWriteGpr(7, t_xor_self);
-    b.EmitExitDirect(0, 0x80000004ULL, 1);
+  prism::IrBuilder b(0x80000000ULL);
+  b.SetCurrentGuestPc(0x80000000ULL, 0);
+  const prism::IrTemp t_in = b.EmitReadGpr(5);
+  const prism::IrTemp t_zero = b.EmitConst(0);
+  const prism::IrTemp t_addw = b.EmitAlu(prism::IrOp::ADD_W, t_in, t_zero);
+  const prism::IrTemp t_xor_self = b.EmitAlu(prism::IrOp::XOR, t_in, t_in);
+  b.EmitWriteGpr(6, t_addw);
+  b.EmitWriteGpr(7, t_xor_self);
+  b.EmitExitDirect(0, 0x80000004ULL, 1);
 
-    prism::IrBlock block = b.TakeBlock();
-    prism::OptimizeIr(block);
-    ASSERT_TRUE(prism::VerifyIr(block));
+  prism::IrBlock block = b.TakeBlock();
+  prism::OptimizeIr(block);
+  ASSERT_TRUE(prism::VerifyIr(block));
 
-    prism::CpuState cpu{};
-    cpu.gpr[5] = 0x0000000080000001ULL;
-    cpu.gpr[7] = 0xFFFFFFFFFFFFFFFFULL;
-    prism::IrRuntimeHooks hooks{};
-    prism::RunIrBlock(block, cpu, hooks);
+  prism::CpuState cpu{};
+  cpu.gpr[5] = 0x0000000080000001ULL;
+  cpu.gpr[7] = 0xFFFFFFFFFFFFFFFFULL;
+  prism::IrRuntimeHooks hooks{};
+  prism::RunIrBlock(block, cpu, hooks);
 
-    EXPECT_EQ(cpu.gpr[6], 0xFFFFFFFF80000001ULL);
-    EXPECT_EQ(cpu.gpr[7], 0ULL);
+  EXPECT_EQ(cpu.gpr[6], 0xFFFFFFFF80000001ULL);
+  EXPECT_EQ(cpu.gpr[7], 0ULL);
 }
 
 TEST(IrTest, PreciseMidTbTrapFlushReviewFocus3) {
+  prism::IrBuilder b(0x80000000ULL);
+
+  // Instruction 0 (0x80000000): x10 = 0x1111
+  b.SetCurrentGuestPc(0x80000000ULL, 0);
+  const prism::IrTemp t_val1 = b.EmitConst(0x1111ULL);
+  b.EmitWriteGpr(10, t_val1);
+
+  // Instruction 1 (0x80000004): GuestLoad that faults (1 prior insn retired).
+  b.SetCurrentGuestPc(0x80000004ULL, 1);
+  const prism::IrTemp t_addr = b.EmitConst(0xdead0000ULL);
+  const prism::IrTemp t_loaded = b.EmitGuestLoad(prism::MemWidth::U64, t_addr);
+  b.EmitWriteGpr(12, t_loaded);
+
+  // Instruction 2 (0x80000008): x10 = 0x2222
+  b.SetCurrentGuestPc(0x80000008ULL, 2);
+  const prism::IrTemp t_val2 = b.EmitConst(0x2222ULL);
+  b.EmitWriteGpr(10, t_val2);
+
+  // Instruction 3 (0x8000000c): x11 = 0x3333
+  b.SetCurrentGuestPc(0x8000000cULL, 3);
+  const prism::IrTemp t_val3 = b.EmitConst(0x3333ULL);
+  b.EmitWriteGpr(11, t_val3);
+
+  b.EmitExitDirect(0, 0x80000010ULL, 4);
+
+  prism::IrBlock block = b.TakeBlock();
+  prism::OptimizeIr(block);
+  std::string err;
+  ASSERT_TRUE(prism::VerifyIr(block, &err)) << err;
+
+  prism::CpuState cpu{};
+  prism::IrRuntimeHooks hooks{};
+  hooks.guest_load = [](prism::CpuState& state, prism::Addr vaddr, prism::MemWidth, prism::Addr pc,
+                        uint16_t insns, uint64_t&) -> bool {
+    state.trap_pending = true;
+    state.pending_trap = prism::TrapCause::Exception(prism::ExceptionCode::LOAD_PAGE_FAULT, vaddr);
+    state.pc = pc;
+    state.instret += insns;
+    return false;
+  };
+
+  prism::RunIrBlock(block, cpu, hooks);
+
+  EXPECT_EQ(cpu.gpr[10], 0x1111ULL);
+  EXPECT_EQ(cpu.gpr[11], 0ULL);
+  EXPECT_EQ(cpu.gpr[12], 0ULL);
+  EXPECT_TRUE(cpu.trap_pending);
+  EXPECT_FALSE(cpu.pending_trap.is_interrupt);
+  EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(prism::ExceptionCode::LOAD_PAGE_FAULT));
+  EXPECT_EQ(cpu.pending_trap.tval, 0xdead0000ULL);
+  EXPECT_EQ(cpu.pc, 0x80000004ULL);
+  EXPECT_EQ(cpu.instret, 1ULL);
+}
+
+TEST(IrTest, OptimizerCallHelperFlushesAndInvalidatesCache) {
+  prism::IrBuilder b(0x80000000ULL);
+  b.SetCurrentGuestPc(0x80000000ULL, 0);
+  const prism::IrTemp t_init = b.EmitConst(0xABCDULL);
+  b.EmitWriteGpr(12, t_init);
+
+  b.SetCurrentGuestPc(0x80000004ULL, 1);
+  const prism::IrTemp a0 = b.EmitConst(10);
+  const prism::IrTemp a1 = b.EmitConst(20);
+  const prism::IrTemp a2 = b.EmitConst(30);
+  const prism::IrTemp a3 = b.EmitConst(40);
+  const prism::IrTemp ret =
+      b.EmitCallHelper(reinterpret_cast<void*>(&TestSum4AndMutateX12), {a0, a1, a2, a3}, true);
+  b.EmitWriteGpr(14, ret);
+
+  // Must re-read x12 from CpuState instead of reusing cached 0xABCD!
+  const prism::IrTemp t_after = b.EmitReadGpr(12);
+  b.EmitWriteGpr(13, t_after);
+  b.EmitExitDirect(0, 0x80000008ULL, 2);
+
+  prism::IrBlock block = b.TakeBlock();
+  prism::OptimizeIr(block);
+  ASSERT_TRUE(prism::VerifyIr(block));
+
+  prism::CpuState cpu{};
+  prism::IrRuntimeHooks hooks{};
+  hooks.invoke_helper = [](void* fn, prism::CpuState& state, const uint64_t args[4]) -> uint64_t {
+    using Fn = uint64_t (*)(prism::CpuState*, uint64_t, uint64_t, uint64_t, uint64_t);
+    return reinterpret_cast<Fn>(fn)(&state, args[0], args[1], args[2], args[3]);
+  };
+
+  prism::RunIrBlock(block, cpu, hooks);
+  EXPECT_EQ(cpu.gpr[12], 0xDEADULL);
+  EXPECT_EQ(cpu.gpr[13], 0xDEADULL);
+  EXPECT_EQ(cpu.gpr[14], 100ULL);
+
+  // Also check faulting CallHelper aborts before post-call writes.
+  prism::IrBuilder b2(0x80000000ULL);
+  b2.SetCurrentGuestPc(0x80000000ULL, 0);
+  b2.EmitWriteGpr(5, b2.EmitConst(0x55ULL));
+  b2.SetCurrentGuestPc(0x80000010ULL, 2);
+  const prism::IrTemp fault_arg = b2.EmitConst(0x12345678ULL);
+  b2.EmitCallHelper(reinterpret_cast<void*>(&TestFaultingHelper), {fault_arg}, false);
+  b2.EmitWriteGpr(6, b2.EmitConst(0x66ULL));
+  b2.EmitExitDirect(0, 0x80000014ULL, 3);
+
+  prism::IrBlock block2 = b2.TakeBlock();
+  prism::OptimizeIr(block2);
+  ASSERT_TRUE(prism::VerifyIr(block2));
+
+  prism::CpuState cpu2{};
+  prism::RunIrBlock(block2, cpu2, hooks);
+  EXPECT_TRUE(cpu2.trap_pending);
+  EXPECT_EQ(cpu2.gpr[5], 0x55ULL);
+  EXPECT_EQ(cpu2.gpr[6], 0ULL);
+  EXPECT_EQ(cpu2.pending_trap.tval, 0x12345678ULL);
+  EXPECT_EQ(cpu2.pc, 0x80000010ULL);
+  EXPECT_EQ(cpu2.instret, 2ULL);
+}
+
+TEST(IrTest, OptimizerRemapsBranchCondTargetsAndKeepsSideEffectingLoads) {
+  prism::IrBuilder b(0x80000000ULL);
+  b.SetCurrentGuestPc(0x80000000ULL, 0);
+  // Dead instructions prior to BranchCond so DCE shifts indices.
+  (void)b.EmitConst(111);
+  (void)b.EmitConst(222);
+
+  const prism::IrTemp lhs = b.EmitReadGpr(5);
+  const prism::IrTemp rhs = b.EmitReadGpr(6);
+  // Unused GuestLoad must not be eliminated by DCE (can trap / trigger MMIO).
+  const prism::IrTemp mmio_addr = b.EmitConst(0x10000000ULL);
+  (void)b.EmitGuestLoad(prism::MemWidth::U8, mmio_addr);
+
+  const size_t br = b.EmitBranchCond(prism::CondCode::LT_U, lhs, rhs, 0);
+  b.EmitExitDirect(0, 0x80000004ULL, 1);
+  const size_t taken = b.NextInstIndex();
+  b.EmitExitDirect(1, 0x80000040ULL, 1);
+  b.PatchBranchTarget(br, taken);
+
+  prism::IrBlock block = b.TakeBlock();
+  prism::OptimizeIr(block);
+  ASSERT_TRUE(prism::VerifyIr(block));
+
+  int load_calls = 0;
+  prism::IrRuntimeHooks hooks{};
+  hooks.guest_load = [&](prism::CpuState&, prism::Addr vaddr, prism::MemWidth, prism::Addr,
+                         uint16_t, uint64_t& out) -> bool {
+    EXPECT_EQ(vaddr, 0x10000000ULL);
+    ++load_calls;
+    out = 0xAA;
+    return true;
+  };
+
+  // Taken branch: 1 < 5
+  prism::CpuState cpu_taken{};
+  cpu_taken.gpr[5] = 1;
+  cpu_taken.gpr[6] = 5;
+  prism::RunIrBlock(block, cpu_taken, hooks);
+  EXPECT_EQ(load_calls, 1);
+  EXPECT_EQ(cpu_taken.pc, 0x80000040ULL);
+  EXPECT_EQ(cpu_taken.instret, 1ULL);
+
+  // Not-taken branch: 10 < 5 is false
+  prism::CpuState cpu_fall{};
+  cpu_fall.gpr[5] = 10;
+  cpu_fall.gpr[6] = 5;
+  prism::RunIrBlock(block, cpu_fall, hooks);
+  EXPECT_EQ(load_calls, 2);
+  EXPECT_EQ(cpu_fall.pc, 0x80000004ULL);
+  EXPECT_EQ(cpu_fall.instret, 1ULL);
+}
+
+TEST(IrTest, InterpreterAluWOpsAndRv64mSemantics) {
+  auto eval_bin = [](prism::IrOp op, uint64_t a, uint64_t b_val) -> uint64_t {
+    prism::IrBuilder builder(0x80000000ULL);
+    const prism::IrTemp ta = builder.EmitReadGpr(10);
+    const prism::IrTemp tb = builder.EmitReadGpr(11);
+    const prism::IrTemp res = builder.EmitAlu(op, ta, tb);
+    builder.EmitWriteGpr(12, res);
+    builder.EmitExitDirect(0, 0x80000004ULL, 1);
+
+    prism::CpuState cpu{};
+    cpu.gpr[10] = a;
+    cpu.gpr[11] = b_val;
+    prism::IrRuntimeHooks hooks{};
+    prism::RunIrBlock(builder.Block(), cpu, hooks);
+    return cpu.gpr[12];
+  };
+
+  constexpr uint64_t kI64Min = static_cast<uint64_t>(std::numeric_limits<int64_t>::min());
+  constexpr uint64_t kAllOnes = ~uint64_t{0};
+
+  // RV64M signed/unsigned 64-bit div/rem edge cases.
+  EXPECT_EQ(eval_bin(prism::IrOp::DIV, kI64Min, kAllOnes), kI64Min);
+  EXPECT_EQ(eval_bin(prism::IrOp::REM, kI64Min, kAllOnes), 0ULL);
+  EXPECT_EQ(eval_bin(prism::IrOp::DIV, 42ULL, 0ULL), kAllOnes);
+  EXPECT_EQ(eval_bin(prism::IrOp::REM, 42ULL, 0ULL), 42ULL);
+  EXPECT_EQ(eval_bin(prism::IrOp::DIV_U, 42ULL, 0ULL), kAllOnes);
+  EXPECT_EQ(eval_bin(prism::IrOp::REM_U, 42ULL, 0ULL), 42ULL);
+  EXPECT_EQ(eval_bin(prism::IrOp::DIV, static_cast<uint64_t>(-100), 7ULL),
+            static_cast<uint64_t>(-14));
+  EXPECT_EQ(eval_bin(prism::IrOp::REM, static_cast<uint64_t>(-100), 7ULL),
+            static_cast<uint64_t>(-2));
+
+  // RV64M 32-bit W-op div/rem edge cases (with sign extension).
+  EXPECT_EQ(eval_bin(prism::IrOp::DIV_W, 0x0000000080000000ULL, 0x00000000FFFFFFFFULL),
+            0xFFFFFFFF80000000ULL);
+  EXPECT_EQ(eval_bin(prism::IrOp::REM_W, 0x0000000080000000ULL, 0x00000000FFFFFFFFULL), 0ULL);
+  EXPECT_EQ(eval_bin(prism::IrOp::DIV_W, 0x12345678ULL, 0ULL), kAllOnes);
+  EXPECT_EQ(eval_bin(prism::IrOp::REM_W, 0x0000000080000005ULL, 0ULL), 0xFFFFFFFF80000005ULL);
+  EXPECT_EQ(eval_bin(prism::IrOp::DIV_UW, 0x0000000080000000ULL, 1ULL), 0xFFFFFFFF80000000ULL);
+  EXPECT_EQ(eval_bin(prism::IrOp::DIV_UW, 123ULL, 0ULL), kAllOnes);
+  EXPECT_EQ(eval_bin(prism::IrOp::REM_UW, 0x0000000080000005ULL, 0x00000000FFFFFFFFULL),
+            0xFFFFFFFF80000005ULL);
+
+  // High 64-bit multiplication products.
+  EXPECT_EQ(eval_bin(prism::IrOp::MUL_H, kAllOnes, 2ULL), kAllOnes);
+  EXPECT_EQ(eval_bin(prism::IrOp::MUL_H, kI64Min, kI64Min), 0x4000000000000000ULL);
+  EXPECT_EQ(eval_bin(prism::IrOp::MUL_HU, kAllOnes, kAllOnes), ~uint64_t{1});
+  EXPECT_EQ(eval_bin(prism::IrOp::MUL_HSU, kAllOnes, kAllOnes), kAllOnes);
+  EXPECT_EQ(eval_bin(prism::IrOp::MUL_HSU, kI64Min, kI64Min), 0xC000000000000000ULL);
+
+  // 32-bit W-op shifts (5-bit mask) and sign-extension.
+  EXPECT_EQ(eval_bin(prism::IrOp::SHL_W, 0x0000000040000001ULL, 1ULL), 0xFFFFFFFF80000002ULL);
+  EXPECT_EQ(eval_bin(prism::IrOp::SHL_W, 0x0000000080000001ULL, 32ULL), 0xFFFFFFFF80000001ULL);
+  EXPECT_EQ(eval_bin(prism::IrOp::SHR_UW, 0xFFFFFFFF80000000ULL, 1ULL), 0x0000000040000000ULL);
+  EXPECT_EQ(eval_bin(prism::IrOp::SHR_UW, 0x0000000080000000ULL, 32ULL), 0xFFFFFFFF80000000ULL);
+  EXPECT_EQ(eval_bin(prism::IrOp::SHR_SW, 0x0000000080000000ULL, 1ULL), 0xFFFFFFFFC0000000ULL);
+  EXPECT_EQ(eval_bin(prism::IrOp::SHR_SW, 0x0000000080000000ULL, 32ULL), 0xFFFFFFFF80000000ULL);
+
+  // 64-bit shifts (6-bit mask).
+  EXPECT_EQ(eval_bin(prism::IrOp::SHR_S, 0x8000000000000000ULL, 4ULL), 0xF800000000000000ULL);
+  EXPECT_EQ(eval_bin(prism::IrOp::SHL, 0x1234ULL, 64ULL), 0x1234ULL);
+
+  // SetCond signed/unsigned comparisons + Sext32/Zext32 + ExitIndirect + HeapTemp (>512 temps).
+  {
     prism::IrBuilder b(0x80000000ULL);
+    const prism::IrTemp neg1 = b.EmitConst(~uint64_t{0});
+    const prism::IrTemp pos1 = b.EmitConst(1ULL);
+    b.EmitWriteGpr(1, b.EmitSetCond(prism::CondCode::LT, neg1, pos1));    // -1 < 1 => 1
+    b.EmitWriteGpr(2, b.EmitSetCond(prism::CondCode::LT_U, neg1, pos1));  // MAX < 1 => 0
+    b.EmitWriteGpr(3, b.EmitSetCond(prism::CondCode::GE, neg1, pos1));    // -1 >= 1 => 0
+    b.EmitWriteGpr(4, b.EmitSetCond(prism::CondCode::GE_U, neg1, pos1));  // MAX >= 1 => 1
 
-    // Instruction 0 (0x80000000): x10 = 0x1111
-    b.SetCurrentGuestPc(0x80000000ULL, 0);
-    const prism::IrTemp t_val1 = b.EmitConst(0x1111ULL);
-    b.EmitWriteGpr(10, t_val1);
+    const prism::IrTemp raw32 = b.EmitConst(0xFFFFFFFF80000001ULL);
+    b.EmitWriteGpr(5, b.EmitAlu(prism::IrOp::ZEXT32, raw32));
+    const prism::IrTemp raw64 = b.EmitConst(0x0000000080000001ULL);
+    b.EmitWriteGpr(6, b.EmitAlu(prism::IrOp::SEXT32, raw64));
 
-    // Instruction 1 (0x80000004): GuestLoad that faults (1 prior insn retired).
-    b.SetCurrentGuestPc(0x80000004ULL, 1);
-    const prism::IrTemp t_addr = b.EmitConst(0xdead0000ULL);
-    const prism::IrTemp t_loaded = b.EmitGuestLoad(prism::MemWidth::U64, t_addr);
-    b.EmitWriteGpr(12, t_loaded);
+    // Exercise >512 temps to cover heap temporary allocation fallback in IrInterpreter.
+    prism::IrTemp target = b.EmitConst(0x80001000ULL);
+    for (int i = 0; i < 600; ++i) {
+      target = b.EmitMov(target);
+    }
+    b.EmitExitIndirect(target, 7);
 
-    // Instruction 2 (0x80000008): x10 = 0x2222
-    b.SetCurrentGuestPc(0x80000008ULL, 2);
-    const prism::IrTemp t_val2 = b.EmitConst(0x2222ULL);
-    b.EmitWriteGpr(10, t_val2);
+    ASSERT_TRUE(prism::VerifyIr(b.Block()));
+    prism::CpuState cpu{};
+    prism::IrRuntimeHooks hooks{};
+    prism::RunIrBlock(b.Block(), cpu, hooks);
+    EXPECT_EQ(cpu.gpr[1], 1ULL);
+    EXPECT_EQ(cpu.gpr[2], 0ULL);
+    EXPECT_EQ(cpu.gpr[3], 0ULL);
+    EXPECT_EQ(cpu.gpr[4], 1ULL);
+    EXPECT_EQ(cpu.gpr[5], 0x0000000080000001ULL);
+    EXPECT_EQ(cpu.gpr[6], 0xFFFFFFFF80000001ULL);
+    EXPECT_EQ(cpu.pc, 0x80001000ULL);
+    EXPECT_EQ(cpu.next_pc, 0x80001000ULL);
+    EXPECT_EQ(cpu.instret, 7ULL);
+  }
 
-    // Instruction 3 (0x8000000c): x11 = 0x3333
-    b.SetCurrentGuestPc(0x8000000cULL, 3);
-    const prism::IrTemp t_val3 = b.EmitConst(0x3333ULL);
-    b.EmitWriteGpr(11, t_val3);
+  // GuestStore and GuestLoad width sign/zero extension normalization.
+  {
+    prism::IrBuilder b(0x80000000ULL);
+    const prism::IrTemp addr = b.EmitConst(0x80002000ULL);
+    const prism::IrTemp val = b.EmitConst(0xAABBCCDD80818283ULL);
+    b.EmitGuestStore(prism::MemWidth::U64, addr, val);
+    b.EmitWriteGpr(10, b.EmitGuestLoad(prism::MemWidth::I8, addr));
+    b.EmitWriteGpr(11, b.EmitGuestLoad(prism::MemWidth::U8, addr));
+    b.EmitWriteGpr(12, b.EmitGuestLoad(prism::MemWidth::I16, addr));
+    b.EmitWriteGpr(13, b.EmitGuestLoad(prism::MemWidth::U16, addr));
+    b.EmitWriteGpr(14, b.EmitGuestLoad(prism::MemWidth::I32, addr));
+    b.EmitWriteGpr(15, b.EmitGuestLoad(prism::MemWidth::U32, addr));
+    b.EmitWriteGpr(16, b.EmitGuestLoad(prism::MemWidth::U64, addr));
+    b.EmitExitDirect(0, 0x80000020ULL, 8);
 
-    b.EmitExitDirect(0, 0x80000010ULL, 4);
+    uint64_t mem_word = 0;
+    prism::IrRuntimeHooks hooks{};
+    hooks.guest_store = [&](prism::CpuState&, prism::Addr vaddr, uint64_t v, prism::MemWidth w,
+                            prism::Addr, uint16_t) -> bool {
+      EXPECT_EQ(vaddr, 0x80002000ULL);
+      EXPECT_EQ(w, prism::MemWidth::U64);
+      mem_word = v;
+      return true;
+    };
+    hooks.guest_load = [&](prism::CpuState&, prism::Addr vaddr, prism::MemWidth, prism::Addr,
+                           uint16_t, uint64_t& out) -> bool {
+      EXPECT_EQ(vaddr, 0x80002000ULL);
+      out = mem_word;
+      return true;
+    };
 
-    prism::IrBlock block = b.TakeBlock();
+    prism::CpuState cpu{};
+    prism::RunIrBlock(b.Block(), cpu, hooks);
+    EXPECT_EQ(cpu.gpr[10], 0xFFFFFFFFFFFFFF83ULL);
+    EXPECT_EQ(cpu.gpr[11], 0x0000000000000083ULL);
+    EXPECT_EQ(cpu.gpr[12], 0xFFFFFFFFFFFF8283ULL);
+    EXPECT_EQ(cpu.gpr[13], 0x0000000000008283ULL);
+    EXPECT_EQ(cpu.gpr[14], 0xFFFFFFFF80818283ULL);
+    EXPECT_EQ(cpu.gpr[15], 0x0000000080818283ULL);
+    EXPECT_EQ(cpu.gpr[16], 0xAABBCCDD80818283ULL);
+  }
+}
+
+TEST(IrTest, PrinterDeterministicSnapshot) {
+  prism::IrBuilder b(0x80000000ULL);
+  b.SetCurrentGuestPc(0x80000000ULL, 0);
+  const prism::IrTemp t0 = b.EmitConst(0x10ULL);
+  const prism::IrTemp t1 = b.EmitReadGpr(5);
+  const prism::IrTemp t2 = b.EmitAlu(prism::IrOp::ADD, t0, t1);
+  b.EmitWriteGpr(6, t2);
+  b.SetCurrentGuestPc(0x80000004ULL, 1);
+  const prism::IrTemp t3 = b.EmitGuestLoad(prism::MemWidth::I32, t2);
+  b.EmitGuestStore(prism::MemWidth::U16, t2, t3);
+  const size_t br = b.EmitBranchCond(prism::CondCode::NE, t3, t0, 0);
+  b.EmitExitDirect(0, 0x80000008ULL, 2);
+  const size_t taken = b.NextInstIndex();
+  b.EmitExitDirect(1, 0x80000020ULL, 2);
+  b.PatchBranchTarget(br, taken);
+
+  const std::string printed = prism::PrintIr(b.Block());
+  const std::string expected =
+      "block 0x0000000080000000 (insns=2, temps=4):\n"
+      "  [0] t0 = const.i64 0x10\n"
+      "  [1] t1 = read_gpr x5\n"
+      "  [2] t2 = add t0, t1\n"
+      "  [3] write_gpr x6, t2\n"
+      "  [4] t3 = guest_load.i32 [t2] ; pc=0x80000004 insns=1\n"
+      "  [5] guest_store.u16 [t2], t3 ; pc=0x80000004 insns=1\n"
+      "  [6] br_cond.ne t3, t0, @8\n"
+      "  [7] exit_direct slot=0, next_pc=0x80000008, insns=2\n"
+      "  [8] exit_direct slot=1, next_pc=0x80000020, insns=2\n";
+  EXPECT_EQ(printed, expected);
+  EXPECT_EQ(prism::PrintIr(b.Block()), printed);
+}
+
+TEST(IrTest, OptimizerHandlesNonSsaTempRedefinitionsSafely) {
+  // Case 1: `t0 = read_gpr x5; t0 = const 99; t1 = read_gpr x5; write_gpr x6, t1`
+  {
+    prism::IrBlock block{};
+    block.start_pc = 0x80000000ULL;
+    block.guest_insn_count = 2;
+    block.temp_count = 2;
+
+    prism::IrInst rd1{};
+    rd1.op = prism::IrOp::READ_GPR;
+    rd1.dst = 0;
+    rd1.subop = 5;
+    block.insts.push_back(rd1);
+
+    prism::IrInst redef{};
+    redef.op = prism::IrOp::CONST_I64;
+    redef.dst = 0;
+    redef.imm = 99;
+    block.insts.push_back(redef);
+
+    prism::IrInst rd2{};
+    rd2.op = prism::IrOp::READ_GPR;
+    rd2.dst = 1;
+    rd2.subop = 5;
+    block.insts.push_back(rd2);
+
+    prism::IrInst wr{};
+    wr.op = prism::IrOp::WRITE_GPR;
+    wr.src1 = 1;
+    wr.subop = 6;
+    block.insts.push_back(wr);
+
+    prism::IrInst exit{};
+    exit.op = prism::IrOp::EXIT_DIRECT;
+    exit.subop = 0;
+    exit.imm = 0x80000008ULL;
+    exit.insns_so_far = 2;
+    block.insts.push_back(exit);
+
+    ASSERT_TRUE(prism::VerifyIr(block));
+
+    prism::CpuState cpu_before{};
+    cpu_before.gpr[5] = 777;
+    prism::IrRuntimeHooks hooks{};
+    prism::RunIrBlock(block, cpu_before, hooks);
+
     prism::OptimizeIr(block);
     std::string err;
     ASSERT_TRUE(prism::VerifyIr(block, &err)) << err;
 
-    prism::CpuState cpu{};
+    prism::CpuState cpu_after{};
+    cpu_after.gpr[5] = 777;
+    prism::RunIrBlock(block, cpu_after, hooks);
+
+    EXPECT_EQ(cpu_before.gpr[6], 777ULL);
+    EXPECT_EQ(cpu_after.gpr[6], cpu_before.gpr[6]);
+    EXPECT_EQ(cpu_after.gpr[5], cpu_before.gpr[5]);
+  }
+
+  // Case 2: `t0 = const 10; write_gpr x5, t0; t0 = const 20`
+  {
+    prism::IrBlock block{};
+    block.start_pc = 0x80000000ULL;
+    block.guest_insn_count = 2;
+    block.temp_count = 1;
+
+    prism::IrInst c10{};
+    c10.op = prism::IrOp::CONST_I64;
+    c10.dst = 0;
+    c10.imm = 10;
+    block.insts.push_back(c10);
+
+    prism::IrInst wr{};
+    wr.op = prism::IrOp::WRITE_GPR;
+    wr.src1 = 0;
+    wr.subop = 5;
+    block.insts.push_back(wr);
+
+    prism::IrInst c20{};
+    c20.op = prism::IrOp::CONST_I64;
+    c20.dst = 0;
+    c20.imm = 20;
+    block.insts.push_back(c20);
+
+    prism::IrInst exit{};
+    exit.op = prism::IrOp::EXIT_DIRECT;
+    exit.subop = 0;
+    exit.imm = 0x80000008ULL;
+    exit.insns_so_far = 2;
+    block.insts.push_back(exit);
+
+    ASSERT_TRUE(prism::VerifyIr(block));
+
+    prism::CpuState cpu_before{};
     prism::IrRuntimeHooks hooks{};
-    hooks.guest_load = [](prism::CpuState& state, prism::Addr vaddr, prism::MemWidth,
-                          prism::Addr pc, uint16_t insns, uint64_t&) -> bool {
-        state.trap_pending = true;
-        state.pending_trap =
-            prism::TrapCause::Exception(prism::ExceptionCode::LOAD_PAGE_FAULT, vaddr);
-        state.pc = pc;
-        state.instret += insns;
-        return false;
-    };
+    prism::RunIrBlock(block, cpu_before, hooks);
 
-    prism::RunIrBlock(block, cpu, hooks);
+    prism::OptimizeIr(block);
+    std::string err;
+    ASSERT_TRUE(prism::VerifyIr(block, &err)) << err;
 
-    EXPECT_EQ(cpu.gpr[10], 0x1111ULL);
-    EXPECT_EQ(cpu.gpr[11], 0ULL);
-    EXPECT_EQ(cpu.gpr[12], 0ULL);
-    EXPECT_TRUE(cpu.trap_pending);
-    EXPECT_FALSE(cpu.pending_trap.is_interrupt);
-    EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(prism::ExceptionCode::LOAD_PAGE_FAULT));
-    EXPECT_EQ(cpu.pending_trap.tval, 0xdead0000ULL);
-    EXPECT_EQ(cpu.pc, 0x80000004ULL);
-    EXPECT_EQ(cpu.instret, 1ULL);
-}
+    prism::CpuState cpu_after{};
+    prism::RunIrBlock(block, cpu_after, hooks);
 
-TEST(IrTest, OptimizerCallHelperFlushesAndInvalidatesCache) {
-    prism::IrBuilder b(0x80000000ULL);
-    b.SetCurrentGuestPc(0x80000000ULL, 0);
-    const prism::IrTemp t_init = b.EmitConst(0xABCDULL);
-    b.EmitWriteGpr(12, t_init);
+    EXPECT_EQ(cpu_before.gpr[5], 10ULL);
+    EXPECT_EQ(cpu_after.gpr[5], cpu_before.gpr[5]);
+  }
 
-    b.SetCurrentGuestPc(0x80000004ULL, 1);
-    const prism::IrTemp a0 = b.EmitConst(10);
-    const prism::IrTemp a1 = b.EmitConst(20);
-    const prism::IrTemp a2 = b.EmitConst(30);
-    const prism::IrTemp a3 = b.EmitConst(40);
-    const prism::IrTemp ret =
-        b.EmitCallHelper(reinterpret_cast<void*>(&TestSum4AndMutateX12), {a0, a1, a2, a3}, true);
-    b.EmitWriteGpr(14, ret);
+  // Case 3: `t0 = const 10; write_gpr x5, t0; t0 = read_gpr x5; write_gpr x6, t0`
+  {
+    prism::IrBlock block{};
+    block.start_pc = 0x80000000ULL;
+    block.guest_insn_count = 2;
+    block.temp_count = 1;
 
-    // Must re-read x12 from CpuState instead of reusing cached 0xABCD!
-    const prism::IrTemp t_after = b.EmitReadGpr(12);
-    b.EmitWriteGpr(13, t_after);
-    b.EmitExitDirect(0, 0x80000008ULL, 2);
+    prism::IrInst c10{};
+    c10.op = prism::IrOp::CONST_I64;
+    c10.dst = 0;
+    c10.imm = 10;
+    block.insts.push_back(c10);
 
-    prism::IrBlock block = b.TakeBlock();
+    prism::IrInst wr5{};
+    wr5.op = prism::IrOp::WRITE_GPR;
+    wr5.src1 = 0;
+    wr5.subop = 5;
+    block.insts.push_back(wr5);
+
+    prism::IrInst rd5{};
+    rd5.op = prism::IrOp::READ_GPR;
+    rd5.dst = 0;
+    rd5.subop = 5;
+    block.insts.push_back(rd5);
+
+    prism::IrInst wr6{};
+    wr6.op = prism::IrOp::WRITE_GPR;
+    wr6.src1 = 0;
+    wr6.subop = 6;
+    block.insts.push_back(wr6);
+
+    prism::IrInst exit{};
+    exit.op = prism::IrOp::EXIT_DIRECT;
+    exit.subop = 0;
+    exit.imm = 0x80000008ULL;
+    exit.insns_so_far = 2;
+    block.insts.push_back(exit);
+
+    ASSERT_TRUE(prism::VerifyIr(block));
+
+    prism::CpuState cpu_before{};
+    prism::IrRuntimeHooks hooks{};
+    prism::RunIrBlock(block, cpu_before, hooks);
+
     prism::OptimizeIr(block);
     ASSERT_TRUE(prism::VerifyIr(block));
 
-    prism::CpuState cpu{};
-    prism::IrRuntimeHooks hooks{};
-    hooks.invoke_helper = [](void* fn, prism::CpuState& state, const uint64_t args[4]) -> uint64_t {
-        using Fn = uint64_t (*)(prism::CpuState*, uint64_t, uint64_t, uint64_t, uint64_t);
-        return reinterpret_cast<Fn>(fn)(&state, args[0], args[1], args[2], args[3]);
-    };
+    prism::CpuState cpu_after{};
+    prism::RunIrBlock(block, cpu_after, hooks);
 
-    prism::RunIrBlock(block, cpu, hooks);
-    EXPECT_EQ(cpu.gpr[12], 0xDEADULL);
-    EXPECT_EQ(cpu.gpr[13], 0xDEADULL);
-    EXPECT_EQ(cpu.gpr[14], 100ULL);
-
-    // Also check faulting CallHelper aborts before post-call writes.
-    prism::IrBuilder b2(0x80000000ULL);
-    b2.SetCurrentGuestPc(0x80000000ULL, 0);
-    b2.EmitWriteGpr(5, b2.EmitConst(0x55ULL));
-    b2.SetCurrentGuestPc(0x80000010ULL, 2);
-    const prism::IrTemp fault_arg = b2.EmitConst(0x12345678ULL);
-    b2.EmitCallHelper(reinterpret_cast<void*>(&TestFaultingHelper), {fault_arg}, false);
-    b2.EmitWriteGpr(6, b2.EmitConst(0x66ULL));
-    b2.EmitExitDirect(0, 0x80000014ULL, 3);
-
-    prism::IrBlock block2 = b2.TakeBlock();
-    prism::OptimizeIr(block2);
-    ASSERT_TRUE(prism::VerifyIr(block2));
-
-    prism::CpuState cpu2{};
-    prism::RunIrBlock(block2, cpu2, hooks);
-    EXPECT_TRUE(cpu2.trap_pending);
-    EXPECT_EQ(cpu2.gpr[5], 0x55ULL);
-    EXPECT_EQ(cpu2.gpr[6], 0ULL);
-    EXPECT_EQ(cpu2.pending_trap.tval, 0x12345678ULL);
-    EXPECT_EQ(cpu2.pc, 0x80000010ULL);
-    EXPECT_EQ(cpu2.instret, 2ULL);
-}
-
-TEST(IrTest, OptimizerRemapsBranchCondTargetsAndKeepsSideEffectingLoads) {
-    prism::IrBuilder b(0x80000000ULL);
-    b.SetCurrentGuestPc(0x80000000ULL, 0);
-    // Dead instructions prior to BranchCond so DCE shifts indices.
-    (void)b.EmitConst(111);
-    (void)b.EmitConst(222);
-
-    const prism::IrTemp lhs = b.EmitReadGpr(5);
-    const prism::IrTemp rhs = b.EmitReadGpr(6);
-    // Unused GuestLoad must not be eliminated by DCE (can trap / trigger MMIO).
-    const prism::IrTemp mmio_addr = b.EmitConst(0x10000000ULL);
-    (void)b.EmitGuestLoad(prism::MemWidth::U8, mmio_addr);
-
-    const size_t br = b.EmitBranchCond(prism::CondCode::LT_U, lhs, rhs, 0);
-    b.EmitExitDirect(0, 0x80000004ULL, 1);
-    const size_t taken = b.NextInstIndex();
-    b.EmitExitDirect(1, 0x80000040ULL, 1);
-    b.PatchBranchTarget(br, taken);
-
-    prism::IrBlock block = b.TakeBlock();
-    prism::OptimizeIr(block);
-    ASSERT_TRUE(prism::VerifyIr(block));
-
-    int load_calls = 0;
-    prism::IrRuntimeHooks hooks{};
-    hooks.guest_load = [&](prism::CpuState&, prism::Addr vaddr, prism::MemWidth, prism::Addr,
-                           uint16_t, uint64_t& out) -> bool {
-        EXPECT_EQ(vaddr, 0x10000000ULL);
-        ++load_calls;
-        out = 0xAA;
-        return true;
-    };
-
-    // Taken branch: 1 < 5
-    prism::CpuState cpu_taken{};
-    cpu_taken.gpr[5] = 1;
-    cpu_taken.gpr[6] = 5;
-    prism::RunIrBlock(block, cpu_taken, hooks);
-    EXPECT_EQ(load_calls, 1);
-    EXPECT_EQ(cpu_taken.pc, 0x80000040ULL);
-    EXPECT_EQ(cpu_taken.instret, 1ULL);
-
-    // Not-taken branch: 10 < 5 is false
-    prism::CpuState cpu_fall{};
-    cpu_fall.gpr[5] = 10;
-    cpu_fall.gpr[6] = 5;
-    prism::RunIrBlock(block, cpu_fall, hooks);
-    EXPECT_EQ(load_calls, 2);
-    EXPECT_EQ(cpu_fall.pc, 0x80000004ULL);
-    EXPECT_EQ(cpu_fall.instret, 1ULL);
-}
-
-TEST(IrTest, InterpreterAluWOpsAndRv64mSemantics) {
-    auto eval_bin = [](prism::IrOp op, uint64_t a, uint64_t b_val) -> uint64_t {
-        prism::IrBuilder builder(0x80000000ULL);
-        const prism::IrTemp ta = builder.EmitReadGpr(10);
-        const prism::IrTemp tb = builder.EmitReadGpr(11);
-        const prism::IrTemp res = builder.EmitAlu(op, ta, tb);
-        builder.EmitWriteGpr(12, res);
-        builder.EmitExitDirect(0, 0x80000004ULL, 1);
-
-        prism::CpuState cpu{};
-        cpu.gpr[10] = a;
-        cpu.gpr[11] = b_val;
-        prism::IrRuntimeHooks hooks{};
-        prism::RunIrBlock(builder.Block(), cpu, hooks);
-        return cpu.gpr[12];
-    };
-
-    constexpr uint64_t kI64Min = static_cast<uint64_t>(std::numeric_limits<int64_t>::min());
-    constexpr uint64_t kAllOnes = ~uint64_t{0};
-
-    // RV64M signed/unsigned 64-bit div/rem edge cases.
-    EXPECT_EQ(eval_bin(prism::IrOp::DIV, kI64Min, kAllOnes), kI64Min);
-    EXPECT_EQ(eval_bin(prism::IrOp::REM, kI64Min, kAllOnes), 0ULL);
-    EXPECT_EQ(eval_bin(prism::IrOp::DIV, 42ULL, 0ULL), kAllOnes);
-    EXPECT_EQ(eval_bin(prism::IrOp::REM, 42ULL, 0ULL), 42ULL);
-    EXPECT_EQ(eval_bin(prism::IrOp::DIV_U, 42ULL, 0ULL), kAllOnes);
-    EXPECT_EQ(eval_bin(prism::IrOp::REM_U, 42ULL, 0ULL), 42ULL);
-    EXPECT_EQ(eval_bin(prism::IrOp::DIV, static_cast<uint64_t>(-100), 7ULL),
-              static_cast<uint64_t>(-14));
-    EXPECT_EQ(eval_bin(prism::IrOp::REM, static_cast<uint64_t>(-100), 7ULL),
-              static_cast<uint64_t>(-2));
-
-    // RV64M 32-bit W-op div/rem edge cases (with sign extension).
-    EXPECT_EQ(eval_bin(prism::IrOp::DIV_W, 0x0000000080000000ULL, 0x00000000FFFFFFFFULL),
-              0xFFFFFFFF80000000ULL);
-    EXPECT_EQ(eval_bin(prism::IrOp::REM_W, 0x0000000080000000ULL, 0x00000000FFFFFFFFULL), 0ULL);
-    EXPECT_EQ(eval_bin(prism::IrOp::DIV_W, 0x12345678ULL, 0ULL), kAllOnes);
-    EXPECT_EQ(eval_bin(prism::IrOp::REM_W, 0x0000000080000005ULL, 0ULL), 0xFFFFFFFF80000005ULL);
-    EXPECT_EQ(eval_bin(prism::IrOp::DIV_UW, 0x0000000080000000ULL, 1ULL), 0xFFFFFFFF80000000ULL);
-    EXPECT_EQ(eval_bin(prism::IrOp::DIV_UW, 123ULL, 0ULL), kAllOnes);
-    EXPECT_EQ(eval_bin(prism::IrOp::REM_UW, 0x0000000080000005ULL, 0x00000000FFFFFFFFULL),
-              0xFFFFFFFF80000005ULL);
-
-    // High 64-bit multiplication products.
-    EXPECT_EQ(eval_bin(prism::IrOp::MUL_H, kAllOnes, 2ULL), kAllOnes);
-    EXPECT_EQ(eval_bin(prism::IrOp::MUL_H, kI64Min, kI64Min), 0x4000000000000000ULL);
-    EXPECT_EQ(eval_bin(prism::IrOp::MUL_HU, kAllOnes, kAllOnes), ~uint64_t{1});
-    EXPECT_EQ(eval_bin(prism::IrOp::MUL_HSU, kAllOnes, kAllOnes), kAllOnes);
-    EXPECT_EQ(eval_bin(prism::IrOp::MUL_HSU, kI64Min, kI64Min), 0xC000000000000000ULL);
-
-    // 32-bit W-op shifts (5-bit mask) and sign-extension.
-    EXPECT_EQ(eval_bin(prism::IrOp::SHL_W, 0x0000000040000001ULL, 1ULL), 0xFFFFFFFF80000002ULL);
-    EXPECT_EQ(eval_bin(prism::IrOp::SHL_W, 0x0000000080000001ULL, 32ULL), 0xFFFFFFFF80000001ULL);
-    EXPECT_EQ(eval_bin(prism::IrOp::SHR_UW, 0xFFFFFFFF80000000ULL, 1ULL), 0x0000000040000000ULL);
-    EXPECT_EQ(eval_bin(prism::IrOp::SHR_UW, 0x0000000080000000ULL, 32ULL), 0xFFFFFFFF80000000ULL);
-    EXPECT_EQ(eval_bin(prism::IrOp::SHR_SW, 0x0000000080000000ULL, 1ULL), 0xFFFFFFFFC0000000ULL);
-    EXPECT_EQ(eval_bin(prism::IrOp::SHR_SW, 0x0000000080000000ULL, 32ULL), 0xFFFFFFFF80000000ULL);
-
-    // 64-bit shifts (6-bit mask).
-    EXPECT_EQ(eval_bin(prism::IrOp::SHR_S, 0x8000000000000000ULL, 4ULL), 0xF800000000000000ULL);
-    EXPECT_EQ(eval_bin(prism::IrOp::SHL, 0x1234ULL, 64ULL), 0x1234ULL);
-
-    // SetCond signed/unsigned comparisons + Sext32/Zext32 + ExitIndirect + HeapTemp (>512 temps).
-    {
-        prism::IrBuilder b(0x80000000ULL);
-        const prism::IrTemp neg1 = b.EmitConst(~uint64_t{0});
-        const prism::IrTemp pos1 = b.EmitConst(1ULL);
-        b.EmitWriteGpr(1, b.EmitSetCond(prism::CondCode::LT, neg1, pos1));    // -1 < 1 => 1
-        b.EmitWriteGpr(2, b.EmitSetCond(prism::CondCode::LT_U, neg1, pos1));  // MAX < 1 => 0
-        b.EmitWriteGpr(3, b.EmitSetCond(prism::CondCode::GE, neg1, pos1));    // -1 >= 1 => 0
-        b.EmitWriteGpr(4, b.EmitSetCond(prism::CondCode::GE_U, neg1, pos1));  // MAX >= 1 => 1
-
-        const prism::IrTemp raw32 = b.EmitConst(0xFFFFFFFF80000001ULL);
-        b.EmitWriteGpr(5, b.EmitAlu(prism::IrOp::ZEXT32, raw32));
-        const prism::IrTemp raw64 = b.EmitConst(0x0000000080000001ULL);
-        b.EmitWriteGpr(6, b.EmitAlu(prism::IrOp::SEXT32, raw64));
-
-        // Exercise >512 temps to cover heap temporary allocation fallback in IrInterpreter.
-        prism::IrTemp target = b.EmitConst(0x80001000ULL);
-        for (int i = 0; i < 600; ++i) {
-            target = b.EmitMov(target);
-        }
-        b.EmitExitIndirect(target, 7);
-
-        ASSERT_TRUE(prism::VerifyIr(b.Block()));
-        prism::CpuState cpu{};
-        prism::IrRuntimeHooks hooks{};
-        prism::RunIrBlock(b.Block(), cpu, hooks);
-        EXPECT_EQ(cpu.gpr[1], 1ULL);
-        EXPECT_EQ(cpu.gpr[2], 0ULL);
-        EXPECT_EQ(cpu.gpr[3], 0ULL);
-        EXPECT_EQ(cpu.gpr[4], 1ULL);
-        EXPECT_EQ(cpu.gpr[5], 0x0000000080000001ULL);
-        EXPECT_EQ(cpu.gpr[6], 0xFFFFFFFF80000001ULL);
-        EXPECT_EQ(cpu.pc, 0x80001000ULL);
-        EXPECT_EQ(cpu.next_pc, 0x80001000ULL);
-        EXPECT_EQ(cpu.instret, 7ULL);
-    }
-
-    // GuestStore and GuestLoad width sign/zero extension normalization.
-    {
-        prism::IrBuilder b(0x80000000ULL);
-        const prism::IrTemp addr = b.EmitConst(0x80002000ULL);
-        const prism::IrTemp val = b.EmitConst(0xAABBCCDD80818283ULL);
-        b.EmitGuestStore(prism::MemWidth::U64, addr, val);
-        b.EmitWriteGpr(10, b.EmitGuestLoad(prism::MemWidth::I8, addr));
-        b.EmitWriteGpr(11, b.EmitGuestLoad(prism::MemWidth::U8, addr));
-        b.EmitWriteGpr(12, b.EmitGuestLoad(prism::MemWidth::I16, addr));
-        b.EmitWriteGpr(13, b.EmitGuestLoad(prism::MemWidth::U16, addr));
-        b.EmitWriteGpr(14, b.EmitGuestLoad(prism::MemWidth::I32, addr));
-        b.EmitWriteGpr(15, b.EmitGuestLoad(prism::MemWidth::U32, addr));
-        b.EmitWriteGpr(16, b.EmitGuestLoad(prism::MemWidth::U64, addr));
-        b.EmitExitDirect(0, 0x80000020ULL, 8);
-
-        uint64_t mem_word = 0;
-        prism::IrRuntimeHooks hooks{};
-        hooks.guest_store = [&](prism::CpuState&, prism::Addr vaddr, uint64_t v, prism::MemWidth w,
-                                prism::Addr, uint16_t) -> bool {
-            EXPECT_EQ(vaddr, 0x80002000ULL);
-            EXPECT_EQ(w, prism::MemWidth::U64);
-            mem_word = v;
-            return true;
-        };
-        hooks.guest_load = [&](prism::CpuState&, prism::Addr vaddr, prism::MemWidth, prism::Addr,
-                               uint16_t, uint64_t& out) -> bool {
-            EXPECT_EQ(vaddr, 0x80002000ULL);
-            out = mem_word;
-            return true;
-        };
-
-        prism::CpuState cpu{};
-        prism::RunIrBlock(b.Block(), cpu, hooks);
-        EXPECT_EQ(cpu.gpr[10], 0xFFFFFFFFFFFFFF83ULL);
-        EXPECT_EQ(cpu.gpr[11], 0x0000000000000083ULL);
-        EXPECT_EQ(cpu.gpr[12], 0xFFFFFFFFFFFF8283ULL);
-        EXPECT_EQ(cpu.gpr[13], 0x0000000000008283ULL);
-        EXPECT_EQ(cpu.gpr[14], 0xFFFFFFFF80818283ULL);
-        EXPECT_EQ(cpu.gpr[15], 0x0000000080818283ULL);
-        EXPECT_EQ(cpu.gpr[16], 0xAABBCCDD80818283ULL);
-    }
-}
-
-TEST(IrTest, PrinterDeterministicSnapshot) {
-    prism::IrBuilder b(0x80000000ULL);
-    b.SetCurrentGuestPc(0x80000000ULL, 0);
-    const prism::IrTemp t0 = b.EmitConst(0x10ULL);
-    const prism::IrTemp t1 = b.EmitReadGpr(5);
-    const prism::IrTemp t2 = b.EmitAlu(prism::IrOp::ADD, t0, t1);
-    b.EmitWriteGpr(6, t2);
-    b.SetCurrentGuestPc(0x80000004ULL, 1);
-    const prism::IrTemp t3 = b.EmitGuestLoad(prism::MemWidth::I32, t2);
-    b.EmitGuestStore(prism::MemWidth::U16, t2, t3);
-    const size_t br = b.EmitBranchCond(prism::CondCode::NE, t3, t0, 0);
-    b.EmitExitDirect(0, 0x80000008ULL, 2);
-    const size_t taken = b.NextInstIndex();
-    b.EmitExitDirect(1, 0x80000020ULL, 2);
-    b.PatchBranchTarget(br, taken);
-
-    const std::string printed = prism::PrintIr(b.Block());
-    const std::string expected =
-        "block 0x0000000080000000 (insns=2, temps=4):\n"
-        "  [0] t0 = const.i64 0x10\n"
-        "  [1] t1 = read_gpr x5\n"
-        "  [2] t2 = add t0, t1\n"
-        "  [3] write_gpr x6, t2\n"
-        "  [4] t3 = guest_load.i32 [t2] ; pc=0x80000004 insns=1\n"
-        "  [5] guest_store.u16 [t2], t3 ; pc=0x80000004 insns=1\n"
-        "  [6] br_cond.ne t3, t0, @8\n"
-        "  [7] exit_direct slot=0, next_pc=0x80000008, insns=2\n"
-        "  [8] exit_direct slot=1, next_pc=0x80000020, insns=2\n";
-    EXPECT_EQ(printed, expected);
-    EXPECT_EQ(prism::PrintIr(b.Block()), printed);
-}
-
-TEST(IrTest, OptimizerHandlesNonSsaTempRedefinitionsSafely) {
-    // Case 1: `t0 = read_gpr x5; t0 = const 99; t1 = read_gpr x5; write_gpr x6, t1`
-    {
-        prism::IrBlock block{};
-        block.start_pc = 0x80000000ULL;
-        block.guest_insn_count = 2;
-        block.temp_count = 2;
-
-        prism::IrInst rd1{};
-        rd1.op = prism::IrOp::READ_GPR;
-        rd1.dst = 0;
-        rd1.subop = 5;
-        block.insts.push_back(rd1);
-
-        prism::IrInst redef{};
-        redef.op = prism::IrOp::CONST_I64;
-        redef.dst = 0;
-        redef.imm = 99;
-        block.insts.push_back(redef);
-
-        prism::IrInst rd2{};
-        rd2.op = prism::IrOp::READ_GPR;
-        rd2.dst = 1;
-        rd2.subop = 5;
-        block.insts.push_back(rd2);
-
-        prism::IrInst wr{};
-        wr.op = prism::IrOp::WRITE_GPR;
-        wr.src1 = 1;
-        wr.subop = 6;
-        block.insts.push_back(wr);
-
-        prism::IrInst exit{};
-        exit.op = prism::IrOp::EXIT_DIRECT;
-        exit.subop = 0;
-        exit.imm = 0x80000008ULL;
-        exit.insns_so_far = 2;
-        block.insts.push_back(exit);
-
-        ASSERT_TRUE(prism::VerifyIr(block));
-
-        prism::CpuState cpu_before{};
-        cpu_before.gpr[5] = 777;
-        prism::IrRuntimeHooks hooks{};
-        prism::RunIrBlock(block, cpu_before, hooks);
-
-        prism::OptimizeIr(block);
-        std::string err;
-        ASSERT_TRUE(prism::VerifyIr(block, &err)) << err;
-
-        prism::CpuState cpu_after{};
-        cpu_after.gpr[5] = 777;
-        prism::RunIrBlock(block, cpu_after, hooks);
-
-        EXPECT_EQ(cpu_before.gpr[6], 777ULL);
-        EXPECT_EQ(cpu_after.gpr[6], cpu_before.gpr[6]);
-        EXPECT_EQ(cpu_after.gpr[5], cpu_before.gpr[5]);
-    }
-
-    // Case 2: `t0 = const 10; write_gpr x5, t0; t0 = const 20`
-    {
-        prism::IrBlock block{};
-        block.start_pc = 0x80000000ULL;
-        block.guest_insn_count = 2;
-        block.temp_count = 1;
-
-        prism::IrInst c10{};
-        c10.op = prism::IrOp::CONST_I64;
-        c10.dst = 0;
-        c10.imm = 10;
-        block.insts.push_back(c10);
-
-        prism::IrInst wr{};
-        wr.op = prism::IrOp::WRITE_GPR;
-        wr.src1 = 0;
-        wr.subop = 5;
-        block.insts.push_back(wr);
-
-        prism::IrInst c20{};
-        c20.op = prism::IrOp::CONST_I64;
-        c20.dst = 0;
-        c20.imm = 20;
-        block.insts.push_back(c20);
-
-        prism::IrInst exit{};
-        exit.op = prism::IrOp::EXIT_DIRECT;
-        exit.subop = 0;
-        exit.imm = 0x80000008ULL;
-        exit.insns_so_far = 2;
-        block.insts.push_back(exit);
-
-        ASSERT_TRUE(prism::VerifyIr(block));
-
-        prism::CpuState cpu_before{};
-        prism::IrRuntimeHooks hooks{};
-        prism::RunIrBlock(block, cpu_before, hooks);
-
-        prism::OptimizeIr(block);
-        std::string err;
-        ASSERT_TRUE(prism::VerifyIr(block, &err)) << err;
-
-        prism::CpuState cpu_after{};
-        prism::RunIrBlock(block, cpu_after, hooks);
-
-        EXPECT_EQ(cpu_before.gpr[5], 10ULL);
-        EXPECT_EQ(cpu_after.gpr[5], cpu_before.gpr[5]);
-    }
-
-    // Case 3: `t0 = const 10; write_gpr x5, t0; t0 = read_gpr x5; write_gpr x6, t0`
-    {
-        prism::IrBlock block{};
-        block.start_pc = 0x80000000ULL;
-        block.guest_insn_count = 2;
-        block.temp_count = 1;
-
-        prism::IrInst c10{};
-        c10.op = prism::IrOp::CONST_I64;
-        c10.dst = 0;
-        c10.imm = 10;
-        block.insts.push_back(c10);
-
-        prism::IrInst wr5{};
-        wr5.op = prism::IrOp::WRITE_GPR;
-        wr5.src1 = 0;
-        wr5.subop = 5;
-        block.insts.push_back(wr5);
-
-        prism::IrInst rd5{};
-        rd5.op = prism::IrOp::READ_GPR;
-        rd5.dst = 0;
-        rd5.subop = 5;
-        block.insts.push_back(rd5);
-
-        prism::IrInst wr6{};
-        wr6.op = prism::IrOp::WRITE_GPR;
-        wr6.src1 = 0;
-        wr6.subop = 6;
-        block.insts.push_back(wr6);
-
-        prism::IrInst exit{};
-        exit.op = prism::IrOp::EXIT_DIRECT;
-        exit.subop = 0;
-        exit.imm = 0x80000008ULL;
-        exit.insns_so_far = 2;
-        block.insts.push_back(exit);
-
-        ASSERT_TRUE(prism::VerifyIr(block));
-
-        prism::CpuState cpu_before{};
-        prism::IrRuntimeHooks hooks{};
-        prism::RunIrBlock(block, cpu_before, hooks);
-
-        prism::OptimizeIr(block);
-        ASSERT_TRUE(prism::VerifyIr(block));
-
-        prism::CpuState cpu_after{};
-        prism::RunIrBlock(block, cpu_after, hooks);
-
-        EXPECT_EQ(cpu_before.gpr[5], 10ULL);
-        EXPECT_EQ(cpu_before.gpr[6], 10ULL);
-        EXPECT_EQ(cpu_after.gpr[5], cpu_before.gpr[5]);
-        EXPECT_EQ(cpu_after.gpr[6], cpu_before.gpr[6]);
-    }
+    EXPECT_EQ(cpu_before.gpr[5], 10ULL);
+    EXPECT_EQ(cpu_before.gpr[6], 10ULL);
+    EXPECT_EQ(cpu_after.gpr[5], cpu_before.gpr[5]);
+    EXPECT_EQ(cpu_after.gpr[6], cpu_before.gpr[6]);
+  }
 }
 
 TEST(IrTest, ReadWriteFprVerifierPrinterInterpreterAndOptimizerIncludingF0) {
-    // 1. Verifier rejects out-of-range FPR indices (>= 32).
-    {
-        prism::IrBuilder b(0x80000000ULL);
-        (void)b.EmitReadFpr(32);
-        b.EmitExitDirect(0, 0x80000004ULL, 1);
-        std::string err;
-        EXPECT_FALSE(prism::VerifyIr(b.Block(), &err));
-    }
-    {
-        prism::IrBuilder b(0x80000000ULL);
-        const prism::IrTemp v = b.EmitConst(0x1234ULL);
-        b.EmitWriteFpr(32, v);
-        b.EmitExitDirect(0, 0x80000004ULL, 1);
-        std::string err;
-        EXPECT_FALSE(prism::VerifyIr(b.Block(), &err));
-    }
-
-    // 2. Printer, interpreter, and optimizer preserve `f0` as a full read-write register
-    //    (unlike `x0`), coalesce `write_fpr f0 -> read_fpr f0`, and flush dirty FPRs before
-    //    trapping ops (`GUEST_LOAD`, `CALL_HELPER`) while invalidating read cache across calls.
-    static auto mutate_f0_helper =
-        +[](prism::CpuState* cpu, uint64_t, uint64_t, uint64_t, uint64_t) -> uint64_t {
-        // Confirm `f0` was flushed before the helper ran, then mutate `f0` inside the helper.
-        EXPECT_EQ(cpu->fpr[0], 0xFFFF'FFFF'3F80'0000ULL);
-        cpu->fpr[0] = 0xFFFF'FFFF'4000'0000ULL;
-        return 0ULL;
-    };
-
+  // 1. Verifier rejects out-of-range FPR indices (>= 32).
+  {
     prism::IrBuilder b(0x80000000ULL);
-    const prism::IrTemp c1 = b.EmitConst(0xFFFF'FFFF'3F80'0000ULL);
-    b.EmitWriteFpr(0, c1);
-    const prism::IrTemp r0_cached = b.EmitReadFpr(0);
-    b.EmitWriteFpr(31, r0_cached);
-    (void)b.EmitCallHelper(reinterpret_cast<void*>(mutate_f0_helper), {}, false);
-    const prism::IrTemp r0_reloaded = b.EmitReadFpr(0);
-    b.EmitWriteFpr(1, r0_reloaded);
-    b.EmitExitDirect(0, 0x80000010ULL, 4);
-
+    (void)b.EmitReadFpr(32);
+    b.EmitExitDirect(0, 0x80000004ULL, 1);
     std::string err;
-    ASSERT_TRUE(prism::VerifyIr(b.Block(), &err)) << err;
-    const std::string printed = prism::PrintIr(b.Block());
-    EXPECT_NE(printed.find("write_fpr f0"), std::string::npos);
-    EXPECT_NE(printed.find("read_fpr f0"), std::string::npos);
-    EXPECT_NE(printed.find("write_fpr f31"), std::string::npos);
+    EXPECT_FALSE(prism::VerifyIr(b.Block(), &err));
+  }
+  {
+    prism::IrBuilder b(0x80000000ULL);
+    const prism::IrTemp v = b.EmitConst(0x1234ULL);
+    b.EmitWriteFpr(32, v);
+    b.EmitExitDirect(0, 0x80000004ULL, 1);
+    std::string err;
+    EXPECT_FALSE(prism::VerifyIr(b.Block(), &err));
+  }
 
-    prism::IrBlock opt = b.Block();
-    prism::OptimizeIr(opt);
-    ASSERT_TRUE(prism::VerifyIr(opt, &err)) << err;
+  // 2. Printer, interpreter, and optimizer preserve `f0` as a full read-write register
+  //    (unlike `x0`), coalesce `write_fpr f0 -> read_fpr f0`, and flush dirty FPRs before
+  //    trapping ops (`GUEST_LOAD`, `CALL_HELPER`) while invalidating read cache across calls.
+  static auto mutate_f0_helper =
+      +[](prism::CpuState* cpu, uint64_t, uint64_t, uint64_t, uint64_t) -> uint64_t {
+    // Confirm `f0` was flushed before the helper ran, then mutate `f0` inside the helper.
+    EXPECT_EQ(cpu->fpr[0], 0xFFFF'FFFF'3F80'0000ULL);
+    cpu->fpr[0] = 0xFFFF'FFFF'4000'0000ULL;
+    return 0ULL;
+  };
 
-    // `r0_cached` before `CallHelper` should be coalesced away, leaving only 1 `READ_FPR` (after
-    // call).
-    size_t read_fpr_count = 0;
-    for (const prism::IrInst& inst : opt.insts) {
-        if (inst.op == prism::IrOp::READ_FPR) {
-            ++read_fpr_count;
-        }
+  prism::IrBuilder b(0x80000000ULL);
+  const prism::IrTemp c1 = b.EmitConst(0xFFFF'FFFF'3F80'0000ULL);
+  b.EmitWriteFpr(0, c1);
+  const prism::IrTemp r0_cached = b.EmitReadFpr(0);
+  b.EmitWriteFpr(31, r0_cached);
+  (void)b.EmitCallHelper(reinterpret_cast<void*>(mutate_f0_helper), {}, false);
+  const prism::IrTemp r0_reloaded = b.EmitReadFpr(0);
+  b.EmitWriteFpr(1, r0_reloaded);
+  b.EmitExitDirect(0, 0x80000010ULL, 4);
+
+  std::string err;
+  ASSERT_TRUE(prism::VerifyIr(b.Block(), &err)) << err;
+  const std::string printed = prism::PrintIr(b.Block());
+  EXPECT_NE(printed.find("write_fpr f0"), std::string::npos);
+  EXPECT_NE(printed.find("read_fpr f0"), std::string::npos);
+  EXPECT_NE(printed.find("write_fpr f31"), std::string::npos);
+
+  prism::IrBlock opt = b.Block();
+  prism::OptimizeIr(opt);
+  ASSERT_TRUE(prism::VerifyIr(opt, &err)) << err;
+
+  // `r0_cached` before `CallHelper` should be coalesced away, leaving only 1 `READ_FPR` (after
+  // call).
+  size_t read_fpr_count = 0;
+  for (const prism::IrInst& inst : opt.insts) {
+    if (inst.op == prism::IrOp::READ_FPR) {
+      ++read_fpr_count;
     }
-    EXPECT_EQ(read_fpr_count, 1U);
+  }
+  EXPECT_EQ(read_fpr_count, 1U);
 
-    prism::CpuState cpu_unopt{};
-    prism::CpuState cpu_opt{};
-    prism::IrRuntimeHooks hooks{};
-    prism::RunIrBlock(b.Block(), cpu_unopt, hooks);
-    prism::RunIrBlock(opt, cpu_opt, hooks);
+  prism::CpuState cpu_unopt{};
+  prism::CpuState cpu_opt{};
+  prism::IrRuntimeHooks hooks{};
+  prism::RunIrBlock(b.Block(), cpu_unopt, hooks);
+  prism::RunIrBlock(opt, cpu_opt, hooks);
 
-    EXPECT_EQ(cpu_unopt.fpr[0], 0xFFFF'FFFF'4000'0000ULL);
-    EXPECT_EQ(cpu_unopt.fpr[1], 0xFFFF'FFFF'4000'0000ULL);
-    EXPECT_EQ(cpu_unopt.fpr[31], 0xFFFF'FFFF'3F80'0000ULL);
-    EXPECT_EQ(cpu_opt.fpr[0], cpu_unopt.fpr[0]);
-    EXPECT_EQ(cpu_opt.fpr[1], cpu_unopt.fpr[1]);
-    EXPECT_EQ(cpu_opt.fpr[31], cpu_unopt.fpr[31]);
+  EXPECT_EQ(cpu_unopt.fpr[0], 0xFFFF'FFFF'4000'0000ULL);
+  EXPECT_EQ(cpu_unopt.fpr[1], 0xFFFF'FFFF'4000'0000ULL);
+  EXPECT_EQ(cpu_unopt.fpr[31], 0xFFFF'FFFF'3F80'0000ULL);
+  EXPECT_EQ(cpu_opt.fpr[0], cpu_unopt.fpr[0]);
+  EXPECT_EQ(cpu_opt.fpr[1], cpu_unopt.fpr[1]);
+  EXPECT_EQ(cpu_opt.fpr[31], cpu_unopt.fpr[31]);
 
-    // 3. Dirty `f0` must flush before trapping `GUEST_LOAD` / `GUEST_STORE` barriers
-    //    so a mid-TB memory fault preserves the updated `cpu.fpr[0]` value.
-    {
-        prism::IrBuilder mb(0x80000000ULL);
-        const prism::IrTemp v = mb.EmitConst(0x4009'21FB'5444'2D18ULL);
-        mb.EmitWriteFpr(0, v);
-        const prism::IrTemp bad_addr = mb.EmitConst(0xDEAD'BEEFULL);
-        (void)mb.EmitGuestLoad(prism::MemWidth::U64, bad_addr);
-        mb.EmitExitDirect(0, 0x80000008ULL, 2);
+  // 3. Dirty `f0` must flush before trapping `GUEST_LOAD` / `GUEST_STORE` barriers
+  //    so a mid-TB memory fault preserves the updated `cpu.fpr[0]` value.
+  {
+    prism::IrBuilder mb(0x80000000ULL);
+    const prism::IrTemp v = mb.EmitConst(0x4009'21FB'5444'2D18ULL);
+    mb.EmitWriteFpr(0, v);
+    const prism::IrTemp bad_addr = mb.EmitConst(0xDEAD'BEEFULL);
+    (void)mb.EmitGuestLoad(prism::MemWidth::U64, bad_addr);
+    mb.EmitExitDirect(0, 0x80000008ULL, 2);
 
-        prism::IrBlock mopt = mb.TakeBlock();
-        prism::OptimizeIr(mopt);
-        ASSERT_TRUE(prism::VerifyIr(mopt, &err)) << err;
+    prism::IrBlock mopt = mb.TakeBlock();
+    prism::OptimizeIr(mopt);
+    ASSERT_TRUE(prism::VerifyIr(mopt, &err)) << err;
 
-        prism::CpuState cpu_fault{};
-        prism::RunIrBlock(mopt, cpu_fault, prism::IrRuntimeHooks{});
-        EXPECT_TRUE(cpu_fault.trap_pending);
-        EXPECT_EQ(cpu_fault.fpr[0], 0x4009'21FB'5444'2D18ULL);
-    }
+    prism::CpuState cpu_fault{};
+    prism::RunIrBlock(mopt, cpu_fault, prism::IrRuntimeHooks{});
+    EXPECT_TRUE(cpu_fault.trap_pending);
+    EXPECT_EQ(cpu_fault.fpr[0], 0x4009'21FB'5444'2D18ULL);
+  }
 }
 
 }  // namespace

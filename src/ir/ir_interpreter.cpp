@@ -15,192 +15,188 @@ namespace {
 
 uint64_t InvokeHelperDefault(void* fn, CpuState& cpu, const uint64_t args[4],
                              const IrRuntimeHooks& hooks) {
-    if (hooks.invoke_helper) {
-        return hooks.invoke_helper(fn, cpu, args);
-    }
-    if (fn == nullptr) {
-        return 0;
-    }
-    return reinterpret_cast<IrHelperFn>(fn)(&cpu, args[0], args[1], args[2], args[3]);
+  if (hooks.invoke_helper) {
+    return hooks.invoke_helper(fn, cpu, args);
+  }
+  if (fn == nullptr) {
+    return 0;
+  }
+  return reinterpret_cast<IrHelperFn>(fn)(&cpu, args[0], args[1], args[2], args[3]);
 }
 
 }  // namespace
 
 void RunIrBlock(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hooks) {
-    if (block.insts.empty()) {
-        return;
-    }
+  if (block.insts.empty()) {
+    return;
+  }
 
-    // Keep a stack-resident temporary file for typical TBs to avoid per-block
-    // heap allocation during `--exec=ir-interp` execution.
-    std::array<uint64_t, 512> inline_temps{};
-    std::vector<uint64_t> heap_temps;
-    uint64_t* temps = inline_temps.data();
-    if (block.temp_count > inline_temps.size()) {
-        heap_temps.assign(block.temp_count, 0);
-        temps = heap_temps.data();
-    }
+  // Keep a stack-resident temporary file for typical TBs to avoid per-block
+  // heap allocation during `--exec=ir-interp` execution.
+  std::array<uint64_t, 512> inline_temps{};
+  std::vector<uint64_t> heap_temps;
+  uint64_t* temps = inline_temps.data();
+  if (block.temp_count > inline_temps.size()) {
+    heap_temps.assign(block.temp_count, 0);
+    temps = heap_temps.data();
+  }
 
-    size_t ip = 0;
-    while (ip < block.insts.size()) {
-        const IrInst& inst = block.insts[ip];
+  size_t ip = 0;
+  while (ip < block.insts.size()) {
+    const IrInst& inst = block.insts[ip];
 
-        switch (inst.op) {
-            case IrOp::CONST_I64:
-                temps[inst.dst] = inst.imm;
-                break;
+    switch (inst.op) {
+      case IrOp::CONST_I64:
+        temps[inst.dst] = inst.imm;
+        break;
 
-            case IrOp::READ_GPR:
-                temps[inst.dst] = (inst.subop == 0) ? 0ULL : cpu.gpr[inst.subop];
-                break;
+      case IrOp::READ_GPR:
+        temps[inst.dst] = (inst.subop == 0) ? 0ULL : cpu.gpr[inst.subop];
+        break;
 
-            case IrOp::WRITE_GPR:
-                if (inst.subop != 0) {
-                    cpu.gpr[inst.subop] = temps[inst.src1];
-                }
-                break;
+      case IrOp::WRITE_GPR:
+        if (inst.subop != 0) {
+          cpu.gpr[inst.subop] = temps[inst.src1];
+        }
+        break;
 
-            case IrOp::READ_FPR:
-                temps[inst.dst] = cpu.fpr[inst.subop];
-                break;
+      case IrOp::READ_FPR:
+        temps[inst.dst] = cpu.fpr[inst.subop];
+        break;
 
-            case IrOp::WRITE_FPR:
-                cpu.fpr[inst.subop] = temps[inst.src1];
-                break;
+      case IrOp::WRITE_FPR:
+        cpu.fpr[inst.subop] = temps[inst.src1];
+        break;
 
-            case IrOp::MOV:
-            case IrOp::SEXT32:
-            case IrOp::ZEXT32:
-                temps[inst.dst] = EvalIrAlu(inst.op, temps[inst.src1], 0ULL);
-                break;
+      case IrOp::MOV:
+      case IrOp::SEXT32:
+      case IrOp::ZEXT32:
+        temps[inst.dst] = EvalIrAlu(inst.op, temps[inst.src1], 0ULL);
+        break;
 
-            case IrOp::ADD:
-            case IrOp::SUB:
-            case IrOp::MUL:
-            case IrOp::MUL_H:
-            case IrOp::MUL_HU:
-            case IrOp::MUL_HSU:
-            case IrOp::DIV:
-            case IrOp::DIV_U:
-            case IrOp::REM:
-            case IrOp::REM_U:
-            case IrOp::AND:
-            case IrOp::OR:
-            case IrOp::XOR:
-            case IrOp::SHL:
-            case IrOp::SHR_U:
-            case IrOp::SHR_S:
-            case IrOp::ADD_W:
-            case IrOp::SUB_W:
-            case IrOp::MUL_W:
-            case IrOp::DIV_W:
-            case IrOp::DIV_UW:
-            case IrOp::REM_W:
-            case IrOp::REM_UW:
-            case IrOp::SHL_W:
-            case IrOp::SHR_UW:
-            case IrOp::SHR_SW:
-                temps[inst.dst] = EvalIrAlu(inst.op, temps[inst.src1], temps[inst.src2]);
-                break;
+      case IrOp::ADD:
+      case IrOp::SUB:
+      case IrOp::MUL:
+      case IrOp::MUL_H:
+      case IrOp::MUL_HU:
+      case IrOp::MUL_HSU:
+      case IrOp::DIV:
+      case IrOp::DIV_U:
+      case IrOp::REM:
+      case IrOp::REM_U:
+      case IrOp::AND:
+      case IrOp::OR:
+      case IrOp::XOR:
+      case IrOp::SHL:
+      case IrOp::SHR_U:
+      case IrOp::SHR_S:
+      case IrOp::ADD_W:
+      case IrOp::SUB_W:
+      case IrOp::MUL_W:
+      case IrOp::DIV_W:
+      case IrOp::DIV_UW:
+      case IrOp::REM_W:
+      case IrOp::REM_UW:
+      case IrOp::SHL_W:
+      case IrOp::SHR_UW:
+      case IrOp::SHR_SW:
+        temps[inst.dst] = EvalIrAlu(inst.op, temps[inst.src1], temps[inst.src2]);
+        break;
 
-            case IrOp::SET_COND:
-                temps[inst.dst] = EvalIrCond(static_cast<CondCode>(inst.subop), temps[inst.src1],
-                                             temps[inst.src2])
-                                      ? 1ULL
-                                      : 0ULL;
-                break;
+      case IrOp::SET_COND:
+        temps[inst.dst] =
+            EvalIrCond(static_cast<CondCode>(inst.subop), temps[inst.src1], temps[inst.src2])
+                ? 1ULL
+                : 0ULL;
+        break;
 
-            case IrOp::GUEST_LOAD: {
-                const Addr vaddr = temps[inst.src1];
-                const MemWidth width = static_cast<MemWidth>(inst.subop);
-                if (!hooks.guest_load) {
-                    cpu.trap_pending = true;
-                    cpu.pending_trap =
-                        TrapCause::Exception(ExceptionCode::LOAD_ACCESS_FAULT, vaddr);
-                    cpu.pc = inst.guest_pc;
-                    cpu.instret += inst.insns_so_far;
-                    return;
-                }
-
-                uint64_t loaded = 0;
-                const bool ok =
-                    hooks.guest_load(cpu, vaddr, width, inst.guest_pc, inst.insns_so_far, loaded);
-                if (!ok || cpu.trap_pending) {
-                    if (!cpu.trap_pending) {
-                        cpu.trap_pending = true;
-                    }
-                    return;
-                }
-                temps[inst.dst] = NormalizeLoadValue(width, loaded);
-                break;
-            }
-
-            case IrOp::GUEST_STORE: {
-                const Addr vaddr = temps[inst.src1];
-                const uint64_t val = temps[inst.src2];
-                const MemWidth width = static_cast<MemWidth>(inst.subop);
-                if (!hooks.guest_store) {
-                    cpu.trap_pending = true;
-                    cpu.pending_trap =
-                        TrapCause::Exception(ExceptionCode::STORE_AMO_ACCESS_FAULT, vaddr);
-                    cpu.pc = inst.guest_pc;
-                    cpu.instret += inst.insns_so_far;
-                    return;
-                }
-
-                const bool ok =
-                    hooks.guest_store(cpu, vaddr, val, width, inst.guest_pc, inst.insns_so_far);
-                if (!ok || cpu.trap_pending) {
-                    if (!cpu.trap_pending) {
-                        cpu.trap_pending = true;
-                    }
-                    return;
-                }
-                break;
-            }
-
-            case IrOp::BRANCH_COND:
-                if (EvalIrCond(static_cast<CondCode>(inst.subop), temps[inst.src1],
-                               temps[inst.src2])) {
-                    ip = static_cast<size_t>(inst.imm);
-                    continue;
-                }
-                break;
-
-            case IrOp::EXIT_DIRECT:
-                cpu.pc = inst.imm;
-                cpu.next_pc = inst.imm;
-                cpu.instret += inst.insns_so_far;
-                return;
-
-            case IrOp::EXIT_INDIRECT: {
-                const Addr target_pc = temps[inst.src1];
-                cpu.pc = target_pc;
-                cpu.next_pc = target_pc;
-                cpu.instret += inst.insns_so_far;
-                return;
-            }
-
-            case IrOp::CALL_HELPER: {
-                uint64_t args[4] = {0, 0, 0, 0};
-                for (uint8_t i = 0; i < inst.helper_argc && i < 4; ++i) {
-                    args[i] = temps[inst.helper_args[i]];
-                }
-
-                void* fn = reinterpret_cast<void*>(inst.imm);
-                const uint64_t ret = InvokeHelperDefault(fn, cpu, args, hooks);
-                if (cpu.trap_pending) {
-                    return;
-                }
-                if (inst.dst != kInvalidTemp) {
-                    temps[inst.dst] = ret;
-                }
-                break;
-            }
+      case IrOp::GUEST_LOAD: {
+        const Addr vaddr = temps[inst.src1];
+        const MemWidth width = static_cast<MemWidth>(inst.subop);
+        if (!hooks.guest_load) {
+          cpu.trap_pending = true;
+          cpu.pending_trap = TrapCause::Exception(ExceptionCode::LOAD_ACCESS_FAULT, vaddr);
+          cpu.pc = inst.guest_pc;
+          cpu.instret += inst.insns_so_far;
+          return;
         }
 
-        ++ip;
+        uint64_t loaded = 0;
+        const bool ok =
+            hooks.guest_load(cpu, vaddr, width, inst.guest_pc, inst.insns_so_far, loaded);
+        if (!ok || cpu.trap_pending) {
+          if (!cpu.trap_pending) {
+            cpu.trap_pending = true;
+          }
+          return;
+        }
+        temps[inst.dst] = NormalizeLoadValue(width, loaded);
+        break;
+      }
+
+      case IrOp::GUEST_STORE: {
+        const Addr vaddr = temps[inst.src1];
+        const uint64_t val = temps[inst.src2];
+        const MemWidth width = static_cast<MemWidth>(inst.subop);
+        if (!hooks.guest_store) {
+          cpu.trap_pending = true;
+          cpu.pending_trap = TrapCause::Exception(ExceptionCode::STORE_AMO_ACCESS_FAULT, vaddr);
+          cpu.pc = inst.guest_pc;
+          cpu.instret += inst.insns_so_far;
+          return;
+        }
+
+        const bool ok = hooks.guest_store(cpu, vaddr, val, width, inst.guest_pc, inst.insns_so_far);
+        if (!ok || cpu.trap_pending) {
+          if (!cpu.trap_pending) {
+            cpu.trap_pending = true;
+          }
+          return;
+        }
+        break;
+      }
+
+      case IrOp::BRANCH_COND:
+        if (EvalIrCond(static_cast<CondCode>(inst.subop), temps[inst.src1], temps[inst.src2])) {
+          ip = static_cast<size_t>(inst.imm);
+          continue;
+        }
+        break;
+
+      case IrOp::EXIT_DIRECT:
+        cpu.pc = inst.imm;
+        cpu.next_pc = inst.imm;
+        cpu.instret += inst.insns_so_far;
+        return;
+
+      case IrOp::EXIT_INDIRECT: {
+        const Addr target_pc = temps[inst.src1];
+        cpu.pc = target_pc;
+        cpu.next_pc = target_pc;
+        cpu.instret += inst.insns_so_far;
+        return;
+      }
+
+      case IrOp::CALL_HELPER: {
+        uint64_t args[4] = {0, 0, 0, 0};
+        for (uint8_t i = 0; i < inst.helper_argc && i < 4; ++i) {
+          args[i] = temps[inst.helper_args[i]];
+        }
+
+        void* fn = reinterpret_cast<void*>(inst.imm);
+        const uint64_t ret = InvokeHelperDefault(fn, cpu, args, hooks);
+        if (cpu.trap_pending) {
+          return;
+        }
+        if (inst.dst != kInvalidTemp) {
+          temps[inst.dst] = ret;
+        }
+        break;
+      }
     }
+
+    ++ip;
+  }
 }
 
 }  // namespace prism

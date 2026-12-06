@@ -82,630 +82,630 @@ constexpr uint8_t kVirtioBlkSIoErr = 1U;
 constexpr uint8_t kVirtioBlkSUnsupp = 2U;
 
 void WriteDramU16(AddressSpace& bus, uint64_t paddr, uint16_t v) {
-    ASSERT_TRUE(bus.WritePhys(paddr, 2, v));
+  ASSERT_TRUE(bus.WritePhys(paddr, 2, v));
 }
 
 void WriteDramU32(AddressSpace& bus, uint64_t paddr, uint32_t v) {
-    ASSERT_TRUE(bus.WritePhys(paddr, 4, v));
+  ASSERT_TRUE(bus.WritePhys(paddr, 4, v));
 }
 
 void WriteDramU64(AddressSpace& bus, uint64_t paddr, uint64_t v) {
-    ASSERT_TRUE(bus.WritePhys(paddr, 8, v));
+  ASSERT_TRUE(bus.WritePhys(paddr, 8, v));
 }
 
 uint16_t ReadDramU16(AddressSpace& bus, uint64_t paddr) {
-    uint64_t out = 0;
-    EXPECT_TRUE(bus.ReadPhys(paddr, 2, out));
-    return static_cast<uint16_t>(out);
+  uint64_t out = 0;
+  EXPECT_TRUE(bus.ReadPhys(paddr, 2, out));
+  return static_cast<uint16_t>(out);
 }
 
 uint32_t ReadDramU32(AddressSpace& bus, uint64_t paddr) {
-    uint64_t out = 0;
-    EXPECT_TRUE(bus.ReadPhys(paddr, 4, out));
-    return static_cast<uint32_t>(out);
+  uint64_t out = 0;
+  EXPECT_TRUE(bus.ReadPhys(paddr, 4, out));
+  return static_cast<uint32_t>(out);
 }
 
 uint8_t ReadDramU8(AddressSpace& bus, uint64_t paddr) {
-    uint64_t out = 0;
-    EXPECT_TRUE(bus.ReadPhys(paddr, 1, out));
-    return static_cast<uint8_t>(out);
+  uint64_t out = 0;
+  EXPECT_TRUE(bus.ReadPhys(paddr, 1, out));
+  return static_cast<uint8_t>(out);
 }
 
 void WriteVirtqDesc(AddressSpace& bus, uint64_t desc_table, uint16_t idx, uint64_t addr,
                     uint32_t len, uint16_t flags, uint16_t next) {
-    const uint64_t base = desc_table + static_cast<uint64_t>(idx) * 16ULL;
-    WriteDramU64(bus, base + 0ULL, addr);
-    WriteDramU32(bus, base + 8ULL, len);
-    WriteDramU16(bus, base + 12ULL, flags);
-    WriteDramU16(bus, base + 14ULL, next);
+  const uint64_t base = desc_table + static_cast<uint64_t>(idx) * 16ULL;
+  WriteDramU64(bus, base + 0ULL, addr);
+  WriteDramU32(bus, base + 8ULL, len);
+  WriteDramU16(bus, base + 12ULL, flags);
+  WriteDramU16(bus, base + 14ULL, next);
 }
 
 void WriteVirtioBlkReq(AddressSpace& bus, uint64_t paddr, uint32_t type, uint64_t sector) {
-    WriteDramU32(bus, paddr + 0ULL, type);
-    WriteDramU32(bus, paddr + 4ULL, 0U);
-    WriteDramU64(bus, paddr + 8ULL, sector);
+  WriteDramU32(bus, paddr + 0ULL, type);
+  WriteDramU32(bus, paddr + 4ULL, 0U);
+  WriteDramU64(bus, paddr + 8ULL, sector);
 }
 
 void SetupVirtioV2Queue(VirtioBlk& dev, uint32_t queue_num, uint64_t desc_paddr,
                         uint64_t avail_paddr, uint64_t used_paddr) {
-    dev.Write(kVirtioStatus, 4, 0U);
-    uint32_t status = kVirtioStatusAcknowledge | kVirtioStatusDriver;
-    dev.Write(kVirtioStatus, 4, status);
+  dev.Write(kVirtioStatus, 4, 0U);
+  uint32_t status = kVirtioStatusAcknowledge | kVirtioStatusDriver;
+  dev.Write(kVirtioStatus, 4, status);
 
-    dev.Write(kVirtioDeviceFeaturesSel, 4, 0U);
-    const uint32_t feat_lo = static_cast<uint32_t>(dev.Read(kVirtioDeviceFeatures, 4));
-    dev.Write(kVirtioDriverFeaturesSel, 4, 0U);
-    dev.Write(kVirtioDriverFeatures, 4, feat_lo);
+  dev.Write(kVirtioDeviceFeaturesSel, 4, 0U);
+  const uint32_t feat_lo = static_cast<uint32_t>(dev.Read(kVirtioDeviceFeatures, 4));
+  dev.Write(kVirtioDriverFeaturesSel, 4, 0U);
+  dev.Write(kVirtioDriverFeatures, 4, feat_lo);
 
-    dev.Write(kVirtioDeviceFeaturesSel, 4, 1U);
-    const uint32_t feat_hi = static_cast<uint32_t>(dev.Read(kVirtioDeviceFeatures, 4));
-    EXPECT_NE(feat_hi & 1U, 0U);
-    dev.Write(kVirtioDriverFeaturesSel, 4, 1U);
-    dev.Write(kVirtioDriverFeatures, 4, feat_hi & 1U);
+  dev.Write(kVirtioDeviceFeaturesSel, 4, 1U);
+  const uint32_t feat_hi = static_cast<uint32_t>(dev.Read(kVirtioDeviceFeatures, 4));
+  EXPECT_NE(feat_hi & 1U, 0U);
+  dev.Write(kVirtioDriverFeaturesSel, 4, 1U);
+  dev.Write(kVirtioDriverFeatures, 4, feat_hi & 1U);
 
-    status |= kVirtioStatusFeaturesOk;
-    dev.Write(kVirtioStatus, 4, status);
-    ASSERT_NE(dev.Read(kVirtioStatus, 4) & kVirtioStatusFeaturesOk, 0ULL);
+  status |= kVirtioStatusFeaturesOk;
+  dev.Write(kVirtioStatus, 4, status);
+  ASSERT_NE(dev.Read(kVirtioStatus, 4) & kVirtioStatusFeaturesOk, 0ULL);
 
-    dev.Write(kVirtioQueueSel, 4, 0U);
-    ASSERT_GE(dev.Read(kVirtioQueueNumMax, 4), queue_num);
-    dev.Write(kVirtioQueueNum, 4, queue_num);
+  dev.Write(kVirtioQueueSel, 4, 0U);
+  ASSERT_GE(dev.Read(kVirtioQueueNumMax, 4), queue_num);
+  dev.Write(kVirtioQueueNum, 4, queue_num);
 
-    dev.Write(kVirtioQueueDescLow, 4, static_cast<uint32_t>(desc_paddr));
-    dev.Write(kVirtioQueueDescHigh, 4, static_cast<uint32_t>(desc_paddr >> 32));
-    dev.Write(kVirtioQueueDriverLow, 4, static_cast<uint32_t>(avail_paddr));
-    dev.Write(kVirtioQueueDriverHigh, 4, static_cast<uint32_t>(avail_paddr >> 32));
-    dev.Write(kVirtioQueueDeviceLow, 4, static_cast<uint32_t>(used_paddr));
-    dev.Write(kVirtioQueueDeviceHigh, 4, static_cast<uint32_t>(used_paddr >> 32));
-    dev.Write(kVirtioQueueReady, 4, 1U);
+  dev.Write(kVirtioQueueDescLow, 4, static_cast<uint32_t>(desc_paddr));
+  dev.Write(kVirtioQueueDescHigh, 4, static_cast<uint32_t>(desc_paddr >> 32));
+  dev.Write(kVirtioQueueDriverLow, 4, static_cast<uint32_t>(avail_paddr));
+  dev.Write(kVirtioQueueDriverHigh, 4, static_cast<uint32_t>(avail_paddr >> 32));
+  dev.Write(kVirtioQueueDeviceLow, 4, static_cast<uint32_t>(used_paddr));
+  dev.Write(kVirtioQueueDeviceHigh, 4, static_cast<uint32_t>(used_paddr >> 32));
+  dev.Write(kVirtioQueueReady, 4, 1U);
 
-    status |= kVirtioStatusDriverOk;
-    dev.Write(kVirtioStatus, 4, status);
+  status |= kVirtioStatusDriverOk;
+  dev.Write(kVirtioStatus, 4, status);
 }
 
 TEST(DevicesTest, ClintTimerAndSoftwareInterrupts) {
-    Clint clint;
+  Clint clint;
 
-    // On reset, `mtime == 0` and `mtimecmp == UINT64_MAX` so MTIP does not fire.
-    EXPECT_EQ(clint.Mtime(), 0ULL);
-    EXPECT_FALSE(clint.MtipPending());
-    EXPECT_FALSE(clint.MsipPending());
+  // On reset, `mtime == 0` and `mtimecmp == UINT64_MAX` so MTIP does not fire.
+  EXPECT_EQ(clint.Mtime(), 0ULL);
+  EXPECT_FALSE(clint.MtipPending());
+  EXPECT_FALSE(clint.MsipPending());
 
-    // `msip[0]` only uses bit 0.
-    clint.Write(0x0000ULL, 4, 1ULL);
-    EXPECT_TRUE(clint.MsipPending());
-    EXPECT_EQ(clint.Read(0x0000ULL, 4), 1ULL);
+  // `msip[0]` only uses bit 0.
+  clint.Write(0x0000ULL, 4, 1ULL);
+  EXPECT_TRUE(clint.MsipPending());
+  EXPECT_EQ(clint.Read(0x0000ULL, 4), 1ULL);
 
-    clint.Write(0x0000ULL, 4, 0xFFFF'FFFEULL);
-    EXPECT_FALSE(clint.MsipPending());
-    EXPECT_EQ(clint.Read(0x0000ULL, 4), 0ULL);
+  clint.Write(0x0000ULL, 4, 0xFFFF'FFFEULL);
+  EXPECT_FALSE(clint.MsipPending());
+  EXPECT_EQ(clint.Read(0x0000ULL, 4), 0ULL);
 
-    clint.Write(0x0000ULL, 4, 0x3ULL);
-    EXPECT_TRUE(clint.MsipPending());
-    EXPECT_EQ(clint.Read(0x0000ULL, 4), 1ULL);
-    clint.Write(0x0000ULL, 4, 0ULL);
-    EXPECT_FALSE(clint.MsipPending());
+  clint.Write(0x0000ULL, 4, 0x3ULL);
+  EXPECT_TRUE(clint.MsipPending());
+  EXPECT_EQ(clint.Read(0x0000ULL, 4), 1ULL);
+  clint.Write(0x0000ULL, 4, 0ULL);
+  EXPECT_FALSE(clint.MsipPending());
 
-    // 64-bit `mtimecmp[0]` and `advance_ticks`.
-    clint.Write(0x4000ULL, 8, 100ULL);
-    EXPECT_EQ(clint.Read(0x4000ULL, 8), 100ULL);
+  // 64-bit `mtimecmp[0]` and `advance_ticks`.
+  clint.Write(0x4000ULL, 8, 100ULL);
+  EXPECT_EQ(clint.Read(0x4000ULL, 8), 100ULL);
 
-    clint.AdvanceTicks(99ULL);
-    EXPECT_EQ(clint.Mtime(), 99ULL);
-    EXPECT_FALSE(clint.MtipPending());
+  clint.AdvanceTicks(99ULL);
+  EXPECT_EQ(clint.Mtime(), 99ULL);
+  EXPECT_FALSE(clint.MtipPending());
 
-    clint.AdvanceTicks(1ULL);
-    EXPECT_EQ(clint.Mtime(), 100ULL);
-    EXPECT_TRUE(clint.MtipPending());
+  clint.AdvanceTicks(1ULL);
+  EXPECT_EQ(clint.Mtime(), 100ULL);
+  EXPECT_TRUE(clint.MtipPending());
 
-    // Writing a higher `mtimecmp` clears `mtip_pending()`.
-    clint.Write(0x4000ULL, 8, 200ULL);
-    EXPECT_FALSE(clint.MtipPending());
+  // Writing a higher `mtimecmp` clears `mtip_pending()`.
+  clint.Write(0x4000ULL, 8, 200ULL);
+  EXPECT_FALSE(clint.MtipPending());
 
-    // Split 32-bit lo/hi accesses for both `mtimecmp` and `mtime`.
-    clint.Write(0x4004ULL, 4, 0x0000'0001ULL);
-    clint.Write(0x4000ULL, 4, 0x0000'0010ULL);
-    EXPECT_EQ(clint.Read(0x4000ULL, 8), 0x0000'0001'0000'0010ULL);
-    EXPECT_EQ(clint.Read(0x4000ULL, 4), 0x0000'0010ULL);
-    EXPECT_EQ(clint.Read(0x4004ULL, 4), 0x0000'0001ULL);
+  // Split 32-bit lo/hi accesses for both `mtimecmp` and `mtime`.
+  clint.Write(0x4004ULL, 4, 0x0000'0001ULL);
+  clint.Write(0x4000ULL, 4, 0x0000'0010ULL);
+  EXPECT_EQ(clint.Read(0x4000ULL, 8), 0x0000'0001'0000'0010ULL);
+  EXPECT_EQ(clint.Read(0x4000ULL, 4), 0x0000'0010ULL);
+  EXPECT_EQ(clint.Read(0x4004ULL, 4), 0x0000'0001ULL);
 
-    clint.Write(0xBFF8ULL, 4, 0x0000'000FULL);
-    clint.Write(0xBFFCULL, 4, 0x0000'0001ULL);
-    EXPECT_EQ(clint.Mtime(), 0x0000'0001'0000'000FULL);
-    EXPECT_EQ(clint.Read(0xBFF8ULL, 4), 0x0000'000FULL);
-    EXPECT_EQ(clint.Read(0xBFFCULL, 4), 0x0000'0001ULL);
-    EXPECT_FALSE(clint.MtipPending());
+  clint.Write(0xBFF8ULL, 4, 0x0000'000FULL);
+  clint.Write(0xBFFCULL, 4, 0x0000'0001ULL);
+  EXPECT_EQ(clint.Mtime(), 0x0000'0001'0000'000FULL);
+  EXPECT_EQ(clint.Read(0xBFF8ULL, 4), 0x0000'000FULL);
+  EXPECT_EQ(clint.Read(0xBFFCULL, 4), 0x0000'0001ULL);
+  EXPECT_FALSE(clint.MtipPending());
 
-    clint.AdvanceTicks(1ULL);
-    EXPECT_EQ(clint.Mtime(), 0x0000'0001'0000'0010ULL);
-    EXPECT_TRUE(clint.MtipPending());
+  clint.AdvanceTicks(1ULL);
+  EXPECT_EQ(clint.Mtime(), 0x0000'0001'0000'0010ULL);
+  EXPECT_TRUE(clint.MtipPending());
 }
 
 TEST(DevicesTest, PlicPriorityThresholdClaimCompleteAndLevelReassert) {
-    Plic plic;
+  Plic plic;
 
-    // IRQ 0 priority is hardwired to 0.
-    plic.Write(0x0000ULL, 4, 7ULL);
-    EXPECT_EQ(plic.Read(0x0000ULL, 4), 0ULL);
+  // IRQ 0 priority is hardwired to 0.
+  plic.Write(0x0000ULL, 4, 7ULL);
+  EXPECT_EQ(plic.Read(0x0000ULL, 4), 0ULL);
 
-    // Enable IRQ 10 in S-mode context 1 (`xv6` layout) with priority 1, threshold 0.
-    plic.Write(10ULL * 4ULL, 4, 1ULL);
-    plic.Write(kPlicSEnableBase, 4, 1ULL << 10);
-    plic.Write(kPlicSThreshold, 4, 0ULL);
-    EXPECT_FALSE(plic.MeipPending());
-    EXPECT_FALSE(plic.SeipPending());
+  // Enable IRQ 10 in S-mode context 1 (`xv6` layout) with priority 1, threshold 0.
+  plic.Write(10ULL * 4ULL, 4, 1ULL);
+  plic.Write(kPlicSEnableBase, 4, 1ULL << 10);
+  plic.Write(kPlicSThreshold, 4, 0ULL);
+  EXPECT_FALSE(plic.MeipPending());
+  EXPECT_FALSE(plic.SeipPending());
 
-    // Raise IRQ 10 -> `seip_pending() == true`.
-    plic.SetIrq(10U, true);
-    EXPECT_TRUE(plic.SeipPending());
-    EXPECT_FALSE(plic.MeipPending());
-    EXPECT_EQ(plic.Read(kPlicPendingBase, 4) & (1ULL << 10), 1ULL << 10);
+  // Raise IRQ 10 -> `seip_pending() == true`.
+  plic.SetIrq(10U, true);
+  EXPECT_TRUE(plic.SeipPending());
+  EXPECT_FALSE(plic.MeipPending());
+  EXPECT_EQ(plic.Read(kPlicPendingBase, 4) & (1ULL << 10), 1ULL << 10);
 
-    // Reading S-context `CLAIM` returns 10 and clears pending while in-flight.
-    EXPECT_EQ(plic.Read(kPlicSClaim, 4), 10ULL);
-    EXPECT_EQ(plic.Read(kPlicPendingBase, 4) & (1ULL << 10), 0ULL);
-    EXPECT_FALSE(plic.SeipPending());
-    EXPECT_EQ(plic.Read(kPlicSClaim, 4), 0ULL);
+  // Reading S-context `CLAIM` returns 10 and clears pending while in-flight.
+  EXPECT_EQ(plic.Read(kPlicSClaim, 4), 10ULL);
+  EXPECT_EQ(plic.Read(kPlicPendingBase, 4) & (1ULL << 10), 0ULL);
+  EXPECT_FALSE(plic.SeipPending());
+  EXPECT_EQ(plic.Read(kPlicSClaim, 4), 0ULL);
 
-    // Writing `10` to `COMPLETE` while line is still asserted re-latches pending.
-    plic.Write(kPlicSClaim, 4, 10ULL);
-    EXPECT_TRUE(plic.SeipPending());
-    EXPECT_EQ(plic.Read(kPlicPendingBase, 4) & (1ULL << 10), 1ULL << 10);
+  // Writing `10` to `COMPLETE` while line is still asserted re-latches pending.
+  plic.Write(kPlicSClaim, 4, 10ULL);
+  EXPECT_TRUE(plic.SeipPending());
+  EXPECT_EQ(plic.Read(kPlicPendingBase, 4) & (1ULL << 10), 1ULL << 10);
 
-    // Claim, lower line, then complete -> stays de-asserted.
-    EXPECT_EQ(plic.Read(kPlicSClaim, 4), 10ULL);
-    plic.SetIrq(10U, false);
-    plic.Write(kPlicSClaim, 4, 10ULL);
-    EXPECT_FALSE(plic.SeipPending());
-    EXPECT_EQ(plic.Read(kPlicPendingBase, 4) & (1ULL << 10), 0ULL);
+  // Claim, lower line, then complete -> stays de-asserted.
+  EXPECT_EQ(plic.Read(kPlicSClaim, 4), 10ULL);
+  plic.SetIrq(10U, false);
+  plic.Write(kPlicSClaim, 4, 10ULL);
+  EXPECT_FALSE(plic.SeipPending());
+  EXPECT_EQ(plic.Read(kPlicPendingBase, 4) & (1ULL << 10), 0ULL);
 
-    // Priority ordering, lowest-IRQ tie-breaking, and threshold filtering in M-mode context 0.
-    plic.Write(1ULL * 4ULL, 4, 3ULL);
-    plic.Write(2ULL * 4ULL, 4, 5ULL);
-    plic.Write(5ULL * 4ULL, 4, 5ULL);
-    plic.Write(kPlicMEnableBase, 4, (1ULL << 1) | (1ULL << 2) | (1ULL << 5));
-    plic.Write(kPlicMThreshold, 4, 0ULL);
+  // Priority ordering, lowest-IRQ tie-breaking, and threshold filtering in M-mode context 0.
+  plic.Write(1ULL * 4ULL, 4, 3ULL);
+  plic.Write(2ULL * 4ULL, 4, 5ULL);
+  plic.Write(5ULL * 4ULL, 4, 5ULL);
+  plic.Write(kPlicMEnableBase, 4, (1ULL << 1) | (1ULL << 2) | (1ULL << 5));
+  plic.Write(kPlicMThreshold, 4, 0ULL);
 
-    plic.SetIrq(1U, true);
-    plic.SetIrq(2U, true);
-    plic.SetIrq(5U, true);
-    EXPECT_TRUE(plic.MeipPending());
+  plic.SetIrq(1U, true);
+  plic.SetIrq(2U, true);
+  plic.SetIrq(5U, true);
+  EXPECT_TRUE(plic.MeipPending());
 
-    EXPECT_EQ(plic.Read(kPlicMClaim, 4), 2ULL);  // Priority 5, lowest ID between 2 and 5.
-    EXPECT_EQ(plic.Read(kPlicMClaim, 4), 5ULL);  // Priority 5.
+  EXPECT_EQ(plic.Read(kPlicMClaim, 4), 2ULL);  // Priority 5, lowest ID between 2 and 5.
+  EXPECT_EQ(plic.Read(kPlicMClaim, 4), 5ULL);  // Priority 5.
 
-    // Threshold == 3 blocks priority 3 (IRQ 1).
-    plic.Write(kPlicMThreshold, 4, 3ULL);
-    EXPECT_FALSE(plic.MeipPending());
-    EXPECT_EQ(plic.Read(kPlicMClaim, 4), 0ULL);
+  // Threshold == 3 blocks priority 3 (IRQ 1).
+  plic.Write(kPlicMThreshold, 4, 3ULL);
+  EXPECT_FALSE(plic.MeipPending());
+  EXPECT_EQ(plic.Read(kPlicMClaim, 4), 0ULL);
 
-    plic.Write(kPlicMThreshold, 4, 2ULL);
-    EXPECT_TRUE(plic.MeipPending());
-    EXPECT_EQ(plic.Read(kPlicMClaim, 4), 1ULL);
-    EXPECT_FALSE(plic.MeipPending());
+  plic.Write(kPlicMThreshold, 4, 2ULL);
+  EXPECT_TRUE(plic.MeipPending());
+  EXPECT_EQ(plic.Read(kPlicMClaim, 4), 1ULL);
+  EXPECT_FALSE(plic.MeipPending());
 
-    plic.SetIrq(1U, false);
-    plic.SetIrq(2U, false);
-    plic.SetIrq(5U, false);
-    plic.Write(kPlicMClaim, 4, 2ULL);
-    plic.Write(kPlicMClaim, 4, 5ULL);
-    plic.Write(kPlicMClaim, 4, 1ULL);
-    EXPECT_FALSE(plic.MeipPending());
+  plic.SetIrq(1U, false);
+  plic.SetIrq(2U, false);
+  plic.SetIrq(5U, false);
+  plic.Write(kPlicMClaim, 4, 2ULL);
+  plic.Write(kPlicMClaim, 4, 5ULL);
+  plic.Write(kPlicMClaim, 4, 1ULL);
+  EXPECT_FALSE(plic.MeipPending());
 }
 
 TEST(DevicesTest, Uart16550TxCallbackThreIrqRxFifoAndDlab) {
-    Plic plic;
-    plic.Write(10ULL * 4ULL, 4, 1ULL);
-    plic.Write(kPlicSEnableBase, 4, 1ULL << 10);
-    plic.Write(kPlicSThreshold, 4, 0ULL);
+  Plic plic;
+  plic.Write(10ULL * 4ULL, 4, 1ULL);
+  plic.Write(kPlicSEnableBase, 4, 1ULL << 10);
+  plic.Write(kPlicSThreshold, 4, 0ULL);
 
-    Uart16550 uart(plic, 10U);
-    std::vector<uint8_t> tx_bytes;
-    uart.SetTxCallback([&](uint8_t byte) { tx_bytes.push_back(byte); });
+  Uart16550 uart(plic, 10U);
+  std::vector<uint8_t> tx_bytes;
+  uart.SetTxCallback([&](uint8_t byte) { tx_bytes.push_back(byte); });
 
-    // Initial LSR has THRE | TEMT (0x60) and DR == 0.
-    EXPECT_EQ(uart.Read(5ULL, 1), 0x60ULL);
-    EXPECT_EQ(uart.Read(2ULL, 1), 0x01ULL);
+  // Initial LSR has THRE | TEMT (0x60) and DR == 0.
+  EXPECT_EQ(uart.Read(5ULL, 1), 0x60ULL);
+  EXPECT_EQ(uart.Read(2ULL, 1), 0x01ULL);
 
-    // DLAB == 1 switches +0/+1 to DLL/DLM without affecting IER or THR.
-    uart.Write(3ULL, 1, 0x80ULL);
-    uart.Write(0ULL, 1, 0x03ULL);
-    uart.Write(1ULL, 1, 0x00ULL);
-    EXPECT_EQ(uart.Read(0ULL, 1), 0x03ULL);
-    EXPECT_EQ(uart.Read(1ULL, 1), 0x00ULL);
-    uart.Write(3ULL, 1, 0x03ULL);  // 8N1, DLAB = 0.
+  // DLAB == 1 switches +0/+1 to DLL/DLM without affecting IER or THR.
+  uart.Write(3ULL, 1, 0x80ULL);
+  uart.Write(0ULL, 1, 0x03ULL);
+  uart.Write(1ULL, 1, 0x00ULL);
+  EXPECT_EQ(uart.Read(0ULL, 1), 0x03ULL);
+  EXPECT_EQ(uart.Read(1ULL, 1), 0x00ULL);
+  uart.Write(3ULL, 1, 0x03ULL);  // 8N1, DLAB = 0.
 
-    // Scratchpad R/W.
-    uart.Write(7ULL, 1, 0xA5ULL);
-    EXPECT_EQ(uart.Read(7ULL, 1), 0xA5ULL);
+  // Scratchpad R/W.
+  uart.Write(7ULL, 1, 0xA5ULL);
+  EXPECT_EQ(uart.Read(7ULL, 1), 0xA5ULL);
 
-    // Enable FIFO + RX/TX interrupts (mirrors `xv6` `uartinit()`).
-    uart.Write(2ULL, 1, 0x07ULL);
-    uart.Write(1ULL, 1, 0x03ULL);
-    EXPECT_TRUE(plic.SeipPending());
+  // Enable FIFO + RX/TX interrupts (mirrors `xv6` `uartinit()`).
+  uart.Write(2ULL, 1, 0x07ULL);
+  uart.Write(1ULL, 1, 0x03ULL);
+  EXPECT_TRUE(plic.SeipPending());
 
-    // Reading IIR reports THRE (0xC2 with FIFO enabled) and clears `thre_ip_`.
-    EXPECT_EQ(plic.Read(kPlicSClaim, 4), 10ULL);
-    EXPECT_EQ(uart.Read(2ULL, 1), 0xC2ULL);
-    EXPECT_EQ(uart.Read(2ULL, 1), 0xC1ULL);
-    plic.Write(kPlicSClaim, 4, 10ULL);
-    EXPECT_FALSE(plic.SeipPending());
+  // Reading IIR reports THRE (0xC2 with FIFO enabled) and clears `thre_ip_`.
+  EXPECT_EQ(plic.Read(kPlicSClaim, 4), 10ULL);
+  EXPECT_EQ(uart.Read(2ULL, 1), 0xC2ULL);
+  EXPECT_EQ(uart.Read(2ULL, 1), 0xC1ULL);
+  plic.Write(kPlicSClaim, 4, 10ULL);
+  EXPECT_FALSE(plic.SeipPending());
 
-    // Writing THR invokes TX callback and raises TX-empty interrupt.
-    uart.Write(0ULL, 1, 'H');
-    ASSERT_EQ(tx_bytes.size(), 1U);
-    EXPECT_EQ(tx_bytes[0], static_cast<uint8_t>('H'));
-    EXPECT_TRUE(plic.SeipPending());
+  // Writing THR invokes TX callback and raises TX-empty interrupt.
+  uart.Write(0ULL, 1, 'H');
+  ASSERT_EQ(tx_bytes.size(), 1U);
+  EXPECT_EQ(tx_bytes[0], static_cast<uint8_t>('H'));
+  EXPECT_TRUE(plic.SeipPending());
 
-    EXPECT_EQ(plic.Read(kPlicSClaim, 4), 10ULL);
-    EXPECT_EQ(uart.Read(2ULL, 1), 0xC2ULL);
-    plic.Write(kPlicSClaim, 4, 10ULL);
-    EXPECT_FALSE(plic.SeipPending());
+  EXPECT_EQ(plic.Read(kPlicSClaim, 4), 10ULL);
+  EXPECT_EQ(uart.Read(2ULL, 1), 0xC2ULL);
+  plic.Write(kPlicSClaim, 4, 10ULL);
+  EXPECT_FALSE(plic.SeipPending());
 
-    // `push_rx_byte` sets LSR.DR, raises IRQ 10, and reading RBR returns the byte.
-    uart.PushRxByte('x');
-    uart.PushRxByte('y');
-    EXPECT_EQ(uart.Read(5ULL, 1) & 0x01ULL, 0x01ULL);
-    EXPECT_TRUE(plic.SeipPending());
-    EXPECT_EQ(uart.Read(2ULL, 1), 0xC4ULL);  // RX Data Available (0x04) | FIFO (0xC0).
+  // `push_rx_byte` sets LSR.DR, raises IRQ 10, and reading RBR returns the byte.
+  uart.PushRxByte('x');
+  uart.PushRxByte('y');
+  EXPECT_EQ(uart.Read(5ULL, 1) & 0x01ULL, 0x01ULL);
+  EXPECT_TRUE(plic.SeipPending());
+  EXPECT_EQ(uart.Read(2ULL, 1), 0xC4ULL);  // RX Data Available (0x04) | FIFO (0xC0).
 
-    EXPECT_EQ(plic.Read(kPlicSClaim, 4), 10ULL);
-    EXPECT_EQ(uart.Read(0ULL, 1), static_cast<uint64_t>('x'));
-    EXPECT_EQ(uart.Read(5ULL, 1) & 0x01ULL, 0x01ULL);
+  EXPECT_EQ(plic.Read(kPlicSClaim, 4), 10ULL);
+  EXPECT_EQ(uart.Read(0ULL, 1), static_cast<uint64_t>('x'));
+  EXPECT_EQ(uart.Read(5ULL, 1) & 0x01ULL, 0x01ULL);
 
-    // Complete while `'y'` is still in RX FIFO -> level-triggered re-assertion.
-    plic.Write(kPlicSClaim, 4, 10ULL);
-    EXPECT_TRUE(plic.SeipPending());
+  // Complete while `'y'` is still in RX FIFO -> level-triggered re-assertion.
+  plic.Write(kPlicSClaim, 4, 10ULL);
+  EXPECT_TRUE(plic.SeipPending());
 
-    EXPECT_EQ(plic.Read(kPlicSClaim, 4), 10ULL);
-    EXPECT_EQ(uart.Read(0ULL, 1), static_cast<uint64_t>('y'));
-    EXPECT_EQ(uart.Read(5ULL, 1) & 0x01ULL, 0x00ULL);
-    EXPECT_EQ(uart.Read(2ULL, 1), 0xC1ULL);
-    plic.Write(kPlicSClaim, 4, 10ULL);
-    EXPECT_FALSE(plic.SeipPending());
+  EXPECT_EQ(plic.Read(kPlicSClaim, 4), 10ULL);
+  EXPECT_EQ(uart.Read(0ULL, 1), static_cast<uint64_t>('y'));
+  EXPECT_EQ(uart.Read(5ULL, 1) & 0x01ULL, 0x00ULL);
+  EXPECT_EQ(uart.Read(2ULL, 1), 0xC1ULL);
+  plic.Write(kPlicSClaim, 4, 10ULL);
+  EXPECT_FALSE(plic.SeipPending());
 }
 
 TEST(DevicesTest, VirtioBlkMmioV2HandshakeSectorRoundTripAndCodePageHook) {
-    constexpr uint64_t kDramBase = 0x8000'0000ULL;
-    constexpr size_t kDramSize = 128ULL * 1024ULL;
-    AddressSpace bus(kDramBase, kDramSize);
+  constexpr uint64_t kDramBase = 0x8000'0000ULL;
+  constexpr size_t kDramSize = 128ULL * 1024ULL;
+  AddressSpace bus(kDramBase, kDramSize);
 
-    Plic plic;
-    plic.Write(1ULL * 4ULL, 4, 1ULL);
-    plic.Write(kPlicSEnableBase, 4, 1ULL << 1);
-    plic.Write(kPlicSThreshold, 4, 0ULL);
+  Plic plic;
+  plic.Write(1ULL * 4ULL, 4, 1ULL);
+  plic.Write(kPlicSEnableBase, 4, 1ULL << 1);
+  plic.Write(kPlicSThreshold, 4, 0ULL);
 
-    std::vector<uint64_t> invalidated_code_pages;
-    VirtioBlk blk(bus, plic, 1U,
-                  [&](uint64_t page_paddr) { invalidated_code_pages.push_back(page_paddr); });
-    blk.AttachMemoryImage(std::vector<uint8_t>(64ULL * 1024ULL, 0U));
+  std::vector<uint64_t> invalidated_code_pages;
+  VirtioBlk blk(bus, plic, 1U,
+                [&](uint64_t page_paddr) { invalidated_code_pages.push_back(page_paddr); });
+  blk.AttachMemoryImage(std::vector<uint8_t>(64ULL * 1024ULL, 0U));
 
-    // Verify VirtIO-MMIO v2 identity and disk capacity registers.
-    EXPECT_EQ(blk.Read(kVirtioMagicValue, 4), 0x74726976ULL);
-    EXPECT_EQ(blk.Read(kVirtioVersion, 4), 2ULL);
-    EXPECT_EQ(blk.Read(kVirtioDeviceId, 4), 2ULL);
-    EXPECT_EQ(blk.Read(kVirtioVendorId, 4), 0x554D4551ULL);
-    EXPECT_EQ(blk.Read(kVirtioConfigGen, 4), 0ULL);
-    EXPECT_EQ(blk.Read(kVirtioConfigCapacity, 8), (64ULL * 1024ULL) / 512ULL);
+  // Verify VirtIO-MMIO v2 identity and disk capacity registers.
+  EXPECT_EQ(blk.Read(kVirtioMagicValue, 4), 0x74726976ULL);
+  EXPECT_EQ(blk.Read(kVirtioVersion, 4), 2ULL);
+  EXPECT_EQ(blk.Read(kVirtioDeviceId, 4), 2ULL);
+  EXPECT_EQ(blk.Read(kVirtioVendorId, 4), 0x554D4551ULL);
+  EXPECT_EQ(blk.Read(kVirtioConfigGen, 4), 0ULL);
+  EXPECT_EQ(blk.Read(kVirtioConfigCapacity, 8), (64ULL * 1024ULL) / 512ULL);
 
-    constexpr uint32_t kQueueNum = 8U;
-    constexpr uint64_t kDescPaddr = kDramBase + 0x0000ULL;
-    constexpr uint64_t kAvailPaddr = kDramBase + 0x1000ULL;
-    constexpr uint64_t kUsedPaddr = kDramBase + 0x2000ULL;
-    constexpr uint64_t kReqPaddr = kDramBase + 0x3000ULL;
-    constexpr uint64_t kWriteBufPaddr = kDramBase + 0x4000ULL;
-    constexpr uint64_t kReadBufPaddr = kDramBase + 0x5000ULL;
-    constexpr uint64_t kStatusPaddr = kDramBase + 0x6000ULL;
+  constexpr uint32_t kQueueNum = 8U;
+  constexpr uint64_t kDescPaddr = kDramBase + 0x0000ULL;
+  constexpr uint64_t kAvailPaddr = kDramBase + 0x1000ULL;
+  constexpr uint64_t kUsedPaddr = kDramBase + 0x2000ULL;
+  constexpr uint64_t kReqPaddr = kDramBase + 0x3000ULL;
+  constexpr uint64_t kWriteBufPaddr = kDramBase + 0x4000ULL;
+  constexpr uint64_t kReadBufPaddr = kDramBase + 0x5000ULL;
+  constexpr uint64_t kStatusPaddr = kDramBase + 0x6000ULL;
 
-    SetupVirtioV2Queue(blk, kQueueNum, kDescPaddr, kAvailPaddr, kUsedPaddr);
+  SetupVirtioV2Queue(blk, kQueueNum, kDescPaddr, kAvailPaddr, kUsedPaddr);
 
-    // Prepare 1024-byte deterministic payload for sector 5 write.
-    std::array<uint8_t, 1024> expected{};
-    for (size_t i = 0; i < expected.size(); ++i) {
-        expected[i] = static_cast<uint8_t>((i * 37U + 13U) & 0xFFU);
-    }
-    uint8_t* write_ptr = bus.DramHostPtr(kWriteBufPaddr, expected.size());
-    ASSERT_NE(write_ptr, nullptr);
-    std::memcpy(write_ptr, expected.data(), expected.size());
+  // Prepare 1024-byte deterministic payload for sector 5 write.
+  std::array<uint8_t, 1024> expected{};
+  for (size_t i = 0; i < expected.size(); ++i) {
+    expected[i] = static_cast<uint8_t>((i * 37U + 13U) & 0xFFU);
+  }
+  uint8_t* write_ptr = bus.DramHostPtr(kWriteBufPaddr, expected.size());
+  ASSERT_NE(write_ptr, nullptr);
+  std::memcpy(write_ptr, expected.data(), expected.size());
 
-    // Submit 3-descriptor write request (VIRTIO_BLK_T_OUT = 1) at sector 5.
-    WriteVirtioBlkReq(bus, kReqPaddr, kVirtioBlkTOut, 5ULL);
-    ASSERT_TRUE(bus.WritePhys(kStatusPaddr, 1, 0xFFULL));
-    WriteVirtqDesc(bus, kDescPaddr, 0U, kReqPaddr, 16U, kVirtqDescFlagNext, 1U);
-    WriteVirtqDesc(bus, kDescPaddr, 1U, kWriteBufPaddr, 1024U, kVirtqDescFlagNext, 2U);
-    WriteVirtqDesc(bus, kDescPaddr, 2U, kStatusPaddr, 1U, kVirtqDescFlagWrite, 0U);
+  // Submit 3-descriptor write request (VIRTIO_BLK_T_OUT = 1) at sector 5.
+  WriteVirtioBlkReq(bus, kReqPaddr, kVirtioBlkTOut, 5ULL);
+  ASSERT_TRUE(bus.WritePhys(kStatusPaddr, 1, 0xFFULL));
+  WriteVirtqDesc(bus, kDescPaddr, 0U, kReqPaddr, 16U, kVirtqDescFlagNext, 1U);
+  WriteVirtqDesc(bus, kDescPaddr, 1U, kWriteBufPaddr, 1024U, kVirtqDescFlagNext, 2U);
+  WriteVirtqDesc(bus, kDescPaddr, 2U, kStatusPaddr, 1U, kVirtqDescFlagWrite, 0U);
 
-    WriteDramU16(bus, kAvailPaddr + 4ULL, 0U);  // avail.ring[0] = head 0.
-    WriteDramU16(bus, kAvailPaddr + 2ULL, 1U);  // avail.idx = 1.
-    blk.Write(kVirtioQueueNotify, 4, 0U);
+  WriteDramU16(bus, kAvailPaddr + 4ULL, 0U);  // avail.ring[0] = head 0.
+  WriteDramU16(bus, kAvailPaddr + 2ULL, 1U);  // avail.idx = 1.
+  blk.Write(kVirtioQueueNotify, 4, 0U);
 
-    EXPECT_EQ(blk.Read(kVirtioInterruptStatus, 4), 1ULL);
-    EXPECT_TRUE(plic.SeipPending());
-    EXPECT_EQ(ReadDramU16(bus, kUsedPaddr + 2ULL), 1U);
-    EXPECT_EQ(ReadDramU32(bus, kUsedPaddr + 4ULL), 0U);
-    EXPECT_EQ(ReadDramU32(bus, kUsedPaddr + 8ULL), 1U);
-    EXPECT_EQ(ReadDramU8(bus, kStatusPaddr), kVirtioBlkSOk);
-    EXPECT_TRUE(invalidated_code_pages.empty());
+  EXPECT_EQ(blk.Read(kVirtioInterruptStatus, 4), 1ULL);
+  EXPECT_TRUE(plic.SeipPending());
+  EXPECT_EQ(ReadDramU16(bus, kUsedPaddr + 2ULL), 1U);
+  EXPECT_EQ(ReadDramU32(bus, kUsedPaddr + 4ULL), 0U);
+  EXPECT_EQ(ReadDramU32(bus, kUsedPaddr + 8ULL), 1U);
+  EXPECT_EQ(ReadDramU8(bus, kStatusPaddr), kVirtioBlkSOk);
+  EXPECT_TRUE(invalidated_code_pages.empty());
 
-    EXPECT_EQ(plic.Read(kPlicSClaim, 4), 1ULL);
-    blk.Write(kVirtioInterruptAck, 4, 1ULL);
-    EXPECT_EQ(blk.Read(kVirtioInterruptStatus, 4), 0ULL);
-    plic.Write(kPlicSClaim, 4, 1ULL);
-    EXPECT_FALSE(plic.SeipPending());
+  EXPECT_EQ(plic.Read(kPlicSClaim, 4), 1ULL);
+  blk.Write(kVirtioInterruptAck, 4, 1ULL);
+  EXPECT_EQ(blk.Read(kVirtioInterruptStatus, 4), 0ULL);
+  plic.Write(kPlicSClaim, 4, 1ULL);
+  EXPECT_FALSE(plic.SeipPending());
 
-    // Mark destination buffer page as a compiled JIT code page before DMA read-in.
-    bus.MarkCodePage(kReadBufPaddr);
+  // Mark destination buffer page as a compiled JIT code page before DMA read-in.
+  bus.MarkCodePage(kReadBufPaddr);
 
-    // Submit 3-descriptor read request (VIRTIO_BLK_T_IN = 0) at sector 5.
-    WriteVirtioBlkReq(bus, kReqPaddr, kVirtioBlkTIn, 5ULL);
-    ASSERT_TRUE(bus.WritePhys(kStatusPaddr, 1, 0xFFULL));
-    WriteVirtqDesc(bus, kDescPaddr, 0U, kReqPaddr, 16U, kVirtqDescFlagNext, 1U);
-    WriteVirtqDesc(bus, kDescPaddr, 1U, kReadBufPaddr, 1024U,
-                   kVirtqDescFlagNext | kVirtqDescFlagWrite, 2U);
-    WriteVirtqDesc(bus, kDescPaddr, 2U, kStatusPaddr, 1U, kVirtqDescFlagWrite, 0U);
+  // Submit 3-descriptor read request (VIRTIO_BLK_T_IN = 0) at sector 5.
+  WriteVirtioBlkReq(bus, kReqPaddr, kVirtioBlkTIn, 5ULL);
+  ASSERT_TRUE(bus.WritePhys(kStatusPaddr, 1, 0xFFULL));
+  WriteVirtqDesc(bus, kDescPaddr, 0U, kReqPaddr, 16U, kVirtqDescFlagNext, 1U);
+  WriteVirtqDesc(bus, kDescPaddr, 1U, kReadBufPaddr, 1024U,
+                 kVirtqDescFlagNext | kVirtqDescFlagWrite, 2U);
+  WriteVirtqDesc(bus, kDescPaddr, 2U, kStatusPaddr, 1U, kVirtqDescFlagWrite, 0U);
 
-    WriteDramU16(bus, kAvailPaddr + 6ULL, 0U);  // avail.ring[1] = head 0.
-    WriteDramU16(bus, kAvailPaddr + 2ULL, 2U);  // avail.idx = 2.
-    blk.Write(kVirtioQueueNotify, 4, 0U);
+  WriteDramU16(bus, kAvailPaddr + 6ULL, 0U);  // avail.ring[1] = head 0.
+  WriteDramU16(bus, kAvailPaddr + 2ULL, 2U);  // avail.idx = 2.
+  blk.Write(kVirtioQueueNotify, 4, 0U);
 
-    EXPECT_EQ(blk.Read(kVirtioInterruptStatus, 4), 1ULL);
-    EXPECT_TRUE(plic.SeipPending());
-    EXPECT_EQ(ReadDramU16(bus, kUsedPaddr + 2ULL), 2U);
-    EXPECT_EQ(ReadDramU32(bus, kUsedPaddr + 12ULL), 0U);
-    EXPECT_EQ(ReadDramU32(bus, kUsedPaddr + 16ULL), 1025U);
-    EXPECT_EQ(ReadDramU8(bus, kStatusPaddr), kVirtioBlkSOk);
+  EXPECT_EQ(blk.Read(kVirtioInterruptStatus, 4), 1ULL);
+  EXPECT_TRUE(plic.SeipPending());
+  EXPECT_EQ(ReadDramU16(bus, kUsedPaddr + 2ULL), 2U);
+  EXPECT_EQ(ReadDramU32(bus, kUsedPaddr + 12ULL), 0U);
+  EXPECT_EQ(ReadDramU32(bus, kUsedPaddr + 16ULL), 1025U);
+  EXPECT_EQ(ReadDramU8(bus, kStatusPaddr), kVirtioBlkSOk);
 
-    const uint8_t* read_ptr = bus.DramHostPtr(kReadBufPaddr, expected.size());
-    ASSERT_NE(read_ptr, nullptr);
-    EXPECT_EQ(std::memcmp(read_ptr, expected.data(), expected.size()), 0);
-    ASSERT_EQ(invalidated_code_pages.size(), 1U);
-    EXPECT_EQ(invalidated_code_pages[0], kReadBufPaddr & ~kPageMask);
+  const uint8_t* read_ptr = bus.DramHostPtr(kReadBufPaddr, expected.size());
+  ASSERT_NE(read_ptr, nullptr);
+  EXPECT_EQ(std::memcmp(read_ptr, expected.data(), expected.size()), 0);
+  ASSERT_EQ(invalidated_code_pages.size(), 1U);
+  EXPECT_EQ(invalidated_code_pages[0], kReadBufPaddr & ~kPageMask);
 
-    // ACK + COMPLETE clears PLIC IRQ 1.
-    EXPECT_EQ(plic.Read(kPlicSClaim, 4), 1ULL);
-    blk.Write(kVirtioInterruptAck, 4, 1ULL);
-    EXPECT_EQ(blk.Read(kVirtioInterruptStatus, 4), 0ULL);
-    plic.Write(kPlicSClaim, 4, 1ULL);
-    EXPECT_FALSE(plic.SeipPending());
+  // ACK + COMPLETE clears PLIC IRQ 1.
+  EXPECT_EQ(plic.Read(kPlicSClaim, 4), 1ULL);
+  blk.Write(kVirtioInterruptAck, 4, 1ULL);
+  EXPECT_EQ(blk.Read(kVirtioInterruptStatus, 4), 0ULL);
+  plic.Write(kPlicSClaim, 4, 1ULL);
+  EXPECT_FALSE(plic.SeipPending());
 
-    // Flush, out-of-range IOERR, unsupported op, and Status=0 device reset.
-    WriteVirtioBlkReq(bus, kReqPaddr, kVirtioBlkTFlush, 0ULL);
-    ASSERT_TRUE(bus.WritePhys(kStatusPaddr, 1, 0xFFULL));
-    WriteVirtqDesc(bus, kDescPaddr, 0U, kReqPaddr, 16U, kVirtqDescFlagNext, 1U);
-    WriteVirtqDesc(bus, kDescPaddr, 1U, kStatusPaddr, 1U, kVirtqDescFlagWrite, 0U);
-    WriteDramU16(bus, kAvailPaddr + 8ULL, 0U);
-    WriteDramU16(bus, kAvailPaddr + 2ULL, 3U);
-    blk.Write(kVirtioQueueNotify, 4, 0U);
-    EXPECT_EQ(ReadDramU8(bus, kStatusPaddr), kVirtioBlkSOk);
+  // Flush, out-of-range IOERR, unsupported op, and Status=0 device reset.
+  WriteVirtioBlkReq(bus, kReqPaddr, kVirtioBlkTFlush, 0ULL);
+  ASSERT_TRUE(bus.WritePhys(kStatusPaddr, 1, 0xFFULL));
+  WriteVirtqDesc(bus, kDescPaddr, 0U, kReqPaddr, 16U, kVirtqDescFlagNext, 1U);
+  WriteVirtqDesc(bus, kDescPaddr, 1U, kStatusPaddr, 1U, kVirtqDescFlagWrite, 0U);
+  WriteDramU16(bus, kAvailPaddr + 8ULL, 0U);
+  WriteDramU16(bus, kAvailPaddr + 2ULL, 3U);
+  blk.Write(kVirtioQueueNotify, 4, 0U);
+  EXPECT_EQ(ReadDramU8(bus, kStatusPaddr), kVirtioBlkSOk);
 
-    WriteVirtioBlkReq(bus, kReqPaddr, kVirtioBlkTIn, 128ULL);  // Beyond 128-sector disk.
-    ASSERT_TRUE(bus.WritePhys(kStatusPaddr, 1, 0xFFULL));
-    WriteVirtqDesc(bus, kDescPaddr, 0U, kReqPaddr, 16U, kVirtqDescFlagNext, 1U);
-    WriteVirtqDesc(bus, kDescPaddr, 1U, kReadBufPaddr + kPageSize, 512U,
-                   kVirtqDescFlagNext | kVirtqDescFlagWrite, 2U);
-    WriteVirtqDesc(bus, kDescPaddr, 2U, kStatusPaddr, 1U, kVirtqDescFlagWrite, 0U);
-    WriteDramU16(bus, kAvailPaddr + 10ULL, 0U);
-    WriteDramU16(bus, kAvailPaddr + 2ULL, 4U);
-    blk.Write(kVirtioQueueNotify, 4, 0U);
-    EXPECT_EQ(ReadDramU8(bus, kStatusPaddr), kVirtioBlkSIoErr);
+  WriteVirtioBlkReq(bus, kReqPaddr, kVirtioBlkTIn, 128ULL);  // Beyond 128-sector disk.
+  ASSERT_TRUE(bus.WritePhys(kStatusPaddr, 1, 0xFFULL));
+  WriteVirtqDesc(bus, kDescPaddr, 0U, kReqPaddr, 16U, kVirtqDescFlagNext, 1U);
+  WriteVirtqDesc(bus, kDescPaddr, 1U, kReadBufPaddr + kPageSize, 512U,
+                 kVirtqDescFlagNext | kVirtqDescFlagWrite, 2U);
+  WriteVirtqDesc(bus, kDescPaddr, 2U, kStatusPaddr, 1U, kVirtqDescFlagWrite, 0U);
+  WriteDramU16(bus, kAvailPaddr + 10ULL, 0U);
+  WriteDramU16(bus, kAvailPaddr + 2ULL, 4U);
+  blk.Write(kVirtioQueueNotify, 4, 0U);
+  EXPECT_EQ(ReadDramU8(bus, kStatusPaddr), kVirtioBlkSIoErr);
 
-    WriteVirtioBlkReq(bus, kReqPaddr, 99U, 0ULL);
-    ASSERT_TRUE(bus.WritePhys(kStatusPaddr, 1, 0xFFULL));
-    WriteVirtqDesc(bus, kDescPaddr, 0U, kReqPaddr, 16U, kVirtqDescFlagNext, 1U);
-    WriteVirtqDesc(bus, kDescPaddr, 1U, kStatusPaddr, 1U, kVirtqDescFlagWrite, 0U);
-    WriteDramU16(bus, kAvailPaddr + 12ULL, 0U);
-    WriteDramU16(bus, kAvailPaddr + 2ULL, 5U);
-    blk.Write(kVirtioQueueNotify, 4, 0U);
-    EXPECT_EQ(ReadDramU8(bus, kStatusPaddr), kVirtioBlkSUnsupp);
+  WriteVirtioBlkReq(bus, kReqPaddr, 99U, 0ULL);
+  ASSERT_TRUE(bus.WritePhys(kStatusPaddr, 1, 0xFFULL));
+  WriteVirtqDesc(bus, kDescPaddr, 0U, kReqPaddr, 16U, kVirtqDescFlagNext, 1U);
+  WriteVirtqDesc(bus, kDescPaddr, 1U, kStatusPaddr, 1U, kVirtqDescFlagWrite, 0U);
+  WriteDramU16(bus, kAvailPaddr + 12ULL, 0U);
+  WriteDramU16(bus, kAvailPaddr + 2ULL, 5U);
+  blk.Write(kVirtioQueueNotify, 4, 0U);
+  EXPECT_EQ(ReadDramU8(bus, kStatusPaddr), kVirtioBlkSUnsupp);
 
-    // Writing Status = 0 resets device state and clears PLIC IRQ line.
-    blk.Write(kVirtioStatus, 4, 0U);
-    EXPECT_EQ(blk.Read(kVirtioStatus, 4), 0ULL);
-    EXPECT_EQ(blk.Read(kVirtioInterruptStatus, 4), 0ULL);
-    EXPECT_FALSE(plic.SeipPending());
+  // Writing Status = 0 resets device state and clears PLIC IRQ line.
+  blk.Write(kVirtioStatus, 4, 0U);
+  EXPECT_EQ(blk.Read(kVirtioStatus, 4), 0ULL);
+  EXPECT_EQ(blk.Read(kVirtioInterruptStatus, 4), 0ULL);
+  EXPECT_FALSE(plic.SeipPending());
 }
 
 TEST(DevicesTest, VirtioBlkFileBackedImagePersistence) {
-    namespace fs = std::filesystem;
-    const fs::path temp_path = fs::temp_directory_path() / "prism_rv_test_virtio_blk_disk.img";
-    std::error_code ec;
-    fs::remove(temp_path, ec);
+  namespace fs = std::filesystem;
+  const fs::path temp_path = fs::temp_directory_path() / "prism_rv_test_virtio_blk_disk.img";
+  std::error_code ec;
+  fs::remove(temp_path, ec);
 
-    {
-        std::ofstream create_file(temp_path, std::ios::binary | std::ios::trunc);
-        ASSERT_TRUE(create_file.is_open());
-        std::vector<uint8_t> zeros(8192U, 0U);
-        create_file.write(reinterpret_cast<const char*>(zeros.data()),
-                          static_cast<std::streamsize>(zeros.size()));
-        ASSERT_TRUE(create_file.good());
+  {
+    std::ofstream create_file(temp_path, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(create_file.is_open());
+    std::vector<uint8_t> zeros(8192U, 0U);
+    create_file.write(reinterpret_cast<const char*>(zeros.data()),
+                      static_cast<std::streamsize>(zeros.size()));
+    ASSERT_TRUE(create_file.good());
+  }
+
+  constexpr uint64_t kDramBase = 0x8000'0000ULL;
+  AddressSpace bus(kDramBase, 64ULL * 1024ULL);
+  Plic plic;
+
+  constexpr uint64_t kDescPaddr = kDramBase + 0x0000ULL;
+  constexpr uint64_t kAvailPaddr = kDramBase + 0x1000ULL;
+  constexpr uint64_t kUsedPaddr = kDramBase + 0x2000ULL;
+  constexpr uint64_t kReqPaddr = kDramBase + 0x3000ULL;
+  constexpr uint64_t kBufPaddr = kDramBase + 0x4000ULL;
+  constexpr uint64_t kStatusPaddr = kDramBase + 0x5000ULL;
+
+  // Phase 1: write 512 bytes to sector 3 on file-backed disk.
+  {
+    VirtioBlk blk(bus, plic);
+    EXPECT_FALSE(
+        blk.AttachImage((fs::temp_directory_path() / "nonexistent_prism_img.bin").string()));
+    ASSERT_TRUE(blk.AttachImage(temp_path.string()));
+    EXPECT_EQ(blk.Read(kVirtioConfigCapacity, 8), 16ULL);
+
+    SetupVirtioV2Queue(blk, 8U, kDescPaddr, kAvailPaddr, kUsedPaddr);
+    uint8_t* buf = bus.DramHostPtr(kBufPaddr, 512U);
+    ASSERT_NE(buf, nullptr);
+    for (size_t i = 0; i < 512U; ++i) {
+      buf[i] = static_cast<uint8_t>(0xE0U ^ (i & 0xFFU));
     }
 
-    constexpr uint64_t kDramBase = 0x8000'0000ULL;
-    AddressSpace bus(kDramBase, 64ULL * 1024ULL);
-    Plic plic;
+    WriteVirtioBlkReq(bus, kReqPaddr, kVirtioBlkTOut, 3ULL);
+    ASSERT_TRUE(bus.WritePhys(kStatusPaddr, 1, 0xFFULL));
+    WriteVirtqDesc(bus, kDescPaddr, 0U, kReqPaddr, 16U, kVirtqDescFlagNext, 1U);
+    WriteVirtqDesc(bus, kDescPaddr, 1U, kBufPaddr, 512U, kVirtqDescFlagNext, 2U);
+    WriteVirtqDesc(bus, kDescPaddr, 2U, kStatusPaddr, 1U, kVirtqDescFlagWrite, 0U);
+    WriteDramU16(bus, kAvailPaddr + 4ULL, 0U);
+    WriteDramU16(bus, kAvailPaddr + 2ULL, 1U);
+    blk.Write(kVirtioQueueNotify, 4, 0U);
+    EXPECT_EQ(ReadDramU8(bus, kStatusPaddr), kVirtioBlkSOk);
+  }
 
-    constexpr uint64_t kDescPaddr = kDramBase + 0x0000ULL;
-    constexpr uint64_t kAvailPaddr = kDramBase + 0x1000ULL;
-    constexpr uint64_t kUsedPaddr = kDramBase + 0x2000ULL;
-    constexpr uint64_t kReqPaddr = kDramBase + 0x3000ULL;
-    constexpr uint64_t kBufPaddr = kDramBase + 0x4000ULL;
-    constexpr uint64_t kStatusPaddr = kDramBase + 0x5000ULL;
+  // Phase 2: re-open the same file in a fresh VirtioBlk and verify persisted bytes.
+  {
+    AddressSpace bus2(kDramBase, 64ULL * 1024ULL);
+    Plic plic2;
+    VirtioBlk blk2(bus2, plic2);
+    ASSERT_TRUE(blk2.AttachImage(temp_path.string()));
 
-    // Phase 1: write 512 bytes to sector 3 on file-backed disk.
-    {
-        VirtioBlk blk(bus, plic);
-        EXPECT_FALSE(
-            blk.AttachImage((fs::temp_directory_path() / "nonexistent_prism_img.bin").string()));
-        ASSERT_TRUE(blk.AttachImage(temp_path.string()));
-        EXPECT_EQ(blk.Read(kVirtioConfigCapacity, 8), 16ULL);
+    SetupVirtioV2Queue(blk2, 8U, kDescPaddr, kAvailPaddr, kUsedPaddr);
+    WriteVirtioBlkReq(bus2, kReqPaddr, kVirtioBlkTIn, 3ULL);
+    ASSERT_TRUE(bus2.WritePhys(kStatusPaddr, 1, 0xFFULL));
+    WriteVirtqDesc(bus2, kDescPaddr, 0U, kReqPaddr, 16U, kVirtqDescFlagNext, 1U);
+    WriteVirtqDesc(bus2, kDescPaddr, 1U, kBufPaddr, 512U, kVirtqDescFlagNext | kVirtqDescFlagWrite,
+                   2U);
+    WriteVirtqDesc(bus2, kDescPaddr, 2U, kStatusPaddr, 1U, kVirtqDescFlagWrite, 0U);
+    WriteDramU16(bus2, kAvailPaddr + 4ULL, 0U);
+    WriteDramU16(bus2, kAvailPaddr + 2ULL, 1U);
+    blk2.Write(kVirtioQueueNotify, 4, 0U);
+    EXPECT_EQ(ReadDramU8(bus2, kStatusPaddr), kVirtioBlkSOk);
 
-        SetupVirtioV2Queue(blk, 8U, kDescPaddr, kAvailPaddr, kUsedPaddr);
-        uint8_t* buf = bus.DramHostPtr(kBufPaddr, 512U);
-        ASSERT_NE(buf, nullptr);
-        for (size_t i = 0; i < 512U; ++i) {
-            buf[i] = static_cast<uint8_t>(0xE0U ^ (i & 0xFFU));
-        }
-
-        WriteVirtioBlkReq(bus, kReqPaddr, kVirtioBlkTOut, 3ULL);
-        ASSERT_TRUE(bus.WritePhys(kStatusPaddr, 1, 0xFFULL));
-        WriteVirtqDesc(bus, kDescPaddr, 0U, kReqPaddr, 16U, kVirtqDescFlagNext, 1U);
-        WriteVirtqDesc(bus, kDescPaddr, 1U, kBufPaddr, 512U, kVirtqDescFlagNext, 2U);
-        WriteVirtqDesc(bus, kDescPaddr, 2U, kStatusPaddr, 1U, kVirtqDescFlagWrite, 0U);
-        WriteDramU16(bus, kAvailPaddr + 4ULL, 0U);
-        WriteDramU16(bus, kAvailPaddr + 2ULL, 1U);
-        blk.Write(kVirtioQueueNotify, 4, 0U);
-        EXPECT_EQ(ReadDramU8(bus, kStatusPaddr), kVirtioBlkSOk);
+    const uint8_t* buf2 = bus2.DramHostPtr(kBufPaddr, 512U);
+    ASSERT_NE(buf2, nullptr);
+    for (size_t i = 0; i < 512U; ++i) {
+      EXPECT_EQ(buf2[i], static_cast<uint8_t>(0xE0U ^ (i & 0xFFU)));
     }
+  }
 
-    // Phase 2: re-open the same file in a fresh VirtioBlk and verify persisted bytes.
-    {
-        AddressSpace bus2(kDramBase, 64ULL * 1024ULL);
-        Plic plic2;
-        VirtioBlk blk2(bus2, plic2);
-        ASSERT_TRUE(blk2.AttachImage(temp_path.string()));
-
-        SetupVirtioV2Queue(blk2, 8U, kDescPaddr, kAvailPaddr, kUsedPaddr);
-        WriteVirtioBlkReq(bus2, kReqPaddr, kVirtioBlkTIn, 3ULL);
-        ASSERT_TRUE(bus2.WritePhys(kStatusPaddr, 1, 0xFFULL));
-        WriteVirtqDesc(bus2, kDescPaddr, 0U, kReqPaddr, 16U, kVirtqDescFlagNext, 1U);
-        WriteVirtqDesc(bus2, kDescPaddr, 1U, kBufPaddr, 512U,
-                       kVirtqDescFlagNext | kVirtqDescFlagWrite, 2U);
-        WriteVirtqDesc(bus2, kDescPaddr, 2U, kStatusPaddr, 1U, kVirtqDescFlagWrite, 0U);
-        WriteDramU16(bus2, kAvailPaddr + 4ULL, 0U);
-        WriteDramU16(bus2, kAvailPaddr + 2ULL, 1U);
-        blk2.Write(kVirtioQueueNotify, 4, 0U);
-        EXPECT_EQ(ReadDramU8(bus2, kStatusPaddr), kVirtioBlkSOk);
-
-        const uint8_t* buf2 = bus2.DramHostPtr(kBufPaddr, 512U);
-        ASSERT_NE(buf2, nullptr);
-        for (size_t i = 0; i < 512U; ++i) {
-            EXPECT_EQ(buf2[i], static_cast<uint8_t>(0xE0U ^ (i & 0xFFU)));
-        }
-    }
-
-    fs::remove(temp_path, ec);
+  fs::remove(temp_path, ec);
 }
 
 TEST(DevicesTest, CrossPageDmaCodePageInvalidationAndAddressSpaceMmioDispatch) {
-    constexpr uint64_t kDramBase = 0x8000'0000ULL;
-    AddressSpace bus(kDramBase, 64ULL * 1024ULL);
-    Clint clint;
-    Plic plic;
-    Uart16550 uart(plic, Uart16550::kDefaultIrq);
+  constexpr uint64_t kDramBase = 0x8000'0000ULL;
+  AddressSpace bus(kDramBase, 64ULL * 1024ULL);
+  Clint clint;
+  Plic plic;
+  Uart16550 uart(plic, Uart16550::kDefaultIrq);
 
-    std::vector<uint64_t> invalidated_pages;
-    VirtioBlk blk(bus, plic, VirtioBlk::kDefaultIrq,
-                  [&](uint64_t page) { invalidated_pages.push_back(page); });
-    blk.AttachMemoryImage(std::vector<uint8_t>(16ULL * 1024ULL, 0U));
+  std::vector<uint64_t> invalidated_pages;
+  VirtioBlk blk(bus, plic, VirtioBlk::kDefaultIrq,
+                [&](uint64_t page) { invalidated_pages.push_back(page); });
+  blk.AttachMemoryImage(std::vector<uint8_t>(16ULL * 1024ULL, 0U));
 
-    ASSERT_TRUE(bus.RegisterMmio(Clint::kBaseAddr, Clint::kSize, &clint).IsOk());
-    ASSERT_TRUE(bus.RegisterMmio(Plic::kBaseAddr, Plic::kSize, &plic).IsOk());
-    ASSERT_TRUE(bus.RegisterMmio(Uart16550::kBaseAddr, Uart16550::kSize, &uart).IsOk());
-    ASSERT_TRUE(bus.RegisterMmio(VirtioBlk::kBaseAddr, VirtioBlk::kSize, &blk).IsOk());
+  ASSERT_TRUE(bus.RegisterMmio(Clint::kBaseAddr, Clint::kSize, &clint).IsOk());
+  ASSERT_TRUE(bus.RegisterMmio(Plic::kBaseAddr, Plic::kSize, &plic).IsOk());
+  ASSERT_TRUE(bus.RegisterMmio(Uart16550::kBaseAddr, Uart16550::kSize, &uart).IsOk());
+  ASSERT_TRUE(bus.RegisterMmio(VirtioBlk::kBaseAddr, VirtioBlk::kSize, &blk).IsOk());
 
-    // Verify bus MMIO dispatch across all 4 QEMU `virt` devices.
-    uint64_t val = 0;
-    ASSERT_TRUE(bus.WritePhys(Clint::kBaseAddr + Clint::kMtimecmpOffset, 8, 50ULL));
-    ASSERT_TRUE(bus.ReadPhys(Clint::kBaseAddr + Clint::kMtimecmpOffset, 8, val));
-    EXPECT_EQ(val, 50ULL);
+  // Verify bus MMIO dispatch across all 4 QEMU `virt` devices.
+  uint64_t val = 0;
+  ASSERT_TRUE(bus.WritePhys(Clint::kBaseAddr + Clint::kMtimecmpOffset, 8, 50ULL));
+  ASSERT_TRUE(bus.ReadPhys(Clint::kBaseAddr + Clint::kMtimecmpOffset, 8, val));
+  EXPECT_EQ(val, 50ULL);
 
-    ASSERT_TRUE(bus.WritePhys(Plic::kBaseAddr + 4ULL, 4, 2ULL));
-    ASSERT_TRUE(bus.ReadPhys(Plic::kBaseAddr + 4ULL, 4, val));
-    EXPECT_EQ(val, 2ULL);
+  ASSERT_TRUE(bus.WritePhys(Plic::kBaseAddr + 4ULL, 4, 2ULL));
+  ASSERT_TRUE(bus.ReadPhys(Plic::kBaseAddr + 4ULL, 4, val));
+  EXPECT_EQ(val, 2ULL);
 
-    std::string uart_out;
-    uart.SetTxCallback([&](uint8_t byte) { uart_out.push_back(static_cast<char>(byte)); });
-    ASSERT_TRUE(bus.WritePhys(Uart16550::kBaseAddr + Uart16550::kRegRbrThrDll, 1, 'O'));
-    ASSERT_TRUE(bus.WritePhys(Uart16550::kBaseAddr + Uart16550::kRegRbrThrDll, 1, 'K'));
-    EXPECT_EQ(uart_out, "OK");
+  std::string uart_out;
+  uart.SetTxCallback([&](uint8_t byte) { uart_out.push_back(static_cast<char>(byte)); });
+  ASSERT_TRUE(bus.WritePhys(Uart16550::kBaseAddr + Uart16550::kRegRbrThrDll, 1, 'O'));
+  ASSERT_TRUE(bus.WritePhys(Uart16550::kBaseAddr + Uart16550::kRegRbrThrDll, 1, 'K'));
+  EXPECT_EQ(uart_out, "OK");
 
-    ASSERT_TRUE(bus.ReadPhys(VirtioBlk::kBaseAddr + VirtioBlk::kRegMagicValue, 4, val));
-    EXPECT_EQ(val, VirtioBlk::kMagicValue);
+  ASSERT_TRUE(bus.ReadPhys(VirtioBlk::kBaseAddr + VirtioBlk::kRegMagicValue, 4, val));
+  EXPECT_EQ(val, VirtioBlk::kMagicValue);
 
-    // Scatter-gather write (2 x 512 B) + cross-page DMA read spanning `[0x80005E00, 0x80006200)`.
-    constexpr uint64_t kDescPaddr = kDramBase + 0x0000ULL;
-    constexpr uint64_t kAvailPaddr = kDramBase + 0x1000ULL;
-    constexpr uint64_t kUsedPaddr = kDramBase + 0x2000ULL;
-    constexpr uint64_t kReqPaddr = kDramBase + 0x3000ULL;
-    constexpr uint64_t kSgPart1Paddr = kDramBase + 0x4000ULL;
-    constexpr uint64_t kSgPart2Paddr = kDramBase + 0x4800ULL;
-    constexpr uint64_t kCrossPageReadPaddr = kDramBase + 0x5E00ULL;
-    constexpr uint64_t kStatusPaddr = kDramBase + 0x7000ULL;
+  // Scatter-gather write (2 x 512 B) + cross-page DMA read spanning `[0x80005E00, 0x80006200)`.
+  constexpr uint64_t kDescPaddr = kDramBase + 0x0000ULL;
+  constexpr uint64_t kAvailPaddr = kDramBase + 0x1000ULL;
+  constexpr uint64_t kUsedPaddr = kDramBase + 0x2000ULL;
+  constexpr uint64_t kReqPaddr = kDramBase + 0x3000ULL;
+  constexpr uint64_t kSgPart1Paddr = kDramBase + 0x4000ULL;
+  constexpr uint64_t kSgPart2Paddr = kDramBase + 0x4800ULL;
+  constexpr uint64_t kCrossPageReadPaddr = kDramBase + 0x5E00ULL;
+  constexpr uint64_t kStatusPaddr = kDramBase + 0x7000ULL;
 
-    SetupVirtioV2Queue(blk, 8U, kDescPaddr, kAvailPaddr, kUsedPaddr);
+  SetupVirtioV2Queue(blk, 8U, kDescPaddr, kAvailPaddr, kUsedPaddr);
 
-    uint8_t* part1 = bus.DramHostPtr(kSgPart1Paddr, 512U);
-    uint8_t* part2 = bus.DramHostPtr(kSgPart2Paddr, 512U);
-    ASSERT_NE(part1, nullptr);
-    ASSERT_NE(part2, nullptr);
-    for (size_t i = 0; i < 512U; ++i) {
-        part1[i] = static_cast<uint8_t>((i + 0x11U) & 0xFFU);
-        part2[i] = static_cast<uint8_t>((i + 0x77U) & 0xFFU);
-    }
+  uint8_t* part1 = bus.DramHostPtr(kSgPart1Paddr, 512U);
+  uint8_t* part2 = bus.DramHostPtr(kSgPart2Paddr, 512U);
+  ASSERT_NE(part1, nullptr);
+  ASSERT_NE(part2, nullptr);
+  for (size_t i = 0; i < 512U; ++i) {
+    part1[i] = static_cast<uint8_t>((i + 0x11U) & 0xFFU);
+    part2[i] = static_cast<uint8_t>((i + 0x77U) & 0xFFU);
+  }
 
-    WriteVirtioBlkReq(bus, kReqPaddr, kVirtioBlkTOut, 2ULL);
-    ASSERT_TRUE(bus.WritePhys(kStatusPaddr, 1, 0xFFULL));
-    WriteVirtqDesc(bus, kDescPaddr, 0U, kReqPaddr, 16U, kVirtqDescFlagNext, 1U);
-    WriteVirtqDesc(bus, kDescPaddr, 1U, kSgPart1Paddr, 512U, kVirtqDescFlagNext, 2U);
-    WriteVirtqDesc(bus, kDescPaddr, 2U, kSgPart2Paddr, 512U, kVirtqDescFlagNext, 3U);
-    WriteVirtqDesc(bus, kDescPaddr, 3U, kStatusPaddr, 1U, kVirtqDescFlagWrite, 0U);
-    WriteDramU16(bus, kAvailPaddr + 4ULL, 0U);
-    WriteDramU16(bus, kAvailPaddr + 2ULL, 1U);
-    ASSERT_TRUE(bus.WritePhys(VirtioBlk::kBaseAddr + VirtioBlk::kRegQueueNotify, 4, 0ULL));
-    EXPECT_EQ(ReadDramU8(bus, kStatusPaddr), kVirtioBlkSOk);
+  WriteVirtioBlkReq(bus, kReqPaddr, kVirtioBlkTOut, 2ULL);
+  ASSERT_TRUE(bus.WritePhys(kStatusPaddr, 1, 0xFFULL));
+  WriteVirtqDesc(bus, kDescPaddr, 0U, kReqPaddr, 16U, kVirtqDescFlagNext, 1U);
+  WriteVirtqDesc(bus, kDescPaddr, 1U, kSgPart1Paddr, 512U, kVirtqDescFlagNext, 2U);
+  WriteVirtqDesc(bus, kDescPaddr, 2U, kSgPart2Paddr, 512U, kVirtqDescFlagNext, 3U);
+  WriteVirtqDesc(bus, kDescPaddr, 3U, kStatusPaddr, 1U, kVirtqDescFlagWrite, 0U);
+  WriteDramU16(bus, kAvailPaddr + 4ULL, 0U);
+  WriteDramU16(bus, kAvailPaddr + 2ULL, 1U);
+  ASSERT_TRUE(bus.WritePhys(VirtioBlk::kBaseAddr + VirtioBlk::kRegQueueNotify, 4, 0ULL));
+  EXPECT_EQ(ReadDramU8(bus, kStatusPaddr), kVirtioBlkSOk);
 
-    // Mark only the second page (`0x8000_6000`) as a code page; first page (`0x8000_5000`) is data.
-    bus.MarkCodePage(kDramBase + 0x6000ULL);
-    WriteVirtioBlkReq(bus, kReqPaddr, kVirtioBlkTIn, 2ULL);
-    ASSERT_TRUE(bus.WritePhys(kStatusPaddr, 1, 0xFFULL));
-    WriteVirtqDesc(bus, kDescPaddr, 0U, kReqPaddr, 16U, kVirtqDescFlagNext, 1U);
-    WriteVirtqDesc(bus, kDescPaddr, 1U, kCrossPageReadPaddr, 1024U,
-                   kVirtqDescFlagNext | kVirtqDescFlagWrite, 2U);
-    WriteVirtqDesc(bus, kDescPaddr, 2U, kStatusPaddr, 1U, kVirtqDescFlagWrite, 0U);
-    WriteDramU16(bus, kAvailPaddr + 6ULL, 0U);
-    WriteDramU16(bus, kAvailPaddr + 2ULL, 2U);
-    ASSERT_TRUE(bus.WritePhys(VirtioBlk::kBaseAddr + VirtioBlk::kRegQueueNotify, 4, 0ULL));
-    EXPECT_EQ(ReadDramU8(bus, kStatusPaddr), kVirtioBlkSOk);
+  // Mark only the second page (`0x8000_6000`) as a code page; first page (`0x8000_5000`) is data.
+  bus.MarkCodePage(kDramBase + 0x6000ULL);
+  WriteVirtioBlkReq(bus, kReqPaddr, kVirtioBlkTIn, 2ULL);
+  ASSERT_TRUE(bus.WritePhys(kStatusPaddr, 1, 0xFFULL));
+  WriteVirtqDesc(bus, kDescPaddr, 0U, kReqPaddr, 16U, kVirtqDescFlagNext, 1U);
+  WriteVirtqDesc(bus, kDescPaddr, 1U, kCrossPageReadPaddr, 1024U,
+                 kVirtqDescFlagNext | kVirtqDescFlagWrite, 2U);
+  WriteVirtqDesc(bus, kDescPaddr, 2U, kStatusPaddr, 1U, kVirtqDescFlagWrite, 0U);
+  WriteDramU16(bus, kAvailPaddr + 6ULL, 0U);
+  WriteDramU16(bus, kAvailPaddr + 2ULL, 2U);
+  ASSERT_TRUE(bus.WritePhys(VirtioBlk::kBaseAddr + VirtioBlk::kRegQueueNotify, 4, 0ULL));
+  EXPECT_EQ(ReadDramU8(bus, kStatusPaddr), kVirtioBlkSOk);
 
-    const uint8_t* read_back = bus.DramHostPtr(kCrossPageReadPaddr, 1024U);
-    ASSERT_NE(read_back, nullptr);
-    EXPECT_EQ(std::memcmp(read_back, part1, 512U), 0);
-    EXPECT_EQ(std::memcmp(read_back + 512U, part2, 512U), 0);
-    ASSERT_EQ(invalidated_pages.size(), 1U);
-    EXPECT_EQ(invalidated_pages[0], kDramBase + 0x6000ULL);
+  const uint8_t* read_back = bus.DramHostPtr(kCrossPageReadPaddr, 1024U);
+  ASSERT_NE(read_back, nullptr);
+  EXPECT_EQ(std::memcmp(read_back, part1, 512U), 0);
+  EXPECT_EQ(std::memcmp(read_back + 512U, part2, 512U), 0);
+  ASSERT_EQ(invalidated_pages.size(), 1U);
+  EXPECT_EQ(invalidated_pages[0], kDramBase + 0x6000ULL);
 }
 
 TEST(DevicesTest, SifiveTestPoweroffPassFailResetAndRead) {
-    std::vector<int> exit_codes;
-    prism::SifiveTest finisher([&](int code) { exit_codes.push_back(code); });
+  std::vector<int> exit_codes;
+  prism::SifiveTest finisher([&](int code) { exit_codes.push_back(code); });
 
-    // Reads always return 0 (QEMU `sifive_test` behavior).
-    EXPECT_EQ(finisher.Read(0, 4), 0ULL);
-    EXPECT_EQ(finisher.Read(8, 4), 0ULL);
+  // Reads always return 0 (QEMU `sifive_test` behavior).
+  EXPECT_EQ(finisher.Read(0, 4), 0ULL);
+  EXPECT_EQ(finisher.Read(8, 4), 0ULL);
 
-    // Non-zero offset writes are ignored.
-    finisher.Write(4, 4, prism::SifiveTest::kFinisherPass);
-    EXPECT_TRUE(exit_codes.empty());
+  // Non-zero offset writes are ignored.
+  finisher.Write(4, 4, prism::SifiveTest::kFinisherPass);
+  EXPECT_TRUE(exit_codes.empty());
 
-    // PASS (`0x5555`) -> exit code 0.
-    finisher.Write(0, 4, prism::SifiveTest::kFinisherPass);
-    ASSERT_EQ(exit_codes.size(), 1U);
-    EXPECT_EQ(exit_codes[0], 0);
+  // PASS (`0x5555`) -> exit code 0.
+  finisher.Write(0, 4, prism::SifiveTest::kFinisherPass);
+  ASSERT_EQ(exit_codes.size(), 1U);
+  EXPECT_EQ(exit_codes[0], 0);
 
-    // FAIL (`(7 << 16) | 0x3333`) -> exit code 7.
-    finisher.Write(0, 4, (7ULL << 16) | prism::SifiveTest::kFinisherFail);
-    ASSERT_EQ(exit_codes.size(), 2U);
-    EXPECT_EQ(exit_codes[1], 7);
+  // FAIL (`(7 << 16) | 0x3333`) -> exit code 7.
+  finisher.Write(0, 4, (7ULL << 16) | prism::SifiveTest::kFinisherFail);
+  ASSERT_EQ(exit_codes.size(), 2U);
+  EXPECT_EQ(exit_codes[1], 7);
 
-    // FAIL with upper 16 bits zero (`0x3333`) -> non-zero exit code 1.
-    finisher.Write(0, 4, prism::SifiveTest::kFinisherFail);
-    ASSERT_EQ(exit_codes.size(), 3U);
-    EXPECT_EQ(exit_codes[2], 1);
+  // FAIL with upper 16 bits zero (`0x3333`) -> non-zero exit code 1.
+  finisher.Write(0, 4, prism::SifiveTest::kFinisherFail);
+  ASSERT_EQ(exit_codes.size(), 3U);
+  EXPECT_EQ(exit_codes[2], 1);
 
-    // RESET (`0x7777`) -> exit code 0.
-    finisher.Write(0, 4, prism::SifiveTest::kFinisherReset);
-    ASSERT_EQ(exit_codes.size(), 4U);
-    EXPECT_EQ(exit_codes[3], 0);
+  // RESET (`0x7777`) -> exit code 0.
+  finisher.Write(0, 4, prism::SifiveTest::kFinisherReset);
+  ASSERT_EQ(exit_codes.size(), 4U);
+  EXPECT_EQ(exit_codes[3], 0);
 }
 
 }  // namespace
