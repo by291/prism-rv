@@ -73,7 +73,12 @@ enum class GdbStopReason : uint8_t;
 
 // Configuration parameters controlling `Machine` instantiation and execution.
 struct MachineConfig {
-  std::string kernel_path;
+  std::string bios_path;    // Optional M-mode firmware (`opensbi-...-fw_dynamic.bin` / `fw_jump`).
+  std::string kernel_path;  // RV64 ELF64 executable or raw Linux `Image` (with `--bios`).
+  std::string initrd_path;  // Optional Linux `initramfs` (`cpio` / `cpio.gz`, requires `--bios`).
+  std::string
+      cmdline;  // Optional Linux `/chosen/bootargs` (defaults to `console=ttyS0 earlycon=sbi`).
+  std::string dtb_dump_path;  // Optional path to write the generated DTB for inspection.
   std::string disk_path;
   std::string isa_str = "rv64gc_zicntr_sstc";
   size_t ram_mb = 128;

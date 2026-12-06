@@ -17,9 +17,21 @@ int main(int argc, char** argv) {
   prism::MachineConfig cfg;
   std::string exec_mode = "jit";
 
-  app.add_option("--kernel", cfg.kernel_path, "Path to RV64 ELF64 kernel binary")
+  app.add_option("--bios", cfg.bios_path,
+                 "Path to M-mode firmware (OpenSBI fw_dynamic.bin / fw_jump.bin)")
+      ->check(CLI::ExistingFile);
+  app.add_option("--kernel", cfg.kernel_path,
+                 "Path to RV64 ELF64 binary or raw Linux Image (with --bios)")
       ->required()
       ->check(CLI::ExistingFile);
+  app.add_option("--initrd", cfg.initrd_path,
+                 "Path to Linux initramfs archive (cpio / cpio.gz, requires --bios)")
+      ->check(CLI::ExistingFile);
+  app.add_option(
+      "--cmdline", cfg.cmdline,
+      "Kernel command line for DTB /chosen/bootargs (default: console=ttyS0 earlycon=sbi)");
+  app.add_option("--dtb-dump", cfg.dtb_dump_path,
+                 "Optional output path to dump generated DTB binary for inspection");
   app.add_option("--drive", cfg.disk_path, "Path to VirtIO-blk raw disk image")
       ->check(CLI::ExistingFile);
   app.add_option("--ram-mb", cfg.ram_mb, "Guest DRAM size in MiB (default: 128)")

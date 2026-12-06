@@ -17,7 +17,9 @@
 #include <vector>
 
 #include "core/isa_config.hpp"
+#include "core/machine.hpp"
 #include "core/status.hpp"
+#include "devices/sifive_test.hpp"
 #include "loader/boot_loader.hpp"
 #include "loader/fdt_builder.hpp"
 #include "mmu/address_space.hpp"
@@ -289,6 +291,105 @@ TEST(FdtBootTest, LoadFirmwareBootImagesPlacesBiosKernelInitrdDtbAndFwDynamicInf
   auto tiny_res = prism::LoadFirmwareBootImages(req, tiny_bus);
   ASSERT_FALSE(tiny_res.IsOk());
   EXPECT_EQ(tiny_res.GetStatus().Code(), ErrorCode::INVALID_ARGUMENT);
+}
+
+TEST(FdtBootTest, MachineFirmwareBootHandsOffA0A1A2AndExecutesKernel) {
+  const auto tmp_dir = std::filesystem::temp_directory_path();
+  const std::string suffix = std::to_string(::getpid());
+  const auto bios_path = tmp_dir / ("prism_mach_bios_" + suffix + ".bin");
+  const auto kernel_path = tmp_dir / ("prism_mach_kernel_" + suffix + ".bin");
+  const auto initrd_path = tmp_dir / ("prism_mach_initrd_" + suffix + ".cpio");
+
+  struct CleanupGuard {
+    std::vector<std::filesystem::path> paths;
+    ~CleanupGuard() {
+      std::error_code ec;
+      for (const auto& p : paths) {
+        std::filesystem::remove(p, ec);
+      }
+    }
+  } cleanup{{bios_path, kernel_path, initrd_path}};
+
+  // Minimal RV64 mock BIOS at `0x8000'0000`:
+  //   0x00: bne a0, x0, +12    (Hart 1+ jumps to `wfi; j -4` at +12)
+  //   0x04: ld t0, 16(a2)      (Load `fw_dynamic_info.next_addr` == `0x8020'0000`)
+  //   0x08: jalr x0, 0(t0)     (Jump into raw kernel Image)
+  //   0x0C: wfi
+  //   0x10: jal x0, -4
+  const std::array<uint32_t, 5> mock_bios{
+      0x00051663U,  // bne a0 (x10), x0, +12
+      0x01063283U,  // ld t0 (x5), 16(a2/x12)
+      0x00028067U,  // jalr x0, 0(t0)
+      0x10500073U,  // wfi
+      0xFFDFF06FU,  // jal x0, -4
+  };
+
+  // Minimal RV64 mock raw kernel Image at `0x8020'0000`:
+  //   Writes `SifiveTest::kFinisherPass` (`0x5555`) to `0x0010'0000` and spins.
+  const std::array<uint32_t, 5> mock_kernel{
+      0x001002B7U,  // lui t0 (x5), 0x100   -> 0x0010'0000
+      0x00005337U,  // lui t1 (x6), 0x5     -> 0x0000'5000
+      0x55530313U,  // addi t1, t1, 0x555   -> 0x0000'5555
+      0x0062A023U,  // sw t1, 0(t0)
+      0x0000006FU,  // jal x0, 0
+  };
+
+  auto write_u32s = [](const std::filesystem::path& p, const auto& words) {
+    std::ofstream out(p, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(out.is_open());
+    out.write(reinterpret_cast<const char*>(words.data()),
+              static_cast<std::streamsize>(words.size() * sizeof(uint32_t)));
+    ASSERT_TRUE(out.good());
+  };
+  write_u32s(bios_path, mock_bios);
+  write_u32s(kernel_path, mock_kernel);
+  {
+    std::ofstream out(initrd_path, std::ios::binary | std::ios::trunc);
+    const std::string payload = "initramfs-payload";
+    out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+    ASSERT_TRUE(out.good());
+  }
+
+  // 1. `--initrd` without `--bios` must fail cleanly with `INVALID_ARGUMENT`.
+  {
+    prism::MachineConfig bad_cfg{};
+    bad_cfg.kernel_path = kernel_path.string();
+    bad_cfg.initrd_path = initrd_path.string();
+    bad_cfg.ram_mb = 16;
+    bad_cfg.enable_stdin = false;
+    auto bad_res = prism::Machine::Create(bad_cfg);
+    ASSERT_FALSE(bad_res.IsOk());
+    EXPECT_EQ(bad_res.GetStatus().Code(), ErrorCode::INVALID_ARGUMENT);
+  }
+
+  // 2. `--bios` + raw `--kernel` + `--initrd` + `--smp 2` boots with valid a0/a1/a2
+  //    and hands off cleanly to the mock kernel.
+  {
+    prism::MachineConfig cfg{};
+    cfg.bios_path = bios_path.string();
+    cfg.kernel_path = kernel_path.string();
+    cfg.initrd_path = initrd_path.string();
+    cfg.cmdline = "console=ttyS0";
+    cfg.ram_mb = 16;
+    cfg.num_harts = 2U;
+    cfg.enable_stdin = false;
+
+    auto mach_res = prism::Machine::Create(cfg);
+    ASSERT_TRUE(mach_res.IsOk()) << mach_res.GetStatus().Message();
+    auto machine = std::move(mach_res).Value();
+
+    EXPECT_EQ(machine->Cpu(0U).pc, prism::Machine::kDramBase);
+    EXPECT_EQ(machine->Cpu(0U).gpr[10], 0ULL);
+    EXPECT_NE(machine->Cpu(0U).gpr[11], 0ULL);
+    EXPECT_NE(machine->Cpu(0U).gpr[12], 0ULL);
+    EXPECT_EQ(machine->Cpu(1U).gpr[10], 1ULL);
+    EXPECT_EQ(machine->Cpu(1U).gpr[11], machine->Cpu(0U).gpr[11]);
+    EXPECT_EQ(machine->Cpu(1U).gpr[12], machine->Cpu(0U).gpr[12]);
+
+    auto rc = machine->Run();
+    ASSERT_TRUE(rc.IsOk()) << rc.GetStatus().Message();
+    EXPECT_EQ(rc.Value(), 0);
+  }
 }
 
 }  // namespace

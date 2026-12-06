@@ -31,6 +31,7 @@
 #include "debug/gdb_target.hpp"
 #include "ir/ir_interpreter.hpp"
 #include "ir/ir_printer.hpp"
+#include "loader/boot_loader.hpp"
 #include "loader/elf_loader.hpp"
 
 namespace prism {
@@ -466,6 +467,11 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
                          "Machine: --gdb is currently only supported with --smp 1");
   }
 
+  if (cfg.bios_path.empty() && !cfg.initrd_path.empty()) {
+    return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                         "Machine: --initrd requires --bios (OpenSBI firmware)");
+  }
+
   auto dram_bytes_res = ComputeDramBytes(cfg.ram_mb);
   if (!dram_bytes_res.IsOk()) {
     return dram_bytes_res.GetStatus();
@@ -519,12 +525,38 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
                           machine->cfg_.disk_path);
   }
 
-  auto loaded_res = LoadElf64(machine->cfg_.kernel_path, machine->bus_);
-  if (!loaded_res.IsOk()) {
-    return loaded_res.GetStatus();
+  Addr entry_pc = 0;
+  Addr dtb_addr = 0;
+  Addr fw_dynamic_info_addr = 0;
+
+  if (machine->cfg_.bios_path.empty()) {
+    auto loaded_res = LoadElf64(machine->cfg_.kernel_path, machine->bus_);
+    if (!loaded_res.IsOk()) {
+      return loaded_res.GetStatus();
+    }
+    const LoadedElf& loaded = loaded_res.Value();
+    entry_pc = loaded.entry_pc;
+    machine->tohost_addr_ = loaded.tohost_addr;
+  } else {
+    BootLoadRequest boot_req{};
+    boot_req.bios_path = machine->cfg_.bios_path;
+    boot_req.kernel_path = machine->cfg_.kernel_path;
+    boot_req.initrd_path = machine->cfg_.initrd_path;
+    boot_req.cmdline =
+        machine->cfg_.cmdline.empty() ? "console=ttyS0 earlycon=sbi" : machine->cfg_.cmdline;
+    boot_req.dtb_dump_path = machine->cfg_.dtb_dump_path;
+    boot_req.num_harts = cfg.num_harts;
+    boot_req.isa = machine->isa_;
+    boot_req.has_virtio_blk = machine->virtio_blk_.HasImage();
+
+    auto boot_res = LoadFirmwareBootImages(boot_req, machine->bus_);
+    if (!boot_res.IsOk()) {
+      return boot_res.GetStatus();
+    }
+    entry_pc = boot_res.Value().entry_pc;
+    dtb_addr = boot_res.Value().dtb_addr;
+    fw_dynamic_info_addr = boot_res.Value().fw_dynamic_info_addr;
   }
-  const LoadedElf& loaded = loaded_res.Value();
-  machine->tohost_addr_ = loaded.tohost_addr;
 
   const bool smp_mode = (cfg.num_harts > 1U);
   const size_t code_cache_bytes = smp_mode ? kSmpCodeCacheBytes : CodeCache::kDefaultCapacityBytes;
@@ -569,10 +601,12 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
     // queued cross-hart SMC pages and serializes the TB (`exec_budget = 0`)
     // without flushing `CodeCache` on every `userret`.
 
-    hart->cpu.pc = loaded.entry_pc;
+    hart->cpu.pc = entry_pc;
     hart->cpu.priv = PrivMode::MACHINE;
     hart->cpu.mhartid = h;
-    hart->cpu.gpr[10] = h;  // Standard RISC-V boot convention: `a0 = hartid`.
+    hart->cpu.gpr[10] = h;                     // Standard RISC-V boot ABI: `a0 = hartid`.
+    hart->cpu.gpr[11] = dtb_addr;              // `a1 = dtb_paddr` (0 in bare-metal mode).
+    hart->cpu.gpr[12] = fw_dynamic_info_addr;  // `a2 = fw_dynamic_info` (0 in bare-metal mode).
     hart->cpu.tlb_ptr = hart->tlb.Data();
     hart->cpu.machine_ptr = &hart->env;
 
