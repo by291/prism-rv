@@ -40,7 +40,15 @@ int main(int argc, char** argv) {
                  "Maximum guest instructions to execute before halting (0 = unlimited)")
       ->default_val(0);
 
+  bool gdb_nowait = false;
+  app.add_option("--gdb", cfg.gdb_listen,
+                 "Enable GDB remote stub on <port> or <host>:<port> (pauses at entry by default)");
+  app.add_flag("--gdb-nowait", gdb_nowait,
+               "Start running immediately when --gdb is enabled instead of pausing at entry");
+
   CLI11_PARSE(app, argc, argv);
+
+  cfg.gdb_wait = !gdb_nowait;
 
   if (cfg.enable_inline_stats) {
     cfg.print_stats = true;

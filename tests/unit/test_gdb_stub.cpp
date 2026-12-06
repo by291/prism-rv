@@ -4,23 +4,29 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 #include <gtest/gtest.h>
+#include <elfio/elfio.hpp>
 
 #include "core/csr.hpp"
 #include "core/isa_config.hpp"
+#include "core/machine.hpp"
 #include "debug/gdb_rsp.hpp"
 #include "debug/gdb_stub.hpp"
 #include "debug/gdb_target.hpp"
@@ -486,5 +492,332 @@ TEST(GdbStubTest, TcpLoopbackHandlesNoAckCtrlCAndReconnect) {
   EXPECT_EQ(a2, prism::GdbAction::KILL);
   ::close(c2);
 }
+
+// -----------------------------------------------------------------------------
+// In-Process Machine + GdbStub Loopback Tests (JIT & IR_INTERP)
+// -----------------------------------------------------------------------------
+
+namespace {
+
+constexpr uint32_t EncI(int32_t imm12, uint32_t rs1, uint32_t funct3, uint32_t rd,
+                        uint32_t opcode) {
+  return ((static_cast<uint32_t>(imm12) & 0xFFFU) << 20) | ((rs1 & 0x1FU) << 15) |
+         ((funct3 & 0x7U) << 12) | ((rd & 0x1FU) << 7) | (opcode & 0x7FU);
+}
+
+constexpr uint32_t EncS(int32_t imm12, uint32_t rs2, uint32_t rs1, uint32_t funct3,
+                        uint32_t opcode) {
+  const uint32_t u = static_cast<uint32_t>(imm12);
+  return (((u >> 5) & 0x7FU) << 25) | ((rs2 & 0x1FU) << 20) | ((rs1 & 0x1FU) << 15) |
+         ((funct3 & 0x7U) << 12) | ((u & 0x1FU) << 7) | (opcode & 0x7FU);
+}
+
+constexpr uint32_t EncB(int32_t imm13, uint32_t rs2, uint32_t rs1, uint32_t funct3,
+                        uint32_t opcode) {
+  const uint32_t u = static_cast<uint32_t>(imm13);
+  return (((u >> 12) & 1U) << 31) | (((u >> 5) & 0x3FU) << 25) | ((rs2 & 0x1FU) << 20) |
+         ((rs1 & 0x1FU) << 15) | ((funct3 & 0x7U) << 12) | (((u >> 1) & 0xFU) << 8) |
+         (((u >> 11) & 1U) << 7) | (opcode & 0x7FU);
+}
+
+constexpr uint32_t EncU(uint32_t imm20, uint32_t rd, uint32_t opcode) {
+  return ((imm20 & 0xFFFFFU) << 12) | ((rd & 0x1FU) << 7) | (opcode & 0x7FU);
+}
+
+constexpr uint32_t EncJ(int32_t imm21, uint32_t rd, uint32_t opcode) {
+  const uint32_t u = static_cast<uint32_t>(imm21);
+  return (((u >> 20) & 1U) << 31) | (((u >> 1) & 0x3FFU) << 21) | (((u >> 11) & 1U) << 20) |
+         (((u >> 12) & 0xFFU) << 12) | ((rd & 0x1FU) << 7) | (opcode & 0x7FU);
+}
+
+std::string WriteTempRv64Elf(const std::string& name, uint64_t entry_pc,
+                             const std::vector<uint32_t>& insns) {
+  ELFIO::elfio writer;
+  writer.create(ELFIO::ELFCLASS64, ELFIO::ELFDATA2LSB);
+  writer.set_os_abi(ELFIO::ELFOSABI_NONE);
+  writer.set_type(ELFIO::ET_EXEC);
+  writer.set_machine(ELFIO::EM_RISCV);
+  writer.set_entry(entry_pc);
+
+  ELFIO::section* text = writer.sections.add(".text");
+  text->set_type(ELFIO::SHT_PROGBITS);
+  text->set_flags(ELFIO::SHF_ALLOC | ELFIO::SHF_EXECINSTR);
+  text->set_addr_align(4);
+  text->set_address(entry_pc);
+
+  std::vector<char> bytes(insns.size() * 4U);
+  for (size_t i = 0; i < insns.size(); ++i) {
+    const uint32_t w = insns[i];
+    bytes[i * 4U + 0U] = static_cast<char>(w & 0xFFU);
+    bytes[i * 4U + 1U] = static_cast<char>((w >> 8) & 0xFFU);
+    bytes[i * 4U + 2U] = static_cast<char>((w >> 16) & 0xFFU);
+    bytes[i * 4U + 3U] = static_cast<char>((w >> 24) & 0xFFU);
+  }
+  text->set_data(bytes.data(), static_cast<ELFIO::Elf_Word>(bytes.size()));
+
+  ELFIO::segment* seg = writer.segments.add();
+  seg->set_type(ELFIO::PT_LOAD);
+  seg->set_flags(ELFIO::PF_R | ELFIO::PF_X);
+  seg->set_virtual_address(entry_pc);
+  seg->set_physical_address(entry_pc);
+  seg->set_align(0x1000);
+  seg->add_section_index(text->get_index(), text->get_addr_align());
+
+  const std::filesystem::path path =
+      std::filesystem::temp_directory_path() /
+      ("prism_gdb_" + name + "_" + std::to_string(::getpid()) + ".elf");
+  writer.save(path.string());
+  return path.string();
+}
+
+// Tiny synchronous RSP test client talking over loopback TCP.
+class TestRspClient {
+ public:
+  explicit TestRspClient(uint16_t port) {
+    fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd_ < 0) {
+      return;
+    }
+    struct sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (::connect(fd_, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
+      ::close(fd_);
+      fd_ = -1;
+    }
+  }
+
+  ~TestRspClient() {
+    if (fd_ >= 0) {
+      ::close(fd_);
+    }
+  }
+
+  bool Connected() const noexcept { return fd_ >= 0; }
+
+  bool SendRaw(std::string_view data) {
+    size_t sent = 0;
+    while (sent < data.size()) {
+      const ssize_t n = ::send(fd_, data.data() + sent, data.size() - sent, 0);
+      if (n <= 0) {
+        return false;
+      }
+      sent += static_cast<size_t>(n);
+    }
+    return true;
+  }
+
+  bool SendPacket(std::string_view payload) { return SendRaw(EncodePacket(payload)); }
+
+  bool RecvPacket(std::string& out_payload, int timeout_ms = 2000) {
+    for (;;) {
+      while (const auto ev = parser_.PopEvent()) {
+        if (ev->kind == RspEventKind::PACKET) {
+          out_payload = ev->payload;
+          return true;
+        }
+      }
+      struct pollfd pfd{};
+      pfd.fd = fd_;
+      pfd.events = POLLIN;
+      if (::poll(&pfd, 1, timeout_ms) <= 0) {
+        return false;
+      }
+      uint8_t buf[512];
+      const ssize_t n = ::recv(fd_, buf, sizeof(buf), 0);
+      if (n <= 0) {
+        return false;
+      }
+      parser_.Feed({buf, static_cast<size_t>(n)});
+    }
+  }
+
+  bool Exchange(std::string_view payload, std::string& out_reply, int timeout_ms = 2000) {
+    return SendPacket(payload) && RecvPacket(out_reply, timeout_ms);
+  }
+
+ private:
+  int fd_ = -1;
+  RspParser parser_;
+};
+
+}  // namespace
+
+class GdbMachineTest : public ::testing::TestWithParam<prism::MachineConfig::ExecMode> {};
+
+TEST_P(GdbMachineTest, EntryPauseInspectStepBreakpointStepOverAndDetach) {
+  constexpr uint64_t kEntry = 0x8000'0000ULL;
+  // Program:
+  //   +0:  addi x10, x0, 0           (counter = 0)
+  //   +4:  addi x11, x0, 3           (limit = 3)
+  //   +8:  auipc x12, 0              (x12 = 0x8000_0008)
+  //   +12: addi x12, x12, 24         (x12 = 0x8000_0020 = indirect callee)
+  //   +16: addi x10, x10, 1          (loop head)
+  //   +20: jalr x1, 0(x12)           (indirect call to +32; BP #1 here at +20)
+  //   +24: blt  x10, x11, -8         (if x10 < 3 goto +16)
+  //   +28: jal  x0, +12              (goto +40 poweroff)
+  //   +32: addi x13, x13, 10         (indirect callee; BP #2 here at +32)
+  //   +36: jalr x0, 0(x1)            (return to +24)
+  //   +40: lui  x5, 0x100            (SifiveTest MMIO 0x100000)
+  //   +44: lui  x6, 5                (0x5000)
+  //   +48: addi x6, x6, 0x555        (0x5555 = SifiveTest PASS)
+  //   +52: sw   x6, 0(x5)            (clean poweroff exit code 0)
+  const std::vector<uint32_t> insns{
+      EncI(0, 0, 0, 10, 0x13U),    EncI(3, 0, 0, 11, 0x13U),  EncU(0, 12, 0x17U),
+      EncI(24, 12, 0, 12, 0x13U),  EncI(1, 10, 0, 10, 0x13U), EncI(0, 12, 0, 1, 0x67U),
+      EncB(-8, 11, 10, 4, 0x63U),  EncJ(12, 0, 0x6FU),        EncI(10, 13, 0, 13, 0x13U),
+      EncI(0, 1, 0, 0, 0x67U),     EncU(0x100U, 5, 0x37U),    EncU(5U, 6, 0x37U),
+      EncI(0x555, 6, 0, 6, 0x13U), EncS(0, 6, 5, 2, 0x23U),
+  };
+  const std::string elf_path = WriteTempRv64Elf("bp_loop", kEntry, insns);
+
+  prism::MachineConfig cfg;
+  cfg.kernel_path = elf_path;
+  cfg.ram_mb = 8;
+  cfg.exec_mode = GetParam();
+  cfg.enable_stdin = false;
+  cfg.gdb_listen = "127.0.0.1:0";
+  cfg.gdb_wait = true;
+
+  auto machine_res = prism::Machine::Create(cfg);
+  ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
+  auto machine = std::move(machine_res).Value();
+  const uint16_t port = machine->GdbBoundPort();
+  ASSERT_GT(port, 0U);
+
+  prism::Result<int> run_res = 1;
+  std::thread runner([&]() { run_res = machine->Run(); });
+
+  TestRspClient client(port);
+  ASSERT_TRUE(client.Connected());
+
+  std::string reply;
+  ASSERT_TRUE(client.Exchange("QStartNoAckMode", reply));
+  EXPECT_EQ(reply, "OK");
+
+  // Entry pause at `0x8000_0000`.
+  ASSERT_TRUE(client.Exchange("?", reply));
+  EXPECT_EQ(reply, "T05thread:01;");
+  ASSERT_TRUE(client.Exchange("p20", reply));
+  EXPECT_EQ(reply, EncodeRegLe64(kEntry));
+
+  // Single-step 1 instruction: `pc` moves to `0x8000_0004`.
+  ASSERT_TRUE(client.Exchange("s", reply));
+  EXPECT_EQ(reply, "T05thread:01;");
+  ASSERT_TRUE(client.Exchange("p20", reply));
+  EXPECT_EQ(reply, EncodeRegLe64(kEntry + 4ULL));
+
+  // Set breakpoints at `+20` (mid-loop) and `+32` (indirect `jalr` target).
+  ASSERT_TRUE(client.Exchange("Z0,80000014,4", reply));
+  EXPECT_EQ(reply, "OK");
+  ASSERT_TRUE(client.Exchange("Z0,80000020,4", reply));
+  EXPECT_EQ(reply, "OK");
+
+  // Continue -> hit `+20` (`x10 == 1`).
+  ASSERT_TRUE(client.Exchange("c", reply));
+  EXPECT_EQ(reply, "T05swbreak:;thread:01;");
+  ASSERT_TRUE(client.Exchange("p20", reply));
+  EXPECT_EQ(reply, EncodeRegLe64(kEntry + 20ULL));
+  ASSERT_TRUE(client.Exchange("pa", reply));
+  EXPECT_EQ(reply, EncodeRegLe64(1ULL));
+
+  // Continue directly from active BP at `+20` (step-over!) -> indirect `jalr` hits `+32`.
+  ASSERT_TRUE(client.Exchange("c", reply));
+  EXPECT_EQ(reply, "T05swbreak:;thread:01;");
+  ASSERT_TRUE(client.Exchange("p20", reply));
+  EXPECT_EQ(reply, EncodeRegLe64(kEntry + 32ULL));
+
+  // Continue directly from active BP at `+32` -> loops back and hits `+20` again (`x10 == 2`).
+  ASSERT_TRUE(client.Exchange("c", reply));
+  EXPECT_EQ(reply, "T05swbreak:;thread:01;");
+  ASSERT_TRUE(client.Exchange("p20", reply));
+  EXPECT_EQ(reply, EncodeRegLe64(kEntry + 20ULL));
+  ASSERT_TRUE(client.Exchange("pa", reply));
+  EXPECT_EQ(reply, EncodeRegLe64(2ULL));
+
+  // Detach clears breakpoints and lets guest finish cleanly via `SifiveTest`.
+  ASSERT_TRUE(client.Exchange("D", reply));
+  EXPECT_EQ(reply, "OK");
+
+  runner.join();
+  std::filesystem::remove(elf_path);
+
+  ASSERT_TRUE(run_res.IsOk()) << run_res.GetStatus().Message();
+  EXPECT_EQ(run_res.Value(), 0);
+  EXPECT_EQ(machine->Cpu().gpr[10], 3ULL);
+  EXPECT_EQ(machine->Cpu().gpr[13], 30ULL);
+}
+
+TEST_P(GdbMachineTest, CtrlCInterruptsWfiAndSpinLoopAndKillExits) {
+  constexpr uint64_t kEntry = 0x8000'0000ULL;
+  //   +0:  wfi
+  //   +4:  jal x0, -4          (WFI loop)
+  //   +8:  addi x10, x10, 1    (tight spin loop)
+  //   +12: jal x0, -4
+  const std::vector<uint32_t> insns{
+      0x10500073U,
+      EncJ(-4, 0, 0x6FU),
+      EncI(1, 10, 0, 10, 0x13U),
+      EncJ(-4, 0, 0x6FU),
+  };
+  const std::string elf_path = WriteTempRv64Elf("ctrlc_wfi", kEntry, insns);
+
+  prism::MachineConfig cfg;
+  cfg.kernel_path = elf_path;
+  cfg.ram_mb = 8;
+  cfg.exec_mode = GetParam();
+  cfg.enable_stdin = false;
+  cfg.gdb_listen = "127.0.0.1:0";
+  cfg.gdb_wait = true;
+
+  auto machine_res = prism::Machine::Create(cfg);
+  ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
+  auto machine = std::move(machine_res).Value();
+  const uint16_t port = machine->GdbBoundPort();
+
+  prism::Result<int> run_res = 1;
+  std::thread runner([&]() { run_res = machine->Run(); });
+
+  TestRspClient client(port);
+  ASSERT_TRUE(client.Connected());
+
+  std::string reply;
+  ASSERT_TRUE(client.Exchange("QStartNoAckMode", reply));
+  EXPECT_EQ(reply, "OK");
+
+  // 1. Continue into `WFI` loop, wait briefly, interrupt with `Ctrl-C` (`0x03`).
+  ASSERT_TRUE(client.SendPacket("c"));
+  ::usleep(20000);
+  ASSERT_TRUE(client.SendRaw("\x03"));
+  ASSERT_TRUE(client.RecvPacket(reply));
+  EXPECT_EQ(reply, "S02");
+
+  // 2. Redirect `pc` to tight spin loop at `+8`, continue, interrupt with `Ctrl-C`.
+  ASSERT_TRUE(client.Exchange("P20=" + EncodeRegLe64(kEntry + 8ULL), reply));
+  EXPECT_EQ(reply, "OK");
+  ASSERT_TRUE(client.SendPacket("c"));
+  ::usleep(20000);
+  ASSERT_TRUE(client.SendRaw("\x03"));
+  ASSERT_TRUE(client.RecvPacket(reply));
+  EXPECT_EQ(reply, "S02");
+
+  ASSERT_TRUE(client.Exchange("pa", reply));
+  uint64_t spin_count = 0;
+  ASSERT_TRUE(DecodeRegLe64(reply, spin_count));
+  EXPECT_GT(spin_count, 0ULL);
+
+  // 3. Kill (`k`) terminates `Machine::Run()` cleanly with exit code 0.
+  ASSERT_TRUE(client.SendPacket("k"));
+  runner.join();
+  std::filesystem::remove(elf_path);
+
+  ASSERT_TRUE(run_res.IsOk()) << run_res.GetStatus().Message();
+  EXPECT_EQ(run_res.Value(), 0);
+}
+
+INSTANTIATE_TEST_SUITE_P(BothBackends, GdbMachineTest,
+                         ::testing::Values(prism::MachineConfig::ExecMode::JIT,
+                                           prism::MachineConfig::ExecMode::IR_INTERP));
 
 }  // namespace

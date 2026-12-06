@@ -26,6 +26,8 @@
 
 #include "core/trap.hpp"
 #include "debug/disassembler.hpp"
+#include "debug/gdb_stub.hpp"
+#include "debug/gdb_target.hpp"
 #include "ir/ir_interpreter.hpp"
 #include "ir/ir_printer.hpp"
 #include "loader/elf_loader.hpp"
@@ -36,6 +38,7 @@ namespace {
 constexpr uint64_t kDefaultSliceBudget = 4096ULL;
 constexpr uint64_t kHtifSliceBudget = 256ULL;
 constexpr uint64_t kStdinPollInsnInterval = 65536ULL;
+constexpr uint64_t kGdbPollInsnInterval = 65536ULL;
 constexpr uint32_t kMaxJitHopsPerSlice = 256U;
 constexpr uint64_t kStraddlePageOffset = kPageSize - 2ULL;
 
@@ -130,7 +133,224 @@ uint32_t BuildTbFlags(const CsrBank& csrs, const CpuState& cpu, Addr pc) noexcep
   return satp_active | straddle | fs_state | frm_invalid;
 }
 
+void StoreLe64(uint64_t val, std::vector<uint8_t>& out) {
+  out.resize(8U);
+  for (size_t i = 0; i < 8U; ++i) {
+    out[i] = static_cast<uint8_t>((val >> (i * 8U)) & 0xFFULL);
+  }
+}
+
+void StoreLe32(uint32_t val, std::vector<uint8_t>& out) {
+  out.resize(4U);
+  for (size_t i = 0; i < 4U; ++i) {
+    out[i] = static_cast<uint8_t>((val >> (i * 8U)) & 0xFFU);
+  }
+}
+
+uint64_t LoadLe64(std::span<const uint8_t> data) noexcept {
+  uint64_t val = 0;
+  for (size_t i = 0; i < 8U; ++i) {
+    val |= static_cast<uint64_t>(data[i]) << (i * 8U);
+  }
+  return val;
+}
+
+uint32_t LoadLe32(std::span<const uint8_t> data) noexcept {
+  uint32_t val = 0;
+  for (size_t i = 0; i < 4U; ++i) {
+    val |= static_cast<uint32_t>(data[i]) << (i * 8U);
+  }
+  return val;
+}
+
 }  // namespace
+
+// Bridges `GdbStub` to `Machine`'s CPU, CSRs, side-effect-free MMU, and
+// breakpoint sets without exposing `Machine` internals in `gdb_stub.hpp`.
+class Machine::GdbAdapter final : public GdbTarget {
+ public:
+  explicit GdbAdapter(Machine& machine) : machine_(machine) {}
+
+  const IsaConfig& Isa() const noexcept override { return machine_.isa_; }
+
+  std::span<const GdbCsrEntry> CsrList() const noexcept override { return machine_.gdb_csr_list_; }
+
+  bool ReadReg(uint32_t regnum, std::vector<uint8_t>& out) const override {
+    if (regnum < kGdbRegCountGpr) {
+      StoreLe64(machine_.cpu_.gpr[regnum], out);
+      return true;
+    }
+
+    if (regnum == kGdbRegPc) {
+      StoreLe64(machine_.cpu_.pc, out);
+      return true;
+    }
+
+    if (regnum >= kGdbRegFprBase && regnum < kGdbRegFprBase + kGdbRegCountFpr) {
+      if (!machine_.isa_.Has(IsaExt::F)) {
+        return false;
+      }
+      const uint64_t raw = machine_.cpu_.fpr[regnum - kGdbRegFprBase];
+      if (machine_.isa_.Has(IsaExt::D)) {
+        StoreLe64(raw, out);
+      } else {
+        StoreLe32(static_cast<uint32_t>(raw), out);
+      }
+      return true;
+    }
+
+    if (regnum == kGdbRegPriv) {
+      StoreLe64(static_cast<uint64_t>(machine_.cpu_.priv), out);
+      return true;
+    }
+
+    if (regnum > kGdbRegCsrBase && regnum < kGdbRegCsrBase + CsrBank::kCsrSpaceSize) {
+      const uint16_t addr = static_cast<uint16_t>(regnum - kGdbRegCsrBase);
+      const CsrResult res = machine_.csrs_.DebugRead(addr, machine_.cpu_);
+      if (!res.ok) {
+        return false;
+      }
+      StoreLe64(res.value, out);
+      return true;
+    }
+
+    return false;
+  }
+
+  bool WriteReg(uint32_t regnum, std::span<const uint8_t> data) override {
+    if (regnum == 0U) {
+      return data.size() == 8U;  // `x0` is architecturally hardwired to zero.
+    }
+
+    if (regnum < kGdbRegCountGpr) {
+      if (data.size() != 8U) {
+        return false;
+      }
+      machine_.cpu_.gpr[regnum] = LoadLe64(data);
+      return true;
+    }
+
+    if (regnum == kGdbRegPc) {
+      if (data.size() != 8U) {
+        return false;
+      }
+      machine_.cpu_.pc = LoadLe64(data);
+      machine_.env_.wfi_requested = false;
+      return true;
+    }
+
+    if (regnum >= kGdbRegFprBase && regnum < kGdbRegFprBase + kGdbRegCountFpr) {
+      if (!machine_.isa_.Has(IsaExt::F)) {
+        return false;
+      }
+      const size_t idx = regnum - kGdbRegFprBase;
+      if (machine_.isa_.Has(IsaExt::D)) {
+        if (data.size() != 8U) {
+          return false;
+        }
+        machine_.cpu_.fpr[idx] = LoadLe64(data);
+      } else {
+        if (data.size() != 4U) {
+          return false;
+        }
+        // NaN-box single-precision writes into 64-bit FPR storage.
+        machine_.cpu_.fpr[idx] = 0xFFFF'FFFF'0000'0000ULL | static_cast<uint64_t>(LoadLe32(data));
+      }
+      if (machine_.csrs_.MarkFsDirty()) {
+        machine_.FlushVaddrJit();
+      }
+      return true;
+    }
+
+    if (regnum == kGdbRegPriv) {
+      if (data.size() != 8U) {
+        return false;
+      }
+      const uint64_t val = LoadLe64(data);
+      if (val != static_cast<uint64_t>(PrivMode::USER) &&
+          val != static_cast<uint64_t>(PrivMode::SUPERVISOR) &&
+          val != static_cast<uint64_t>(PrivMode::MACHINE)) {
+        return false;
+      }
+      if (val == static_cast<uint64_t>(PrivMode::SUPERVISOR) && !machine_.isa_.HasSupervisor()) {
+        return false;
+      }
+      machine_.cpu_.priv = static_cast<PrivMode>(val);
+      machine_.tlb_.FlushAll();
+      machine_.FlushVaddrJit();
+      return true;
+    }
+
+    if (regnum > kGdbRegCsrBase && regnum < kGdbRegCsrBase + CsrBank::kCsrSpaceSize) {
+      if (data.size() != 8U) {
+        return false;
+      }
+      const uint16_t addr = static_cast<uint16_t>(regnum - kGdbRegCsrBase);
+      bool context_changed = false;
+      if (!machine_.csrs_.DebugWrite(addr, machine_.cpu_, LoadLe64(data), context_changed)) {
+        return false;
+      }
+      if (context_changed) {
+        machine_.tlb_.FlushAll();
+        machine_.FlushVaddrJit();
+      }
+      return true;
+    }
+
+    return false;
+  }
+
+  bool ReadMemory(Addr vaddr, size_t len, std::vector<uint8_t>& out) const override {
+    out.resize(len);
+    if (len == 0U) {
+      return true;
+    }
+    return machine_.mmu_.DebugRead(machine_.cpu_, machine_.csrs_, vaddr, len, out.data());
+  }
+
+  bool WriteMemory(Addr vaddr, std::span<const uint8_t> data) override {
+    if (data.empty()) {
+      return true;
+    }
+    return machine_.mmu_.DebugWrite(machine_.cpu_, machine_.csrs_, vaddr, data.size(), data.data());
+  }
+
+  bool AddBreakpoint(Addr vaddr, bool is_hw) override {
+    auto& specific = is_hw ? machine_.hw_breakpoints_ : machine_.sw_breakpoints_;
+    specific.insert(vaddr);
+    const bool newly_added = machine_.all_breakpoints_.insert(vaddr).second;
+    if (newly_added) {
+      // Flush cached multi-instruction TBs so no previously compiled block
+      // spans across `vaddr` or chains directly into it.
+      machine_.FlushAllJit();
+    }
+    return true;
+  }
+
+  bool RemoveBreakpoint(Addr vaddr, bool is_hw) override {
+    auto& specific = is_hw ? machine_.hw_breakpoints_ : machine_.sw_breakpoints_;
+    specific.erase(vaddr);
+    if (!machine_.sw_breakpoints_.contains(vaddr) && !machine_.hw_breakpoints_.contains(vaddr)) {
+      if (machine_.all_breakpoints_.erase(vaddr) > 0U) {
+        machine_.FlushAllJit();
+      }
+    }
+    return true;
+  }
+
+  void ClearAllBreakpoints() override {
+    const bool had_any = !machine_.all_breakpoints_.empty();
+    machine_.sw_breakpoints_.clear();
+    machine_.hw_breakpoints_.clear();
+    machine_.all_breakpoints_.clear();
+    if (had_any) {
+      machine_.FlushAllJit();
+    }
+  }
+
+ private:
+  Machine& machine_;
+};
 
 Machine::JitState::JitState(Arm64Trampoline tramp, CodeCache cache,
                             const RuntimeHelperTable& helpers, ExecStats* stats,
@@ -264,10 +484,84 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
   machine->cpu_.tlb_ptr = machine->tlb_.Data();
   machine->cpu_.machine_ptr = &machine->env_;
 
+  if (!machine->cfg_.gdb_listen.empty()) {
+    machine->InitGdbCsrList();
+    machine->gdb_adapter_ = std::make_unique<GdbAdapter>(*machine);
+    auto stub_res =
+        GdbStub::Create(machine->cfg_.gdb_listen, *machine->gdb_adapter_, machine->logger_);
+    if (!stub_res.IsOk()) {
+      return stub_res.GetStatus();
+    }
+    machine->gdb_stub_ = std::move(stub_res).Value();
+  }
+
   return machine;
 }
 
 Machine::~Machine() = default;
+
+uint16_t Machine::GdbBoundPort() const noexcept {
+  return gdb_stub_ ? gdb_stub_->BoundPort() : 0U;
+}
+
+void Machine::InitGdbCsrList() {
+  static constexpr std::array<GdbCsrEntry, 37> kCandidateCsrs{{
+      {csr::kFflags, "fflags"},
+      {csr::kFrm, "frm"},
+      {csr::kFcsr, "fcsr"},
+      {csr::kCycle, "cycle"},
+      {csr::kTime, "time"},
+      {csr::kInstret, "instret"},
+      {csr::kSstatus, "sstatus"},
+      {csr::kSie, "sie"},
+      {csr::kStvec, "stvec"},
+      {csr::kScounteren, "scounteren"},
+      {csr::kSenvcfg, "senvcfg"},
+      {csr::kSscratch, "sscratch"},
+      {csr::kSepc, "sepc"},
+      {csr::kScause, "scause"},
+      {csr::kStval, "stval"},
+      {csr::kSip, "sip"},
+      {csr::kStimecmp, "stimecmp"},
+      {csr::kSatp, "satp"},
+      {csr::kMstatus, "mstatus"},
+      {csr::kMisa, "misa"},
+      {csr::kMedeleg, "medeleg"},
+      {csr::kMideleg, "mideleg"},
+      {csr::kMie, "mie"},
+      {csr::kMtvec, "mtvec"},
+      {csr::kMcounteren, "mcounteren"},
+      {csr::kMenvcfg, "menvcfg"},
+      {csr::kMcountinhibit, "mcountinhibit"},
+      {csr::kMscratch, "mscratch"},
+      {csr::kMepc, "mepc"},
+      {csr::kMcause, "mcause"},
+      {csr::kMtval, "mtval"},
+      {csr::kMip, "mip"},
+      {csr::kMcycle, "mcycle"},
+      {csr::kMinstret, "minstret"},
+      {csr::kMhartid, "mhartid"},
+      {csr::kPmpcfg0, "pmpcfg0"},
+      {csr::kPmpcfg2, "pmpcfg2"},
+  }};
+
+  gdb_csr_list_.clear();
+  for (const GdbCsrEntry& entry : kCandidateCsrs) {
+    if (csrs_.DebugRead(entry.addr, cpu_).ok) {
+      gdb_csr_list_.push_back(entry);
+    }
+  }
+}
+
+GdbStopReason Machine::BreakpointStopReason(Addr pc) const noexcept {
+  if (sw_breakpoints_.contains(pc)) {
+    return GdbStopReason::SW_BREAK;
+  }
+  if (hw_breakpoints_.contains(pc)) {
+    return GdbStopReason::HW_BREAK;
+  }
+  return GdbStopReason::TRAP;
+}
 
 void Machine::ConfigureTracing() {
   if (cfg_.trace_channels.empty()) {
@@ -446,16 +740,54 @@ bool Machine::HandleWfiIdle(bool tty_active) {
   }
 
   const bool can_poll_stdin = cfg_.enable_stdin && !stdin_eof_;
-  if (!can_poll_stdin && next_timer == std::numeric_limits<uint64_t>::max()) {
+  const int gdb_fd = gdb_stub_ ? gdb_stub_->PollFd() : -1;
+  if (!can_poll_stdin && gdb_fd < 0 && next_timer == std::numeric_limits<uint64_t>::max()) {
     logger_->warn("WFI executed with no enabled timers or stdin source; halting");
     return false;
   }
 
-  if (can_poll_stdin) {
+  if (can_poll_stdin || gdb_fd >= 0) {
     const int timeout_ms = (next_timer == std::numeric_limits<uint64_t>::max()) ? 20 : 2;
-    if (PollStdin(timeout_ms, tty_active)) {
+
+    if (gdb_fd >= 0) {
+      // Multiplex `stdin` and the GDB socket inside one `poll()` call so
+      // `Ctrl-C` (`0x03`) or a late attach breaks out of `WFI` immediately.
+      struct pollfd pfds[2]{};
+      nfds_t nfds = 0;
+      int stdin_idx = -1;
+      int gdb_idx = -1;
+
+      if (can_poll_stdin) {
+        stdin_idx = static_cast<int>(nfds);
+        pfds[nfds].fd = STDIN_FILENO;
+        pfds[nfds].events = POLLIN;
+        ++nfds;
+      }
+
+      gdb_idx = static_cast<int>(nfds);
+      pfds[nfds].fd = gdb_fd;
+      pfds[nfds].events = POLLIN;
+      ++nfds;
+
+      const int ready = ::poll(pfds, nfds, timeout_ms);
+      if (ready > 0) {
+        if (gdb_idx >= 0 && (pfds[gdb_idx].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+          if (gdb_stub_->PollRunning()) {
+            gdb_wfi_interrupted_ = true;
+            env_.wfi_requested = false;
+            return true;
+          }
+        }
+        if (stdin_idx >= 0 && (pfds[stdin_idx].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+          if (PollStdin(/*timeout_ms=*/0, tty_active)) {
+            return false;
+          }
+        }
+      }
+    } else if (PollStdin(timeout_ms, tty_active)) {
       return false;
     }
+
     SyncIrqLines();
     if ((csrs_.EffectiveMip() & csrs_.Mie()) != 0ULL) {
       env_.wfi_requested = false;
@@ -489,8 +821,10 @@ void Machine::RaiseImmediateTrap(const TrapCause& trap) {
   }
 }
 
-void Machine::RunIrInterpStep() {
-  const IrBlock block = translator_.TranslateBlock(cpu_, csrs_, mmu_, cpu_.pc);
+void Machine::RunIrInterpStep(uint32_t max_insns_override) {
+  const auto* bps = all_breakpoints_.empty() ? nullptr : &all_breakpoints_;
+  const IrBlock block =
+      translator_.TranslateBlock(cpu_, csrs_, mmu_, cpu_.pc, bps, max_insns_override);
   if (cfg_.dump_ir) {
     logger_->info("[ir] pc=0x{:x}\n{}", block.start_pc, PrintIr(block));
   }
@@ -522,6 +856,13 @@ void Machine::RunIrInterpStep() {
     cpu_.pending_trap = {};
     RaiseImmediateTrap(trap);
   }
+}
+
+bool Machine::StepOneInstruction(int& exit_code) {
+  // Retires exactly one guest instruction via the shared `Translator` IR and
+  // `IrInterpreter` without inserting a throwaway 1-insn TB into `TbCache`.
+  RunIrInterpStep(/*max_insns_override=*/1U);
+  return SyncAfterSlice(1ULL, exit_code);
 }
 
 Result<CompiledTb*> Machine::ResolveTb(Addr pc) {
@@ -574,7 +915,8 @@ Result<CompiledTb*> Machine::ResolveTb(Addr pc) {
     }
   }
 
-  const IrBlock block = translator_.TranslateBlock(cpu_, csrs_, mmu_, pc);
+  const auto* bps = all_breakpoints_.empty() ? nullptr : &all_breakpoints_;
+  const IrBlock block = translator_.TranslateBlock(cpu_, csrs_, mmu_, pc, bps);
   if (cfg_.dump_ir) {
     logger_->info("[ir] pc=0x{:x}\n{}", pc, PrintIr(block));
   }
@@ -646,6 +988,11 @@ Status Machine::RunJitSlice(uint64_t slice_budget) {
       break;
     }
 
+    if (!all_breakpoints_.empty() && all_breakpoints_.contains(cpu_.pc)) {
+      gdb_hit_bp_ = true;
+      break;
+    }
+
     CompiledTb* tb = next_tb;
     next_tb = nullptr;
     if (tb == nullptr) {
@@ -686,6 +1033,13 @@ Status Machine::RunJitSlice(uint64_t slice_budget) {
       // already exhausted so `max_insns`, `tohost`, and pending interrupts run
       // before any speculative fault can fire on `next_pc`.
       if (cpu_.exec_budget <= 0) {
+        break;
+      }
+
+      if (!all_breakpoints_.empty() && all_breakpoints_.contains(cpu_.next_pc)) {
+        // Never compile, cache, or direct-chain a TB starting at a breakpoint PC;
+        // return cleanly to the dispatcher so the breakpoint fires before execution.
+        gdb_hit_bp_ = true;
         break;
       }
 
@@ -833,9 +1187,69 @@ Result<int> Machine::Run() {
   const uint64_t base_slice_budget =
       (cfg_.enable_htif && tohost_addr_.has_value()) ? kHtifSliceBudget : kDefaultSliceBudget;
 
+  bool gdb_stopped = (gdb_stub_ != nullptr && cfg_.gdb_wait);
+  GdbStopReason gdb_stop_reason = GdbStopReason::TRAP;
+  next_gdb_poll_insns_ = stats_.guest_insns + kGdbPollInsnInterval;
+
   for (;;) {
     if (g_sigint_received != 0) {
       break;
+    }
+
+    if (gdb_stub_ != nullptr) {
+      if (gdb_wfi_interrupted_) {
+        gdb_wfi_interrupted_ = false;
+        gdb_stopped = true;
+        gdb_stop_reason = GdbStopReason::INTERRUPT;
+      } else if (!gdb_stopped && stats_.guest_insns >= next_gdb_poll_insns_) {
+        next_gdb_poll_insns_ = stats_.guest_insns + kGdbPollInsnInterval;
+        if (gdb_stub_->PollRunning()) {
+          gdb_stopped = true;
+          gdb_stop_reason = GdbStopReason::INTERRUPT;
+          env_.wfi_requested = false;
+        }
+      }
+
+      if (gdb_stopped) {
+        const GdbAction action = gdb_stub_->ServeUntilResume(
+            gdb_stop_reason, exit_code, []() { return g_sigint_received != 0; });
+        if (action == GdbAction::KILL) {
+          exit_code = 0;
+          break;
+        }
+        if (action == GdbAction::DETACH) {
+          gdb_stopped = false;
+          next_gdb_poll_insns_ = stats_.guest_insns + kGdbPollInsnInterval;
+          continue;
+        }
+        if (action == GdbAction::STEP) {
+          SyncIrqLines();
+          if (DeliverPendingIrq()) {
+            gdb_stop_reason = GdbStopReason::TRAP;
+            continue;
+          }
+          env_.wfi_requested = false;
+          if (StepOneInstruction(exit_code)) {
+            gdb_stub_->NotifyExit(exit_code);
+            break;
+          }
+          gdb_stop_reason = GdbStopReason::TRAP;
+          continue;
+        }
+        if (action == GdbAction::CONTINUE) {
+          // When resuming directly on an active breakpoint without prior removal,
+          // step over instruction #0 once before re-entering full-speed execution.
+          if (!all_breakpoints_.empty() && all_breakpoints_.contains(cpu_.pc)) {
+            env_.wfi_requested = false;
+            if (StepOneInstruction(exit_code)) {
+              gdb_stub_->NotifyExit(exit_code);
+              break;
+            }
+          }
+          gdb_stopped = false;
+          next_gdb_poll_insns_ = stats_.guest_insns + kGdbPollInsnInterval;
+        }
+      }
     }
 
     if (cfg_.enable_stdin && !stdin_eof_ && stats_.guest_insns >= next_stdin_poll_insns_) {
@@ -847,6 +1261,12 @@ Result<int> Machine::Run() {
 
     SyncIrqLines();
     (void)DeliverPendingIrq();
+
+    if (gdb_stub_ != nullptr && !all_breakpoints_.empty() && all_breakpoints_.contains(cpu_.pc)) {
+      gdb_stopped = true;
+      gdb_stop_reason = BreakpointStopReason(cpu_.pc);
+      continue;
+    }
 
     if (env_.wfi_requested) {
       if (!HandleWfiIdle(tty_guard.Active())) {
@@ -864,6 +1284,7 @@ Result<int> Machine::Run() {
     }
 
     if (cfg_.exec_mode == MachineConfig::ExecMode::JIT) {
+      gdb_hit_bp_ = false;
       const Status slice_st = RunJitSlice(slice_budget);
       if (!slice_st.IsOk()) {
         return slice_st;
@@ -871,11 +1292,22 @@ Result<int> Machine::Run() {
       // One JIT slice may execute up to `slice_budget + max_tb_insns` instructions
       // before the target TB's entry `cmp x20, #0; b.le` check fires.
       if (SyncAfterSlice(slice_budget + translator_.MaxTbInsns(), exit_code)) {
+        if (gdb_stub_ != nullptr) {
+          gdb_stub_->NotifyExit(exit_code);
+        }
         break;
+      }
+      if (gdb_hit_bp_) {
+        gdb_hit_bp_ = false;
+        gdb_stopped = true;
+        gdb_stop_reason = BreakpointStopReason(cpu_.pc);
       }
     } else {
       RunIrInterpStep();
       if (SyncAfterSlice(translator_.MaxTbInsns(), exit_code)) {
+        if (gdb_stub_ != nullptr) {
+          gdb_stub_->NotifyExit(exit_code);
+        }
         break;
       }
     }

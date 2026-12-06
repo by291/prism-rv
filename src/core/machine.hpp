@@ -30,7 +30,9 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
+#include <vector>
 
 #include <spdlog/logger.h>
 
@@ -57,6 +59,11 @@
 
 namespace prism {
 
+class GdbStub;
+class GdbTarget;
+struct GdbCsrEntry;
+enum class GdbStopReason : uint8_t;
+
 // Configuration parameters controlling `Machine` instantiation and execution.
 struct MachineConfig {
   std::string kernel_path;
@@ -76,6 +83,12 @@ struct MachineConfig {
   bool enable_htif = false;
   uint64_t max_insns = 0;
   std::string trace_channels;
+
+  // Optional GDB Remote Serial Protocol (RSP) TCP server configuration:
+  // non-empty `gdb_listen` (`<port>` or `<host>:<port>`) enables the stub, and
+  // `gdb_wait` pauses execution at the entry PC until a debugger attaches.
+  std::string gdb_listen;
+  bool gdb_wait = true;
 
   // Optional runtime knobs used by tests and custom embeddings (safe defaults
   // match production CLI behavior).
@@ -101,6 +114,9 @@ class Machine {
 
   const ExecStats& Stats() const noexcept { return stats_; }
   double WallSeconds() const noexcept { return wall_seconds_; }
+
+  // Returns the bound TCP port of the active GDB stub, or `0` if `--gdb` is disabled.
+  uint16_t GdbBoundPort() const noexcept;
 
   Uart16550& Uart() noexcept { return uart_; }
   const CpuState& Cpu() const noexcept { return cpu_; }
@@ -149,11 +165,17 @@ class Machine {
   bool PollStdin(int timeout_ms, bool tty_active);
   bool HandleWfiIdle(bool tty_active);
 
-  void RunIrInterpStep();
+  void RunIrInterpStep(uint32_t max_insns_override = 0);
+  bool StepOneInstruction(int& exit_code);
   Status RunJitSlice(uint64_t slice_budget);
   Result<CompiledTb*> ResolveTb(Addr pc);
   void RaiseImmediateTrap(const TrapCause& trap);
   void PrintStatsSummary() const;
+  GdbStopReason BreakpointStopReason(Addr pc) const noexcept;
+  void InitGdbCsrList();
+
+  class GdbAdapter;
+  friend class GdbAdapter;
 
   MachineConfig cfg_;
   std::shared_ptr<spdlog::logger> logger_;
@@ -178,8 +200,18 @@ class Machine {
   std::unique_ptr<JitState> jit_;
   std::optional<Addr> tohost_addr_;
 
+  std::unique_ptr<GdbAdapter> gdb_adapter_;
+  std::unique_ptr<GdbStub> gdb_stub_;
+  std::vector<GdbCsrEntry> gdb_csr_list_;
+  std::unordered_set<Addr> sw_breakpoints_;
+  std::unordered_set<Addr> hw_breakpoints_;
+  std::unordered_set<Addr> all_breakpoints_;
+  bool gdb_hit_bp_ = false;
+  bool gdb_wfi_interrupted_ = false;
+
   uint64_t last_instret_ = 0;
   uint64_t next_stdin_poll_insns_ = 0;
+  uint64_t next_gdb_poll_insns_ = 0;
   uint64_t tick_remainder_ = 0;
   uint64_t insns_per_tick_ = 1;
   double wall_seconds_ = 0.0;
