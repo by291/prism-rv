@@ -25,6 +25,9 @@
 // 4. All single-precision (`.S`) reads check 64-bit NaN-boxing (`upper32 ==
 //    0xFFFFFFFF`), substituting canonical qNaN `0x7FC00000` if unboxed, and all
 //    `.S` FPR outputs are NaN-boxed (`0xFFFFFFFF00000000 | bits32`).
+// 5. All single/double precision logic is unified via `FpTraits<float>` and
+//    `FpTraits<double>` while preserving `[[gnu::noinline]]` cold SoftFloat
+//    tail-calls so hot hardfloat paths remain zero-frame leaf functions on ARM64.
 // =============================================================================
 
 #include "core/runtime_helpers.hpp"
@@ -52,70 +55,145 @@ static_assert(softfloat_flag_infinite == 0x08U, "DZ flag bit mismatch");
 static_assert(softfloat_flag_invalid == 0x10U, "NV flag bit mismatch");
 
 constexpr uint64_t kNanBoxPrefix = 0xFFFF'FFFF'0000'0000ULL;
-constexpr uint32_t kCanonNanF32Bits = 0x7FC0'0000U;
-constexpr uint64_t kCanonNanF64Bits = 0x7FF8'0000'0000'0000ULL;
-constexpr uint32_t kSignBitF32 = 0x8000'0000U;
-constexpr uint64_t kSignBitF64 = 0x8000'0000'0000'0000ULL;
 
-constexpr uint64_t BoxF32(uint32_t bits) noexcept {
-  return kNanBoxPrefix | static_cast<uint64_t>(bits);
+// Precision traits unifying IEEE-754 bit layout, NaN-boxing, host hardware FPU
+// intrinsics, and Berkeley SoftFloat-3 bindings across `float` and `double`.
+template <typename FloatT>
+struct FpTraits;
+
+template <>
+struct FpTraits<float> {
+  using Bits = uint32_t;
+  using SfType = float32_t;
+
+  static constexpr Bits kSignBit = 0x8000'0000U;
+  static constexpr Bits kExpMask = 0x7F80'0000U;
+  static constexpr Bits kFracMask = 0x007F'FFFFU;
+  static constexpr Bits kQuietBit = 0x0040'0000U;
+  static constexpr Bits kAbsMask = 0x7FFF'FFFFU;
+  static constexpr Bits kCanonNan = 0x7FC0'0000U;
+  static constexpr unsigned kExpShift = 23U;
+  static constexpr Bits kExpAllOnes = 0xFFU;
+
+  static constexpr uint64_t Box(Bits bits) noexcept {
+    return kNanBoxPrefix | static_cast<uint64_t>(bits);
+  }
+
+  // Per RISC-V Unprivileged Spec §12.2, any 64-bit FPR operand whose upper 32
+  // bits are not all 1s is treated as the canonical 32-bit qNaN (`0x7FC00000`).
+  static constexpr Bits Unbox(uint64_t raw) noexcept {
+    return ((raw >> 32) == 0xFFFF'FFFFULL) ? static_cast<uint32_t>(raw) : kCanonNan;
+  }
+
+  static constexpr SfType MakeSf(Bits bits) noexcept { return float32_t{bits}; }
+
+  static inline float HostSqrt(float v) noexcept {
+#if defined(__aarch64__)
+    float res;
+    __asm__("fsqrt %s0, %s1" : "=w"(res) : "w"(v));
+    return res;
+#else
+    return std::sqrt(v);
+#endif
+  }
+
+  static inline float HostFma(float a, float b, float c) noexcept {
+#if defined(__aarch64__)
+    float res;
+    __asm__("fmadd %s0, %s1, %s2, %s3" : "=w"(res) : "w"(a), "w"(b), "w"(c));
+    return res;
+#else
+    return std::fma(a, b, c);
+#endif
+  }
+
+  static Bits SfAdd(SfType a, SfType b) noexcept { return f32_add(a, b).v; }
+  static Bits SfSub(SfType a, SfType b) noexcept { return f32_sub(a, b).v; }
+  static Bits SfMul(SfType a, SfType b) noexcept { return f32_mul(a, b).v; }
+  static Bits SfDiv(SfType a, SfType b) noexcept { return f32_div(a, b).v; }
+  static Bits SfSqrt(SfType a) noexcept { return f32_sqrt(a).v; }
+  static Bits SfMulAdd(SfType a, SfType b, SfType c) noexcept { return f32_mulAdd(a, b, c).v; }
+  static bool SfEq(SfType a, SfType b) noexcept { return f32_eq(a, b); }
+  static bool SfLt(SfType a, SfType b) noexcept { return f32_lt(a, b); }
+  static bool SfLtQuiet(SfType a, SfType b) noexcept { return f32_lt_quiet(a, b); }
+  static bool SfLe(SfType a, SfType b) noexcept { return f32_le(a, b); }
+};
+
+template <>
+struct FpTraits<double> {
+  using Bits = uint64_t;
+  using SfType = float64_t;
+
+  static constexpr Bits kSignBit = 0x8000'0000'0000'0000ULL;
+  static constexpr Bits kExpMask = 0x7FF0'0000'0000'0000ULL;
+  static constexpr Bits kFracMask = 0x000F'FFFF'FFFF'FFFFULL;
+  static constexpr Bits kQuietBit = 0x0008'0000'0000'0000ULL;
+  static constexpr Bits kAbsMask = 0x7FFF'FFFF'FFFF'FFFFULL;
+  static constexpr Bits kCanonNan = 0x7FF8'0000'0000'0000ULL;
+  static constexpr unsigned kExpShift = 52U;
+  static constexpr Bits kExpAllOnes = 0x7FFULL;
+
+  static constexpr uint64_t Box(Bits bits) noexcept { return bits; }
+  static constexpr Bits Unbox(uint64_t raw) noexcept { return raw; }
+  static constexpr SfType MakeSf(Bits bits) noexcept { return float64_t{bits}; }
+
+  static inline double HostSqrt(double v) noexcept {
+#if defined(__aarch64__)
+    double res;
+    __asm__("fsqrt %d0, %d1" : "=w"(res) : "w"(v));
+    return res;
+#else
+    return std::sqrt(v);
+#endif
+  }
+
+  static inline double HostFma(double a, double b, double c) noexcept {
+#if defined(__aarch64__)
+    double res;
+    __asm__("fmadd %d0, %d1, %d2, %d3" : "=w"(res) : "w"(a), "w"(b), "w"(c));
+    return res;
+#else
+    return std::fma(a, b, c);
+#endif
+  }
+
+  static Bits SfAdd(SfType a, SfType b) noexcept { return f64_add(a, b).v; }
+  static Bits SfSub(SfType a, SfType b) noexcept { return f64_sub(a, b).v; }
+  static Bits SfMul(SfType a, SfType b) noexcept { return f64_mul(a, b).v; }
+  static Bits SfDiv(SfType a, SfType b) noexcept { return f64_div(a, b).v; }
+  static Bits SfSqrt(SfType a) noexcept { return f64_sqrt(a).v; }
+  static Bits SfMulAdd(SfType a, SfType b, SfType c) noexcept { return f64_mulAdd(a, b, c).v; }
+  static bool SfEq(SfType a, SfType b) noexcept { return f64_eq(a, b); }
+  static bool SfLt(SfType a, SfType b) noexcept { return f64_lt(a, b); }
+  static bool SfLtQuiet(SfType a, SfType b) noexcept { return f64_lt_quiet(a, b); }
+  static bool SfLe(SfType a, SfType b) noexcept { return f64_le(a, b); }
+};
+
+template <typename T>
+constexpr bool IsNan(typename FpTraits<T>::Bits bits) noexcept {
+  return ((bits & FpTraits<T>::kExpMask) == FpTraits<T>::kExpMask) &&
+         ((bits & FpTraits<T>::kFracMask) != 0U);
 }
 
-// Per RISC-V Unprivileged Spec §12.2, any 64-bit FPR operand whose upper 32 bits
-// are not all 1s is treated as the canonical 32-bit quiet NaN (`0x7FC00000`).
-constexpr uint32_t UnboxF32Bits(uint64_t raw) noexcept {
-  return ((raw >> 32) == 0xFFFF'FFFFULL) ? static_cast<uint32_t>(raw) : kCanonNanF32Bits;
+template <typename T>
+constexpr bool IsSnan(typename FpTraits<T>::Bits bits) noexcept {
+  return IsNan<T>(bits) && ((bits & FpTraits<T>::kQuietBit) == 0U);
 }
 
-constexpr float32_t MakeF32(uint32_t bits) noexcept {
-  return float32_t{bits};
+template <typename T>
+constexpr bool IsFinite(typename FpTraits<T>::Bits bits) noexcept {
+  return (bits & FpTraits<T>::kExpMask) != FpTraits<T>::kExpMask;
 }
 
-constexpr float64_t MakeF64(uint64_t bits) noexcept {
-  return float64_t{bits};
+template <typename T>
+constexpr bool IsNormal(typename FpTraits<T>::Bits bits) noexcept {
+  const auto exp = bits & FpTraits<T>::kExpMask;
+  return exp != 0U && exp != FpTraits<T>::kExpMask;
 }
 
-constexpr bool IsNanF32(uint32_t bits) noexcept {
-  return ((bits & 0x7F80'0000U) == 0x7F80'0000U) && ((bits & 0x007F'FFFFU) != 0U);
-}
-
-constexpr bool IsSnanF32(uint32_t bits) noexcept {
-  return IsNanF32(bits) && ((bits & 0x0040'0000U) == 0U);
-}
-
-constexpr bool IsNanF64(uint64_t bits) noexcept {
-  return ((bits & 0x7FF0'0000'0000'0000ULL) == 0x7FF0'0000'0000'0000ULL) &&
-         ((bits & 0x000F'FFFF'FFFF'FFFFULL) != 0ULL);
-}
-
-constexpr bool IsSnanF64(uint64_t bits) noexcept {
-  return IsNanF64(bits) && ((bits & 0x0008'0000'0000'0000ULL) == 0ULL);
-}
-
-constexpr bool IsFiniteF32(uint32_t bits) noexcept {
-  return (bits & 0x7F80'0000U) != 0x7F80'0000U;
-}
-
-constexpr bool IsNormalF32(uint32_t bits) noexcept {
-  const uint32_t exp = bits & 0x7F80'0000U;
-  return exp != 0U && exp != 0x7F80'0000U;
-}
-
-constexpr bool IsNotNanF32(uint32_t bits) noexcept {
-  return (bits & 0x7FFF'FFFFU) <= 0x7F80'0000U;
-}
-
-constexpr bool IsFiniteF64(uint64_t bits) noexcept {
-  return (bits & 0x7FF0'0000'0000'0000ULL) != 0x7FF0'0000'0000'0000ULL;
-}
-
-constexpr bool IsNormalF64(uint64_t bits) noexcept {
-  const uint64_t exp = bits & 0x7FF0'0000'0000'0000ULL;
-  return exp != 0ULL && exp != 0x7FF0'0000'0000'0000ULL;
-}
-
-constexpr bool IsNotNanF64(uint64_t bits) noexcept {
-  return (bits & 0x7FFF'FFFF'FFFF'FFFFULL) <= 0x7FF0'0000'0000'0000ULL;
+template <typename T>
+constexpr bool IsNotNan(typename FpTraits<T>::Bits bits) noexcept {
+  return (bits & FpTraits<T>::kAbsMask) <= FpTraits<T>::kExpMask;
 }
 
 // QEMU-style hardfloat precondition:
@@ -135,131 +213,55 @@ constexpr bool CanUseHardFloat(uint8_t inst_rm, const CpuState* cpu) noexcept {
   return eff_rm == 0U;
 }
 
-inline float HostSqrtF32(float v) noexcept {
-#if defined(__aarch64__)
-  float res;
-  __asm__("fsqrt %s0, %s1" : "=w"(res) : "w"(v));
-  return res;
-#else
-  return std::sqrt(v);
-#endif
-}
-
-inline double HostSqrtF64(double v) noexcept {
-#if defined(__aarch64__)
-  double res;
-  __asm__("fsqrt %d0, %d1" : "=w"(res) : "w"(v));
-  return res;
-#else
-  return std::sqrt(v);
-#endif
-}
-
-inline float HostFmaF32(float a, float b, float c) noexcept {
-#if defined(__aarch64__)
-  float res;
-  __asm__("fmadd %s0, %s1, %s2, %s3" : "=w"(res) : "w"(a), "w"(b), "w"(c));
-  return res;
-#else
-  return std::fma(a, b, c);
-#endif
-}
-
-inline double HostFmaF64(double a, double b, double c) noexcept {
-#if defined(__aarch64__)
-  double res;
-  __asm__("fmadd %d0, %d1, %d2, %d3" : "=w"(res) : "w"(a), "w"(b), "w"(c));
-  return res;
-#else
-  return std::fma(a, b, c);
-#endif
-}
-
 // Fast-path `FADD`/`FSUB`/`FMUL`/`FDIV`/`FSQRT` on host hardware FPU (`RNE` + `NX == 1`).
-// Returns `true` and writes the exact 32-bit IEEE result to `out` iff no exception
+// Returns `true` and writes the exact IEEE result bits to `out` iff no exception
 // flag other than already-set `NX` could possibly be raised.
-bool TryHardFloatArithF32(FpArithOp op, uint32_t ua, uint32_t ub, uint32_t& out) noexcept {
+template <typename T>
+bool TryHardFloatArith(FpArithOp op, typename FpTraits<T>::Bits ua, typename FpTraits<T>::Bits ub,
+                       typename FpTraits<T>::Bits& out) noexcept {
+  using Traits = FpTraits<T>;
+  using Bits = typename Traits::Bits;
+
   switch (op) {
     case FpArithOp::ADD:
     case FpArithOp::SUB: {
-      if (!IsFiniteF32(ua) || !IsFiniteF32(ub)) {
+      if (!IsFinite<T>(ua) || !IsFinite<T>(ub)) {
         return false;
       }
-      const float fa = std::bit_cast<float>(ua);
-      const float fb = std::bit_cast<float>(ub);
-      const uint32_t res = std::bit_cast<uint32_t>((op == FpArithOp::ADD) ? (fa + fb) : (fa - fb));
-      if (!IsFiniteF32(res)) {
+      const T fa = std::bit_cast<T>(ua);
+      const T fb = std::bit_cast<T>(ub);
+      const Bits res = std::bit_cast<Bits>((op == FpArithOp::ADD) ? (fa + fb) : (fa - fb));
+      if (!IsFinite<T>(res)) {
         return false;  // Overflowed to Inf -> SoftFloat sets `OF`.
       }
       out = res;
       return true;
     }
+
     case FpArithOp::MUL:
     case FpArithOp::DIV: {
-      if (!IsNormalF32(ua) || !IsNormalF32(ub)) {
+      if (!IsNormal<T>(ua) || !IsNormal<T>(ub)) {
         return false;
       }
-      const float fa = std::bit_cast<float>(ua);
-      const float fb = std::bit_cast<float>(ub);
-      const uint32_t res = std::bit_cast<uint32_t>((op == FpArithOp::MUL) ? (fa * fb) : (fa / fb));
-      if (!IsNormalF32(res)) {
+      const T fa = std::bit_cast<T>(ua);
+      const T fb = std::bit_cast<T>(ub);
+      const Bits res = std::bit_cast<Bits>((op == FpArithOp::MUL) ? (fa * fb) : (fa / fb));
+      if (!IsNormal<T>(res)) {
         return false;  // Overflow or subnormal/zero -> SoftFloat checks `OF`/`UF`.
       }
       out = res;
       return true;
     }
+
     case FpArithOp::SQRT: {
       // Positive normal input guarantees a strictly normal result (never `NV`/`OF`/`UF`).
-      if ((ua & kSignBitF32) != 0U || !IsNormalF32(ua)) {
+      if ((ua & Traits::kSignBit) != 0U || !IsNormal<T>(ua)) {
         return false;
       }
-      out = std::bit_cast<uint32_t>(HostSqrtF32(std::bit_cast<float>(ua)));
+      out = std::bit_cast<Bits>(Traits::HostSqrt(std::bit_cast<T>(ua)));
       return true;
     }
-    case FpArithOp::MIN:
-    case FpArithOp::MAX:
-      return false;
-  }
-  return false;
-}
 
-bool TryHardFloatArithF64(FpArithOp op, uint64_t ua, uint64_t ub, uint64_t& out) noexcept {
-  switch (op) {
-    case FpArithOp::ADD:
-    case FpArithOp::SUB: {
-      if (!IsFiniteF64(ua) || !IsFiniteF64(ub)) {
-        return false;
-      }
-      const double fa = std::bit_cast<double>(ua);
-      const double fb = std::bit_cast<double>(ub);
-      const uint64_t res = std::bit_cast<uint64_t>((op == FpArithOp::ADD) ? (fa + fb) : (fa - fb));
-      if (!IsFiniteF64(res)) {
-        return false;
-      }
-      out = res;
-      return true;
-    }
-    case FpArithOp::MUL:
-    case FpArithOp::DIV: {
-      if (!IsNormalF64(ua) || !IsNormalF64(ub)) {
-        return false;
-      }
-      const double fa = std::bit_cast<double>(ua);
-      const double fb = std::bit_cast<double>(ub);
-      const uint64_t res = std::bit_cast<uint64_t>((op == FpArithOp::MUL) ? (fa * fb) : (fa / fb));
-      if (!IsNormalF64(res)) {
-        return false;
-      }
-      out = res;
-      return true;
-    }
-    case FpArithOp::SQRT: {
-      if ((ua & kSignBitF64) != 0ULL || !IsNormalF64(ua)) {
-        return false;
-      }
-      out = std::bit_cast<uint64_t>(HostSqrtF64(std::bit_cast<double>(ua)));
-      return true;
-    }
     case FpArithOp::MIN:
     case FpArithOp::MAX:
       return false;
@@ -339,19 +341,22 @@ void CommitFpEffects(CpuState* cpu, bool writes_fpr) {
   }
 }
 
-// IEEE 754-2008 / RISC-V `FMIN.S` & `FMAX.S`:
+// IEEE 754-2008 / RISC-V `FMIN` & `FMAX` (slow SoftFloat path handling NaNs/sNaNs):
 //   - Any sNaN raises `NV`.
 //   - Two NaNs -> canonical qNaN; one NaN -> the non-NaN operand unchanged.
 //   - `-0.0` is strictly less than `+0.0`.
-uint32_t EvalFminMaxF32(uint32_t a, uint32_t b, bool is_max) noexcept {
-  const bool a_nan = IsNanF32(a);
-  const bool b_nan = IsNanF32(b);
-  if (IsSnanF32(a) || IsSnanF32(b)) {
+template <typename T>
+typename FpTraits<T>::Bits EvalFminMax(typename FpTraits<T>::Bits a, typename FpTraits<T>::Bits b,
+                                       bool is_max) noexcept {
+  using Traits = FpTraits<T>;
+  const bool a_nan = IsNan<T>(a);
+  const bool b_nan = IsNan<T>(b);
+  if (IsSnan<T>(a) || IsSnan<T>(b)) {
     softfloat_raiseFlags(softfloat_flag_invalid);
   }
 
   if (a_nan && b_nan) {
-    return kCanonNanF32Bits;
+    return Traits::kCanonNan;
   }
   if (a_nan) {
     return b;
@@ -360,11 +365,11 @@ uint32_t EvalFminMaxF32(uint32_t a, uint32_t b, bool is_max) noexcept {
     return a;
   }
 
-  const float32_t fa = MakeF32(a);
-  const float32_t fb = MakeF32(b);
-  const bool a_lt_b = f32_lt_quiet(fa, fb);
-  const bool a_eq_b = f32_eq(fa, fb);
-  const bool a_neg = (a & kSignBitF32) != 0U;
+  const auto fa = Traits::MakeSf(a);
+  const auto fb = Traits::MakeSf(b);
+  const bool a_lt_b = Traits::SfLtQuiet(fa, fb);
+  const bool a_eq_b = Traits::SfEq(fa, fb);
+  const bool a_neg = (a & Traits::kSignBit) != 0U;
 
   if (is_max) {
     if (a_eq_b) {
@@ -379,53 +384,19 @@ uint32_t EvalFminMaxF32(uint32_t a, uint32_t b, bool is_max) noexcept {
   return a_lt_b ? a : b;
 }
 
-uint64_t EvalFminMaxF64(uint64_t a, uint64_t b, bool is_max) noexcept {
-  const bool a_nan = IsNanF64(a);
-  const bool b_nan = IsNanF64(b);
-  if (IsSnanF64(a) || IsSnanF64(b)) {
-    softfloat_raiseFlags(softfloat_flag_invalid);
-  }
+// RISC-V 10-bit `FCLASS.{S,D}` classification mask (Unprivileged Spec §§11.8, 12.7).
+template <typename T>
+uint64_t Classify(typename FpTraits<T>::Bits bits) noexcept {
+  using Traits = FpTraits<T>;
+  const bool neg = (bits & Traits::kSignBit) != 0U;
+  const auto exp = (bits >> Traits::kExpShift) & Traits::kExpAllOnes;
+  const auto frac = bits & Traits::kFracMask;
 
-  if (a_nan && b_nan) {
-    return kCanonNanF64Bits;
-  }
-  if (a_nan) {
-    return b;
-  }
-  if (b_nan) {
-    return a;
-  }
-
-  const float64_t fa = MakeF64(a);
-  const float64_t fb = MakeF64(b);
-  const bool a_lt_b = f64_lt_quiet(fa, fb);
-  const bool a_eq_b = f64_eq(fa, fb);
-  const bool a_neg = (a & kSignBitF64) != 0ULL;
-
-  if (is_max) {
-    if (a_eq_b) {
-      return a_neg ? b : a;
-    }
-    return a_lt_b ? b : a;
-  }
-
-  if (a_eq_b) {
-    return a_neg ? a : b;
-  }
-  return a_lt_b ? a : b;
-}
-
-// RISC-V 10-bit `FCLASS.S` classification mask (Unprivileged Spec §11.8).
-uint64_t ClassifyF32(uint32_t bits) noexcept {
-  const bool neg = (bits & kSignBitF32) != 0U;
-  const uint32_t exp = (bits >> 23) & 0xFFU;
-  const uint32_t frac = bits & 0x007F'FFFFU;
-
-  if (exp == 0xFFU) {
+  if (exp == Traits::kExpAllOnes) {
     if (frac == 0U) {
       return neg ? (uint64_t{1} << 0) : (uint64_t{1} << 7);  // -Inf / +Inf
     }
-    return ((frac & 0x0040'0000U) != 0U) ? (uint64_t{1} << 9) : (uint64_t{1} << 8);
+    return ((frac & Traits::kQuietBit) != 0U) ? (uint64_t{1} << 9) : (uint64_t{1} << 8);
   }
 
   if (exp == 0U) {
@@ -438,159 +409,179 @@ uint64_t ClassifyF32(uint32_t bits) noexcept {
   return neg ? (uint64_t{1} << 1) : (uint64_t{1} << 6);  // -normal / +normal
 }
 
-// RISC-V 10-bit `FCLASS.D` classification mask (Unprivileged Spec §12.7).
-uint64_t ClassifyF64(uint64_t bits) noexcept {
-  const bool neg = (bits & kSignBitF64) != 0ULL;
-  const uint64_t exp = (bits >> 52) & 0x7FFULL;
-  const uint64_t frac = bits & 0x000F'FFFF'FFFF'FFFFULL;
+template <typename T>
+[[gnu::noinline]] uint64_t EvalFpArithSlow(CpuState* cpu, FpArithOp op, uint8_t rm, uint64_t a1,
+                                           uint64_t a2) {
+  using Traits = FpTraits<T>;
+  using Bits = typename Traits::Bits;
 
-  if (exp == 0x7FFULL) {
-    if (frac == 0ULL) {
-      return neg ? (uint64_t{1} << 0) : (uint64_t{1} << 7);  // -Inf / +Inf
-    }
-    return ((frac & 0x0008'0000'0000'0000ULL) != 0ULL) ? (uint64_t{1} << 9) : (uint64_t{1} << 8);
-  }
-
-  if (exp == 0ULL) {
-    if (frac == 0ULL) {
-      return neg ? (uint64_t{1} << 3) : (uint64_t{1} << 4);  // -0.0 / +0.0
-    }
-    return neg ? (uint64_t{1} << 2) : (uint64_t{1} << 5);    // -subnormal / +subnormal
-  }
-
-  return neg ? (uint64_t{1} << 1) : (uint64_t{1} << 6);  // -normal / +normal
-}
-
-[[gnu::noinline]] uint64_t HelperFpArithSlow(CpuState* cpu, FpArithOp op, bool is_double,
-                                             uint8_t rm, uint64_t a1, uint64_t a2) {
   PrepareSoftFloat(rm, cpu);
-
-  if (!is_double) {
-    const uint32_t ua = UnboxF32Bits(a1);
-    const uint32_t ub = UnboxF32Bits(a2);
-    const float32_t fa = MakeF32(ua);
-    const float32_t fb = MakeF32(ub);
-    uint32_t res32 = kCanonNanF32Bits;
-
-    switch (op) {
-      case FpArithOp::ADD:
-        res32 = f32_add(fa, fb).v;
-        break;
-      case FpArithOp::SUB:
-        res32 = f32_sub(fa, fb).v;
-        break;
-      case FpArithOp::MUL:
-        res32 = f32_mul(fa, fb).v;
-        break;
-      case FpArithOp::DIV:
-        res32 = f32_div(fa, fb).v;
-        break;
-      case FpArithOp::SQRT:
-        res32 = f32_sqrt(fa).v;
-        break;
-      case FpArithOp::MIN:
-        res32 = EvalFminMaxF32(ua, ub, /*is_max=*/false);
-        break;
-      case FpArithOp::MAX:
-        res32 = EvalFminMaxF32(ua, ub, /*is_max=*/true);
-        break;
-    }
-
-    CommitFpEffects(cpu, /*writes_fpr=*/true);
-    return BoxF32(res32);
-  }
-
-  const float64_t fa = MakeF64(a1);
-  const float64_t fb = MakeF64(a2);
-  uint64_t result = kCanonNanF64Bits;
+  const Bits ua = Traits::Unbox(a1);
+  const Bits ub = Traits::Unbox(a2);
+  const auto fa = Traits::MakeSf(ua);
+  const auto fb = Traits::MakeSf(ub);
+  Bits res = Traits::kCanonNan;
 
   switch (op) {
     case FpArithOp::ADD:
-      result = f64_add(fa, fb).v;
+      res = Traits::SfAdd(fa, fb);
       break;
     case FpArithOp::SUB:
-      result = f64_sub(fa, fb).v;
+      res = Traits::SfSub(fa, fb);
       break;
     case FpArithOp::MUL:
-      result = f64_mul(fa, fb).v;
+      res = Traits::SfMul(fa, fb);
       break;
     case FpArithOp::DIV:
-      result = f64_div(fa, fb).v;
+      res = Traits::SfDiv(fa, fb);
       break;
     case FpArithOp::SQRT:
-      result = f64_sqrt(fa).v;
+      res = Traits::SfSqrt(fa);
       break;
     case FpArithOp::MIN:
-      result = EvalFminMaxF64(a1, a2, /*is_max=*/false);
+      res = EvalFminMax<T>(ua, ub, /*is_max=*/false);
       break;
     case FpArithOp::MAX:
-      result = EvalFminMaxF64(a1, a2, /*is_max=*/true);
+      res = EvalFminMax<T>(ua, ub, /*is_max=*/true);
       break;
   }
 
   CommitFpEffects(cpu, /*writes_fpr=*/true);
-  return result;
+  return Traits::Box(res);
 }
 
-[[gnu::noinline]] uint64_t HelperFpFmaSlow(CpuState* cpu, bool is_double, uint8_t rm, uint64_t ua,
-                                           uint64_t ub, uint64_t uc) {
+template <typename T>
+[[gnu::noinline]] uint64_t EvalFpFmaSlow(CpuState* cpu, uint8_t rm, typename FpTraits<T>::Bits ua,
+                                         typename FpTraits<T>::Bits ub,
+                                         typename FpTraits<T>::Bits uc) {
+  using Traits = FpTraits<T>;
   PrepareSoftFloat(rm, cpu);
-
-  if (!is_double) {
-    const uint64_t result =
-        BoxF32(f32_mulAdd(MakeF32(static_cast<uint32_t>(ua)), MakeF32(static_cast<uint32_t>(ub)),
-                          MakeF32(static_cast<uint32_t>(uc)))
-                   .v);
-    CommitFpEffects(cpu, /*writes_fpr=*/true);
-    return result;
-  }
-
-  const uint64_t result = f64_mulAdd(MakeF64(ua), MakeF64(ub), MakeF64(uc)).v;
+  const uint64_t result =
+      Traits::Box(Traits::SfMulAdd(Traits::MakeSf(ua), Traits::MakeSf(ub), Traits::MakeSf(uc)));
   CommitFpEffects(cpu, /*writes_fpr=*/true);
   return result;
 }
 
-[[gnu::noinline]] uint64_t HelperFpCmpSlow(CpuState* cpu, FpCmpOp op, bool is_double, uint64_t a1,
-                                           uint64_t a2) {
+template <typename T>
+[[gnu::noinline]] uint64_t EvalFpCmpSlow(CpuState* cpu, FpCmpOp op, uint64_t a1, uint64_t a2) {
+  using Traits = FpTraits<T>;
   PrepareSoftFloat(/*inst_rm=*/0U, cpu);
   bool matched = false;
 
-  if (!is_double) {
-    const float32_t fa = MakeF32(UnboxF32Bits(a1));
-    const float32_t fb = MakeF32(UnboxF32Bits(a2));
-    switch (op) {
-      case FpCmpOp::EQ:
-        matched = f32_eq(fa, fb);
-        break;
-      case FpCmpOp::LT:
-        matched = f32_lt(fa, fb);
-        break;
-      case FpCmpOp::LE:
-        matched = f32_le(fa, fb);
-        break;
-      case FpCmpOp::CLASS:
-        break;
-    }
-  } else {
-    const float64_t fa = MakeF64(a1);
-    const float64_t fb = MakeF64(a2);
-    switch (op) {
-      case FpCmpOp::EQ:
-        matched = f64_eq(fa, fb);
-        break;
-      case FpCmpOp::LT:
-        matched = f64_lt(fa, fb);
-        break;
-      case FpCmpOp::LE:
-        matched = f64_le(fa, fb);
-        break;
-      case FpCmpOp::CLASS:
-        break;
-    }
+  const auto fa = Traits::MakeSf(Traits::Unbox(a1));
+  const auto fb = Traits::MakeSf(Traits::Unbox(a2));
+  switch (op) {
+    case FpCmpOp::EQ:
+      matched = Traits::SfEq(fa, fb);
+      break;
+    case FpCmpOp::LT:
+      matched = Traits::SfLt(fa, fb);
+      break;
+    case FpCmpOp::LE:
+      matched = Traits::SfLe(fa, fb);
+      break;
+    case FpCmpOp::CLASS:
+      break;
   }
 
   CommitFpEffects(cpu, /*writes_fpr=*/false);
   return matched ? 1ULL : 0ULL;
+}
+
+template <typename T>
+inline uint64_t EvalFpArithFast(CpuState* cpu, FpArithOp op, uint8_t rm, uint64_t a1, uint64_t a2) {
+  using Traits = FpTraits<T>;
+  using Bits = typename Traits::Bits;
+
+  const Bits ua = Traits::Unbox(a1);
+  const Bits ub = Traits::Unbox(a2);
+
+  // Fast path for non-NaN `FMIN`/`FMAX` (never raises flags regardless of `rm`/`NX`).
+  if ((op == FpArithOp::MIN || op == FpArithOp::MAX) && IsNotNan<T>(ua) && IsNotNan<T>(ub)) {
+    const T fa = std::bit_cast<T>(ua);
+    const T fb = std::bit_cast<T>(ub);
+    Bits res = 0U;
+    if (fa == fb) {
+      const bool a_neg = (ua & Traits::kSignBit) != 0U;
+      res = (op == FpArithOp::MAX) ? (a_neg ? ub : ua) : (a_neg ? ua : ub);
+    } else {
+      res = (op == FpArithOp::MAX) ? ((fa < fb) ? ub : ua) : ((fa < fb) ? ua : ub);
+    }
+    MarkFsDirtyAndFlushVaddr(cpu);
+    return Traits::Box(res);
+  }
+
+  // QEMU-style hardfloat fast path for normal finite `RNE` ops when `NX` is sticky-set.
+  Bits fast_res = 0U;
+  if (CanUseHardFloat(rm, cpu) && TryHardFloatArith<T>(op, ua, ub, fast_res)) {
+    MarkFsDirtyAndFlushVaddr(cpu);
+    return Traits::Box(fast_res);
+  }
+
+  return EvalFpArithSlow<T>(cpu, op, rm, a1, a2);
+}
+
+template <typename T>
+inline uint64_t EvalFpFmaFast(CpuState* cpu, FpFmaOp op, uint8_t rm, uint64_t a1, uint64_t a2,
+                              uint64_t a3) {
+  using Traits = FpTraits<T>;
+  using Bits = typename Traits::Bits;
+
+  // Negate product (`a`) for `FNMSUB`/`FNMADD` and addend (`c`) for `FMSUB`/`FNMADD`
+  // via IEEE sign-bit XOR before `fmadd` / `f{32,64}_mulAdd` (matches RISC-V Spike).
+  const bool neg_prod = (op == FpFmaOp::NMSUB || op == FpFmaOp::NMADD);
+  const bool neg_add = (op == FpFmaOp::MSUB || op == FpFmaOp::NMADD);
+
+  Bits ua = Traits::Unbox(a1);
+  const Bits ub = Traits::Unbox(a2);
+  Bits uc = Traits::Unbox(a3);
+
+  if (neg_prod) {
+    ua ^= Traits::kSignBit;
+  }
+  if (neg_add) {
+    uc ^= Traits::kSignBit;
+  }
+
+  if (CanUseHardFloat(rm, cpu) && IsNormal<T>(ua) && IsNormal<T>(ub) && IsFinite<T>(uc)) {
+    const Bits res = std::bit_cast<Bits>(
+        Traits::HostFma(std::bit_cast<T>(ua), std::bit_cast<T>(ub), std::bit_cast<T>(uc)));
+    if (IsNormal<T>(res)) {
+      MarkFsDirtyAndFlushVaddr(cpu);
+      return Traits::Box(res);
+    }
+  }
+
+  return EvalFpFmaSlow<T>(cpu, rm, ua, ub, uc);
+}
+
+template <typename T>
+inline uint64_t EvalFpCmpFast(CpuState* cpu, FpCmpOp op, uint64_t a1, uint64_t a2) {
+  using Traits = FpTraits<T>;
+  using Bits = typename Traits::Bits;
+
+  // `FCLASS.{S,D}` never raises flags and never modifies `mstatus.FS`.
+  if (op == FpCmpOp::CLASS) {
+    return Classify<T>(Traits::Unbox(a1));
+  }
+
+  // Non-NaN comparisons (`FEQ`/`FLT`/`FLE`) never raise any exception flags and
+  // never dirty `mstatus.FS`, regardless of `rm` or `NX`.
+  const Bits ua = Traits::Unbox(a1);
+  const Bits ub = Traits::Unbox(a2);
+  if (IsNotNan<T>(ua) && IsNotNan<T>(ub)) {
+    const T fa = std::bit_cast<T>(ua);
+    const T fb = std::bit_cast<T>(ub);
+    if (op == FpCmpOp::EQ) {
+      return (fa == fb) ? 1ULL : 0ULL;
+    }
+    if (op == FpCmpOp::LT) {
+      return (fa < fb) ? 1ULL : 0ULL;
+    }
+    return (fa <= fb) ? 1ULL : 0ULL;
+  }
+
+  return EvalFpCmpSlow<T>(cpu, op, a1, a2);
 }
 
 }  // namespace
@@ -603,58 +594,8 @@ uint64_t HelperFpArith(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uin
   const bool is_double = UnpackFpIsDouble(a0);
   const uint8_t rm = UnpackFpRm(a0);
 
-  // Fast path for non-NaN `FMIN`/`FMAX` (never raises flags regardless of `rm`/`NX`)
-  // and QEMU-style hardfloat for normal finite `RNE` ops when `NX` is already set.
-  // All slow SoftFloat paths tail-call `HelperFpArithSlow` so the hot path stays a
-  // zero-frame leaf function on ARM64 when `mstatus.FS == Dirty`.
-  if (!is_double) {
-    const uint32_t ua = UnboxF32Bits(a1);
-    const uint32_t ub = UnboxF32Bits(a2);
-
-    if ((op == FpArithOp::MIN || op == FpArithOp::MAX) && IsNotNanF32(ua) && IsNotNanF32(ub)) {
-      const float fa = std::bit_cast<float>(ua);
-      const float fb = std::bit_cast<float>(ub);
-      uint32_t res32 = 0U;
-      if (fa == fb) {
-        const bool a_neg = (ua & kSignBitF32) != 0U;
-        res32 = (op == FpArithOp::MAX) ? (a_neg ? ub : ua) : (a_neg ? ua : ub);
-      } else {
-        res32 = (op == FpArithOp::MAX) ? ((fa < fb) ? ub : ua) : ((fa < fb) ? ua : ub);
-      }
-      MarkFsDirtyAndFlushVaddr(cpu);
-      return BoxF32(res32);
-    }
-
-    uint32_t fast_res32 = 0U;
-    if (CanUseHardFloat(rm, cpu) && TryHardFloatArithF32(op, ua, ub, fast_res32)) {
-      MarkFsDirtyAndFlushVaddr(cpu);
-      return BoxF32(fast_res32);
-    }
-
-    return HelperFpArithSlow(cpu, op, /*is_double=*/false, rm, a1, a2);
-  }
-
-  if ((op == FpArithOp::MIN || op == FpArithOp::MAX) && IsNotNanF64(a1) && IsNotNanF64(a2)) {
-    const double fa = std::bit_cast<double>(a1);
-    const double fb = std::bit_cast<double>(a2);
-    uint64_t res64 = 0ULL;
-    if (fa == fb) {
-      const bool a_neg = (a1 & kSignBitF64) != 0ULL;
-      res64 = (op == FpArithOp::MAX) ? (a_neg ? a2 : a1) : (a_neg ? a1 : a2);
-    } else {
-      res64 = (op == FpArithOp::MAX) ? ((fa < fb) ? a2 : a1) : ((fa < fb) ? a1 : a2);
-    }
-    MarkFsDirtyAndFlushVaddr(cpu);
-    return res64;
-  }
-
-  uint64_t fast_res64 = 0ULL;
-  if (CanUseHardFloat(rm, cpu) && TryHardFloatArithF64(op, a1, a2, fast_res64)) {
-    MarkFsDirtyAndFlushVaddr(cpu);
-    return fast_res64;
-  }
-
-  return HelperFpArithSlow(cpu, op, /*is_double=*/true, rm, a1, a2);
+  return is_double ? EvalFpArithFast<double>(cpu, op, rm, a1, a2)
+                   : EvalFpArithFast<float>(cpu, op, rm, a1, a2);
 }
 
 uint64_t HelperFpFma(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
@@ -662,56 +603,8 @@ uint64_t HelperFpFma(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint6
   const bool is_double = UnpackFpIsDouble(a0);
   const uint8_t rm = UnpackFpRm(a0);
 
-  // Negate product (`a`) for `FNMSUB`/`FNMADD` and addend (`c`) for `FMSUB`/`FNMADD`
-  // via IEEE sign-bit XOR before `fmadd` / `f{32,64}_mulAdd` (matches RISC-V Spike).
-  const bool neg_prod = (op == FpFmaOp::NMSUB || op == FpFmaOp::NMADD);
-  const bool neg_add = (op == FpFmaOp::MSUB || op == FpFmaOp::NMADD);
-
-  if (!is_double) {
-    uint32_t ua = UnboxF32Bits(a1);
-    const uint32_t ub = UnboxF32Bits(a2);
-    uint32_t uc = UnboxF32Bits(a3);
-
-    if (neg_prod) {
-      ua ^= kSignBitF32;
-    }
-    if (neg_add) {
-      uc ^= kSignBitF32;
-    }
-
-    if (CanUseHardFloat(rm, cpu) && IsNormalF32(ua) && IsNormalF32(ub) && IsFiniteF32(uc)) {
-      const uint32_t res = std::bit_cast<uint32_t>(
-          HostFmaF32(std::bit_cast<float>(ua), std::bit_cast<float>(ub), std::bit_cast<float>(uc)));
-      if (IsNormalF32(res)) {
-        MarkFsDirtyAndFlushVaddr(cpu);
-        return BoxF32(res);
-      }
-    }
-
-    return HelperFpFmaSlow(cpu, /*is_double=*/false, rm, ua, ub, uc);
-  }
-
-  uint64_t ua = a1;
-  const uint64_t ub = a2;
-  uint64_t uc = a3;
-
-  if (neg_prod) {
-    ua ^= kSignBitF64;
-  }
-  if (neg_add) {
-    uc ^= kSignBitF64;
-  }
-
-  if (CanUseHardFloat(rm, cpu) && IsNormalF64(ua) && IsNormalF64(ub) && IsFiniteF64(uc)) {
-    const uint64_t res = std::bit_cast<uint64_t>(HostFmaF64(
-        std::bit_cast<double>(ua), std::bit_cast<double>(ub), std::bit_cast<double>(uc)));
-    if (IsNormalF64(res)) {
-      MarkFsDirtyAndFlushVaddr(cpu);
-      return res;
-    }
-  }
-
-  return HelperFpFmaSlow(cpu, /*is_double=*/true, rm, ua, ub, uc);
+  return is_double ? EvalFpFmaFast<double>(cpu, op, rm, a1, a2, a3)
+                   : EvalFpFmaFast<float>(cpu, op, rm, a1, a2, a3);
 }
 
 uint64_t HelperFpCmp(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
@@ -719,44 +612,7 @@ uint64_t HelperFpCmp(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint6
   const auto op = static_cast<FpCmpOp>(UnpackFpOp(a0));
   const bool is_double = UnpackFpIsDouble(a0);
 
-  // `FCLASS.{S,D}` never raises flags and never modifies `mstatus.FS`.
-  if (op == FpCmpOp::CLASS) {
-    return is_double ? ClassifyF64(a1) : ClassifyF32(UnboxF32Bits(a1));
-  }
-
-  // Non-NaN comparisons (`FEQ`/`FLT`/`FLE`) never raise any exception flags and
-  // never dirty `mstatus.FS`, regardless of `rm` or `NX`.
-  if (!is_double) {
-    const uint32_t ua = UnboxF32Bits(a1);
-    const uint32_t ub = UnboxF32Bits(a2);
-    if (IsNotNanF32(ua) && IsNotNanF32(ub)) {
-      const float fa = std::bit_cast<float>(ua);
-      const float fb = std::bit_cast<float>(ub);
-      if (op == FpCmpOp::EQ) {
-        return (fa == fb) ? 1ULL : 0ULL;
-      }
-      if (op == FpCmpOp::LT) {
-        return (fa < fb) ? 1ULL : 0ULL;
-      }
-      return (fa <= fb) ? 1ULL : 0ULL;
-    }
-
-    return HelperFpCmpSlow(cpu, op, /*is_double=*/false, a1, a2);
-  }
-
-  if (IsNotNanF64(a1) && IsNotNanF64(a2)) {
-    const double fa = std::bit_cast<double>(a1);
-    const double fb = std::bit_cast<double>(a2);
-    if (op == FpCmpOp::EQ) {
-      return (fa == fb) ? 1ULL : 0ULL;
-    }
-    if (op == FpCmpOp::LT) {
-      return (fa < fb) ? 1ULL : 0ULL;
-    }
-    return (fa <= fb) ? 1ULL : 0ULL;
-  }
-
-  return HelperFpCmpSlow(cpu, op, /*is_double=*/true, a1, a2);
+  return is_double ? EvalFpCmpFast<double>(cpu, op, a1, a2) : EvalFpCmpFast<float>(cpu, op, a1, a2);
 }
 
 uint64_t HelperFpCvt(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
@@ -775,45 +631,50 @@ uint64_t HelperFpCvt(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint6
     // Float -> Integer (`exact = true` so inexact rounding sets `NX`; both `.W`
     // and `.WU` sign-extend bit 31 to 64 bits per RV64 spec §11.7).
     case FpCvtOp::W_S:
-      result = Sext32(static_cast<uint32_t>(f32_to_i32(MakeF32(UnboxF32Bits(a1)), sf_rm, true)));
+      result = Sext32(static_cast<uint32_t>(
+          f32_to_i32(FpTraits<float>::MakeSf(FpTraits<float>::Unbox(a1)), sf_rm, true)));
       break;
     case FpCvtOp::WU_S:
-      result = Sext32(static_cast<uint32_t>(f32_to_ui32(MakeF32(UnboxF32Bits(a1)), sf_rm, true)));
+      result = Sext32(static_cast<uint32_t>(
+          f32_to_ui32(FpTraits<float>::MakeSf(FpTraits<float>::Unbox(a1)), sf_rm, true)));
       break;
     case FpCvtOp::L_S:
-      result = static_cast<uint64_t>(f32_to_i64(MakeF32(UnboxF32Bits(a1)), sf_rm, true));
+      result = static_cast<uint64_t>(
+          f32_to_i64(FpTraits<float>::MakeSf(FpTraits<float>::Unbox(a1)), sf_rm, true));
       break;
     case FpCvtOp::LU_S:
-      result = static_cast<uint64_t>(f32_to_ui64(MakeF32(UnboxF32Bits(a1)), sf_rm, true));
+      result = static_cast<uint64_t>(
+          f32_to_ui64(FpTraits<float>::MakeSf(FpTraits<float>::Unbox(a1)), sf_rm, true));
       break;
     case FpCvtOp::W_D:
-      result = Sext32(static_cast<uint32_t>(f64_to_i32(MakeF64(a1), sf_rm, true)));
+      result = Sext32(static_cast<uint32_t>(f64_to_i32(FpTraits<double>::MakeSf(a1), sf_rm, true)));
       break;
     case FpCvtOp::WU_D:
-      result = Sext32(static_cast<uint32_t>(f64_to_ui32(MakeF64(a1), sf_rm, true)));
+      result =
+          Sext32(static_cast<uint32_t>(f64_to_ui32(FpTraits<double>::MakeSf(a1), sf_rm, true)));
       break;
     case FpCvtOp::L_D:
-      result = static_cast<uint64_t>(f64_to_i64(MakeF64(a1), sf_rm, true));
+      result = static_cast<uint64_t>(f64_to_i64(FpTraits<double>::MakeSf(a1), sf_rm, true));
       break;
     case FpCvtOp::LU_D:
-      result = static_cast<uint64_t>(f64_to_ui64(MakeF64(a1), sf_rm, true));
+      result = static_cast<uint64_t>(f64_to_ui64(FpTraits<double>::MakeSf(a1), sf_rm, true));
       break;
 
     // Integer -> Float (32-bit `.W`/`.WU` read only low 32 bits of `gpr[rs1]`).
     case FpCvtOp::S_W:
-      result = BoxF32(i32_to_f32(static_cast<int32_t>(static_cast<uint32_t>(a1))).v);
+      result = FpTraits<float>::Box(i32_to_f32(static_cast<int32_t>(static_cast<uint32_t>(a1))).v);
       writes_fpr = true;
       break;
     case FpCvtOp::S_WU:
-      result = BoxF32(ui32_to_f32(static_cast<uint32_t>(a1)).v);
+      result = FpTraits<float>::Box(ui32_to_f32(static_cast<uint32_t>(a1)).v);
       writes_fpr = true;
       break;
     case FpCvtOp::S_L:
-      result = BoxF32(i64_to_f32(static_cast<int64_t>(a1)).v);
+      result = FpTraits<float>::Box(i64_to_f32(static_cast<int64_t>(a1)).v);
       writes_fpr = true;
       break;
     case FpCvtOp::S_LU:
-      result = BoxF32(ui64_to_f32(a1).v);
+      result = FpTraits<float>::Box(ui64_to_f32(a1).v);
       writes_fpr = true;
       break;
     case FpCvtOp::D_W:
@@ -835,11 +696,11 @@ uint64_t HelperFpCvt(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint6
 
     // Single <-> Double conversions.
     case FpCvtOp::S_D:
-      result = BoxF32(f64_to_f32(MakeF64(a1)).v);
+      result = FpTraits<float>::Box(f64_to_f32(FpTraits<double>::MakeSf(a1)).v);
       writes_fpr = true;
       break;
     case FpCvtOp::D_S:
-      result = f32_to_f64(MakeF32(UnboxF32Bits(a1))).v;
+      result = f32_to_f64(FpTraits<float>::MakeSf(FpTraits<float>::Unbox(a1))).v;
       writes_fpr = true;
       break;
   }

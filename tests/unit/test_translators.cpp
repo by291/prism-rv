@@ -1340,4 +1340,85 @@ TEST(TranslatorExtTest, Rv64fdNativeLoadStoreFmvFsgnjUnboxAndFsLifecycle) {
   }
 }
 
+TEST(TranslatorExtTest, FpCommonElidesZeroImmAddrAndRdZeroWritesAndTagsPreservesGpr) {
+  const IsaConfig gc_isa = IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+  const RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
+
+  auto translate_raw = [&](uint32_t word, uint8_t fs_state = 2U) {
+    const DecodedInst inst = prism::DecodeInstruction(word, gc_isa);
+    IrBuilder b(0x8000'1000ULL);
+    TransContext ctx{b, helpers, 0x8000'1000ULL, 0, fs_state, false};
+    const TransStatus st = prism::TranslateInstruction(ctx, inst);
+    if (st == TransStatus::CONTINUE) {
+      b.EmitExitDirect(0, 0x8000'1000ULL + inst.len, 1);
+    }
+    IrBlock blk = b.TakeBlock();
+    std::string err;
+    EXPECT_TRUE(prism::VerifyIr(blk, &err)) << err;
+    return blk;
+  };
+
+  auto count_op = [](const IrBlock& blk, IrOp op) {
+    size_t n = 0;
+    for (const auto& inst : blk.insts) {
+      if (inst.op == op) {
+        ++n;
+      }
+    }
+    return n;
+  };
+
+  // 1. `imm == 0` FP loads & stores elide `ADD(base, 0)`.
+  EXPECT_EQ(count_op(translate_raw(EncodeI(0, 10, 2U, 1, 0x07U)), IrOp::ADD),
+            0U);  // flw f1, 0(x10)
+  EXPECT_EQ(count_op(translate_raw(EncodeI(0, 10, 3U, 1, 0x07U)), IrOp::ADD),
+            0U);  // fld f1, 0(x10)
+  EXPECT_EQ(count_op(translate_raw(EncodeS(0, 1, 10, 2U, 0x27U)), IrOp::ADD),
+            0U);  // fsw f1, 0(x10)
+  EXPECT_EQ(count_op(translate_raw(EncodeS(0, 1, 10, 3U, 0x27U)), IrOp::ADD),
+            0U);  // fsd f1, 0(x10)
+
+  // Non-zero `imm` still emits `ADD`.
+  EXPECT_EQ(count_op(translate_raw(EncodeI(8, 10, 2U, 1, 0x07U)), IrOp::ADD), 1U);
+  EXPECT_EQ(count_op(translate_raw(EncodeI(8, 10, 3U, 1, 0x07U)), IrOp::ADD), 1U);
+
+  // 2. `rd == 0` on `FMV.X.W` / `FMV.X.D` emits zero `WRITE_GPR` and zero `READ_FPR`.
+  const IrBlock fmvxw_x0 = translate_raw(EncodeR(0x70U, 0, 1, 0U, 0, 0x53U));
+  EXPECT_EQ(count_op(fmvxw_x0, IrOp::WRITE_GPR), 0U);
+  EXPECT_EQ(count_op(fmvxw_x0, IrOp::READ_FPR), 0U);
+
+  const IrBlock fmvxd_x0 = translate_raw(EncodeR(0x71U, 0, 1, 0U, 0, 0x53U));
+  EXPECT_EQ(count_op(fmvxd_x0, IrOp::WRITE_GPR), 0U);
+  EXPECT_EQ(count_op(fmvxd_x0, IrOp::READ_FPR), 0U);
+
+  // 3. `rd == 0` on `FEQ.S` and `FCVT.W.S` still calls the helper (for `fflags`)
+  //    tagged `PRESERVES_GPR`, but elides `WRITE_GPR(x0, ...)`.
+  const IrBlock feqs_x0 = translate_raw(EncodeR(0x50U, 2, 1, 2U, 0, 0x53U));
+  EXPECT_EQ(count_op(feqs_x0, IrOp::CALL_HELPER), 1U);
+  EXPECT_EQ(count_op(feqs_x0, IrOp::WRITE_GPR), 0U);
+
+  const IrBlock fcvtws_x0 = translate_raw(EncodeR(0x60U, 0, 1, 0U, 0, 0x53U));
+  EXPECT_EQ(count_op(fcvtws_x0, IrOp::CALL_HELPER), 1U);
+  EXPECT_EQ(count_op(fcvtws_x0, IrOp::WRITE_GPR), 0U);
+
+  // 4. All SoftFloat helper calls and `fp_mark_dirty` carry `CallHelperEffect::PRESERVES_GPR`.
+  for (const IrBlock& blk : {
+           feqs_x0,
+           fcvtws_x0,
+           translate_raw(EncodeR(0x00U, 2, 1, 0U, 3, 0x53U)),       // fadd.s
+           translate_raw(EncodeR(0x01U, 2, 1, 0U, 3, 0x53U)),       // fadd.d
+           translate_raw(EncodeI(0, 10, 2U, 1, 0x07U), /*fs=*/1U),  // flw (fp_mark_dirty)
+       }) {
+    size_t helper_count = 0;
+    for (const auto& inst : blk.insts) {
+      if (inst.op == IrOp::CALL_HELPER) {
+        ++helper_count;
+        EXPECT_EQ(static_cast<prism::CallHelperEffect>(inst.subop),
+                  prism::CallHelperEffect::PRESERVES_GPR);
+      }
+    }
+    EXPECT_EQ(helper_count, 1U);
+  }
+}
+
 }  // namespace

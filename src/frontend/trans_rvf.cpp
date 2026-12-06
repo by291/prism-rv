@@ -30,6 +30,7 @@
 #include "core/runtime_helpers.hpp"
 #include "core/trap.hpp"
 #include "frontend/trans_context.hpp"
+#include "frontend/trans_fp_common.hpp"
 #include "ir/ir_op.hpp"
 
 namespace prism {
@@ -39,10 +40,6 @@ constexpr uint64_t kNanBoxPrefix = 0xFFFF'FFFF'0000'0000ULL;
 constexpr uint64_t kCanonNanF32 = 0x0000'0000'7FC0'0000ULL;
 constexpr uint64_t kSignMaskF32 = 0x0000'0000'8000'0000ULL;
 constexpr uint64_t kMagMaskF32 = 0x0000'0000'7FFF'FFFFULL;
-
-bool IsInvalidRm(uint8_t rm, bool frm_invalid) noexcept {
-  return (rm == 5U) || (rm == 6U) || (rm == 7U && frm_invalid);
-}
 
 // Branchless 64-bit NaN-unboxing for single-precision operands (`FSGNJ*.S`):
 // returns low 32 bits of `v` if `(v >> 32) == 0xFFFFFFFF`, else `0x7FC00000`.
@@ -54,81 +51,6 @@ IrTemp EmitUnboxF32(IrBuilder& ir, IrTemp v) {
   const IrTemp diff = ir.EmitAlu(IrOp::XOR, v, qnan);
   const IrTemp sel = ir.EmitAlu(IrOp::AND, diff, mask);
   return ir.EmitAlu(IrOp::XOR, qnan, sel);
-}
-
-// Finalizes an FPR-writing instruction under `fs_state == 1 (Initial/Clean)`:
-// native ops invoke `fp_mark_dirty` explicitly before exiting the serialized TB,
-// while SoftFloat helpers already marked `FS = Dirty` inside the helper itself.
-TransStatus FinishFprWrite(TransContext& ctx, const DecodedInst& inst, bool emit_mark_dirty_call) {
-  if (ctx.fs_state != 1U) {
-    return TransStatus::CONTINUE;
-  }
-
-  if (emit_mark_dirty_call) {
-    (void)ctx.ir.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.fp_mark_dirty), {}, false);
-  }
-
-  return EmitSerializedExit(ctx, inst.len);
-}
-
-TransStatus EmitFpArithS(TransContext& ctx, const DecodedInst& inst, FpArithOp op, bool has_rm,
-                         bool unary) {
-  if (has_rm && IsInvalidRm(inst.rm, ctx.frm_invalid)) {
-    return EmitTrapExit(ctx, static_cast<uint64_t>(ExceptionCode::ILLEGAL_INSTRUCTION), inst.raw);
-  }
-
-  const uint8_t rm = has_rm ? inst.rm : 0U;
-  const IrTemp t_arg = ctx.ir.EmitConst(PackFpArg(static_cast<uint8_t>(op), false, rm));
-  const IrTemp t_a = ctx.ir.EmitReadFpr(inst.rs1);
-  const IrTemp t_b = unary ? ctx.ir.EmitConst(0ULL) : ctx.ir.EmitReadFpr(inst.rs2);
-  const IrTemp t_res =
-      ctx.ir.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.fp_arith), {t_arg, t_a, t_b}, true);
-  ctx.ir.EmitWriteFpr(inst.rd, t_res);
-  return FinishFprWrite(ctx, inst, /*emit_mark_dirty_call=*/false);
-}
-
-TransStatus EmitFpFmaS(TransContext& ctx, const DecodedInst& inst, FpFmaOp op) {
-  if (IsInvalidRm(inst.rm, ctx.frm_invalid)) {
-    return EmitTrapExit(ctx, static_cast<uint64_t>(ExceptionCode::ILLEGAL_INSTRUCTION), inst.raw);
-  }
-
-  const IrTemp t_arg = ctx.ir.EmitConst(PackFpArg(static_cast<uint8_t>(op), false, inst.rm));
-  const IrTemp t_a = ctx.ir.EmitReadFpr(inst.rs1);
-  const IrTemp t_b = ctx.ir.EmitReadFpr(inst.rs2);
-  const IrTemp t_c = ctx.ir.EmitReadFpr(inst.rs3);
-  const IrTemp t_res = ctx.ir.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.fp_fma),
-                                             {t_arg, t_a, t_b, t_c}, true);
-  ctx.ir.EmitWriteFpr(inst.rd, t_res);
-  return FinishFprWrite(ctx, inst, /*emit_mark_dirty_call=*/false);
-}
-
-TransStatus EmitFpCmpS(TransContext& ctx, const DecodedInst& inst, FpCmpOp op, bool unary) {
-  const IrTemp t_arg = ctx.ir.EmitConst(PackFpArg(static_cast<uint8_t>(op), false, 0U));
-  const IrTemp t_a = ctx.ir.EmitReadFpr(inst.rs1);
-  const IrTemp t_b = unary ? ctx.ir.EmitConst(0ULL) : ctx.ir.EmitReadFpr(inst.rs2);
-  const IrTemp t_res =
-      ctx.ir.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.fp_cmp), {t_arg, t_a, t_b}, true);
-  ctx.ir.EmitWriteGpr(inst.rd, t_res);
-  return TransStatus::CONTINUE;
-}
-
-TransStatus EmitFpCvtS(TransContext& ctx, const DecodedInst& inst, FpCvtOp op, bool dst_is_fpr) {
-  if (IsInvalidRm(inst.rm, ctx.frm_invalid)) {
-    return EmitTrapExit(ctx, static_cast<uint64_t>(ExceptionCode::ILLEGAL_INSTRUCTION), inst.raw);
-  }
-
-  const IrTemp t_arg = ctx.ir.EmitConst(PackFpArg(static_cast<uint8_t>(op), false, inst.rm));
-  const IrTemp t_src = dst_is_fpr ? ctx.ir.EmitReadGpr(inst.rs1) : ctx.ir.EmitReadFpr(inst.rs1);
-  const IrTemp t_res =
-      ctx.ir.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.fp_cvt), {t_arg, t_src}, true);
-
-  if (dst_is_fpr) {
-    ctx.ir.EmitWriteFpr(inst.rd, t_res);
-    return FinishFprWrite(ctx, inst, /*emit_mark_dirty_call=*/false);
-  }
-
-  ctx.ir.EmitWriteGpr(inst.rd, t_res);
-  return TransStatus::CONTINUE;
 }
 
 }  // namespace
@@ -146,9 +68,7 @@ TransStatus TranslateRvf(TransContext& ctx, const DecodedInst& inst) {
     // Native FP Loads, Stores, Moves, and Sign-Injection (Zero Helper Calls)
     // ---------------------------------------------------------------------
     case RvOpcode::FLW: {
-      const IrTemp base = ir.EmitReadGpr(inst.rs1);
-      const IrTemp addr =
-          ir.EmitAlu(IrOp::ADD, base, ir.EmitConst(static_cast<uint64_t>(inst.imm)));
+      const IrTemp addr = EmitFpEffectiveAddr(ir, inst);
       const IrTemp raw32 = ir.EmitGuestLoad(MemWidth::U32, addr);
       const IrTemp boxed = ir.EmitAlu(IrOp::OR, raw32, ir.EmitConst(kNanBoxPrefix));
       ir.EmitWriteFpr(inst.rd, boxed);
@@ -157,17 +77,18 @@ TransStatus TranslateRvf(TransContext& ctx, const DecodedInst& inst) {
 
     case RvOpcode::FSW: {
       // `FSW` stores raw low 32 bits without NaN-box checking and never dirties `FS`.
-      const IrTemp base = ir.EmitReadGpr(inst.rs1);
-      const IrTemp addr =
-          ir.EmitAlu(IrOp::ADD, base, ir.EmitConst(static_cast<uint64_t>(inst.imm)));
+      const IrTemp addr = EmitFpEffectiveAddr(ir, inst);
       const IrTemp val = ir.EmitReadFpr(inst.rs2);
       ir.EmitGuestStore(MemWidth::U32, addr, val);
       return TransStatus::CONTINUE;
     }
 
     case RvOpcode::FMV_X_W: {
-      // `FMV.X.W` sign-extends raw low 32 bits without NaN-box checking and never dirties
-      // `FS`.
+      // `FMV.X.W` sign-extends raw low 32 bits without NaN-box checking and never
+      // raises flags or dirties `FS`, so `rd == x0` is a complete no-op.
+      if (inst.rd == 0U) {
+        return TransStatus::CONTINUE;
+      }
       const IrTemp raw = ir.EmitReadFpr(inst.rs1);
       ir.EmitWriteGpr(inst.rd, ir.EmitAlu(IrOp::SEXT32, raw));
       return TransStatus::CONTINUE;
@@ -211,55 +132,70 @@ TransStatus TranslateRvf(TransContext& ctx, const DecodedInst& inst) {
     // SoftFloat-3 Backed Arithmetic, FMA, Min/Max, Comparisons & Converts
     // ---------------------------------------------------------------------
     case RvOpcode::FMADD_S:
-      return EmitFpFmaS(ctx, inst, FpFmaOp::MADD);
+      return EmitFpFma(ctx, inst, FpFmaOp::MADD, /*is_double=*/false);
     case RvOpcode::FMSUB_S:
-      return EmitFpFmaS(ctx, inst, FpFmaOp::MSUB);
+      return EmitFpFma(ctx, inst, FpFmaOp::MSUB, /*is_double=*/false);
     case RvOpcode::FNMSUB_S:
-      return EmitFpFmaS(ctx, inst, FpFmaOp::NMSUB);
+      return EmitFpFma(ctx, inst, FpFmaOp::NMSUB, /*is_double=*/false);
     case RvOpcode::FNMADD_S:
-      return EmitFpFmaS(ctx, inst, FpFmaOp::NMADD);
+      return EmitFpFma(ctx, inst, FpFmaOp::NMADD, /*is_double=*/false);
 
     case RvOpcode::FADD_S:
-      return EmitFpArithS(ctx, inst, FpArithOp::ADD, /*has_rm=*/true, /*unary=*/false);
+      return EmitFpArith(ctx, inst, FpArithOp::ADD, /*is_double=*/false, /*has_rm=*/true,
+                         /*unary=*/false);
     case RvOpcode::FSUB_S:
-      return EmitFpArithS(ctx, inst, FpArithOp::SUB, /*has_rm=*/true, /*unary=*/false);
+      return EmitFpArith(ctx, inst, FpArithOp::SUB, /*is_double=*/false, /*has_rm=*/true,
+                         /*unary=*/false);
     case RvOpcode::FMUL_S:
-      return EmitFpArithS(ctx, inst, FpArithOp::MUL, /*has_rm=*/true, /*unary=*/false);
+      return EmitFpArith(ctx, inst, FpArithOp::MUL, /*is_double=*/false, /*has_rm=*/true,
+                         /*unary=*/false);
     case RvOpcode::FDIV_S:
-      return EmitFpArithS(ctx, inst, FpArithOp::DIV, /*has_rm=*/true, /*unary=*/false);
+      return EmitFpArith(ctx, inst, FpArithOp::DIV, /*is_double=*/false, /*has_rm=*/true,
+                         /*unary=*/false);
     case RvOpcode::FSQRT_S:
-      return EmitFpArithS(ctx, inst, FpArithOp::SQRT, /*has_rm=*/true, /*unary=*/true);
+      return EmitFpArith(ctx, inst, FpArithOp::SQRT, /*is_double=*/false, /*has_rm=*/true,
+                         /*unary=*/true);
     case RvOpcode::FMIN_S:
-      return EmitFpArithS(ctx, inst, FpArithOp::MIN, /*has_rm=*/false, /*unary=*/false);
+      return EmitFpArith(ctx, inst, FpArithOp::MIN, /*is_double=*/false, /*has_rm=*/false,
+                         /*unary=*/false);
     case RvOpcode::FMAX_S:
-      return EmitFpArithS(ctx, inst, FpArithOp::MAX, /*has_rm=*/false, /*unary=*/false);
+      return EmitFpArith(ctx, inst, FpArithOp::MAX, /*is_double=*/false, /*has_rm=*/false,
+                         /*unary=*/false);
 
     case RvOpcode::FEQ_S:
-      return EmitFpCmpS(ctx, inst, FpCmpOp::EQ, /*unary=*/false);
+      return EmitFpCmp(ctx, inst, FpCmpOp::EQ, /*is_double=*/false, /*unary=*/false);
     case RvOpcode::FLT_S:
-      return EmitFpCmpS(ctx, inst, FpCmpOp::LT, /*unary=*/false);
+      return EmitFpCmp(ctx, inst, FpCmpOp::LT, /*is_double=*/false, /*unary=*/false);
     case RvOpcode::FLE_S:
-      return EmitFpCmpS(ctx, inst, FpCmpOp::LE, /*unary=*/false);
+      return EmitFpCmp(ctx, inst, FpCmpOp::LE, /*is_double=*/false, /*unary=*/false);
     case RvOpcode::FCLASS_S:
-      return EmitFpCmpS(ctx, inst, FpCmpOp::CLASS, /*unary=*/true);
+      return EmitFpCmp(ctx, inst, FpCmpOp::CLASS, /*is_double=*/false, /*unary=*/true);
 
     case RvOpcode::FCVT_W_S:
-      return EmitFpCvtS(ctx, inst, FpCvtOp::W_S, /*dst_is_fpr=*/false);
+      return EmitFpCvt(ctx, inst, FpCvtOp::W_S, /*is_double=*/false, /*src_is_fpr=*/true,
+                       /*dst_is_fpr=*/false);
     case RvOpcode::FCVT_WU_S:
-      return EmitFpCvtS(ctx, inst, FpCvtOp::WU_S, /*dst_is_fpr=*/false);
+      return EmitFpCvt(ctx, inst, FpCvtOp::WU_S, /*is_double=*/false, /*src_is_fpr=*/true,
+                       /*dst_is_fpr=*/false);
     case RvOpcode::FCVT_L_S:
-      return EmitFpCvtS(ctx, inst, FpCvtOp::L_S, /*dst_is_fpr=*/false);
+      return EmitFpCvt(ctx, inst, FpCvtOp::L_S, /*is_double=*/false, /*src_is_fpr=*/true,
+                       /*dst_is_fpr=*/false);
     case RvOpcode::FCVT_LU_S:
-      return EmitFpCvtS(ctx, inst, FpCvtOp::LU_S, /*dst_is_fpr=*/false);
+      return EmitFpCvt(ctx, inst, FpCvtOp::LU_S, /*is_double=*/false, /*src_is_fpr=*/true,
+                       /*dst_is_fpr=*/false);
 
     case RvOpcode::FCVT_S_W:
-      return EmitFpCvtS(ctx, inst, FpCvtOp::S_W, /*dst_is_fpr=*/true);
+      return EmitFpCvt(ctx, inst, FpCvtOp::S_W, /*is_double=*/false, /*src_is_fpr=*/false,
+                       /*dst_is_fpr=*/true);
     case RvOpcode::FCVT_S_WU:
-      return EmitFpCvtS(ctx, inst, FpCvtOp::S_WU, /*dst_is_fpr=*/true);
+      return EmitFpCvt(ctx, inst, FpCvtOp::S_WU, /*is_double=*/false, /*src_is_fpr=*/false,
+                       /*dst_is_fpr=*/true);
     case RvOpcode::FCVT_S_L:
-      return EmitFpCvtS(ctx, inst, FpCvtOp::S_L, /*dst_is_fpr=*/true);
+      return EmitFpCvt(ctx, inst, FpCvtOp::S_L, /*is_double=*/false, /*src_is_fpr=*/false,
+                       /*dst_is_fpr=*/true);
     case RvOpcode::FCVT_S_LU:
-      return EmitFpCvtS(ctx, inst, FpCvtOp::S_LU, /*dst_is_fpr=*/true);
+      return EmitFpCvt(ctx, inst, FpCvtOp::S_LU, /*is_double=*/false, /*src_is_fpr=*/false,
+                       /*dst_is_fpr=*/true);
 
     default:
       return EmitTrapExit(ctx, static_cast<uint64_t>(ExceptionCode::ILLEGAL_INSTRUCTION), inst.raw);
