@@ -13,6 +13,7 @@
 // - `Mov`:          `dst`, `src1`
 // - `ReadGpr`:      `dst`, `subop = RegIdx (0..31)`
 // - `WriteGpr`:     `src1 = value`, `subop = RegIdx (0..31)`
+// - `ReadPcPageBase`: `dst` (loads `cpu.pc_page_base`, invariant within a TB)
 // - Binary ALU:     `dst`, `src1`, `src2`
 // - `Sext32`/`Zext32`: `dst`, `src1`
 // - `SetCond`:      `dst`, `src1`, `src2`, `subop = uint8_t(CondCode)`
@@ -59,11 +60,12 @@ struct IrInst {
 
 // Single-entry, multiple-exit Translation Block represented as flat linear IR.
 struct IrBlock {
-  Addr start_pc = 0;              // Guest start PC of this Translation Block.
+  Addr start_pc = 0;  // Guest start PC of this Translation Block (page offset used when pcrel).
   uint32_t guest_insn_count = 0;  // Max guest instructions retired by this TB (budget unit).
   uint16_t temp_count = 0;        // Number of allocated `IrTemp` IDs (`0..temp_count-1`).
   bool temp_overflow = false;     // Set when `IrBuilder` exhausted `kInvalidTemp`.
-  std::vector<IrInst> insts;      // Linear instruction stream ending in an `Exit*` op.
+  bool pcrel = false;  // True when TB is VA-page-independent (anchored on `cpu.pc_page_base`).
+  std::vector<IrInst> insts;  // Linear instruction stream ending in an `Exit*` op.
 };
 
 }  // namespace prism

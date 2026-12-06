@@ -64,6 +64,7 @@ constexpr size_t kDramSize = 256ULL * 1024ULL;
 constexpr uint64_t kPteV = 1ULL << 0;
 constexpr uint64_t kPteR = 1ULL << 1;
 constexpr uint64_t kPteX = 1ULL << 3;
+constexpr uint64_t kPteU = 1ULL << 4;
 constexpr uint64_t kPteA = 1ULL << 6;
 
 constexpr uint64_t MakePte(uint64_t paddr, uint64_t flags) noexcept {
@@ -106,6 +107,15 @@ constexpr uint32_t EncodeJ(int32_t imm21, RegIdx rd, uint32_t opcode) {
   const uint32_t u = static_cast<uint32_t>(imm21);
   return (((u >> 20) & 1U) << 31) | (((u >> 1) & 0x3FFU) << 21) | (((u >> 11) & 1U) << 20) |
          (((u >> 12) & 0xFFU) << 12) | (uint32_t{rd & 0x1FU} << 7) | (opcode & 0x7FU);
+}
+
+constexpr uint32_t EncodeU(int32_t imm20_shifted, RegIdx rd, uint32_t opcode) {
+  return (static_cast<uint32_t>(imm20_shifted) & 0xFFFFF000U) | (uint32_t{rd & 0x1FU} << 7) |
+         (opcode & 0x7FU);
+}
+
+constexpr uint32_t EncodeEbreak() {
+  return 0x00100073U;
 }
 
 constexpr uint16_t EncodeCAddi(RegIdx rd, int imm6) {
@@ -171,6 +181,7 @@ struct JitHarness {
             cpu.exec_budget = 0;
           }};
   uint64_t trampoline_entries = 0;
+  bool enable_pcrel = false;
 
   JitHarness() {
     env.csrs = &csrs;
@@ -203,15 +214,19 @@ struct JitHarness {
 
     const auto tr = mmu.Translate(cpu, csrs, pc, AccessType::FETCH);
     const uint64_t phys_pc = tr.ok ? tr.paddr : pc;
-    const TbKey key{phys_pc, cpu.priv, static_cast<uint32_t>(csrs.Satp() >> 60)};
+    const bool pcrel = enable_pcrel && (cpu.priv == PrivMode::USER) &&
+                       ((csrs.Satp() >> 60) != 0ULL) &&
+                       ((pc & prism::kPageMask) != (prism::kPageSize - 2ULL));
+    const uint32_t flags = static_cast<uint32_t>(csrs.Satp() >> 60) | (pcrel ? (1U << 5) : 0U);
+    const TbKey key{phys_pc, cpu.priv, flags};
     if (CompiledTb* phys_hit = tb_cache.LookupPhys(key)) {
-      if (phys_hit->start_pc == pc) {
+      if (pcrel || phys_hit->start_pc == pc) {
         tb_cache.BindVaddr(pc, *phys_hit);
         return phys_hit;
       }
     }
 
-    IrBlock block = translator.TranslateBlock(cpu, csrs, mmu, pc);
+    IrBlock block = translator.TranslateBlock(cpu, csrs, mmu, pc, nullptr, 0U, pcrel);
     if (tr.ok) {
       bus.MarkCodePage(phys_pc);
       tlb.InvalidateAllWriteTags();
@@ -250,6 +265,7 @@ struct JitHarness {
       ASSERT_NE(tb, nullptr);
 
       ++trampoline_entries;
+      cpu.pc_page_base = cpu.pc & ~prism::kPageMask;
       ASSERT_TRUE(trampoline.Enter(cpu, tb->entry).IsOk());
       if (cpu.trap_pending) {
         break;
@@ -1314,6 +1330,201 @@ TEST(ChainingTest, StraddleMultiVaAliasesInvalidateIndependentlyAcrossPageAndVad
   h.tb_cache.FlushVaddrCache();
   EXPECT_TRUE(stored2->invalidated);
   EXPECT_EQ(h.tb_cache.LookupPhys(shared_key), nullptr);
+}
+
+TEST(ChainingTest, PcRelUserTbsReuseCodeAndSamePageChainsAcrossAslrVirtualAddresses) {
+  JitHarness h;
+  h.enable_pcrel = true;
+
+  // Build two Sv39 page tables modeling two ASLR user processes sharing the
+  // exact same 2 physical code pages (`PA_P0`, `PA_P1`):
+  //   - AS1 (`satp1`): `VA1 = 0x10000 -> PA_P0`, `VA1 + 0x1000 = 0x11000 -> PA_P1`
+  //   - AS2 (`satp2`): `VA2 = 0x20000 -> PA_P0`, `VA2 + 0x1000 = 0x21000 -> PA_P1`
+  const uint64_t l2_1 = kDramBase + 0x20000ULL;
+  const uint64_t l1_1 = kDramBase + 0x21000ULL;
+  const uint64_t l0_1 = kDramBase + 0x22000ULL;
+  const uint64_t l2_2 = kDramBase + 0x23000ULL;
+  const uint64_t l1_2 = kDramBase + 0x24000ULL;
+  const uint64_t l0_2 = kDramBase + 0x25000ULL;
+
+  const uint64_t pa_p0 = kDramBase + 0x10000ULL;
+  const uint64_t pa_p1 = kDramBase + 0x11000ULL;
+  constexpr uint64_t kVa1 = 0x10000ULL;
+  constexpr uint64_t kVa2 = 0x20000ULL;
+  constexpr uint64_t kUserRx = kPteV | kPteR | kPteX | kPteU | kPteA;
+
+  MapSv394k(h.bus, l2_1, l1_1, l0_1, kVa1, pa_p0, kUserRx);
+  MapSv394k(h.bus, l2_1, l1_1, l0_1, kVa1 + 0x1000ULL, pa_p1, kUserRx);
+  MapSv394k(h.bus, l2_2, l1_2, l0_2, kVa2, pa_p0, kUserRx);
+  MapSv394k(h.bus, l2_2, l1_2, l0_2, kVa2 + 0x1000ULL, pa_p1, kUserRx);
+
+  // Page 0 (`pa_p0`):
+  //   +0x00: auipc x5, 0x3000        -> x5 = VA + 0x3000
+  //   +0x04: jal   x6, +0x3C         -> x6 = VA + 0x08, same-page direct jump to +0x40
+  //   +0x40: addi  x7, x7, 1
+  //   +0x44: bne   x7, x8, -4        -> same-page chained loop at +0x40
+  //   +0x48: jal   x9, +0xFB8        -> x9 = VA + 0x4C, cross-page jump to VA + 0x1000 (Page 1!)
+  //   +0x80: ld    x12, 0(x13)       -> faulting load at VA + 0x80 (unmapped x13)
+  //   +0x84: ecall
+  //   +0xC0: ebreak                  -> breakpoint trap at VA + 0xC0 (`tval == VA + 0xC0`)
+  std::vector<uint8_t> tb0;
+  PushU32(tb0, EncodeU(0x3000, 5, 0x17U));  // auipc x5, 0x3000
+  PushU32(tb0, EncodeJ(0x3C, 6, 0x6FU));    // jal x6, +0x3C (-> +0x40)
+  h.WriteBytes(pa_p0 + 0x00ULL, tb0);
+
+  std::vector<uint8_t> tb1;
+  PushU32(tb1, EncodeI(1, 7, 0U, 7, 0x13U));   // addi x7, x7, 1
+  PushU32(tb1, EncodeB(-4, 8, 7, 1U, 0x63U));  // bne x7, x8, -4 (-> +0x40)
+  PushU32(tb1, EncodeJ(0xFB8, 9, 0x6FU));      // jal x9, +0xFB8 (-> +0x1000)
+  h.WriteBytes(pa_p0 + 0x40ULL, tb1);
+
+  std::vector<uint8_t> tb_fault;
+  PushU32(tb_fault, EncodeI(0, 13, 3U, 12, 0x03U));  // ld x12, 0(x13)
+  PushU32(tb_fault, EncodeEcall());
+  h.WriteBytes(pa_p0 + 0x80ULL, tb_fault);
+
+  std::vector<uint8_t> tb_ebreak;
+  PushU32(tb_ebreak, EncodeEbreak());
+  h.WriteBytes(pa_p0 + 0xC0ULL, tb_ebreak);
+
+  // Page 1 (`pa_p1`):
+  //   +0x00: auipc x10, 0x5000       -> x10 = (VA + 0x1000) + 0x5000 = VA + 0x6000
+  //   +0x04: jalr  x11, x9, 0x34     -> x11 = VA + 0x1008, indirect jump back to VA + 0x80!
+  std::vector<uint8_t> p1_code;
+  PushU32(p1_code, EncodeU(0x5000, 10, 0x17U));       // auipc x10, 0x5000
+  PushU32(p1_code, EncodeI(0x34, 9, 0U, 11, 0x67U));  // jalr x11, x9, 0x34 (-> VA + 0x80)
+  h.WriteBytes(pa_p1 + 0x00ULL, p1_code);
+
+  bool changed = false;
+  h.cpu.priv = PrivMode::SUPERVISOR;
+  ASSERT_TRUE(h.csrs.Write(prism::csr::kSatp, h.cpu, MakeSv39Satp(l2_1), changed));
+  h.cpu.priv = PrivMode::USER;
+  h.tb_cache.SetActivePriv(PrivMode::USER);
+  h.cpu.jump_cache_ptr = h.tb_cache.JumpCacheData();
+  h.mmu.SyncActiveTlb(h.cpu, h.csrs);
+
+  // Run AS1 (`VA1 = 0x10000`) through AUIPC -> same-page JAL -> loop (5 iters)
+  // -> cross-page JAL (JumpCache) -> Page 1 AUIPC -> JALR -> faulting LD at VA1 + 0x80.
+  h.cpu.pc = kVa1;
+  h.cpu.gpr[7] = 0;
+  h.cpu.gpr[8] = 5;
+  h.cpu.gpr[13] = 0xDEAD0000ULL;
+  h.RunSlice(200);
+
+  ASSERT_TRUE(h.cpu.trap_pending);
+  EXPECT_EQ(h.cpu.pending_trap.code, static_cast<uint64_t>(prism::ExceptionCode::LOAD_PAGE_FAULT));
+  EXPECT_EQ(h.cpu.pc, kVa1 + 0x80ULL);
+  EXPECT_EQ(h.cpu.gpr[5], kVa1 + 0x3000ULL);
+  EXPECT_EQ(h.cpu.gpr[6], kVa1 + 0x08ULL);
+  EXPECT_EQ(h.cpu.gpr[7], 5ULL);
+  EXPECT_EQ(h.cpu.gpr[9], kVa1 + 0x4CULL);
+  EXPECT_EQ(h.cpu.gpr[10], kVa1 + 0x6000ULL);
+  EXPECT_EQ(h.cpu.gpr[11], kVa1 + 0x1008ULL);
+
+  // Verify the cross-page exit at `+0x48` emitted NO direct patch slot (uses JumpCache).
+  CompiledTb* const tb_cross = h.tb_cache.LookupVaddr(kVa1 + 0x48ULL);
+  ASSERT_NE(tb_cross, nullptr);
+  EXPECT_TRUE(tb_cross->pcrel);
+  EXPECT_EQ(tb_cross->exit_patch_addrs[0], nullptr);
+
+  // Also compile and execute `EBREAK` at `VA1 + 0xC0`.
+  h.cpu.trap_pending = false;
+  h.cpu.pc = kVa1 + 0xC0ULL;
+  h.RunSlice(20);
+  ASSERT_TRUE(h.cpu.trap_pending);
+  EXPECT_EQ(h.cpu.pending_trap.code, static_cast<uint64_t>(prism::ExceptionCode::BREAKPOINT));
+  EXPECT_EQ(h.cpu.pc, kVa1 + 0xC0ULL);
+  EXPECT_EQ(h.cpu.pending_trap.tval, kVa1 + 0xC0ULL);
+
+  const uint64_t tbs_after_as1 = h.stats.tbs_compiled;
+  const uint64_t chains_after_as1 = h.tb_cache.ChainCount();
+  EXPECT_GT(chains_after_as1, 0ULL);
+
+  // Switch `satp` to AS2 (`VA2 = 0x20000`, different ASLR base for SAME physical pages)
+  // and flush vaddr/TLB caches, exactly as Linux `switch_mm` does.
+  h.cpu.priv = PrivMode::SUPERVISOR;
+  ASSERT_TRUE(h.csrs.Write(prism::csr::kSatp, h.cpu, MakeSv39Satp(l2_2), changed));
+  h.cpu.priv = PrivMode::USER;
+  h.tlb.FlushAll();
+  h.tb_cache.FlushVaddrCache();
+
+  // Execute the EXACT SAME program at `VA2 = 0x20000`:
+  //   - ZERO new TBs compiled (`tbs_compiled == tbs_after_as1`)!
+  //   - ZERO new chains needed (`ChainCount() == chains_after_as1`, same-page chains survived)!
+  //   - Every PC-relative result (`AUIPC`, `JAL`, `JALR`, cross-page `AUIPC`, faulting `LD` PC)
+  //     must reflect `VA2`, NOT `VA1`!
+  h.cpu.trap_pending = false;
+  h.cpu.pc = kVa2;
+  h.cpu.gpr[5] = 0;
+  h.cpu.gpr[6] = 0;
+  h.cpu.gpr[7] = 0;
+  h.cpu.gpr[8] = 5;
+  h.cpu.gpr[9] = 0;
+  h.cpu.gpr[10] = 0;
+  h.cpu.gpr[11] = 0;
+  h.cpu.gpr[13] = 0xDEAD0000ULL;
+  h.RunSlice(200);
+
+  ASSERT_TRUE(h.cpu.trap_pending);
+  EXPECT_EQ(h.cpu.pending_trap.code, static_cast<uint64_t>(prism::ExceptionCode::LOAD_PAGE_FAULT));
+  EXPECT_EQ(h.cpu.pc, kVa2 + 0x80ULL);
+  EXPECT_EQ(h.cpu.gpr[5], kVa2 + 0x3000ULL);
+  EXPECT_EQ(h.cpu.gpr[6], kVa2 + 0x08ULL);
+  EXPECT_EQ(h.cpu.gpr[7], 5ULL);
+  EXPECT_EQ(h.cpu.gpr[9], kVa2 + 0x4CULL);
+  EXPECT_EQ(h.cpu.gpr[10], kVa2 + 0x6000ULL);
+  EXPECT_EQ(h.cpu.gpr[11], kVa2 + 0x1008ULL);
+  EXPECT_EQ(h.stats.tbs_compiled, tbs_after_as1);
+  EXPECT_EQ(h.tb_cache.ChainCount(), chains_after_as1);
+
+  // Run a second pass at `VA2` to verify the cross-page `JAL` at `+0x48` now hits
+  // `JumpCache` inline (incrementing `indirect_cache_hits` and refreshing `pc_page_base`).
+  const uint64_t jc_hits_before = h.cpu.indirect_cache_hits;
+  h.cpu.trap_pending = false;
+  h.cpu.pc = kVa2;
+  h.cpu.gpr[7] = 0;
+  h.cpu.gpr[10] = 0;
+  h.RunSlice(200);
+  ASSERT_TRUE(h.cpu.trap_pending);
+  EXPECT_EQ(h.cpu.pc, kVa2 + 0x80ULL);
+  EXPECT_EQ(h.cpu.gpr[10], kVa2 + 0x6000ULL);
+  EXPECT_GE(h.cpu.indirect_cache_hits, jc_hits_before + 2ULL);  // cross-page JAL + JALR both hit!
+
+  // Verify relocated `EBREAK` at `VA2 + 0xC0` reports exact `VA2 + 0xC0` in BOTH `pc` and `tval`
+  // with ZERO recompilation.
+  h.cpu.trap_pending = false;
+  h.cpu.pc = kVa2 + 0xC0ULL;
+  h.RunSlice(20);
+  ASSERT_TRUE(h.cpu.trap_pending);
+  EXPECT_EQ(h.cpu.pending_trap.code, static_cast<uint64_t>(prism::ExceptionCode::BREAKPOINT));
+  EXPECT_EQ(h.cpu.pc, kVa2 + 0xC0ULL);
+  EXPECT_EQ(h.cpu.pending_trap.tval, kVa2 + 0xC0ULL);
+  EXPECT_EQ(h.stats.tbs_compiled, tbs_after_as1);
+
+  // Verify `TbCache::Chain` defensively refuses to direct-chain mismatched
+  // `pcrel` TBs or `pcrel` TBs on different physical pages, and verify
+  // `UpdateJumpCache` refreshes a collided JumpCache slot.
+  CompiledTb* const tb_p0 = h.tb_cache.LookupVaddr(kVa2);
+  CompiledTb* const tb_p1 = h.tb_cache.LookupVaddr(kVa2 + 0x1000ULL);
+  ASSERT_NE(tb_p0, nullptr);
+  ASSERT_NE(tb_p1, nullptr);
+  ASSERT_TRUE(tb_p0->pcrel && tb_p1->pcrel);
+  ASSERT_NE(tb_p0->phys_page0, tb_p1->phys_page0);
+  const uint64_t chains_before_refuse = h.tb_cache.ChainCount();
+  EXPECT_TRUE(h.tb_cache.Chain(*tb_p0, 0, *tb_p1).IsOk());
+  EXPECT_EQ(h.tb_cache.ChainCount(), chains_before_refuse);
+
+  CompiledTb non_pcrel_stub = *tb_p1;
+  non_pcrel_stub.pcrel = false;
+  non_pcrel_stub.phys_page0 = tb_p0->phys_page0;
+  EXPECT_TRUE(h.tb_cache.Chain(*tb_p0, 0, non_pcrel_stub).IsOk());
+  EXPECT_EQ(h.tb_cache.ChainCount(), chains_before_refuse);
+
+  const size_t jc_idx = prism::TbCache::JumpCacheIndex(kVa2 + 0x1000ULL);
+  h.tb_cache.JumpCacheData()[jc_idx] = JumpCacheEntry{prism::kInvalidJumpVaddr, nullptr};
+  h.tb_cache.UpdateJumpCache(kVa2 + 0x1000ULL, *tb_p1);
+  EXPECT_EQ(h.tb_cache.JumpCacheData()[jc_idx].vaddr, kVa2 + 0x1000ULL);
+  EXPECT_EQ(h.tb_cache.JumpCacheData()[jc_idx].tb_entry, tb_p1->entry);
 }
 
 }  // namespace

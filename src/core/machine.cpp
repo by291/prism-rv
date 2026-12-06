@@ -177,13 +177,14 @@ uint64_t ComputeWallWfiWaitUs(uint64_t ticks_left, uint64_t hz) noexcept {
   return std::clamp(us, kMinWaitUs, kMaxWaitUs);
 }
 
-uint32_t BuildTbFlags(const CsrBank& csrs, const CpuState& cpu, Addr pc) noexcept {
+uint32_t BuildTbFlags(const CsrBank& csrs, const CpuState& cpu, Addr pc, bool pcrel) noexcept {
   const uint32_t satp_active = ((csrs.Satp() >> csr::kSatpModeShift) != 0ULL) ? 1U : 0U;
   const uint32_t straddle = ((pc & kPageMask) == kStraddlePageOffset) ? 2U : 0U;
   const uint32_t fs_state = static_cast<uint32_t>(csrs.FsState()) << 2;
   const uint32_t frm_invalid = ((((cpu.fcsr >> csr::kFrmShift) & csr::kFrmMask) >= 5ULL) ? 1U : 0U)
                                << 4;
-  return satp_active | straddle | fs_state | frm_invalid;
+  const uint32_t pcrel_flag = pcrel ? (1U << 5) : 0U;
+  return satp_active | straddle | fs_state | frm_invalid | pcrel_flag;
 }
 
 void StoreLe64(uint64_t val, std::vector<uint8_t>& out) {
@@ -1336,6 +1337,7 @@ void Machine::RunIrInterpStep(Hart& hart, uint32_t max_insns_override) {
     return h;
   }();
 
+  hart.cpu.pc_page_base = hart.cpu.pc & ~kPageMask;
   RunIrBlock(block, hart.cpu, kHooks);
 
   if (hart.cpu.trap_pending) {
@@ -1415,9 +1417,14 @@ Result<CompiledTb*> Machine::ResolveTb(Hart& hart, Addr pc) {
     }
   }
 
-  const TbKey key{tr.paddr, hart.cpu.priv, BuildTbFlags(hart.csrs, hart.cpu, pc)};
+  const bool has_bps = (hart.hart_id == 0U && !all_breakpoints_.empty());
+  const bool pcrel = !has_bps && (hart.cpu.priv == PrivMode::USER) &&
+                     ((hart.csrs.Satp() >> csr::kSatpModeShift) != 0ULL) &&
+                     ((pc & kPageMask) != kStraddlePageOffset);
+
+  const TbKey key{tr.paddr, hart.cpu.priv, BuildTbFlags(hart.csrs, hart.cpu, pc, pcrel)};
   if (CompiledTb* phys_hit = hart.jit->tb_cache.LookupPhys(key)) {
-    if (phys_hit->start_pc == pc) {
+    if (pcrel || phys_hit->start_pc == pc) {
       hart.jit->tb_cache.BindVaddr(pc, *phys_hit);
       return phys_hit;
     }
@@ -1427,8 +1434,8 @@ Result<CompiledTb*> Machine::ResolveTb(Hart& hart, Addr pc) {
     MarkHartCodePage(hart, tr.paddr);
   }
 
-  const auto* bps = (hart.hart_id == 0U && !all_breakpoints_.empty()) ? &all_breakpoints_ : nullptr;
-  IrBlock block = hart.translator.TranslateBlock(hart.cpu, hart.csrs, hart.mmu, pc, bps);
+  const auto* bps = has_bps ? &all_breakpoints_ : nullptr;
+  IrBlock block = hart.translator.TranslateBlock(hart.cpu, hart.csrs, hart.mmu, pc, bps, 0U, pcrel);
   if (cfg_.dump_ir) {
     logger_->info("[ir] hart={} pc=0x{:x}\n{}", hart.hart_id, pc, PrintIr(block));
   }
@@ -1446,7 +1453,7 @@ Result<CompiledTb*> Machine::ResolveTb(Hart& hart, Addr pc) {
     if (!mark_and_check_straddle()) {
       return static_cast<CompiledTb*>(nullptr);
     }
-    block = hart.translator.TranslateBlock(hart.cpu, hart.csrs, hart.mmu, pc, bps);
+    block = hart.translator.TranslateBlock(hart.cpu, hart.csrs, hart.mmu, pc, bps, 0U, pcrel);
     compiled_res = hart.jit->backend.Compile(block, hart.jit->code_cache);
     if (!compiled_res.IsOk()) {
       return compiled_res.GetStatus();
@@ -1517,6 +1524,8 @@ Status Machine::RunJitSlice(Hart& hart, uint64_t slice_budget) {
     const uint64_t flush_gen = hart.jit->tb_cache.FlushCount();
     const uint64_t vflush_gen = hart.jit->tb_cache.VaddrFlushCount();
     const uint64_t page_inv_gen = hart.jit->tb_cache.PageInvalidationCount();
+    // Anchor PC-relative TBs on the current 4 KiB virtual page base before entry.
+    hart.cpu.pc_page_base = hart.cpu.pc & ~kPageMask;
     const Status enter_st = hart.jit->trampoline.Enter(hart.cpu, tb->entry);
     if (!enter_st.IsOk()) {
       return enter_st;
@@ -1570,14 +1579,21 @@ Status Machine::RunJitSlice(Hart& hart, uint64_t slice_budget) {
 
       // Guard against stale `owner_tb` if `trampoline.Enter` or `ResolveTb`
       // triggered a `CodeCache` / `TbCache` flush or page invalidation.
+      // Never direct-chain between a PC-relative TB and a non-PC-relative TB
+      // (e.g., a `0x...FFE` straddle TB) or across distinct physical pages for
+      // PC-relative TBs so same-page chains stay valid across ASLR mappings.
       if (owner_tb != nullptr && !owner_tb->invalidated && !target_tb->invalidated &&
+          owner_tb->pcrel == target_tb->pcrel &&
+          (!owner_tb->pcrel || owner_tb->phys_page0 == target_tb->phys_page0) &&
           hart.jit->tb_cache.FlushCount() == flush_gen &&
           hart.jit->tb_cache.VaddrFlushCount() == vflush_gen &&
           hart.jit->tb_cache.PageInvalidationCount() == page_inv_gen) {
         const bool cross_page =
-            ((owner_tb->start_pc & ~kPageMask) != (target_tb->start_pc & ~kPageMask)) ||
-            ((owner_tb->start_pc & kPageMask) == kStraddlePageOffset) ||
-            ((target_tb->start_pc & kPageMask) == kStraddlePageOffset);
+            owner_tb->pcrel
+                ? (owner_tb->phys_page0 != target_tb->phys_page0)
+                : (((owner_tb->start_pc & ~kPageMask) != (target_tb->start_pc & ~kPageMask)) ||
+                   ((owner_tb->start_pc & kPageMask) == kStraddlePageOffset) ||
+                   ((target_tb->start_pc & kPageMask) == kStraddlePageOffset));
 
         // Defer direct-branch patching so one-shot cold edges during Linux boot
         // never pay `MAP_JIT` W^X toggles, `sys_icache_invalidate`, and patch
@@ -1618,6 +1634,25 @@ Status Machine::RunJitSlice(Hart& hart, uint64_t slice_budget) {
 
     if (hart.cpu.exit_reason == static_cast<uint64_t>(JitExitReason::INDIRECT_MISS) &&
         hart.cpu.exec_budget > 0) {
+      if (hart.hart_id == 0U && !all_breakpoints_.empty() &&
+          all_breakpoints_.contains(hart.cpu.pc)) {
+        gdb_hit_bp_ = true;
+        break;
+      }
+      auto target_res = ResolveTb(hart, hart.cpu.pc);
+      if (!target_res.IsOk()) {
+        return target_res.GetStatus();
+      }
+      CompiledTb* const target_tb = target_res.Value();
+      if (target_tb == nullptr) {
+        break;
+      }
+      // Refresh the inline `JumpCache` slot even when `ResolveTb` hit
+      // `vaddr_slots` after a prior direct-mapped `JumpCache` collision.
+      hart.jit->tb_cache.UpdateJumpCache(hart.cpu.pc, *target_tb);
+      if (hart.cpu.exec_budget > 0 && !target_tb->invalidated) {
+        next_tb = target_tb;
+      }
       continue;
     }
 

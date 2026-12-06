@@ -32,7 +32,7 @@ void HandleFetchFailure(CpuState& cpu, IrBuilder& builder, TransContext& ctx, ui
   cpu.pending_trap = {};
 
   if (insns == 0U) {
-    (void)EmitTrapExit(ctx, fault.code, fault.tval);
+    (void)EmitTrapExit(ctx, fault.code, fault.tval, /*tval_is_pc=*/(fault.tval == ctx.pc));
   } else {
     builder.EmitExitDirect(0, ctx.pc, insns);
   }
@@ -62,11 +62,16 @@ Translator::Translator(const IsaConfig& isa, const RuntimeHelperTable& helpers,
 
 IrBlock Translator::TranslateBlock(CpuState& cpu, const CsrBank& csrs, Mmu& mmu, Addr start_pc,
                                    const std::unordered_set<Addr>* breakpoints,
-                                   uint32_t max_insns_override) {
+                                   uint32_t max_insns_override, bool pcrel) {
+  // Never allow PC-relative compilation for `0x...FFE` page-straddling starts,
+  // whose upper parcel and fetch faults depend on the adjacent virtual page.
+  pcrel = pcrel && ((start_pc & kPageMask) != kStraddlePageOffset);
+
   IrBuilder builder(start_pc);
+  builder.SetPcRel(pcrel);
   const uint8_t fs_state = csrs.FsState();
   const bool frm_invalid = (((cpu.fcsr >> csr::kFrmShift) & csr::kFrmMask) >= 5ULL);
-  TransContext ctx{builder, helpers_, start_pc, 0, fs_state, frm_invalid};
+  TransContext ctx{builder, helpers_, start_pc, 0, fs_state, frm_invalid, pcrel};
   Addr pc = start_pc;
   uint16_t insns = 0;
 
@@ -81,7 +86,7 @@ IrBlock Translator::TranslateBlock(CpuState& cpu, const CsrBank& csrs, Mmu& mmu,
   if ((start_pc & align_mask) != 0ULL) {
     builder.SetCurrentGuestPc(start_pc, 0);
     (void)EmitTrapExit(ctx, static_cast<uint64_t>(ExceptionCode::INSTRUCTION_ADDRESS_MISALIGNED),
-                       start_pc);
+                       start_pc, /*tval_is_pc=*/true);
     return FinalizeBlock(builder, opt_scratch_);
   }
 

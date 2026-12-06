@@ -123,6 +123,10 @@ class TbCache {
   // Binds `vaddr` -> `tb` in the active privilege bank's `vaddr_slots` and `jump_cache`.
   void BindVaddr(uint64_t vaddr, CompiledTb& tb);
 
+  // Refreshes the active privilege bank's inline `JumpCache` slot for `vaddr`
+  // (e.g., after a `JumpCache` hash-collision eviction on a `vaddr_slots` hit).
+  void UpdateJumpCache(uint64_t vaddr, const CompiledTb& tb) noexcept;
+
   // Patches `from_tb.exit_patch_addrs[slot]` to jump directly to `to_tb.entry`.
   // Records cross-page patches so `FlushVaddrCache()` can unchain them safely.
   Status Chain(CompiledTb& from_tb, uint8_t slot, const CompiledTb& to_tb);

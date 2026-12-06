@@ -37,8 +37,9 @@ std::string FormatWidth(uint8_t subop) {
 }  // namespace
 
 std::string PrintIr(const IrBlock& block) {
-  std::string out = fmt::format("block 0x{:016x} (insns={}, temps={}):\n", block.start_pc,
-                                block.guest_insn_count, block.temp_count);
+  std::string out =
+      fmt::format("block 0x{:016x} (insns={}, temps={}{}):\n", block.start_pc,
+                  block.guest_insn_count, block.temp_count, block.pcrel ? ", pcrel" : "");
 
   for (size_t i = 0; i < block.insts.size(); ++i) {
     const IrInst& inst = block.insts[i];
@@ -70,6 +71,10 @@ std::string PrintIr(const IrBlock& block) {
 
       case IrOp::WRITE_FPR:
         out += fmt::format("write_fpr f{}, {}\n", inst.subop, FormatTemp(inst.src1));
+        break;
+
+      case IrOp::READ_PC_PAGE_BASE:
+        out += fmt::format("{} = read_pc_page_base\n", FormatTemp(inst.dst));
         break;
 
       case IrOp::SET_COND:

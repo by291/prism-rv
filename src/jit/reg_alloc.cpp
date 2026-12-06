@@ -28,6 +28,7 @@ void ForEachUse(const IrInst& inst, Fn&& fn) {
     case IrOp::CONST_I64:
     case IrOp::READ_GPR:
     case IrOp::READ_FPR:
+    case IrOp::READ_PC_PAGE_BASE:
     case IrOp::EXIT_DIRECT:
       return;
 

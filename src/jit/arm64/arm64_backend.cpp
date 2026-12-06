@@ -73,6 +73,7 @@ constexpr int32_t kJumpCachePtrOffset = static_cast<int32_t>(offsetof(CpuState, 
 constexpr int32_t kExitReasonOffset = static_cast<int32_t>(offsetof(CpuState, exit_reason));
 constexpr int32_t kExitSlotAddrOffset = static_cast<int32_t>(offsetof(CpuState, exit_slot_addr));
 constexpr int32_t kNextPcOffset = static_cast<int32_t>(offsetof(CpuState, next_pc));
+constexpr int32_t kPcPageBaseOffset = static_cast<int32_t>(offsetof(CpuState, pc_page_base));
 constexpr int32_t kTlbHitsOffset = static_cast<int32_t>(offsetof(CpuState, tlb_hits));
 constexpr int32_t kIndirectCacheHitsOffset =
     static_cast<int32_t>(offsetof(CpuState, indirect_cache_hits));
@@ -91,8 +92,9 @@ static_assert(offsetof(JumpCacheEntry, vaddr) == 0 && offsetof(JumpCacheEntry, t
               "JumpCache fast path assumes ldp {vaddr, tb_entry}");
 static_assert(offsetof(CpuState, gpr) == 0, "CpuState::gpr must start at offset 0");
 static_assert(kSliceStartBudgetOffset % 8 == 0 && kJumpCachePtrOffset % 8 == 0 &&
-                  kTlbHitsOffset % 8 == 0 && kIndirectCacheHitsOffset % 8 == 0,
-              "CpuState budget/SoftTLB/JumpCache fields must remain 8-byte aligned");
+                  kPcPageBaseOffset % 8 == 0 && kTlbHitsOffset % 8 == 0 &&
+                  kIndirectCacheHitsOffset % 8 == 0,
+              "CpuState budget/SoftTLB/JumpCache/pc_page_base fields must remain 8-byte aligned");
 static_assert(kIndirectCacheHitsOffset + 8 <= 4096,
               "CpuState offsets must fit ARM64 single-insn ldr/str");
 static_assert(kFprOffset % 8 == 0 && kFprOffset + static_cast<int32_t>(kNumFprs) * 8 <= 4096,
@@ -198,6 +200,7 @@ void AnalyzeArm64Folding(const IrBlock& block, Arm64FoldingPlan& plan) {
       case IrOp::CONST_I64:
       case IrOp::READ_GPR:
       case IrOp::READ_FPR:
+      case IrOp::READ_PC_PAGE_BASE:
       case IrOp::EXIT_DIRECT:
         break;
 
@@ -638,6 +641,24 @@ void EmitMovU64(EmitCtx& ctx, const asmjit::a64::GpX& rd, uint64_t val) {
   }
 }
 
+// Materializes `cpu.pc_page_base + delta` into `rd` using `scratch` (which must
+// differ from `rd`) only when `delta` cannot fold into an ARM64 add/sub imm.
+void EmitLoadPcRelAddr(EmitCtx& ctx, const asmjit::a64::GpX& rd, const asmjit::a64::GpX& scratch,
+                       uint64_t delta) {
+  ctx.Check(ctx.a.ldr(rd, asmjit::a64::ptr(asmjit::a64::x19, kPcPageBaseOffset)),
+            "ldr pc_page_base");
+  if (delta == 0ULL) {
+    return;
+  }
+  if (CanFoldAddSub64(delta)) {
+    EmitAddSubImm64(ctx, rd, rd, /*is_sub=*/false, delta);
+    return;
+  }
+
+  EmitMovU64(ctx, scratch, delta);
+  ctx.Check(ctx.a.add(rd, rd, scratch), "add pc_page_base delta");
+}
+
 // Parallel-move-safe argument setup for C-ABI helpers (`x0 = x19`, `x1..x4 = args`).
 // Resolves arbitrary register permutations/cycles in `x1..x4` via `x16` before
 // loading spilled arguments and finally writing `x0 = x19`.
@@ -737,6 +758,60 @@ void EmitConsumeBudget(EmitCtx& ctx, uint16_t retired) {
     EmitMovU64(ctx, asmjit::a64::x17, retired);
     ctx.Check(ctx.a.subs(asmjit::a64::x20, asmjit::a64::x20, asmjit::a64::x17), "subs x20 reg");
   }
+}
+
+// Shared inline `JumpCache` tail-jump sequence used by `IrOp::EXIT_INDIRECT`
+// and cross-page `IrOp::EXIT_DIRECT` exits from PC-relative TBs. Assumes `x0`
+// already holds the target virtual PC.
+void EmitIndirectJumpCacheProbe(EmitCtx& ctx, uint16_t insns_so_far) {
+  asmjit::a64::Assembler& a = ctx.a;
+  ctx.needs_indirect_exit = true;
+
+  // Decrement signed `exec_budget` (`x20`) and check `x20 <= 0` BEFORE
+  // probing `JumpCache` so budget exhaustion and serializing helpers
+  // (`mret`/`sret`/`sfence.vma`/`fence.i`/`wfi`/CSR write setting
+  // `exec_budget = 0`) always return directly to the C++ dispatcher.
+  // `pc`/`next_pc` stores are deferred into `indirect_exit_common` so
+  // `JumpCache` hits avoid writing `pc`/`next_pc`.
+  if (insns_so_far > 0U) {
+    EmitConsumeBudget(ctx, insns_so_far);
+    ctx.Check(a.b_le(ctx.exit_indirect_budget_label), "b.le indirect budget");
+  } else {
+    ctx.Check(a.cmp(asmjit::a64::x20, 0), "cmp indirect budget");
+    ctx.Check(a.b_le(ctx.exit_indirect_budget_label), "b.le indirect budget");
+  }
+
+  // Inline 2048-entry direct-mapped `JumpCache` probe:
+  //   slot = jump_cache_ptr + (((next_pc >> 1) & 0x7FF) << 4)
+  //   ldp {entry.vaddr, entry.tb_entry}, [slot]
+  ctx.Check(a.ldr(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kJumpCachePtrOffset)),
+            "ldr jump_cache_ptr");
+  ctx.Check(a.cbz(asmjit::a64::x16, ctx.exit_indirect_miss_label), "cbz jump_cache_ptr");
+  ctx.Check(a.ubfx(asmjit::a64::x17, asmjit::a64::x0, 1, 11), "ubfx jump_cache_idx");
+  ctx.Check(a.add(asmjit::a64::x16, asmjit::a64::x16, asmjit::a64::x17, asmjit::arm::lsl(4)),
+            "add jump_cache_slot");
+  ctx.Check(a.ldp(asmjit::a64::x17, asmjit::a64::x28, asmjit::a64::ptr(asmjit::a64::x16)),
+            "ldp jump_cache_entry");
+  ctx.Check(a.cmp(asmjit::a64::x17, asmjit::a64::x0), "cmp jump_cache_vaddr");
+  ctx.Check(a.b_ne(ctx.exit_indirect_miss_label), "b.ne jump_cache_miss");
+  ctx.Check(a.cbz(asmjit::a64::x28, ctx.exit_indirect_miss_label), "cbz jump_cache_tb");
+
+  // Refresh `cpu.pc_page_base = target_pc & ~0xFFF` on every `JumpCache` hit
+  // so transitioning from ANY TB (including non-pcrel `0x...FFE` straddle TBs)
+  // into a PC-relative target TB preserves the exact virtual page base.
+  ctx.Check(a.and_(asmjit::a64::x16, asmjit::a64::x0, ~kPageMask), "and pc_page_base");
+  ctx.Check(a.str(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kPcPageBaseOffset)),
+            "str pc_page_base");
+
+  // JumpCache hit: optionally increment inline counter and tail-jump directly.
+  if (ctx.enable_inline_stats) {
+    ctx.Check(a.ldr(asmjit::a64::x17, asmjit::a64::ptr(asmjit::a64::x19, kIndirectCacheHitsOffset)),
+              "ldr indirect_cache_hits");
+    ctx.Check(a.add(asmjit::a64::x17, asmjit::a64::x17, 1), "add indirect_cache_hits");
+    ctx.Check(a.str(asmjit::a64::x17, asmjit::a64::ptr(asmjit::a64::x19, kIndirectCacheHitsOffset)),
+              "str indirect_cache_hits");
+  }
+  ctx.Check(a.br(asmjit::a64::x28), "br jump_cache_tb");
 }
 
 // Emits a C-ABI `blr` with lazy `instret` + `exec_budget` / `slice_start_budget`
@@ -1068,6 +1143,15 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
       ctx.Check(a.str(s, asmjit::a64::ptr(asmjit::a64::x19,
                                           kFprOffset + static_cast<int32_t>(inst.subop) * 8)),
                 "str fpr");
+      return;
+    }
+
+    case IrOp::READ_PC_PAGE_BASE: {
+      const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x16);
+      ctx.Check(a.ldr(d, asmjit::a64::ptr(asmjit::a64::x19, kPcPageBaseOffset)),
+                "ldr pc_page_base");
+      ctx.CommitDst(inst.dst, d);
+      clear_nzcv_if_redefined(inst.dst);
       return;
     }
 
@@ -1466,6 +1550,18 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
     case IrOp::EXIT_DIRECT: {
       ctx.live_nzcv.Clear();
       const uint8_t slot = inst.subop;
+      const uint64_t start_page = ctx.block.start_pc & ~kPageMask;
+      const bool same_page = ((inst.imm & ~kPageMask) == start_page);
+
+      if (ctx.block.pcrel && !same_page) {
+        // Cross-page direct exits from a PC-relative TB cannot share a fixed
+        // host `B` patch slot across distinct ASLR mappings. Compute the target
+        // VA `pc_page_base + (inst.imm - start_page)` and probe `JumpCache`.
+        EmitLoadPcRelAddr(ctx, asmjit::a64::x0, asmjit::a64::x16, inst.imm - start_page);
+        EmitIndirectJumpCacheProbe(ctx, inst.insns_so_far);
+        return;
+      }
+
       EmitConsumeBudget(ctx, inst.insns_so_far);
       ctx.direct_slot_used[slot] = true;
       ctx.direct_exit_targets[slot] = inst.imm;
@@ -1478,52 +1574,11 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
 
     case IrOp::EXIT_INDIRECT: {
       ctx.live_nzcv.Clear();
-      ctx.needs_indirect_exit = true;
       const asmjit::a64::GpX target = ctx.ReadTemp(inst.src1, asmjit::a64::x0);
       if (target.id() != asmjit::a64::x0.id()) {
         ctx.Check(a.mov(asmjit::a64::x0, target), "mov indirect target");
       }
-
-      // Decrement signed `exec_budget` (`x20`) and check `x20 <= 0` BEFORE
-      // probing `JumpCache` so budget exhaustion and serializing helpers
-      // (`mret`/`sret`/`sfence.vma`/`fence.i`/`wfi`/CSR write setting
-      // `exec_budget = 0`) always return directly to the C++ dispatcher.
-      // `pc`/`next_pc` stores are deferred into `indirect_exit_common` so
-      // `JumpCache` hits execute zero `CpuState` memory writes!
-      if (inst.insns_so_far > 0U) {
-        EmitConsumeBudget(ctx, inst.insns_so_far);
-        ctx.Check(a.b_le(ctx.exit_indirect_budget_label), "b.le indirect budget");
-      } else {
-        ctx.Check(a.cmp(asmjit::a64::x20, 0), "cmp indirect budget");
-        ctx.Check(a.b_le(ctx.exit_indirect_budget_label), "b.le indirect budget");
-      }
-
-      // Inline 2048-entry direct-mapped `JumpCache` probe:
-      //   slot = jump_cache_ptr + (((next_pc >> 1) & 0x7FF) << 4)
-      //   ldp {entry.vaddr, entry.tb_entry}, [slot]
-      ctx.Check(a.ldr(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kJumpCachePtrOffset)),
-                "ldr jump_cache_ptr");
-      ctx.Check(a.cbz(asmjit::a64::x16, ctx.exit_indirect_miss_label), "cbz jump_cache_ptr");
-      ctx.Check(a.ubfx(asmjit::a64::x17, asmjit::a64::x0, 1, 11), "ubfx jump_cache_idx");
-      ctx.Check(a.add(asmjit::a64::x16, asmjit::a64::x16, asmjit::a64::x17, asmjit::arm::lsl(4)),
-                "add jump_cache_slot");
-      ctx.Check(a.ldp(asmjit::a64::x17, asmjit::a64::x28, asmjit::a64::ptr(asmjit::a64::x16)),
-                "ldp jump_cache_entry");
-      ctx.Check(a.cmp(asmjit::a64::x17, asmjit::a64::x0), "cmp jump_cache_vaddr");
-      ctx.Check(a.b_ne(ctx.exit_indirect_miss_label), "b.ne jump_cache_miss");
-      ctx.Check(a.cbz(asmjit::a64::x28, ctx.exit_indirect_miss_label), "cbz jump_cache_tb");
-
-      // JumpCache hit: optionally increment inline counter and tail-jump directly.
-      if (ctx.enable_inline_stats) {
-        ctx.Check(
-            a.ldr(asmjit::a64::x17, asmjit::a64::ptr(asmjit::a64::x19, kIndirectCacheHitsOffset)),
-            "ldr indirect_cache_hits");
-        ctx.Check(a.add(asmjit::a64::x17, asmjit::a64::x17, 1), "add indirect_cache_hits");
-        ctx.Check(
-            a.str(asmjit::a64::x17, asmjit::a64::ptr(asmjit::a64::x19, kIndirectCacheHitsOffset)),
-            "str indirect_cache_hits");
-      }
-      ctx.Check(a.br(asmjit::a64::x28), "br jump_cache_tb");
+      EmitIndirectJumpCacheProbe(ctx, inst.insns_so_far);
       return;
     }
 
@@ -1558,7 +1613,11 @@ void EmitOutOfLineStubs(EmitCtx& ctx) {
       const IrTemp args[1] = {inst.src1};
       EmitMoveArgsToCAbi(ctx, args, 1);
       EmitMovU64(ctx, asmjit::a64::x2, packed_arg);
-      EmitMovU64(ctx, asmjit::a64::x3, inst.guest_pc);
+      if (ctx.block.pcrel) {
+        EmitLoadPcRelAddr(ctx, asmjit::a64::x3, asmjit::a64::x16, inst.guest_pc & kPageMask);
+      } else {
+        EmitMovU64(ctx, asmjit::a64::x3, inst.guest_pc);
+      }
       ctx.Check(a.movz(asmjit::a64::x4, 0), "movz load_slow a3");
       EmitHelperBlrAndTrapCheck(ctx, reinterpret_cast<uint64_t>(ctx.helpers.load_slow));
       ctx.CommitDst(inst.dst, asmjit::a64::x0);
@@ -1566,7 +1625,11 @@ void EmitOutOfLineStubs(EmitCtx& ctx) {
       const IrTemp args[2] = {inst.src1, inst.src2};
       EmitMoveArgsToCAbi(ctx, args, 2);
       EmitMovU64(ctx, asmjit::a64::x3, packed_arg);
-      EmitMovU64(ctx, asmjit::a64::x4, inst.guest_pc);
+      if (ctx.block.pcrel) {
+        EmitLoadPcRelAddr(ctx, asmjit::a64::x4, asmjit::a64::x16, inst.guest_pc & kPageMask);
+      } else {
+        EmitMovU64(ctx, asmjit::a64::x4, inst.guest_pc);
+      }
       EmitHelperBlrAndTrapCheck(ctx, reinterpret_cast<uint64_t>(ctx.helpers.store_slow));
     }
 
@@ -1579,7 +1642,13 @@ void EmitOutOfLineStubs(EmitCtx& ctx) {
       continue;
     }
     ctx.Check(a.bind(ctx.direct_stub_labels[slot]), "bind direct_stub");
-    EmitMovU64(ctx, asmjit::a64::x16, ctx.direct_exit_targets[slot]);
+    if (ctx.block.pcrel) {
+      // Every patchable exit slot on a PC-relative TB is guaranteed same-page.
+      EmitLoadPcRelAddr(ctx, asmjit::a64::x16, asmjit::a64::x17,
+                        ctx.direct_exit_targets[slot] & kPageMask);
+    } else {
+      EmitMovU64(ctx, asmjit::a64::x16, ctx.direct_exit_targets[slot]);
+    }
     ctx.Check(a.str(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kPcOffset)),
               "str direct pc");
     ctx.Check(a.str(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kNextPcOffset)),
@@ -1595,7 +1664,11 @@ void EmitOutOfLineStubs(EmitCtx& ctx) {
 
   // 3. Budget-expired entry exit stub (re-enters dispatcher at `block.start_pc`).
   ctx.Check(a.bind(ctx.exit_budget_label), "bind exit_budget");
-  EmitMovU64(ctx, asmjit::a64::x16, ctx.block.start_pc);
+  if (ctx.block.pcrel) {
+    EmitLoadPcRelAddr(ctx, asmjit::a64::x16, asmjit::a64::x17, ctx.block.start_pc & kPageMask);
+  } else {
+    EmitMovU64(ctx, asmjit::a64::x16, ctx.block.start_pc);
+  }
   ctx.Check(a.str(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kPcOffset)),
             "str budget pc");
   ctx.Check(a.str(asmjit::a64::x16, asmjit::a64::ptr(asmjit::a64::x19, kNextPcOffset)),
@@ -1763,6 +1836,7 @@ Result<CompiledTb> Arm64Backend::Compile(const IrBlock& block, CodeCache& cache)
   tb.code_size = code_size;
   tb.start_pc = block.start_pc;
   tb.guest_insns = block.guest_insn_count;
+  tb.pcrel = block.pcrel;
   for (uint8_t slot = 0; slot < 2; ++slot) {
     if (ctx.direct_slot_used[slot]) {
       const size_t patch_off =

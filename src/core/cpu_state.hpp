@@ -62,6 +62,7 @@ struct CpuState {
   uint64_t exit_reason = 0;        // `JitExitReason` written by TB exit stub
   uint64_t exit_slot_addr = 0;     // Host addr of patchable `B` slot for direct chaining
   uint64_t next_pc = 0;            // Guest target PC to resume or chain toward
+  uint64_t pc_page_base = 0;       // Active 4 KiB virtual page base (`pc & ~0xFFF`) for pcrel TBs
 
   uint64_t tlb_hits = 0;           // Inline ARM64 SoftTLB fast-path hit counter
   uint64_t indirect_cache_hits = 0;  // Inline ARM64 `JumpCache` fast-path hit counter

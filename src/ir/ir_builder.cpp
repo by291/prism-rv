@@ -85,6 +85,13 @@ void IrBuilder::EmitWriteFpr(RegIdx reg, IrTemp val) {
   block_.insts.push_back(inst);
 }
 
+IrTemp IrBuilder::EmitReadPcPageBase() {
+  IrInst inst = MakeBaseInst(IrOp::READ_PC_PAGE_BASE);
+  inst.dst = AllocTemp();
+  block_.insts.push_back(inst);
+  return inst.dst;
+}
+
 IrTemp IrBuilder::EmitAlu(IrOp op, IrTemp src1, IrTemp src2) {
   IrInst inst = MakeBaseInst(op);
   inst.dst = AllocTemp();

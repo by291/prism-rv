@@ -59,6 +59,7 @@ bool VerifyIr(const IrBlock& block, std::string* err) {
     // Validate required source temporaries and opcode-specific metadata.
     switch (inst.op) {
       case IrOp::CONST_I64:
+      case IrOp::READ_PC_PAGE_BASE:
         break;
 
       case IrOp::MOV:

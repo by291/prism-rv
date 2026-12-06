@@ -30,6 +30,7 @@ class IrBuilder {
   // subsequently emitted IR ops.
   void SetCurrentGuestPc(Addr pc, uint16_t insns_so_far);
   void SetGuestInsnCount(uint32_t count) noexcept;
+  void SetPcRel(bool pcrel) noexcept { block_.pcrel = pcrel; }
 
   Addr CurrentGuestPc() const noexcept { return current_pc_; }
   uint16_t CurrentInsnsSoFar() const noexcept { return current_insns_so_far_; }
@@ -46,6 +47,7 @@ class IrBuilder {
   void EmitWriteGpr(RegIdx reg, IrTemp val);
   IrTemp EmitReadFpr(RegIdx reg);
   void EmitWriteFpr(RegIdx reg, IrTemp val);
+  IrTemp EmitReadPcPageBase();
 
   // Integer ALU and 32-bit extension ops (`src2` ignored for unary ops).
   IrTemp EmitAlu(IrOp op, IrTemp src1, IrTemp src2 = kInvalidTemp);

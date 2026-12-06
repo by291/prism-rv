@@ -89,7 +89,7 @@ TransStatus TranslateRva(TransContext& ctx, const DecodedInst& inst) {
   const IrTemp t_packed =
       ctx.ir.EmitConst(PackAmoArg(spec->op, spec->width, inst.aq, inst.rl, ctx.insns_so_far));
   const IrTemp t_vaddr = ctx.ir.EmitReadGpr(inst.rs1);
-  const IrTemp t_pc = ctx.ir.EmitConst(ctx.pc);
+  const IrTemp t_pc = EmitPcAddr(ctx, 0);
   const bool write_rd = (inst.rd != 0);
 
   IrTemp ret = kInvalidTemp;

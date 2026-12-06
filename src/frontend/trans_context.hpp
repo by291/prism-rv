@@ -44,6 +44,7 @@ struct TransContext {
   uint16_t insns_so_far = 0;
   uint8_t fs_state = 0;      // `CsrBank::FsState()`: 0=Off, 1=Initial/Clean, 2=Dirty
   bool frm_invalid = false;  // True when `fcsr.frm >= 5` (reserved dynamic rounding mode)
+  bool pcrel = false;        // True when emitting VA-page-independent PC-relative IR
 };
 
 // Per-extension translator entry points partitioned by `DecodedInst::group`.
@@ -55,13 +56,34 @@ TransStatus TranslateRvd(TransContext& ctx, const DecodedInst& inst);
 TransStatus TranslateZicsr(TransContext& ctx, const DecodedInst& inst);
 TransStatus TranslatePriv(TransContext& ctx, const DecodedInst& inst);
 
+// Emits a temporary holding `ctx.pc + offset`. In PC-relative (`ctx.pcrel`)
+// TBs, computes `cpu.pc_page_base + ((ctx.pc & kPageMask) + offset)` so the
+// compiled block embeds no absolute virtual page address.
+inline IrTemp EmitPcAddr(TransContext& ctx, int64_t offset = 0) {
+  if (!ctx.pcrel) {
+    return ctx.ir.EmitConst(ctx.pc + static_cast<uint64_t>(offset));
+  }
+
+  const IrTemp t_base = ctx.ir.EmitReadPcPageBase();
+  const int64_t delta = static_cast<int64_t>(ctx.pc & kPageMask) + offset;
+  if (delta == 0) {
+    return t_base;
+  }
+
+  const IrTemp t_delta = ctx.ir.EmitConst(static_cast<uint64_t>(delta));
+  return ctx.ir.EmitAlu(IrOp::ADD, t_base, t_delta);
+}
+
 // Emits a synchronous trap call (`helpers.trap(cause, tval, pc, insns_so_far)`)
 // followed by a structural `ExitDirect` terminator so `verify_ir` always passes
 // even if a synthetic test stub leaves `cpu.trap_pending == false`.
-inline TransStatus EmitTrapExit(TransContext& ctx, uint64_t cause, uint64_t tval) {
+// When `tval_is_pc` is true (e.g., `EBREAK` or misaligned fetch), `tval` uses
+// the dynamic `t_pc` temporary rather than a baked absolute constant.
+inline TransStatus EmitTrapExit(TransContext& ctx, uint64_t cause, uint64_t tval,
+                                bool tval_is_pc = false) {
   const IrTemp t_cause = ctx.ir.EmitConst(cause);
-  const IrTemp t_tval = ctx.ir.EmitConst(tval);
-  const IrTemp t_pc = ctx.ir.EmitConst(ctx.pc);
+  const IrTemp t_pc = EmitPcAddr(ctx, 0);
+  const IrTemp t_tval = tval_is_pc ? t_pc : ctx.ir.EmitConst(tval);
   const IrTemp t_insns = ctx.ir.EmitConst(ctx.insns_so_far);
   ctx.ir.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.trap), {t_cause, t_tval, t_pc, t_insns},
                         false);
@@ -73,7 +95,7 @@ inline TransStatus EmitTrapExit(TransContext& ctx, uint64_t cause, uint64_t tval
 // chaining (`TbCache::chain`) cannot patch a direct branch past serializing or
 // context-changing instructions (`SFENCE.VMA`, `FENCE.I`, `WFI`, CSR writes).
 inline TransStatus EmitSerializedExit(TransContext& ctx, uint8_t inst_len) {
-  const IrTemp t_next = ctx.ir.EmitConst(ctx.pc + inst_len);
+  const IrTemp t_next = EmitPcAddr(ctx, static_cast<int64_t>(inst_len));
   ctx.ir.EmitExitIndirect(t_next, static_cast<uint16_t>(ctx.insns_so_far + 1));
   return TransStatus::END_BLOCK;
 }

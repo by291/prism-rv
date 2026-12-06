@@ -128,16 +128,17 @@ flowchart LR
   4. **Linux & JIT Hot-Path Performance Optimization**
      - 4-Bank `SoftTlb` (`USER`, `SUPERVISOR`, `SUPERVISOR_SUM`, `MACHINE`) and 3-Bank `TbCache` (`U`/`S`/`M` vaddr + `JumpCache`): zero TLB flushes and zero `JumpCache`/vaddr flushes on `ecall`, `sret`, `mret`, and `sstatus.SUM` (`copy_to_user`) toggles.
      - Zero-allocation per-hart compiler pipeline (`IrOptScratch`, 32-bit dirty/cached GPR/FPR bitmasks in `IrOptimizer`, reusable `RegAllocScratch`, soft-reset `asmjit::CodeHolder`, lazy branch-target-only labels, embedded `TbKey` + flat open-addressed `phys_table_`/`patch_owner_table_`, and deferred same-page chaining at `hits >= 2`).
+     - **PC-Relative (`CF_PCREL`-style) User-Mode Sv39 TBs (`CpuState::pc_page_base` + `IrOp::READ_PC_PAGE_BASE`)**: Compiles shared ASLR user-space physical pages once and reuses both machine code and same-page direct chains across distinct ASLR virtual addresses with zero per-hop `pc_page_base` writes on same-page chains and inline `JumpCache` dispatch on cross-page direct exits.
 - **Verified Results (Apple Silicon ARM64):**
-  - C++ `gtest` unit + differential tests (including `dtc`-validated FDT v17, `FwDynamicInfo` v2 boot loader, UART loopback, VirtIO-blk flush/unattached, CLINT wall-clock, `mip` RMW `SEIP` regression, 4-bank `SoftTlb`, and 3-bank `TbCache`): **100% pass** (0 warnings, `clang-format` clean, 0 C++ exceptions in `src/`).
+  - C++ `gtest` unit + differential tests (including `dtc`-validated FDT v17, `FwDynamicInfo` v2 boot loader, UART loopback, VirtIO-blk flush/unattached, CLINT wall-clock, `mip` RMW `SEIP` regression, 4-bank `SoftTlb`, 3-bank `TbCache`, and PC-relative ASLR TB relocation/chaining): **100% pass** (0 warnings, `clang-format` clean, 0 C++ exceptions in `src/`).
   - Official `riscv-tests`: **427 / 427 pass**; GDB stub regression (`test_gdb_stub.py`): **pass**; `xv6-riscv --smp 3` (`test_xv6_smp.py`): **pass**.
   - Upstream OpenSBI v1.8.1 + Linux 6.12.120 LTS + BusyBox 1.37.0 + ext4 `VirtIO-blk` (`tests/system/test_linux_boot.py`, both `--smp 1` and `--smp 3`): boots to `# `, verifies `uname -a`, exact `/proc/cpuinfo` CPU count (`1` / `3`), `/dev/vda`, `e2fsck -fn` + ext4 read/write/unmount persistence loops (50 consecutive SMP ext4 cycles stress-tested with zero stalls/panics), and clean `poweroff -f` (`exit_code == 0`).
-  - Head-to-head Linux benchmarks vs. `qemu-system-riscv64` TCG (Apple Silicon):
-    - Cold boot to `# ` (`--smp 1`, 3-trial median): `prism-rv` **0.625 s** (down from `0.981 s`, `1.57×` faster) vs. QEMU **0.605 s**.
-    - Cold boot to `# ` (`--smp 3`, 3-trial median): `prism-rv` **0.780 s** (down from `1.267 s`, `1.62×` faster, `0` `CodeCache` flushes) vs. QEMU **0.620 s**.
-    - `200× /bin/true` (`fork+exec`, `--smp 1`): `prism-rv` **0.326 s** (down from `0.484 s`) vs. QEMU **0.340 s** (**1.04× faster than QEMU**).
-    - `10× e2fsck + mount + umount` (`--smp 1`): `prism-rv` **0.683 s** (down from `1.485 s`, `2.17×` faster) vs. QEMU **0.320 s**.
-    - `sha256sum 64 MiB` (`--smp 1`, `1,855 MIPS`, TLB misses reduced **82%** from `8.39M` to `1.52M`): `prism-rv` **1.260 s** vs. QEMU **1.021 s**.
+  - Head-to-head Linux benchmarks vs. `qemu-system-riscv64` 11.1.4 TCG (Apple Silicon):
+    - Cold boot to `# ` (`--smp 1`): `prism-rv` **0.601–0.624 s** (down from `0.981 s`, `1.6×` faster) vs. QEMU **0.605–0.621 s**.
+    - Cold boot to `# ` (`--smp 3`): `prism-rv` **0.765–0.780 s** (down from `1.267 s`, `1.65×` faster, `0` `CodeCache` flushes) vs. QEMU **0.620–0.623 s**.
+    - `200× /bin/true` (`fork+exec`, `--smp 1`): `prism-rv` **0.326–0.339 s** (down from `0.484 s`) vs. QEMU **0.340–0.342 s** (**beats QEMU**).
+    - `10× e2fsck + mount + umount` (`--smp 1`, ASLR ON): `prism-rv` **0.366–0.378 s** (down from `1.485 s` baseline and `0.683 s` pre-pcrel — **`4.0×` faster than baseline, `1.87×` faster than pre-pcrel**, `tbs_compiled` cut from `~143k` to `85.9k`) vs. QEMU **0.340 s**.
+    - `sha256sum 64 MiB` (`--smp 1`, TLB misses reduced **82%** from `8.39M` to `1.52M`): `prism-rv` **1.260–1.381 s** vs. QEMU **1.021–1.211 s**.
 
 ---
 

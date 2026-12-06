@@ -47,9 +47,13 @@ class Translator {
   // appears in `*breakpoints` truncates the TB immediately before that PC so
   // no multi-instruction TB spans across a debugger breakpoint. When
   // `max_insns_override > 0`, it caps the TB length (e.g., `1` for single-step).
+  // When `pcrel` is true, emitted IR anchors all PC-dependent values on
+  // `cpu.pc_page_base` (`READ_PC_PAGE_BASE`) so the compiled block can be
+  // reused across distinct ASLR virtual addresses backed by the same physical
+  // 4 KiB page.
   IrBlock TranslateBlock(CpuState& cpu, const CsrBank& csrs, Mmu& mmu, Addr start_pc,
                          const std::unordered_set<Addr>* breakpoints = nullptr,
-                         uint32_t max_insns_override = 0);
+                         uint32_t max_insns_override = 0, bool pcrel = false);
 
   uint32_t MaxTbInsns() const noexcept { return max_tb_insns_; }
 

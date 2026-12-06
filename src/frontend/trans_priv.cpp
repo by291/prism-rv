@@ -25,7 +25,7 @@ namespace prism {
 namespace {
 
 TransStatus EmitXret(TransContext& ctx, const DecodedInst& inst, HelperFn fn) {
-  const IrTemp t_pc = ctx.ir.EmitConst(ctx.pc);
+  const IrTemp t_pc = EmitPcAddr(ctx, 0);
   const IrTemp t_insns = ctx.ir.EmitConst(ctx.insns_so_far);
   const IrTemp t_raw = ctx.ir.EmitConst(inst.raw);
   const IrTemp t_next =
@@ -42,7 +42,8 @@ TransStatus TranslatePriv(TransContext& ctx, const DecodedInst& inst) {
       return EmitTrapExit(ctx, kTrapCauseEcall, 0ULL);
 
     case RvOpcode::EBREAK:
-      return EmitTrapExit(ctx, static_cast<uint64_t>(ExceptionCode::BREAKPOINT), ctx.pc);
+      return EmitTrapExit(ctx, static_cast<uint64_t>(ExceptionCode::BREAKPOINT), ctx.pc,
+                          /*tval_is_pc=*/true);
 
     case RvOpcode::MRET:
       return EmitXret(ctx, inst, ctx.helpers.mret);
@@ -55,15 +56,15 @@ TransStatus TranslatePriv(TransContext& ctx, const DecodedInst& inst) {
       const IrTemp t_packed =
           ctx.ir.EmitConst(PackSfenceArg(inst.rs1, inst.rs2, ctx.insns_so_far, inst.raw));
       const IrTemp t_asid = ctx.ir.EmitReadGpr(inst.rs2);
-      const IrTemp t_pc = ctx.ir.EmitConst(ctx.pc);
+      const IrTemp t_pc = EmitPcAddr(ctx, 0);
       ctx.ir.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.sfence_vma),
                             {t_vaddr, t_packed, t_asid, t_pc}, false);
       return EmitSerializedExit(ctx, inst.len);
     }
 
     case RvOpcode::FENCE_I: {
-      const IrTemp t_next = ctx.ir.EmitConst(ctx.pc + inst.len);
-      const IrTemp t_pc = ctx.ir.EmitConst(ctx.pc);
+      const IrTemp t_next = EmitPcAddr(ctx, static_cast<int64_t>(inst.len));
+      const IrTemp t_pc = EmitPcAddr(ctx, 0);
       const IrTemp t_insns = ctx.ir.EmitConst(ctx.insns_so_far);
       ctx.ir.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.fence_i), {t_next, t_pc, t_insns},
                             false);
@@ -71,8 +72,8 @@ TransStatus TranslatePriv(TransContext& ctx, const DecodedInst& inst) {
     }
 
     case RvOpcode::WFI: {
-      const IrTemp t_next = ctx.ir.EmitConst(ctx.pc + inst.len);
-      const IrTemp t_pc = ctx.ir.EmitConst(ctx.pc);
+      const IrTemp t_next = EmitPcAddr(ctx, static_cast<int64_t>(inst.len));
+      const IrTemp t_pc = EmitPcAddr(ctx, 0);
       const IrTemp t_insns = ctx.ir.EmitConst(ctx.insns_so_far);
       const IrTemp t_raw = ctx.ir.EmitConst(inst.raw);
       ctx.ir.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.wfi),

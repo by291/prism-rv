@@ -64,7 +64,7 @@ TransStatus TranslateZicsr(TransContext& ctx, const DecodedInst& inst) {
                                     : ctx.ir.EmitReadGpr(inst.rs1);
   const IrTemp t_packed = ctx.ir.EmitConst(
       PackCsrArg(spec->op, static_cast<uint16_t>(inst.imm), inst.rd, inst.rs1, ctx.insns_so_far));
-  const IrTemp t_pc = ctx.ir.EmitConst(ctx.pc);
+  const IrTemp t_pc = EmitPcAddr(ctx, 0);
   const IrTemp t_raw = ctx.ir.EmitConst(inst.raw);
 
   const bool write_rd = (inst.rd != 0);

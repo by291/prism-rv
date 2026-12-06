@@ -228,14 +228,13 @@ TransStatus TranslateRvi(TransContext& ctx, const DecodedInst& inst) {
 
     case RvOpcode::AUIPC:
       if (inst.rd != 0) {
-        const uint64_t val = ctx.pc + static_cast<uint64_t>(inst.imm);
-        ctx.ir.EmitWriteGpr(inst.rd, ctx.ir.EmitConst(val));
+        ctx.ir.EmitWriteGpr(inst.rd, EmitPcAddr(ctx, inst.imm));
       }
       return TransStatus::CONTINUE;
 
     case RvOpcode::JAL:
       if (inst.rd != 0) {
-        ctx.ir.EmitWriteGpr(inst.rd, ctx.ir.EmitConst(ctx.pc + inst.len));
+        ctx.ir.EmitWriteGpr(inst.rd, EmitPcAddr(ctx, static_cast<int64_t>(inst.len)));
       }
       ctx.ir.EmitExitDirect(0, ctx.pc + static_cast<uint64_t>(inst.imm),
                             static_cast<uint16_t>(ctx.insns_so_far + 1));
@@ -247,7 +246,7 @@ TransStatus TranslateRvi(TransContext& ctx, const DecodedInst& inst) {
       const IrTemp sum = EmitEffectiveAddr(ctx, inst.rs1, inst.imm);
       const IrTemp target = ctx.ir.EmitAlu(IrOp::AND, sum, ctx.ir.EmitConst(~uint64_t{1}));
       if (inst.rd != 0) {
-        ctx.ir.EmitWriteGpr(inst.rd, ctx.ir.EmitConst(ctx.pc + inst.len));
+        ctx.ir.EmitWriteGpr(inst.rd, EmitPcAddr(ctx, static_cast<int64_t>(inst.len)));
       }
       ctx.ir.EmitExitIndirect(target, static_cast<uint16_t>(ctx.insns_so_far + 1));
       return TransStatus::END_BLOCK;

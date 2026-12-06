@@ -974,4 +974,77 @@ TEST(IrTest, ReusableIrOptScratchMatchesFreshOptimizeAcrossDiverseBlocks) {
   }
 }
 
+TEST(IrTest, ReadPcPageBaseVerifyPrintOptimizeCseAndRelocatedInterp) {
+  // Build a PC-relative block compiled at `VA1 = 0x10000040` with two
+  // straight-line `READ_PC_PAGE_BASE` ops (which must CSE into one) plus a
+  // cross-page `EXIT_DIRECT` and a faulting `GUEST_LOAD` on the taken path.
+  prism::IrBuilder b(0x10000040ULL);
+  b.SetPcRel(true);
+  b.SetCurrentGuestPc(0x10000040ULL, 0);
+
+  const prism::IrTemp base1 = b.EmitReadPcPageBase();
+  const prism::IrTemp auipc_off = b.EmitConst(0x1040ULL);
+  const prism::IrTemp auipc_res = b.EmitAlu(prism::IrOp::ADD, base1, auipc_off);
+  b.EmitWriteGpr(5, auipc_res);
+
+  b.SetCurrentGuestPc(0x10000044ULL, 1);
+  const prism::IrTemp base2 = b.EmitReadPcPageBase();
+  const prism::IrTemp link_off = b.EmitConst(0x48ULL);
+  const prism::IrTemp link_res = b.EmitAlu(prism::IrOp::ADD, base2, link_off);
+  b.EmitWriteGpr(6, link_res);
+
+  const prism::IrTemp trigger = b.EmitReadGpr(7);
+  const prism::IrTemp zero = b.EmitConst(0ULL);
+  const size_t br = b.EmitBranchCond(prism::CondCode::NE, trigger, zero, 0);
+
+  // Fallthrough: cross-page exit (`+0x2000` relative to `0x10000000`).
+  b.EmitExitDirect(0, 0x10002080ULL, 3);
+
+  // Taken path: faulting load at `0x10000048` (offset `0x48`).
+  const size_t taken = b.NextInstIndex();
+  b.SetCurrentGuestPc(0x10000048ULL, 2);
+  const prism::IrTemp bad_addr = b.EmitConst(0xDEAD0000ULL);
+  (void)b.EmitGuestLoad(prism::MemWidth::U64, bad_addr);
+  b.EmitExitDirect(1, 0x1000004CULL, 3);
+  b.PatchBranchTarget(br, taken);
+
+  prism::IrBlock block = b.TakeBlock();
+  std::string err;
+  ASSERT_TRUE(prism::VerifyIr(block, &err)) << err;
+  EXPECT_NE(prism::PrintIr(block).find(", pcrel"), std::string::npos);
+  EXPECT_NE(prism::PrintIr(block).find("read_pc_page_base"), std::string::npos);
+
+  prism::OptimizeIr(block);
+  ASSERT_TRUE(prism::VerifyIr(block, &err)) << err;
+
+  // The two straight-line `READ_PC_PAGE_BASE` ops must CSE down to a single load.
+  size_t pc_base_reads = 0;
+  for (const prism::IrInst& inst : block.insts) {
+    if (inst.op == prism::IrOp::READ_PC_PAGE_BASE) {
+      ++pc_base_reads;
+    }
+  }
+  EXPECT_EQ(pc_base_reads, 1U);
+
+  // Execute the SAME `IrBlock` relocated to `VA2 = 0x20000000`: fallthrough path.
+  prism::CpuState cpu{};
+  cpu.pc_page_base = 0x20000000ULL;
+  cpu.gpr[7] = 0ULL;
+  prism::RunIrBlock(block, cpu, prism::IrRuntimeHooks{});
+  EXPECT_FALSE(cpu.trap_pending);
+  EXPECT_EQ(cpu.gpr[5], 0x20001040ULL);
+  EXPECT_EQ(cpu.gpr[6], 0x20000048ULL);
+  EXPECT_EQ(cpu.pc, 0x20002080ULL);
+  EXPECT_EQ(cpu.next_pc, 0x20002080ULL);
+
+  // Execute relocated to `VA3 = 0x30000000`: taken path faults with exact `VA3 + 0x48`.
+  prism::CpuState cpu_fault{};
+  cpu_fault.pc_page_base = 0x30000000ULL;
+  cpu_fault.gpr[7] = 1ULL;
+  prism::RunIrBlock(block, cpu_fault, prism::IrRuntimeHooks{});
+  ASSERT_TRUE(cpu_fault.trap_pending);
+  EXPECT_EQ(cpu_fault.pc, 0x30000048ULL);
+  EXPECT_EQ(cpu_fault.instret, 2ULL);
+}
+
 }  // namespace

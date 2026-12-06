@@ -344,6 +344,10 @@ void CoalesceGprsAndInsertBarriers(IrBlock& block, IrOptScratch& s, bool all_ssa
   uint32_t cached_fpr_mask = 0U;
   uint32_t dirty_fpr_mask = 0U;
 
+  // `cpu.pc_page_base` is constant across a TB; CSE repeated reads within each
+  // straight-line segment so `AUIPC`/`JAL`/traps share one `[x19, #off]` load.
+  IrTemp cached_pc_page_base = kInvalidTemp;
+
   s.out_insts.clear();
   if (s.out_insts.capacity() < n) {
     s.out_insts.reserve(n);
@@ -401,6 +405,7 @@ void CoalesceGprsAndInsertBarriers(IrBlock& block, IrOptScratch& s, bool all_ssa
     dirty_gpr_mask = 0U;
     cached_fpr_mask = 0U;
     dirty_fpr_mask = 0U;
+    cached_pc_page_base = kInvalidTemp;
   };
 
   // Only needed for hand-built non-SSA blocks where an `IrTemp` is redefined;
@@ -429,6 +434,9 @@ void CoalesceGprsAndInsertBarriers(IrBlock& block, IrOptScratch& s, bool all_ssa
       }
       fmask &= (fmask - 1U);
     }
+    if (cached_pc_page_base == temp) {
+      cached_pc_page_base = kInvalidTemp;
+    }
   };
 
   for (size_t i = 0; i < n; ++i) {
@@ -441,7 +449,8 @@ void CoalesceGprsAndInsertBarriers(IrBlock& block, IrOptScratch& s, bool all_ssa
 
     s.old_to_new[i] = s.out_insts.size();
     IrInst inst = block.insts[i];
-    if (!all_ssa && (cached_gpr_mask | cached_fpr_mask) != 0U) {
+    if (!all_ssa &&
+        ((cached_gpr_mask | cached_fpr_mask) != 0U || cached_pc_page_base != kInvalidTemp)) {
       flush_and_invalidate_temp(inst.dst);
     }
 
@@ -518,6 +527,16 @@ void CoalesceGprsAndInsertBarriers(IrBlock& block, IrOptScratch& s, bool all_ssa
           dirty_fpr_mask |= bit;
           dirty_fpr_pc[inst.subop] = inst.guest_pc;
           dirty_fpr_insns[inst.subop] = inst.insns_so_far;
+        }
+        break;
+
+      case IrOp::READ_PC_PAGE_BASE:
+        if (cached_pc_page_base != kInvalidTemp) {
+          MakeUnaryInst(inst, IrOp::MOV, cached_pc_page_base);
+          s.out_insts.push_back(inst);
+        } else {
+          s.out_insts.push_back(inst);
+          cached_pc_page_base = inst.dst;
         }
         break;
 

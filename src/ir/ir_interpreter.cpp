@@ -69,6 +69,10 @@ void RunIrBlock(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hooks
         cpu.fpr[inst.subop] = temps[inst.src1];
         break;
 
+      case IrOp::READ_PC_PAGE_BASE:
+        temps[inst.dst] = cpu.pc_page_base;
+        break;
+
       case IrOp::MOV:
       case IrOp::SEXT32:
       case IrOp::ZEXT32:
@@ -114,17 +118,18 @@ void RunIrBlock(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hooks
       case IrOp::GUEST_LOAD: {
         const Addr vaddr = temps[inst.src1];
         const MemWidth width = static_cast<MemWidth>(inst.subop);
+        const Addr fault_pc =
+            block.pcrel ? (cpu.pc_page_base + (inst.guest_pc & kPageMask)) : inst.guest_pc;
         if (!hooks.guest_load) {
           cpu.trap_pending = true;
           cpu.pending_trap = TrapCause::Exception(ExceptionCode::LOAD_ACCESS_FAULT, vaddr);
-          cpu.pc = inst.guest_pc;
+          cpu.pc = fault_pc;
           cpu.instret += inst.insns_so_far;
           return;
         }
 
         uint64_t loaded = 0;
-        const bool ok =
-            hooks.guest_load(cpu, vaddr, width, inst.guest_pc, inst.insns_so_far, loaded);
+        const bool ok = hooks.guest_load(cpu, vaddr, width, fault_pc, inst.insns_so_far, loaded);
         if (!ok || cpu.trap_pending) {
           if (!cpu.trap_pending) {
             cpu.trap_pending = true;
@@ -139,15 +144,17 @@ void RunIrBlock(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hooks
         const Addr vaddr = temps[inst.src1];
         const uint64_t val = temps[inst.src2];
         const MemWidth width = static_cast<MemWidth>(inst.subop);
+        const Addr fault_pc =
+            block.pcrel ? (cpu.pc_page_base + (inst.guest_pc & kPageMask)) : inst.guest_pc;
         if (!hooks.guest_store) {
           cpu.trap_pending = true;
           cpu.pending_trap = TrapCause::Exception(ExceptionCode::STORE_AMO_ACCESS_FAULT, vaddr);
-          cpu.pc = inst.guest_pc;
+          cpu.pc = fault_pc;
           cpu.instret += inst.insns_so_far;
           return;
         }
 
-        const bool ok = hooks.guest_store(cpu, vaddr, val, width, inst.guest_pc, inst.insns_so_far);
+        const bool ok = hooks.guest_store(cpu, vaddr, val, width, fault_pc, inst.insns_so_far);
         if (!ok || cpu.trap_pending) {
           if (!cpu.trap_pending) {
             cpu.trap_pending = true;
@@ -164,11 +171,15 @@ void RunIrBlock(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hooks
         }
         break;
 
-      case IrOp::EXIT_DIRECT:
-        cpu.pc = inst.imm;
-        cpu.next_pc = inst.imm;
+      case IrOp::EXIT_DIRECT: {
+        const Addr target_pc = block.pcrel
+                                   ? (cpu.pc_page_base + (inst.imm - (block.start_pc & ~kPageMask)))
+                                   : inst.imm;
+        cpu.pc = target_pc;
+        cpu.next_pc = target_pc;
         cpu.instret += inst.insns_so_far;
         return;
+      }
 
       case IrOp::EXIT_INDIRECT: {
         const Addr target_pc = temps[inst.src1];

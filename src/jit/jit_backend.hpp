@@ -49,7 +49,8 @@ struct CompiledTb {
   uint64_t key_phys_pc = 0;                        // Physical PC key embedded by `TbCache::Insert`
   uint32_t key_flags = 0;                          // Specialization flags key (`TbKey::flags`)
   PrivMode key_priv = PrivMode::MACHINE;           // Privilege mode key (`TbKey::priv`)
-  bool invalidated = false;                        // True once evicted by `InvalidatePhysPage`
+  bool pcrel = false;        // True when TB is VA-page-independent (`pc_page_base`)
+  bool invalidated = false;  // True once evicted by `InvalidatePhysPage`
 };
 
 // Target-specific JIT compiler backend interface.

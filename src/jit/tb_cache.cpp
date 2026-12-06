@@ -305,6 +305,15 @@ void TbCache::BindVaddr(uint64_t vaddr, CompiledTb& tb) {
   bank.jump_cache_dirty = true;
 }
 
+void TbCache::UpdateJumpCache(uint64_t vaddr, const CompiledTb& tb) noexcept {
+  if (tb.entry == nullptr) {
+    return;
+  }
+  PrivVaddrBank& bank = priv_banks_[active_priv_idx_];
+  bank.jump_cache[JumpCacheIndex(vaddr)] = JumpCacheEntry{vaddr, tb.entry};
+  bank.jump_cache_dirty = true;
+}
+
 CompiledTb* TbCache::Insert(const TbKey& key, uint64_t vaddr, const CompiledTb& tb,
                             uint64_t phys_page1) {
   if (tb.entry == nullptr) {
@@ -389,6 +398,15 @@ Status TbCache::Chain(CompiledTb& from_tb, uint8_t slot, const CompiledTb& to_tb
     return Status::Ok();
   }
 
+  // Never direct-chain between a PC-relative TB and a non-PC-relative TB (e.g.
+  // a `0x...FFE` straddle TB) or across distinct physical pages for PC-relative
+  // TBs: direct `B` bypasses `pc_page_base` updates and would feed a stale page
+  // base into `to_tb`.
+  if (from_tb.pcrel != to_tb.pcrel || (from_tb.pcrel && (from_tb.phys_page0 == kInvalidPhysPage ||
+                                                         from_tb.phys_page0 != to_tb.phys_page0))) {
+    return Status::Ok();
+  }
+
   const auto existing = active_patches_.find(patch_addr);
   if (existing != active_patches_.end() && existing->second.target_entry == to_tb.entry) {
     return Status::Ok();
@@ -411,12 +429,20 @@ Status TbCache::Chain(CompiledTb& from_tb, uint8_t slot, const CompiledTb& to_tb
     return patch_status;
   }
 
-  // Any cross-page target (or page-straddling 0x...FFE start PC on either side)
-  // depends on the active Sv39 virtual-to-physical translation and must be
-  // unchained on `satp` / `sfence.vma` flushes.
-  const bool cross_page = ((from_tb.start_pc & ~kPageMask) != (to_tb.start_pc & ~kPageMask)) ||
-                          ((from_tb.start_pc & kPageMask) == (kPageSize - 2ULL)) ||
-                          ((to_tb.start_pc & kPageMask) == (kPageSize - 2ULL));
+  // Same-page PC-relative direct edges depend only on the shared 4 KiB physical
+  // page (`phys_page0`), never on virtual base addresses, so they survive
+  // `FlushVaddrCache()` across ASLR processes. Any cross-page edge, pcrel/
+  // non-pcrel mismatch, or `0x...FFE` straddle edge must be unchained on
+  // `satp` / `sfence.vma` flushes.
+  const bool from_straddle = ((from_tb.start_pc & kPageMask) == (kPageSize - 2ULL));
+  const bool to_straddle = ((to_tb.start_pc & kPageMask) == (kPageSize - 2ULL));
+  const bool same_pcrel_page =
+      from_tb.pcrel && to_tb.pcrel && from_tb.phys_page0 != kInvalidPhysPage &&
+      from_tb.phys_page0 == to_tb.phys_page0 && !from_straddle && !to_straddle;
+  const bool cross_page =
+      same_pcrel_page ? false
+                      : (((from_tb.start_pc & ~kPageMask) != (to_tb.start_pc & ~kPageMask)) ||
+                         (from_tb.pcrel != to_tb.pcrel) || from_straddle || to_straddle);
   if (have_orig) {
     if (existing != active_patches_.end()) {
       void* const old_target = existing->second.target_entry;
