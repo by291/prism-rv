@@ -115,7 +115,7 @@ class MockJitBackend final : public prism::JitBackend {
                                 void* target_entry) override {
     (void)target_entry;
     const uint32_t nop_insn = 0xD503201FU;
-    return cache.PatchU32(patch_addr, nop_insn);
+    return cache.PatchBytes(patch_addr, &nop_insn, sizeof(nop_insn));
   }
 };
 
@@ -125,7 +125,9 @@ TEST(JitRuntimeTest, JitMemoryAllocationNestedWriteScopeAndMoveSemantics) {
     auto empty_res = prism::JitMemory::Create(0);
     ASSERT_TRUE(empty_res.IsOk()) << empty_res.GetStatus().Message();
     const prism::JitMemory& empty = empty_res.Value();
-    EXPECT_EQ(empty.Base(), nullptr);
+    EXPECT_EQ(empty.ExecBase(), nullptr);
+    EXPECT_EQ(empty.WritableBase(), nullptr);
+    EXPECT_EQ(empty.ToWritable(nullptr), nullptr);
     EXPECT_EQ(empty.Size(), 0U);
   }
 
@@ -137,9 +139,17 @@ TEST(JitRuntimeTest, JitMemoryAllocationNestedWriteScopeAndMoveSemantics) {
   auto mem_res = prism::JitMemory::Create(64);
   ASSERT_TRUE(mem_res.IsOk()) << mem_res.GetStatus().Message();
   prism::JitMemory mem = std::move(mem_res).Value();
-  ASSERT_NE(mem.Base(), nullptr);
+  ASSERT_NE(mem.ExecBase(), nullptr);
+  ASSERT_NE(mem.WritableBase(), nullptr);
   EXPECT_GE(mem.Size(), 64U);
   EXPECT_EQ(mem.Size() % page_size, 0U);
+
+  // `ToWritable()` maps valid executable offsets into the writable view and
+  // rejects out-of-range pointers.
+  EXPECT_EQ(mem.ToWritable(mem.ExecBase()), mem.WritableBase());
+  EXPECT_EQ(mem.ToWritable(mem.ExecBase() + 16), mem.WritableBase() + 16);
+  EXPECT_EQ(mem.ToWritable(mem.ExecBase() + mem.Size()), nullptr);
+  EXPECT_EQ(mem.ToWritable(nullptr), nullptr);
 
   // Nested `WriteScope`: exiting inner scope must NOT re-enable write-protect
   // while outer scope is still active.
@@ -152,36 +162,41 @@ TEST(JitRuntimeTest, JitMemoryAllocationNestedWriteScopeAndMoveSemantics) {
   ASSERT_EQ(fn_bytes.size(), 8U);
 
   {
-    prism::JitMemory::WriteScope outer;
+    prism::JitMemory::WriteScope outer(mem);
     {
-      prism::JitMemory::WriteScope inner;
-      std::memcpy(mem.Base(), fn_bytes.data(), 4);
+      prism::JitMemory::WriteScope inner(mem);
+      std::memcpy(mem.WritableBase(), fn_bytes.data(), 4);
     }
     // Outer scope is STILL open: writing the second instruction must succeed.
-    std::memcpy(mem.Base() + 4, fn_bytes.data() + 4, 4);
+    std::memcpy(mem.WritableBase() + 4, fn_bytes.data() + 4, 4);
   }
-  prism::JitMemory::InvalidateIcache(mem.Base(), fn_bytes.size());
+  prism::JitMemory::InvalidateIcache(mem.ExecBase(), fn_bytes.size());
 
   using Fn = uint64_t (*)();
-  Fn fn = reinterpret_cast<Fn>(mem.Base());
+  Fn fn = reinterpret_cast<Fn>(mem.ExecBase());
   EXPECT_EQ(fn(), 42ULL);
 
   // Move constructor and move assignment transfer ownership cleanly.
-  uint8_t* const expected_base = mem.Base();
+  uint8_t* const expected_exec = mem.ExecBase();
+  uint8_t* const expected_write = mem.WritableBase();
   const size_t expected_size = mem.Size();
   prism::JitMemory moved(std::move(mem));
-  EXPECT_EQ(mem.Base(), nullptr);
+  EXPECT_EQ(mem.ExecBase(), nullptr);
+  EXPECT_EQ(mem.WritableBase(), nullptr);
   EXPECT_EQ(mem.Size(), 0U);
-  EXPECT_EQ(moved.Base(), expected_base);
+  EXPECT_EQ(moved.ExecBase(), expected_exec);
+  EXPECT_EQ(moved.WritableBase(), expected_write);
   EXPECT_EQ(moved.Size(), expected_size);
 
   auto moved_into_res = prism::JitMemory::Create(1);
   ASSERT_TRUE(moved_into_res.IsOk()) << moved_into_res.GetStatus().Message();
   prism::JitMemory moved_into = std::move(moved_into_res).Value();
   moved_into = std::move(moved);
-  EXPECT_EQ(moved.Base(), nullptr);
+  EXPECT_EQ(moved.ExecBase(), nullptr);
+  EXPECT_EQ(moved.WritableBase(), nullptr);
   EXPECT_EQ(moved.Size(), 0U);
-  EXPECT_EQ(moved_into.Base(), expected_base);
+  EXPECT_EQ(moved_into.ExecBase(), expected_exec);
+  EXPECT_EQ(moved_into.WritableBase(), expected_write);
   EXPECT_EQ(moved_into.Size(), expected_size);
 }
 
@@ -212,23 +227,28 @@ TEST(JitRuntimeTest, CodeCacheEmitAlignmentCapacityAndPatchGuards) {
   EXPECT_EQ(cache.Emit(too_big.data(), too_big.size(), 16), nullptr);
   EXPECT_EQ(cache.UsedBytes(), 36U);
 
-  // `PatchU32` rejects null, misaligned, and out-of-range addresses.
-  const prism::Status null_st = cache.PatchU32(nullptr, 0xD503201FU);
-  EXPECT_FALSE(null_st.IsOk());
-  EXPECT_EQ(null_st.Code(), prism::ErrorCode::INVALID_ARGUMENT);
-
-  const prism::Status unaligned_st = cache.PatchU32(p0 + 1, 0xD503201FU);
-  EXPECT_FALSE(unaligned_st.IsOk());
-  EXPECT_EQ(unaligned_st.Code(), prism::ErrorCode::INVALID_ARGUMENT);
-
-  const prism::Status beyond_used_st = cache.PatchU32(p1 + 4, 0xD503201FU);
-  EXPECT_FALSE(beyond_used_st.IsOk());
-  EXPECT_EQ(beyond_used_st.Code(), prism::ErrorCode::OUT_OF_RANGE);
+  // `PatchBytes` / `ReadBytes` reject null pointers, zero lengths, and out-of-range spans.
+  const std::array<uint8_t, 5> x86_jmp{0xE9, 0x11, 0x22, 0x33, 0x44};
+  EXPECT_EQ(cache.PatchBytes(nullptr, x86_jmp.data(), x86_jmp.size()).Code(),
+            prism::ErrorCode::INVALID_ARGUMENT);
+  EXPECT_EQ(cache.PatchBytes(p0, nullptr, 4).Code(), prism::ErrorCode::INVALID_ARGUMENT);
+  EXPECT_EQ(cache.PatchBytes(p0, x86_jmp.data(), 0).Code(), prism::ErrorCode::INVALID_ARGUMENT);
+  EXPECT_EQ(cache.PatchBytes(p1 + 4, x86_jmp.data(), 1).Code(), prism::ErrorCode::OUT_OF_RANGE);
+  EXPECT_EQ(cache.PatchBytes(p1 + 1, x86_jmp.data(), 4).Code(), prism::ErrorCode::OUT_OF_RANGE);
 
   uint8_t outside_buf[8]{};
-  const prism::Status outside_st = cache.PatchU32(outside_buf, 0xD503201FU);
-  EXPECT_FALSE(outside_st.IsOk());
-  EXPECT_EQ(outside_st.Code(), prism::ErrorCode::OUT_OF_RANGE);
+  EXPECT_EQ(cache.PatchBytes(outside_buf, x86_jmp.data(), 4).Code(),
+            prism::ErrorCode::OUT_OF_RANGE);
+
+  // Unaligned 5-byte variable-length patching (`x86_64` `jmp rel32` style) succeeds
+  // inside active emitted bytes, including when nested inside `BeginBatchPatch()`.
+  {
+    auto batch = cache.BeginBatchPatch();
+    ASSERT_TRUE(cache.PatchBytes(p0 + 1, x86_jmp.data(), x86_jmp.size()).IsOk());
+  }
+  std::array<uint8_t, 5> read_back{};
+  ASSERT_TRUE(cache.ReadBytes(p0 + 1, read_back.data(), read_back.size()).IsOk());
+  EXPECT_EQ(read_back, x86_jmp);
 }
 
 TEST(JitRuntimeTest, TrampolineAbiAlignmentSpillSlotsAndCallback) {
@@ -338,7 +358,7 @@ TEST(JitRuntimeTest, TrampolineAbiAlignmentSpillSlotsAndCallback) {
   EXPECT_EQ(cpu.exec_budget, 43ULL);
 }
 
-TEST(JitRuntimeTest, PatchU32UpdatesExecutedCodeWithICacheInvalidation) {
+TEST(JitRuntimeTest, PatchBytesUpdatesExecutedCodeWithICacheInvalidation) {
   auto trampoline_res = prism::Arm64Trampoline::Create();
   ASSERT_TRUE(trampoline_res.IsOk()) << trampoline_res.GetStatus().Message();
   prism::Arm64Trampoline trampoline = std::move(trampoline_res).Value();
@@ -363,7 +383,7 @@ TEST(JitRuntimeTest, PatchU32UpdatesExecutedCodeWithICacheInvalidation) {
   ASSERT_NE(entry, nullptr);
 
   uint32_t original_insn = 0;
-  std::memcpy(&original_insn, entry + patch_offset, sizeof(original_insn));
+  ASSERT_TRUE(cache.ReadBytes(entry + patch_offset, &original_insn, sizeof(original_insn)).IsOk());
   EXPECT_EQ(original_insn, 0xD2800020U);  // `MOVZ x0, #1`
 
   prism::CpuState cpu{};
@@ -374,7 +394,7 @@ TEST(JitRuntimeTest, PatchU32UpdatesExecutedCodeWithICacheInvalidation) {
 
   // Patch `MOVZ x0, #1` -> `MOVZ x0, #2` (`0xD2800040`) in place under W^X + icache flush.
   constexpr uint32_t kMovzX0Imm2 = 0xD2800040U;
-  ASSERT_TRUE(cache.PatchU32(entry + patch_offset, kMovzX0Imm2).IsOk());
+  ASSERT_TRUE(cache.PatchBytes(entry + patch_offset, &kMovzX0Imm2, sizeof(kMovzX0Imm2)).IsOk());
 
   ASSERT_TRUE(trampoline.Enter(cpu, entry).IsOk());
   EXPECT_EQ(cpu.gpr[1], 2ULL);

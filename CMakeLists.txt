@@ -149,18 +149,41 @@ target_link_libraries(prism_runtime
 # `uint8_t`-backed guest DRAM.
 target_compile_options(prism_runtime PRIVATE -fno-strict-aliasing)
 
+# Select OS-specific W^X JIT memory implementation and host-architecture backend.
+if(APPLE)
+  set(PRISM_JIT_MEMORY_SRC src/jit/jit_memory_macos.cpp)
+elseif(UNIX)
+  set(PRISM_JIT_MEMORY_SRC src/jit/jit_memory_linux.cpp)
+else()
+  message(FATAL_ERROR "Unsupported host OS for prism_jit JitMemory implementation.")
+endif()
+
+string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _prism_host_arch)
+if(_prism_host_arch MATCHES "^(arm64|aarch64)$")
+  set(PRISM_HOST_ARCH_DEFINE PRISM_HOST_ARM64=1)
+  set(PRISM_JIT_BACKEND_SRCS
+    src/jit/arm64/arm64_backend.cpp
+    src/jit/arm64/arm64_folding.cpp
+    src/jit/arm64/arm64_lower.cpp
+    src/jit/arm64/arm64_stubs.cpp
+    src/jit/arm64/trampoline.cpp
+  )
+elseif(_prism_host_arch MATCHES "^(x86_64|amd64)$")
+  set(PRISM_HOST_ARCH_DEFINE PRISM_HOST_X86_64=1)
+  set(PRISM_JIT_BACKEND_SRCS)
+else()
+  message(FATAL_ERROR "Unsupported host architecture '${CMAKE_SYSTEM_PROCESSOR}' for prism_jit.")
+endif()
+
 # Target-agnostic linear-scan register allocator and JIT compilation backend.
 add_library(prism_jit STATIC
   src/jit/code_cache.cpp
-  src/jit/jit_memory_macos.cpp
+  ${PRISM_JIT_MEMORY_SRC}
   src/jit/reg_alloc.cpp
   src/jit/tb_cache.cpp
-  src/jit/arm64/arm64_backend.cpp
-  src/jit/arm64/arm64_folding.cpp
-  src/jit/arm64/arm64_lower.cpp
-  src/jit/arm64/arm64_stubs.cpp
-  src/jit/arm64/trampoline.cpp
+  ${PRISM_JIT_BACKEND_SRCS}
 )
+target_compile_definitions(prism_jit PUBLIC ${PRISM_HOST_ARCH_DEFINE})
 target_link_libraries(prism_jit
   PUBLIC
     asmjit::asmjit

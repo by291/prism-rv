@@ -191,7 +191,7 @@ Status Arm64Backend::PatchDirectJump(CodeCache& cache, void* patch_addr, void* t
   // ARM64 unconditional `B #imm26`: opcode `000101` at [31:26] + signed word offset.
   const uint32_t imm26 = static_cast<uint32_t>(delta >> 2) & 0x03FFFFFFU;
   const uint32_t insn = 0x14000000U | imm26;
-  return cache.PatchU32(patch_addr, insn);
+  return cache.PatchBytes(patch_addr, &insn, sizeof(insn));
 }
 
 }  // namespace prism

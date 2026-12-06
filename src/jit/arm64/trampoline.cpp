@@ -209,7 +209,7 @@ Result<Arm64Trampoline> Arm64Trampoline::Create() {
                          "Arm64Trampoline: generated stub exceeds dedicated JitMemory page");
   }
 
-  CheckAsm(code.relocateToBase(reinterpret_cast<uint64_t>(memory.Base())),
+  CheckAsm(code.relocateToBase(reinterpret_cast<uint64_t>(memory.ExecBase())),
            "CodeHolder::relocateToBase");
 
   std::vector<uint8_t> buf(code_size);
@@ -218,14 +218,16 @@ Result<Arm64Trampoline> Arm64Trampoline::Create() {
     return asm_err;
   }
 
+  // Write stub bytes through the writable alias (`WritableBase()`), then flush
+  // I-cache against the executable view (`ExecBase()`).
   {
-    JitMemory::WriteScope write_scope;
-    std::memcpy(memory.Base(), buf.data(), code_size);
+    JitMemory::WriteScope write_scope(memory);
+    std::memcpy(memory.WritableBase(), buf.data(), code_size);
   }
-  JitMemory::InvalidateIcache(memory.Base(), code_size);
+  JitMemory::InvalidateIcache(memory.ExecBase(), code_size);
 
-  void* const enter_addr = memory.Base() + code.labelOffsetFromBase(enter_label);
-  void* const exit_addr = memory.Base() + code.labelOffsetFromBase(exit_label);
+  void* const enter_addr = memory.ExecBase() + code.labelOffsetFromBase(enter_label);
+  void* const exit_addr = memory.ExecBase() + code.labelOffsetFromBase(exit_label);
   return Arm64Trampoline(std::move(memory), enter_addr, exit_addr, code_size);
 }
 

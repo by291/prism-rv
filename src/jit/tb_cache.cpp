@@ -10,7 +10,6 @@
 
 #include "core/stats.hpp"
 #include "core/tb_spec_flags.hpp"
-#include "jit/jit_memory.hpp"
 
 namespace prism {
 namespace {
@@ -673,15 +672,16 @@ void TbCache::FlushVaddrCache() {
   }
 
   if (!cross_page_addrs_.empty()) {
-    // Coalesce `MAP_JIT` write-protection toggles across all restored patches.
-    JitMemory::WriteScope write_scope;
+    // Coalesce host W^X transitions across all restored patches.
+    auto batch_scope = code_cache_.BeginBatchPatch();
     for (void* const patch_addr : cross_page_addrs_) {
       const auto it = active_patches_.find(patch_addr);
       if (it == active_patches_.end()) {
         continue;
       }
       if (IsActiveCodeU32(code_cache_, patch_addr)) {
-        const Status unchain_st = code_cache_.PatchU32(patch_addr, it->second.orig_insn);
+        const Status unchain_st =
+            code_cache_.PatchBytes(patch_addr, &it->second.orig_insn, sizeof(it->second.orig_insn));
         assert(unchain_st.IsOk());
         (void)unchain_st;
       }
@@ -709,8 +709,8 @@ size_t TbCache::InvalidatePhysPage(uint64_t paddr) {
   size_t invalidated_count = 0;
 
   {
-    // Coalesce `MAP_JIT` write-protection toggles across all restored edges.
-    JitMemory::WriteScope write_scope;
+    // Coalesce host W^X transitions across all restored edges.
+    auto batch_scope = code_cache_.BeginBatchPatch();
 
     for (TbRecord* const rec : victims) {
       if (rec == nullptr) {
@@ -761,7 +761,8 @@ size_t TbCache::InvalidatePhysPage(uint64_t paddr) {
             continue;
           }
           if (IsActiveCodeU32(code_cache_, patch_addr)) {
-            const Status st = code_cache_.PatchU32(patch_addr, act_it->second.orig_insn);
+            const Status st = code_cache_.PatchBytes(patch_addr, &act_it->second.orig_insn,
+                                                     sizeof(act_it->second.orig_insn));
             assert(st.IsOk());
             (void)st;
           }
@@ -779,7 +780,8 @@ size_t TbCache::InvalidatePhysPage(uint64_t paddr) {
         }
         if (const auto act_it = active_patches_.find(out_patch); act_it != active_patches_.end()) {
           if (IsActiveCodeU32(code_cache_, out_patch)) {
-            const Status st = code_cache_.PatchU32(out_patch, act_it->second.orig_insn);
+            const Status st = code_cache_.PatchBytes(out_patch, &act_it->second.orig_insn,
+                                                     sizeof(act_it->second.orig_insn));
             assert(st.IsOk());
             (void)st;
           }

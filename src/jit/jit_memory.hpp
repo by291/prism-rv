@@ -1,18 +1,21 @@
 #pragma once
 
 // =============================================================================
-// jit/jit_memory.hpp — Executable MAP_JIT Memory & W^X Scope Abstraction
+// jit/jit_memory.hpp — Cross-Platform Dual-View Executable JIT Memory & W^X
 // =============================================================================
 //
-// Abstracts host virtual memory allocated for JIT machine code on Apple
-// Silicon (`MAP_JIT` with per-thread `W^X` protection):
-//   - Allocates page-aligned `PROT_READ | PROT_WRITE | PROT_EXEC` memory via
-//     `mmap(..., MAP_JIT, ...)` and frees it automatically on destruction.
-//   - Provides `JitMemory::WriteScope`, an RAII guard toggling macOS per-thread
-//     JIT write protection (`pthread_jit_write_protect_np`) with safe nesting
-//     via a `thread_local` recursion depth counter.
-//   - Exposes `invalidate_icache` wrapping `sys_icache_invalidate` so modified
-//     instructions become visible to instruction fetch immediately.
+// Abstracts host virtual memory allocated for JIT machine code across OSes:
+//   - Exposes separate executable (`ExecBase()`) and writable (`WritableBase()`)
+//     views plus `ToWritable(exec_ptr)` translation so callers never write
+//     through an execute-only mapping on Linux while staying zero-overhead on
+//     macOS Apple Silicon `MAP_JIT`.
+//   - Provides `JitMemory::WriteScope(JitMemory&)`, an RAII guard bracketing
+//     writes:
+//       * macOS Apple Silicon (`MAP_JIT`): toggles per-thread W^X protection
+//         (`pthread_jit_write_protect_np`) with safe `thread_local` nesting.
+//       * Linux dual-mapping (`memfd_create` RX + RW): zero-cost no-op.
+//   - Exposes `InvalidateIcache(exec_ptr, len)` to synchronize D-cache/I-cache
+//     on architectures with non-coherent instruction caches (`ARM64`).
 // =============================================================================
 
 #include <cstddef>
@@ -22,14 +25,14 @@
 
 namespace prism {
 
-// Owns a page-aligned `MAP_JIT` executable memory region.
+// Owns a page-aligned executable JIT memory region with explicit RX/RW views.
 class JitMemory {
  public:
-  // RAII guard disabling per-thread JIT write protection while in scope and
-  // restoring execute-only protection when the outermost scope exits.
+  // RAII guard enabling writes to `mem` while in scope and restoring execute
+  // protection when the outermost scope exits (no-op on dual-mapped Linux).
   class WriteScope {
    public:
-    WriteScope() noexcept;
+    explicit WriteScope(JitMemory& mem) noexcept;
     ~WriteScope() noexcept;
 
     WriteScope(const WriteScope&) = delete;
@@ -38,8 +41,8 @@ class JitMemory {
     WriteScope& operator=(WriteScope&&) = delete;
   };
 
-  // Allocates a `MAP_JIT` region rounded up to host OS page size (`0` yields
-  // an empty null region). Returns an error `Status` on allocation failure.
+  // Allocates an executable JIT region rounded up to host OS page size (`0`
+  // yields an empty null region). Returns an error `Status` on failure.
   static Result<JitMemory> Create(size_t size_bytes);
 
   JitMemory() noexcept = default;
@@ -50,17 +53,30 @@ class JitMemory {
   JitMemory(JitMemory&& other) noexcept;
   JitMemory& operator=(JitMemory&& other) noexcept;
 
-  uint8_t* Base() const noexcept { return base_; }
+  // Executable base pointer (entry points, branch targets, I-cache flushes).
+  uint8_t* ExecBase() const noexcept { return exec_base_; }
+
+  // Writable base pointer (equals `ExecBase()` on macOS `MAP_JIT`; separate
+  // `PROT_READ | PROT_WRITE` alias on Linux dual-mapping).
+  uint8_t* WritableBase() const noexcept { return write_base_; }
+
+  // Page-aligned byte size of the mapping.
   size_t Size() const noexcept { return size_; }
 
-  // Synchronizes D-cache and invalidates I-cache over `[ptr, ptr + len)`.
-  static void InvalidateIcache(void* ptr, size_t len) noexcept;
+  // Translates an executable pointer inside `[ExecBase(), ExecBase() + Size())`
+  // to its writable alias, or returns `nullptr` if `exec_ptr` is out of range.
+  uint8_t* ToWritable(void* exec_ptr) const noexcept;
+
+  // Synchronizes D-cache and invalidates I-cache over `[exec_ptr, exec_ptr + len)`.
+  static void InvalidateIcache(void* exec_ptr, size_t len) noexcept;
 
  private:
-  JitMemory(uint8_t* base, size_t size) noexcept : base_(base), size_(size) {}
+  JitMemory(uint8_t* exec_base, uint8_t* write_base, size_t size) noexcept
+      : exec_base_(exec_base), write_base_(write_base), size_(size) {}
 
-  uint8_t* base_ = nullptr;  // Base virtual address of the `MAP_JIT` mapping.
-  size_t size_ = 0;          // Page-aligned byte size of the mapping.
+  uint8_t* exec_base_ = nullptr;   // Executable view (`RX` on Linux, `MAP_JIT` on macOS).
+  uint8_t* write_base_ = nullptr;  // Writable view (`RW` on Linux, equals `exec_base_` on macOS).
+  size_t size_ = 0;                // Page-aligned byte size of the mapping.
 };
 
 }  // namespace prism

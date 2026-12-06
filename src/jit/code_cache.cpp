@@ -27,6 +27,7 @@ CodeCache& CodeCache::operator=(CodeCache&& other) noexcept {
   if (this == &other) {
     return *this;
   }
+
   memory_ = std::move(other.memory_);
   capacity_ = other.capacity_;
   used_ = other.used_;
@@ -36,10 +37,12 @@ CodeCache& CodeCache::operator=(CodeCache&& other) noexcept {
 }
 
 uint8_t* CodeCache::Emit(const uint8_t* bytes, size_t len, size_t align) {
-  if (memory_.Base() == nullptr || (bytes == nullptr && len > 0)) {
+  if (memory_.ExecBase() == nullptr || memory_.WritableBase() == nullptr ||
+      (bytes == nullptr && len > 0)) {
     return nullptr;
   }
 
+  // Compute alignment padding without integer overflow against `capacity_`.
   const size_t effective_align = (align == 0) ? 1 : align;
   const size_t rem = used_ % effective_align;
   const size_t padding = (rem == 0) ? 0 : (effective_align - rem);
@@ -53,58 +56,86 @@ uint8_t* CodeCache::Emit(const uint8_t* bytes, size_t len, size_t align) {
     return nullptr;
   }
 
-  uint8_t* const dst = memory_.Base() + aligned_start;
+  // Write via the writable view (`WritableBase()`) while returning and flushing
+  // I-cache against the executable view (`ExecBase()`).
+  uint8_t* const exec_dst = memory_.ExecBase() + aligned_start;
+  uint8_t* const write_dst = memory_.WritableBase() + aligned_start;
+
   if (len > 0) {
     {
-      JitMemory::WriteScope write_scope;
-      std::memcpy(dst, bytes, len);
+      JitMemory::WriteScope write_scope(memory_);
+      std::memcpy(write_dst, bytes, len);
     }
-    JitMemory::InvalidateIcache(dst, len);
+    JitMemory::InvalidateIcache(exec_dst, len);
   }
 
   used_ = aligned_start + len;
-  return dst;
+  return exec_dst;
 }
 
-Status CodeCache::PatchU32(void* target_addr, uint32_t insn) {
-  if (target_addr == nullptr) {
+Status CodeCache::PatchBytes(void* exec_addr, const void* data, size_t len) {
+  if (exec_addr == nullptr || data == nullptr || len == 0) {
     return Status::Error(ErrorCode::INVALID_ARGUMENT,
-                         "CodeCache::PatchU32: target_addr must not be null");
+                         "CodeCache::PatchBytes: exec_addr, data, and len must be valid");
   }
 
-  const uintptr_t addr = reinterpret_cast<uintptr_t>(target_addr);
-  if (addr % sizeof(uint32_t) != 0) {
-    return Status::Error(ErrorCode::INVALID_ARGUMENT,
-                         "CodeCache::PatchU32: target_addr must be 4-byte aligned");
-  }
-
-  const uintptr_t base_addr = reinterpret_cast<uintptr_t>(memory_.Base());
-  if (memory_.Base() == nullptr || addr < base_addr) {
+  if (!ContainsActiveSpan(exec_addr, len)) {
     return Status::Error(ErrorCode::OUT_OF_RANGE,
-                         "CodeCache::PatchU32: target_addr lies outside CodeCache");
+                         "CodeCache::PatchBytes: span lies outside active emitted range");
   }
 
-  const size_t offset = static_cast<size_t>(addr - base_addr);
-  if (offset > used_ || sizeof(uint32_t) > used_ - offset) {
+  uint8_t* const write_dst = memory_.ToWritable(exec_addr);
+  if (write_dst == nullptr) {
     return Status::Error(ErrorCode::OUT_OF_RANGE,
-                         "CodeCache::PatchU32: target_addr lies outside active emitted range");
+                         "CodeCache::PatchBytes: exec_addr has no writable alias");
   }
 
   {
-    JitMemory::WriteScope write_scope;
-    std::memcpy(target_addr, &insn, sizeof(insn));
+    JitMemory::WriteScope write_scope(memory_);
+    std::memcpy(write_dst, data, len);
   }
-  JitMemory::InvalidateIcache(target_addr, sizeof(insn));
+  JitMemory::InvalidateIcache(exec_addr, len);
   return Status::Ok();
 }
 
-bool CodeCache::Contains(const void* addr) const noexcept {
-  if (memory_.Base() == nullptr || addr == nullptr) {
+Status CodeCache::ReadBytes(const void* exec_addr, void* out, size_t len) const {
+  if (exec_addr == nullptr || out == nullptr || len == 0) {
+    return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                         "CodeCache::ReadBytes: exec_addr, out, and len must be valid");
+  }
+
+  if (!ContainsActiveSpan(exec_addr, len)) {
+    return Status::Error(ErrorCode::OUT_OF_RANGE,
+                         "CodeCache::ReadBytes: span lies outside active emitted range");
+  }
+
+  std::memcpy(out, exec_addr, len);
+  return Status::Ok();
+}
+
+bool CodeCache::Contains(const void* exec_addr) const noexcept {
+  if (memory_.ExecBase() == nullptr || exec_addr == nullptr) {
     return false;
   }
-  const uintptr_t p = reinterpret_cast<uintptr_t>(addr);
-  const uintptr_t base_addr = reinterpret_cast<uintptr_t>(memory_.Base());
+
+  const uintptr_t p = reinterpret_cast<uintptr_t>(exec_addr);
+  const uintptr_t base_addr = reinterpret_cast<uintptr_t>(memory_.ExecBase());
   return p >= base_addr && (p - base_addr) < capacity_;
+}
+
+bool CodeCache::ContainsActiveSpan(const void* exec_addr, size_t len) const noexcept {
+  if (memory_.ExecBase() == nullptr || exec_addr == nullptr) {
+    return false;
+  }
+
+  const uintptr_t p = reinterpret_cast<uintptr_t>(exec_addr);
+  const uintptr_t base_addr = reinterpret_cast<uintptr_t>(memory_.ExecBase());
+  if (p < base_addr) {
+    return false;
+  }
+
+  const size_t offset = static_cast<size_t>(p - base_addr);
+  return offset <= used_ && len <= (used_ - offset);
 }
 
 }  // namespace prism
