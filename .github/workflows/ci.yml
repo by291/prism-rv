@@ -1,0 +1,182 @@
+# =============================================================================
+# .github/workflows/ci.yml — Cross-Platform Build, Format, & CTest Matrix
+# =============================================================================
+#
+# Validates `prism-rv` across all supported host platforms using the unified
+# `CMakePresets.json` (`default` / `debug` / `asan-ubsan`) and `vcpkg` manifest:
+#   - `format`       : Enforces `.clang-format` across `src/` and `tests/`.
+#   - `macos-arm64`  : Apple Silicon Release + Debug CTest (ARM64 MAP_JIT).
+#   - `linux-arm64`  : Ubuntu ARM64 GCC Release + Debug + ASan/UBSan CTest
+#                      (dual-mapped `memfd_create` ARM64 JIT + `prism_diff_tests`).
+#   - `linux-x86_64` : Ubuntu x86_64 GCC Release build + non-JIT/`IR_INTERP`
+#                      CTest (ready to unlock full x86_64 JIT in Phase 6B).
+# =============================================================================
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  format:
+    name: Format (clang-format)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install clang-format
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-format
+
+      - name: Check C++ formatting
+        run: |
+          find src tests -type f \( -name '*.hpp' -o -name '*.cpp' \) -print0 \
+            | xargs -0 clang-format --dry-run --Werror
+
+  macos-arm64:
+    name: macOS ARM64 (Release + Debug)
+    runs-on: macos-15
+    env:
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ runner.temp }}/vcpkg-cache
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build & test tools
+        run: |
+          brew install ninja dtc
+
+      - name: Ensure vcpkg is available
+        run: |
+          mkdir -p "$VCPKG_DEFAULT_BINARY_CACHE"
+          if [ -n "${VCPKG_INSTALLATION_ROOT:-}" ] && [ -x "$VCPKG_INSTALLATION_ROOT/vcpkg" ]; then
+            echo "VCPKG_ROOT=$VCPKG_INSTALLATION_ROOT" >> "$GITHUB_ENV"
+          else
+            git clone --depth=1 https://github.com/microsoft/vcpkg.git "$HOME/vcpkg"
+            "$HOME/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
+            echo "VCPKG_ROOT=$HOME/vcpkg" >> "$GITHUB_ENV"
+          fi
+
+      - name: Restore vcpkg binary cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/vcpkg-cache
+          key: vcpkg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('vcpkg.json', 'cmake/vcpkg-ports/**') }}
+          restore-keys: |
+            vcpkg-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Configure, build, and test (Release)
+        run: |
+          cmake --preset default
+          cmake --build --preset default --parallel
+          ctest --preset default --output-on-failure --parallel
+
+      - name: Configure, build, and test (Debug)
+        run: |
+          cmake --preset debug
+          cmake --build --preset debug --parallel
+          ctest --preset debug --output-on-failure --parallel
+
+  linux-arm64:
+    name: Linux ARM64 (Release + Debug + ASan/UBSan)
+    runs-on: ubuntu-24.04-arm
+    env:
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ runner.temp }}/vcpkg-cache
+      # On Linux ARM64 runners, use system CMake/Ninja instead of x86_64 prebuilts.
+      VCPKG_FORCE_SYSTEM_BINARIES: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux build & test prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config \
+            curl zip unzip tar git device-tree-compiler
+
+      - name: Ensure vcpkg is available
+        run: |
+          mkdir -p "$VCPKG_DEFAULT_BINARY_CACHE"
+          if [ -n "${VCPKG_INSTALLATION_ROOT:-}" ] && [ -x "$VCPKG_INSTALLATION_ROOT/vcpkg" ]; then
+            echo "VCPKG_ROOT=$VCPKG_INSTALLATION_ROOT" >> "$GITHUB_ENV"
+          else
+            git clone --depth=1 https://github.com/microsoft/vcpkg.git "$HOME/vcpkg"
+            "$HOME/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
+            echo "VCPKG_ROOT=$HOME/vcpkg" >> "$GITHUB_ENV"
+          fi
+
+      - name: Restore vcpkg binary cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/vcpkg-cache
+          key: vcpkg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('vcpkg.json', 'cmake/vcpkg-ports/**') }}
+          restore-keys: |
+            vcpkg-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Configure, build, and test (Release)
+        run: |
+          cmake --preset default
+          cmake --build --preset default --parallel
+          ctest --preset default --output-on-failure --parallel
+
+      - name: Configure, build, and test (Debug)
+        run: |
+          cmake --preset debug
+          cmake --build --preset debug --parallel
+          ctest --preset debug --output-on-failure --parallel
+
+      - name: Configure, build, and test (ASan + UBSan)
+        run: |
+          cmake --preset asan-ubsan
+          cmake --build --preset asan-ubsan --parallel
+          ctest --preset asan-ubsan --output-on-failure --parallel
+
+  linux-x86_64:
+    name: Linux x86_64 (Release Build + Non-JIT CTest)
+    runs-on: ubuntu-24.04
+    env:
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ runner.temp }}/vcpkg-cache
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux build & test prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config \
+            curl zip unzip tar git device-tree-compiler
+
+      - name: Ensure vcpkg is available
+        run: |
+          mkdir -p "$VCPKG_DEFAULT_BINARY_CACHE"
+          if [ -n "${VCPKG_INSTALLATION_ROOT:-}" ] && [ -x "$VCPKG_INSTALLATION_ROOT/vcpkg" ]; then
+            echo "VCPKG_ROOT=$VCPKG_INSTALLATION_ROOT" >> "$GITHUB_ENV"
+          else
+            git clone --depth=1 https://github.com/microsoft/vcpkg.git "$HOME/vcpkg"
+            "$HOME/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
+            echo "VCPKG_ROOT=$HOME/vcpkg" >> "$GITHUB_ENV"
+          fi
+
+      - name: Restore vcpkg binary cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/vcpkg-cache
+          key: vcpkg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('vcpkg.json', 'cmake/vcpkg-ports/**') }}
+          restore-keys: |
+            vcpkg-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Configure, build, and test (Release)
+        run: |
+          cmake --preset default
+          cmake --build --preset default --parallel
+          ctest --preset default --output-on-failure --parallel
