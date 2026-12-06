@@ -274,6 +274,8 @@ TEST(JitRuntimeTest, CodeCacheEmitAlignmentCapacityAndPatchGuards) {
   uint8_t outside_buf[8]{};
   EXPECT_EQ(cache.PatchBytes(outside_buf, x86_jmp.data(), 4).Code(),
             prism::ErrorCode::OUT_OF_RANGE);
+  EXPECT_FALSE(cache.ContainsActiveSpan(p0, 0));
+  EXPECT_FALSE(cache.ContainsActiveSpan(p1 + 4, 0));
 
   // Unaligned 5-byte variable-length patching (`x86_64` `jmp rel32` style) succeeds
   // inside active emitted bytes, including when nested inside `BeginBatchPatch()`.
@@ -1188,6 +1190,31 @@ TEST(JitRuntimeTest, SharedHostTrampolineAndBackendFactoryCompileAndRun) {
   EXPECT_EQ(cpu.gpr[2], 42ULL);
   EXPECT_EQ(cpu.instret, 1ULL);
   EXPECT_EQ(cpu.exec_budget, 9);
+
+  // `PatchDirectJump` error atomicity: failing patches (unaligned or out-of-range
+  // target) must leave `*out_backup` completely untouched (`Empty() == true`).
+  prism::PatchBackup backup{};
+  void* const patch_slot = tb_res.Value().exit_patch_addrs[0];
+  ASSERT_NE(patch_slot, nullptr);
+  const prism::Status misalign_st = backend->PatchDirectJump(
+      cache, static_cast<uint8_t*>(patch_slot) + 1, tb_res.Value().entry, &backup);
+  EXPECT_EQ(misalign_st.Code(), prism::ErrorCode::INVALID_ARGUMENT);
+  EXPECT_TRUE(backup.Empty());
+
+  void* const far_target =
+      reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(patch_slot) + (uintptr_t{1} << 29));
+  const prism::Status range_st = backend->PatchDirectJump(cache, patch_slot, far_target, &backup);
+  EXPECT_EQ(range_st.Code(), prism::ErrorCode::OUT_OF_RANGE);
+  EXPECT_TRUE(backup.Empty());
+
+  // `JitTrampoline::Enter` on a moved-from trampoline returns `JIT_ERROR`.
+  auto owned_res = prism::Arm64Trampoline::Create();
+  ASSERT_TRUE(owned_res.IsOk());
+  prism::Arm64Trampoline src_tramp = std::move(owned_res).Value();
+  prism::Arm64Trampoline dst_tramp(std::move(src_tramp));
+  const prism::Status moved_st = src_tramp.Enter(cpu, tb_res.Value().entry);
+  EXPECT_EQ(moved_st.Code(), prism::ErrorCode::JIT_ERROR);
+  EXPECT_NE(dst_tramp.EnterEntryAddr(), nullptr);
 }
 
 #endif  // defined(PRISM_HOST_ARM64)

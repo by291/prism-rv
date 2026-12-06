@@ -1,5 +1,5 @@
 // =============================================================================
-// machine/execution_engine.cpp — ARM64 JIT & Reference IR Execution Engines
+// machine/execution_engine.cpp — Host JIT & Reference IR Execution Engines
 // =============================================================================
 
 #include "machine/execution_engine.hpp"
@@ -328,7 +328,7 @@ class JitExecutionEngine final : public ExecutionEngine {
     }
 
     // One JIT slice may execute up to `slice_budget + max_tb_insns` instructions
-    // before the target TB's entry `cmp x20, #0; b.le` check fires.
+    // before the target TB's entry budget-expired check fires.
     return SliceOutcome{
         .hit_breakpoint = hit_bp,
         .max_expected_insns = slice_budget + hart.translator.MaxTbInsns(),

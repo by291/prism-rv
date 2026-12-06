@@ -466,7 +466,7 @@ void EmitOutOfLineStubs(EmitCtx& ctx) {
               "str trap exit_reason");
   }
 
-  // 6. Shared tail jump to `Arm64Trampoline::ExitEpilogueAddr()`.
+  // 6. Shared tail jump to `JitTrampoline::ExitEpilogueAddr()`.
   ctx.Check(a.bind(ctx.exit_epilogue_stub_label), "bind exit_epilogue_stub");
   EmitMovU64(ctx, asmjit::a64::x16, reinterpret_cast<uint64_t>(ctx.exit_epilogue_addr));
   ctx.Check(a.br(asmjit::a64::x16), "br exit_epilogue");

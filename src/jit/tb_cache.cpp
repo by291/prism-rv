@@ -606,7 +606,13 @@ Status TbCache::Chain(CachedTb& from_tb, uint8_t slot, const CachedTb& to_tb) {
     if (!was_cross_page && cross_page) {
       cross_page_addrs_.push_back(patch_addr);
     }
-  } else if (!captured_backup.Empty()) {
+  } else {
+    if (captured_backup.Empty()) {
+      assert(false && "JitBackend::PatchDirectJump succeeded without populating PatchBackup");
+      return Status::Error(ErrorCode::INTERNAL_ERROR,
+                           "TbCache::Chain: backend succeeded without capturing PatchBackup");
+    }
+
     auto& new_list = incoming_patches_[to_tb.code.entry];
     const size_t new_inc_idx = new_list.size();
     new_list.push_back(patch_addr);

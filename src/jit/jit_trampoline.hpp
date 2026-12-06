@@ -32,6 +32,11 @@ class JitTrampoline {
  public:
   virtual ~JitTrampoline() = default;
 
+  // Prevent slicing through base references; concrete subclasses may opt into
+  // move semantics via the protected move constructor/assignment below.
+  JitTrampoline(const JitTrampoline&) = delete;
+  JitTrampoline& operator=(const JitTrampoline&) = delete;
+
   // Enters compiled JIT machine code at `tb_entry`, folding retired guest
   // instructions into `cpu.instret` and clamping negative budget overshoot.
   Status Enter(CpuState& cpu, void* tb_entry) const;
@@ -47,6 +52,10 @@ class JitTrampoline {
   virtual HostArch Arch() const noexcept = 0;
 
  protected:
+  JitTrampoline() = default;
+  JitTrampoline(JitTrampoline&&) noexcept = default;
+  JitTrampoline& operator=(JitTrampoline&&) noexcept = default;
+
   // Host-specific ABI transition into `tb_entry` (implemented by subclasses).
   virtual void EnterRaw(CpuState& cpu, void* tb_entry) const noexcept = 0;
 };

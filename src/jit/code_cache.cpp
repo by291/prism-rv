@@ -124,7 +124,7 @@ bool CodeCache::Contains(const void* exec_addr) const noexcept {
 }
 
 bool CodeCache::ContainsActiveSpan(const void* exec_addr, size_t len) const noexcept {
-  if (memory_.ExecBase() == nullptr || exec_addr == nullptr) {
+  if (memory_.ExecBase() == nullptr || exec_addr == nullptr || len == 0) {
     return false;
   }
 

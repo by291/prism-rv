@@ -89,7 +89,7 @@ class ExecutionEngine {
   virtual void SyncPriv(HartContext& hart, PrivMode priv) = 0;
 };
 
-// Creates a per-hart ARM64 JIT execution engine and binds `hart.cpu.jump_cache_ptr`.
+// Creates a per-hart host JIT execution engine and binds `hart.cpu.jump_cache_ptr`.
 Result<std::unique_ptr<ExecutionEngine>> CreateJitExecutionEngine(
     HartContext& hart, const IsaConfig& isa, AddressSpace& bus, const RuntimeHelperTable& helpers,
     ExecutionOptions opts, ExecutionCallbacks callbacks);

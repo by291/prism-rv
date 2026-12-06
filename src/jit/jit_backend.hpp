@@ -69,6 +69,11 @@ class JitBackend {
  public:
   virtual ~JitBackend() = default;
 
+  JitBackend(const JitBackend&) = delete;
+  JitBackend& operator=(const JitBackend&) = delete;
+  JitBackend(JitBackend&&) = delete;
+  JitBackend& operator=(JitBackend&&) = delete;
+
   // Returns the native host ISA emitted by this backend.
   virtual HostArch Arch() const noexcept = 0;
 
@@ -86,6 +91,9 @@ class JitBackend {
   // Restores a direct-exit slot previously overwritten by `PatchDirectJump`
   // using the target-opaque `backup` bytes captured during chaining.
   virtual Status UnpatchDirectJump(CodeCache& cache, void* patch_addr, const PatchBackup& backup);
+
+ protected:
+  JitBackend() = default;
 };
 
 }  // namespace prism
