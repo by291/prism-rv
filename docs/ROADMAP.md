@@ -9,7 +9,7 @@ flowchart LR
     P1["Phase 1 ✅<br/>xv6-riscv Single-Hart<br/>ARM64 JIT Baseline"]
     P2["Phase 2 ✅<br/>JIT Performance &<br/>Page-Granular Invalidation"]
     P3A["Phase 3A ✅<br/>Full RV64F/D &<br/>RV64GC Floating-Point"]
-    P3B["Phase 3B<br/>GDB Remote Stub"]
+    P3B["Phase 3B ✅<br/>GDB Remote Stub"]
     P4["Phase 4<br/>Multi-Hart SMP<br/>(xv6 CPUS=3 / MTTCG)"]
     P5["Phase 5<br/>Linux + BusyBox<br/>Full-System Boot"]
     P6["Phase 6<br/>x86_64 Backend, Linux Host<br/>& Zbb/RVV Extensions"]
@@ -72,18 +72,22 @@ flowchart LR
 
 ---
 
-## Phase 3B — GDB Remote Serial Protocol Stub *(Recommended Next)*
+## Phase 3B — GDB Remote Serial Protocol Stub *(Completed ✅)*
 
 **Why here:** Equips the emulator with an interactive kernel debugger *before* tackling multi-hart SMP and Linux kernel bring-up.
 
-- **Key Deliverables:**
-  - **GDB Remote Serial Protocol Stub (`--gdb <port>`)**: TCP RSP server supporting `riscv64-elf-gdb` / `gdb-multiarch` / `lldb`: register read/write (XML target description for RV64GC + CSRs), guest virtual/physical memory inspection, software breakpoints (TB split at breakpoint PC), single-stepping (`max_tb_insns = 1`), and `Ctrl-C` halt.
-- **Exit Criteria:**
-  - Attach GDB to a running `xv6-riscv` kernel, set a breakpoint in `syscall()` / `scheduler()`, inspect backtrace and registers, single-step, and continue cleanly.
+- **Delivered:**
+  1. **Pure RSP Codec & TCP Server (`src/debug/gdb_rsp.{hpp,cpp}`, `src/debug/gdb_target.hpp`, `src/debug/gdb_stub.{hpp,cpp}`)**: Exception-free `$...#xx` framing, binary escaping, incremental `RspParser` (`Ctrl-C` `0x03`, ACK/NACK, bad checksums), `QStartNoAckMode`, `qSupported`, `qXfer:features:read` serving dynamic `IsaConfig`-driven `target.xml` + `riscv-64bit-{cpu,fpu,virtual,csr}.xml`, and POSIX TCP server (`--gdb <port|host:port>`, default pause-at-entry, optional `--gdb-nowait`, `SO_NOSIGPIPE`, reconnect support).
+  2. **Side-Effect-Free Debug MMU & CSR Views**: Added `Mmu::TranslateDebug`/`DebugRead`/`DebugWrite` (Sv39 page walk bypassing `R/W/X/U/SUM` without mutating PTE `A`/`D` bits, polluting `SoftTlb`, or setting `cpu.trap_pending`; atomic cross-page writes with code-page SMC invalidation) and `CsrBank::DebugRead`/`DebugWrite` (bypassing privilege and `FS == Off` gates).
+  3. **Zero-Overhead Breakpoints, Step-Over, & `WFI` Wakeup**: Implemented virtual PC breakpoint table (`Z0`/`Z1`) + `Translator::TranslateBlock` TB truncation + zero-bypass JIT invariant (breakpoint-target TBs are never cached/chained while non-breakpoint TBs retain full JIT speed), `IrInterpreter` single-step / breakpoint step-over, and `WFI` socket multiplexing for instant `Ctrl-C` interrupts.
+- **Verified Results:**
+  - C++ `gtest` unit + in-process loopback `Machine` tests (`jit` + `ir-interp`): **100% pass** (0 warnings, `clang-format` clean, 0 C++ exceptions in `src/`).
+  - Official `riscv-tests`: **427 / 427 pass** with zero regressions.
+  - Real `riscv64-elf-gdb` end-to-end test (`tests/system/test_gdb_stub.py`) against `xv6-riscv` (`--exec jit`): connects at `0x80000000`, hits breakpoints in `main`, `scheduler` (Sv39 active), and `syscall`, verifies `bt`, `x/4i $pc`, `info registers`, `$fcsr`/`$ft0`, `stepi`, and `detach` -> clean boot to `$ ` in **0.43 s**.
 
 ---
 
-## Phase 4 — Multi-Hart SMP (`xv6` `CPUS=3`, QEMU MTTCG Model)
+## Phase 4 — Multi-Hart SMP (`xv6` `CPUS=3`, QEMU MTTCG Model) *(Recommended Next)*
 
 **Why here:** Multi-threaded JIT emulation is one of the deepest systems challenges in emulator engineering; building it on top of Phase 2's page-granular invalidation and Phase 3's GDB stub makes concurrency bugs tractable.
 
