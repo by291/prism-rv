@@ -56,6 +56,8 @@ class AddressSpace {
   explicit AddressSpace(uint64_t dram_base, size_t dram_size);
 
   // Attaches a non-null MMIO `Device` covering `[base, base + size)`.
+  // Rejects zero-size/wrapping ranges as well as regions overlapping DRAM or
+  // any previously registered MMIO window (`ErrorCode::INVALID_ARGUMENT`).
   Status RegisterMmio(uint64_t base, uint64_t size, Device* dev);
 
   // Returns a host pointer into guest DRAM if `[paddr, paddr + len)` lies
@@ -108,6 +110,7 @@ class AddressSpace {
   size_t DramSize() const noexcept { return dram_.size(); }
 
  private:
+  bool ReadPhysCore(uint64_t paddr, uint8_t size, uint64_t& out, bool peek);
   const MmioRegion* FindMmioRegion(uint64_t paddr, size_t len) const noexcept;
   bool CodePageIndex(uint64_t paddr, size_t& page_idx) const noexcept;
 

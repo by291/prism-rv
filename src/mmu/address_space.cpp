@@ -8,6 +8,7 @@
 #include <cassert>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <limits>
 
 #include "core/types.hpp"
@@ -21,6 +22,16 @@ constexpr bool IsValidDramRange(uint64_t dram_base, size_t dram_size) noexcept {
   }
   const uint64_t span_minus_one = static_cast<uint64_t>(dram_size) - 1ULL;
   return dram_base <= std::numeric_limits<uint64_t>::max() - span_minus_one;
+}
+
+// Overflow-safe half-open interval overlap check for `[a_start, a_start + a_len)`
+// and `[b_start, b_start + b_len)` (touching boundaries do NOT overlap).
+constexpr bool RangesOverlap(uint64_t a_start, uint64_t a_len, uint64_t b_start,
+                             uint64_t b_len) noexcept {
+  if (a_len == 0ULL || b_len == 0ULL) {
+    return false;
+  }
+  return (a_start < b_start) ? ((b_start - a_start) < a_len) : ((a_start - b_start) < b_len);
 }
 
 }  // namespace
@@ -61,7 +72,34 @@ Status AddressSpace::RegisterMmio(uint64_t base, uint64_t size, Device* dev) {
                          "MMIO region wraps past 64-bit physical space");
   }
 
-  mmio_regions_.push_back(MmioRegion{base, size, dev});
+  // Reject any MMIO window overlapping guest DRAM so physical dispatch stays
+  // unambiguous and SoftTLB fast paths never alias MMIO registers.
+  if (!dram_.empty() && RangesOverlap(base, size, dram_base_, dram_.size())) {
+    return Status::Error(ErrorCode::INVALID_ARGUMENT, "MMIO region overlaps guest DRAM");
+  }
+
+  // Maintain `mmio_regions_` sorted by ascending `base` and pairwise disjoint
+  // so `FindMmioRegion` can resolve hits via O(log M) binary search.
+  const auto insert_pos =
+      std::lower_bound(mmio_regions_.begin(), mmio_regions_.end(), base,
+                       [](const MmioRegion& region, uint64_t key) { return region.base < key; });
+
+  if (insert_pos != mmio_regions_.begin()) {
+    const MmioRegion& prev = *std::prev(insert_pos);
+    if (RangesOverlap(prev.base, prev.size, base, size)) {
+      return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                           "MMIO region overlaps existing MMIO window");
+    }
+  }
+
+  if (insert_pos != mmio_regions_.end()) {
+    if (RangesOverlap(base, size, insert_pos->base, insert_pos->size)) {
+      return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                           "MMIO region overlaps existing MMIO window");
+    }
+  }
+
+  mmio_regions_.insert(insert_pos, MmioRegion{base, size, dev});
   return Status::Ok();
 }
 
@@ -83,17 +121,24 @@ uint8_t* AddressSpace::DramHostPtr(uint64_t paddr, size_t len) const {
 }
 
 const MmioRegion* AddressSpace::FindMmioRegion(uint64_t paddr, size_t len) const noexcept {
-  if (len == 0) {
+  if (len == 0 || mmio_regions_.empty()) {
     return nullptr;
   }
 
-  for (const MmioRegion& region : mmio_regions_) {
-    if (paddr >= region.base) {
-      const uint64_t offset = paddr - region.base;
-      if (offset < region.size && len <= region.size - offset) {
-        return &region;
-      }
-    }
+  // Because `mmio_regions_` is strictly sorted and pairwise disjoint by `base`,
+  // the only region that can contain `paddr` is the predecessor of the first
+  // region with `base > paddr`.
+  const auto it =
+      std::upper_bound(mmio_regions_.begin(), mmio_regions_.end(), paddr,
+                       [](uint64_t addr, const MmioRegion& region) { return addr < region.base; });
+  if (it == mmio_regions_.begin()) {
+    return nullptr;
+  }
+
+  const MmioRegion& candidate = *std::prev(it);
+  const uint64_t offset = paddr - candidate.base;
+  if (offset < candidate.size && len <= candidate.size - offset) {
+    return &candidate;
   }
 
   return nullptr;
@@ -107,7 +152,7 @@ bool AddressSpace::IsPhysMapped(uint64_t paddr, size_t len) const {
   return DramHostPtr(paddr, len) != nullptr || FindMmioRegion(paddr, len) != nullptr;
 }
 
-bool AddressSpace::ReadPhys(uint64_t paddr, uint8_t size, uint64_t& out) {
+bool AddressSpace::ReadPhysCore(uint64_t paddr, uint8_t size, uint64_t& out, bool peek) {
   if (!IsValidAccessSize(size)) {
     return false;
   }
@@ -123,32 +168,20 @@ bool AddressSpace::ReadPhys(uint64_t paddr, uint8_t size, uint64_t& out) {
 
   if (const MmioRegion* region = FindMmioRegion(paddr, size)) {
     const uint64_t offset = paddr - region->base;
-    out = region->dev->Read(offset, size) & WidthMask(size);
+    const uint64_t raw = peek ? region->dev->Peek(offset, size) : region->dev->Read(offset, size);
+    out = raw & WidthMask(size);
     return true;
   }
 
   return false;
 }
 
+bool AddressSpace::ReadPhys(uint64_t paddr, uint8_t size, uint64_t& out) {
+  return ReadPhysCore(paddr, size, out, /*peek=*/false);
+}
+
 bool AddressSpace::PeekPhys(uint64_t paddr, uint8_t size, uint64_t& out) {
-  if (!IsValidAccessSize(size)) {
-    return false;
-  }
-
-  if (const uint8_t* dram_ptr = DramHostPtr(paddr, size)) {
-    uint64_t value = 0;
-    std::memcpy(&value, dram_ptr, size);
-    out = value;
-    return true;
-  }
-
-  if (const MmioRegion* region = FindMmioRegion(paddr, size)) {
-    const uint64_t offset = paddr - region->base;
-    out = region->dev->Peek(offset, size) & WidthMask(size);
-    return true;
-  }
-
-  return false;
+  return ReadPhysCore(paddr, size, out, /*peek=*/true);
 }
 
 bool AddressSpace::WritePhys(uint64_t paddr, uint8_t size, uint64_t val) {

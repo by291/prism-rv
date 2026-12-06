@@ -1168,4 +1168,60 @@ TEST(MmuTlbTest, StoreReportsTranslatedPhysicalSlicesAndTranslatedPhysHelpersHan
   EXPECT_FALSE(cpu.trap_pending);
 }
 
+TEST(MmuTlbTest, AddressSpaceRejectsOverlappingMmioAndDispatchesSortedBinarySearch) {
+  AddressSpace bus(kDramBase, kDramSize);
+  MockMmioDevice dev_a;
+  MockMmioDevice dev_b;
+  MockMmioDevice dev_c;
+  MockMmioDevice dev_adj;
+  dev_a.next_read_value = 0x1111'1111ULL;
+  dev_b.next_read_value = 0x2222'2222ULL;
+  dev_c.next_read_value = 0x3333'3333ULL;
+  dev_adj.next_read_value = 0x4444'4444ULL;
+
+  // 1. Overlapping DRAM (start, interior, straddling start/end) must be rejected.
+  EXPECT_EQ(bus.RegisterMmio(kDramBase, 0x1000ULL, &dev_a).Code(),
+            prism::ErrorCode::INVALID_ARGUMENT);
+  EXPECT_EQ(bus.RegisterMmio(kDramBase + 0x2000ULL, 0x1000ULL, &dev_a).Code(),
+            prism::ErrorCode::INVALID_ARGUMENT);
+  EXPECT_EQ(bus.RegisterMmio(kDramBase - 0x100ULL, 0x200ULL, &dev_a).Code(),
+            prism::ErrorCode::INVALID_ARGUMENT);
+  EXPECT_EQ(bus.RegisterMmio(kDramBase + kDramSize - 0x100ULL, 0x200ULL, &dev_a).Code(),
+            prism::ErrorCode::INVALID_ARGUMENT);
+
+  // 2. Register 3 MMIO windows in reverse address order plus an adjacent window
+  //    touching the end of `dev_b` (touching boundaries do NOT overlap).
+  ASSERT_TRUE(bus.RegisterMmio(0x3000'0000ULL, 0x1000ULL, &dev_c).IsOk());
+  ASSERT_TRUE(bus.RegisterMmio(0x2000'0000ULL, 0x1000ULL, &dev_b).IsOk());
+  ASSERT_TRUE(bus.RegisterMmio(0x1000'0000ULL, 0x1000ULL, &dev_a).IsOk());
+  ASSERT_TRUE(bus.RegisterMmio(0x2000'1000ULL, 0x1000ULL, &dev_adj).IsOk());
+
+  // 3. Any overlap with an existing MMIO window (exact, subset, superset, edge) fails.
+  EXPECT_EQ(bus.RegisterMmio(0x2000'0000ULL, 0x1000ULL, &dev_a).Code(),
+            prism::ErrorCode::INVALID_ARGUMENT);
+  EXPECT_EQ(bus.RegisterMmio(0x2000'0800ULL, 0x100ULL, &dev_a).Code(),
+            prism::ErrorCode::INVALID_ARGUMENT);
+  EXPECT_EQ(bus.RegisterMmio(0x1FFF'F800ULL, 0x1000ULL, &dev_a).Code(),
+            prism::ErrorCode::INVALID_ARGUMENT);
+  EXPECT_EQ(bus.RegisterMmio(0x0FFF'0000ULL, 0x3000'0000ULL, &dev_a).Code(),
+            prism::ErrorCode::INVALID_ARGUMENT);
+
+  // 4. Sorted binary search dispatches every window, boundary byte, and gap cleanly.
+  uint64_t val = 0;
+  ASSERT_TRUE(bus.ReadPhys(0x1000'0000ULL, 4, val));
+  EXPECT_EQ(val, 0x1111'1111ULL);
+  ASSERT_TRUE(bus.PeekPhys(0x2000'0FFCULL, 4, val));
+  EXPECT_EQ(val, 0x2222'2222ULL);
+  ASSERT_TRUE(bus.ReadPhys(0x2000'1000ULL, 4, val));
+  EXPECT_EQ(val, 0x4444'4444ULL);
+  ASSERT_TRUE(bus.ReadPhys(0x3000'0FFCULL, 4, val));
+  EXPECT_EQ(val, 0x3333'3333ULL);
+
+  // Cross-window access spanning `dev_b` into `dev_adj` or unmapped gaps must fail.
+  EXPECT_FALSE(bus.ReadPhys(0x2000'0FFEULL, 4, val));
+  EXPECT_FALSE(bus.ReadPhys(0x0FFF'FFF0ULL, 4, val));
+  EXPECT_FALSE(bus.ReadPhys(0x1000'1000ULL, 4, val));
+  EXPECT_FALSE(bus.ReadPhys(0x4000'0000ULL, 4, val));
+}
+
 }  // namespace
