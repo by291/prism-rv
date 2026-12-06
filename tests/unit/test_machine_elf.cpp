@@ -990,6 +990,18 @@ TEST(MachineElfTest, RejectsInvalidMachineConfigWithoutExceptions) {
     EXPECT_EQ(res.GetStatus().Code(), prism::ErrorCode::INVALID_ARGUMENT);
   }
   {
+    // Reserved but unimplemented ISA extensions (`V`, `Zbb`) must be rejected
+    // cleanly at machine creation rather than silently advertised in `misa`/DTB.
+    for (const char* isa : {"rv64gcv", "rv64gc_zbb", "rv64gcv_zbb"}) {
+      MachineConfig cfg;
+      cfg.kernel_path = "/nonexistent/kernel.elf";
+      cfg.isa_str = isa;
+      const auto res = Machine::Create(cfg);
+      EXPECT_FALSE(res.IsOk()) << "Expected rejection for unimplemented ISA: " << isa;
+      EXPECT_EQ(res.GetStatus().Code(), prism::ErrorCode::INVALID_ARGUMENT);
+    }
+  }
+  {
     MachineConfig cfg;
     cfg.kernel_path = "/nonexistent/kernel.elf";
     const auto res = Machine::Create(cfg);

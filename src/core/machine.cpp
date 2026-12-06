@@ -515,6 +515,14 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
     return isa_res.GetStatus();
   }
 
+  // Reject reserved but unimplemented extensions (`V`, `Zbb`) before booting so
+  // the guest never receives false hardware capabilities in `misa` or the DTB.
+  if (isa_res.Value().UnimplementedMask() != 0ULL) {
+    return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
+                          "Machine: unimplemented RV64 ISA extension(s) requested: {}",
+                          isa_res.Value().FormatUnimplemented());
+  }
+
   auto bus_res = AddressSpace::Create(kDramBase, dram_bytes_res.Value());
   if (!bus_res.IsOk()) {
     return bus_res.GetStatus();

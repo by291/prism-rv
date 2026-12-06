@@ -97,6 +97,24 @@ TEST(IsaConfigTest, RejectsInvalidIsaStrings) {
   EXPECT_TRUE(gc_res.Value().Has(prism::IsaExt::SSTC));
 }
 
+TEST(IsaConfigTest, ImplementedVsReservedExtensions) {
+  // All extensions in the default profile are implemented.
+  const auto default_res = prism::IsaConfig::Parse("rv64gc_zicntr_sstc");
+  ASSERT_TRUE(default_res.IsOk()) << default_res.GetStatus().Message();
+  EXPECT_EQ(default_res.Value().UnimplementedMask(), 0ULL);
+  EXPECT_TRUE(default_res.Value().FormatUnimplemented().empty());
+
+  // Reserved extensions (`V`, `Zbb`) remain parseable for forward-compatibility
+  // but must be surfaced via `UnimplementedMask()` so `Machine::Create` rejects them.
+  const auto reserved_res = prism::IsaConfig::Parse("rv64gcv_zbb");
+  ASSERT_TRUE(reserved_res.IsOk()) << reserved_res.GetStatus().Message();
+  EXPECT_NE(reserved_res.Value().UnimplementedMask(), 0ULL);
+
+  const std::string missing = reserved_res.Value().FormatUnimplemented();
+  EXPECT_NE(missing.find("v"), std::string::npos);
+  EXPECT_NE(missing.find("zbb"), std::string::npos);
+}
+
 TEST(StatusTest, OkErrorAndResultOperations) {
   const prism::Status ok = prism::Status::Ok();
   EXPECT_TRUE(ok.IsOk());

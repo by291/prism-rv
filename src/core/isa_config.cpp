@@ -210,4 +210,33 @@ uint64_t IsaConfig::MisaValue() const noexcept {
   return misa;
 }
 
+std::string IsaConfig::FormatUnimplemented() const {
+  const uint64_t missing = UnimplementedMask();
+  if (missing == 0ULL) {
+    return {};
+  }
+
+  struct ExtName {
+    IsaExt ext;
+    const char* name;
+  };
+  static constexpr ExtName kReservedNames[] = {
+      {IsaExt::ZBB, "zbb"},
+      {IsaExt::V, "v"},
+  };
+
+  std::string out;
+  for (const auto& entry : kReservedNames) {
+    if ((missing & ExtBit(entry.ext)) == 0ULL) {
+      continue;
+    }
+    if (!out.empty()) {
+      out += ", ";
+    }
+    out += entry.name;
+  }
+
+  return out;
+}
+
 }  // namespace prism

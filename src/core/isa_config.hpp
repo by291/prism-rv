@@ -14,6 +14,7 @@
 // =============================================================================
 
 #include <cstdint>
+#include <string>
 #include <string_view>
 
 #include "core/status.hpp"
@@ -67,6 +68,30 @@ class IsaConfig {
   bool HasSupervisor() const noexcept { return has_supervisor_; }
   bool HasUser() const noexcept { return has_user_; }
   uint64_t ExtensionMask() const noexcept { return ext_mask_; }
+
+  // Bitmask of `IsaExt` values currently implemented end-to-end by the decoder,
+  // translators, CSR bank, and runtime. Reserved future extensions (`ZBB`, `V`)
+  // remain parseable by `IsaConfig::Parse` but are excluded here so `Machine`
+  // can reject them rather than advertising unsupported hardware to the guest.
+  static constexpr uint64_t ImplementedMask() noexcept {
+    return (uint64_t{1} << static_cast<uint32_t>(IsaExt::I)) |
+           (uint64_t{1} << static_cast<uint32_t>(IsaExt::M)) |
+           (uint64_t{1} << static_cast<uint32_t>(IsaExt::A)) |
+           (uint64_t{1} << static_cast<uint32_t>(IsaExt::C)) |
+           (uint64_t{1} << static_cast<uint32_t>(IsaExt::ZICSR)) |
+           (uint64_t{1} << static_cast<uint32_t>(IsaExt::ZIFENCEI)) |
+           (uint64_t{1} << static_cast<uint32_t>(IsaExt::ZICNTR)) |
+           (uint64_t{1} << static_cast<uint32_t>(IsaExt::SSTC)) |
+           (uint64_t{1} << static_cast<uint32_t>(IsaExt::F)) |
+           (uint64_t{1} << static_cast<uint32_t>(IsaExt::D));
+  }
+
+  // Returns the bitmask of enabled extensions that are not yet implemented.
+  uint64_t UnimplementedMask() const noexcept { return ext_mask_ & ~ImplementedMask(); }
+
+  // Formats enabled but unimplemented extensions as a comma-separated list
+  // (e.g. `"zbb, v"`), or an empty string if all enabled extensions are supported.
+  std::string FormatUnimplemented() const;
 
  private:
   uint64_t ext_mask_ = 0;
