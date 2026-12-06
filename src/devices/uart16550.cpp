@@ -203,4 +203,22 @@ void Uart16550::Write(uint64_t offset, uint8_t size, uint64_t value) {
   }
 }
 
+void Uart16550::Reset() {
+  std::lock_guard<std::mutex> lock(mu_);
+
+  rx_fifo_.clear();
+  ier_ = 0U;
+  lcr_ = 0U;
+  mcr_ = 0U;
+  msr_ = 0U;
+  scr_ = 0U;
+  dll_ = 0U;
+  dlm_ = 0U;
+  fifo_enabled_ = false;
+  thre_ip_ = false;
+
+  // Ensure any previously asserted UART interrupt line is lowered on the PLIC.
+  UpdateIrqLocked();
+}
+
 }  // namespace prism

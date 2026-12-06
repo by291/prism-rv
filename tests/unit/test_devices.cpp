@@ -984,4 +984,75 @@ TEST(DevicesTest, PlicMatchesVirtMapGeometryAndEnforcesNumSources) {
   EXPECT_EQ(small_plic.Read(kPlicMEnableBase + 4ULL, 4), 0x7ULL);  // Bits 0..2 = IRQs 32..34.
 }
 
+TEST(DevicesTest, PlatformPeripheralsResetClearsGuestStateAndIrqs) {
+  // 1. CLINT reset clears MSIP/mtime and restores mtimecmp to UINT64_MAX while
+  //    preserving wall-clock mode configuration.
+  Clint clint(/*num_harts=*/2U);
+  clint.Write(Clint::kMsipOffset, 4, 1ULL);
+  clint.Write(Clint::kMsipOffset + 4ULL, 4, 1ULL);
+  clint.Write(Clint::kMtimecmpOffset, 8, 50ULL);
+  clint.AdvanceTicks(100ULL);
+  EXPECT_TRUE(clint.MsipPending(0U));
+  EXPECT_TRUE(clint.MsipPending(1U));
+  EXPECT_TRUE(clint.MtipPending(0U));
+
+  prism::Device& clint_dev = clint;
+  clint_dev.Reset();
+  EXPECT_FALSE(clint.MsipPending(0U));
+  EXPECT_FALSE(clint.MsipPending(1U));
+  EXPECT_FALSE(clint.MtipPending(0U));
+  EXPECT_EQ(clint.Mtime(), 0ULL);
+  EXPECT_EQ(clint.Mtimecmp(0U), std::numeric_limits<uint64_t>::max());
+  EXPECT_EQ(clint.Mtimecmp(1U), std::numeric_limits<uint64_t>::max());
+
+  clint.EnableWallClock(10'000'000ULL);
+  clint.Write(Clint::kMtimeOffset, 8, 1'000'000'000ULL);
+  EXPECT_GE(clint.Mtime(), 1'000'000'000ULL);
+  clint_dev.Reset();
+  EXPECT_TRUE(clint.WallClockEnabled());
+  EXPECT_LT(clint.Mtime(), 100'000'000ULL);
+
+  // 2. UART reset clears RX FIFO, registers, and deasserts its PLIC IRQ while
+  //    preserving its registered TX callback.
+  Plic plic(/*num_harts=*/1U);
+  Uart16550 uart(plic, Uart16550::kDefaultIrq);
+  std::string tx_out;
+  uart.SetTxCallback([&](uint8_t b) { tx_out.push_back(static_cast<char>(b)); });
+
+  plic.Write(Uart16550::kDefaultIrq * 4ULL, 4, 1ULL);
+  plic.Write(kPlicSEnableBase, 4, 1ULL << Uart16550::kDefaultIrq);
+  plic.Write(kPlicSThreshold, 4, 0ULL);
+
+  uart.Write(Uart16550::kRegIerDlm, 1, Uart16550::kIerRxEnable | Uart16550::kIerTxEnable);
+  uart.Write(Uart16550::kRegScr, 1, 0xA5ULL);
+  uart.PushRxByte('Z');
+  EXPECT_TRUE(plic.SeipPending(0U));
+
+  prism::Device& uart_dev = uart;
+  uart_dev.Reset();
+  EXPECT_FALSE(plic.SeipPending(0U));
+  EXPECT_EQ(uart.Read(Uart16550::kRegScr, 1), 0ULL);
+  EXPECT_EQ(uart.Read(Uart16550::kRegLsr, 1) & Uart16550::kLsrDataReady, 0ULL);
+
+  uart.Write(Uart16550::kRegRbrThrDll, 1, 'K');
+  EXPECT_EQ(tx_out, "K");
+
+  // 3. PLIC reset zeroes priorities, enables, pending/claimed state, and thresholds.
+  plic.SetIrq(Uart16550::kDefaultIrq, true);
+  EXPECT_TRUE(plic.SeipPending(0U));
+  prism::Device& plic_dev = plic;
+  plic_dev.Reset();
+  EXPECT_FALSE(plic.SeipPending(0U));
+  EXPECT_EQ(plic.Read(Uart16550::kDefaultIrq * 4ULL, 4), 0ULL);
+  EXPECT_EQ(plic.Read(kPlicSEnableBase, 4), 0ULL);
+
+  // 4. SiFive Test reset preserves its poweroff callback wiring.
+  int poweroff_code = -1;
+  prism::SifiveTest finisher([&](int code) { poweroff_code = code; });
+  prism::Device& finisher_dev = finisher;
+  finisher_dev.Reset();
+  finisher.Write(0ULL, 4, prism::SifiveTest::kFinisherPass);
+  EXPECT_EQ(poweroff_code, 0);
+}
+
 }  // namespace

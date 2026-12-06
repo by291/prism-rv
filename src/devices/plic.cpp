@@ -279,4 +279,21 @@ void Plic::Write(uint64_t offset, uint8_t size, uint64_t value) {
   }
 }
 
+void Plic::Reset() {
+  std::lock_guard<std::mutex> lock(mu_);
+
+  priorities_.fill(0U);
+  level_words_.fill(0U);
+  pending_words_.fill(0U);
+  claimed_words_.fill(0U);
+  for (auto& ctx_enable : enable_words_) {
+    ctx_enable.fill(0U);
+  }
+  thresholds_.fill(0U);
+
+  for (uint32_t ctx = 0U; ctx < kMaxContexts; ++ctx) {
+    context_pending_[ctx].store(false, std::memory_order_release);
+  }
+}
+
 }  // namespace prism

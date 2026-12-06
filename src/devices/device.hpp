@@ -33,6 +33,11 @@ class Device {
 
   // Writes the low `size` bytes (`1`, `2`, `4`, or `8`) of `value` at byte `offset`.
   virtual void Write(uint64_t offset, uint8_t size, uint64_t value) = 0;
+
+  // Restores guest-visible device registers, FIFOs, and latched interrupt state
+  // to power-on reset defaults while preserving static host wiring (PLIC/bus
+  // references, callbacks, attached backing images, and clock mode).
+  virtual void Reset() {}
 };
 
 }  // namespace prism

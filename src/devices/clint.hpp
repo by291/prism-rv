@@ -89,6 +89,7 @@ class Clint final : public Device {
 
   uint64_t Read(uint64_t offset, uint8_t size) override;
   void Write(uint64_t offset, uint8_t size, uint64_t value) override;
+  void Reset() override;
 
  private:
   uint32_t num_harts_ = 1U;

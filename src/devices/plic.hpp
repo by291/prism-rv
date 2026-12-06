@@ -90,6 +90,7 @@ class Plic final : public Device {
   uint64_t Read(uint64_t offset, uint8_t size) override;
   uint64_t Peek(uint64_t offset, uint8_t size) override;
   void Write(uint64_t offset, uint8_t size, uint64_t value) override;
+  void Reset() override;
 
  private:
   uint64_t ReadImpl(uint64_t offset, uint8_t size, bool side_effects);

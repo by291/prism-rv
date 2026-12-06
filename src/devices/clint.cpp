@@ -197,4 +197,20 @@ void Clint::Write(uint64_t offset, uint8_t size, uint64_t value) {
   }
 }
 
+void Clint::Reset() {
+  std::lock_guard<std::mutex> lock(mu_);
+
+  for (uint32_t h = 0U; h < kMaxHarts; ++h) {
+    msip_[h].store(0U, std::memory_order_release);
+    mtimecmp_[h].store(std::numeric_limits<uint64_t>::max(), std::memory_order_release);
+  }
+
+  mtime_.store(0ULL, std::memory_order_release);
+  if (wall_clock_enabled_) {
+    // Re-anchor the monotonic epoch so `Mtime()` resumes from 0 after reset
+    // while keeping wall-clock mode and its configured frequency intact.
+    wall_clock_epoch_ = std::chrono::steady_clock::now();
+  }
+}
+
 }  // namespace prism

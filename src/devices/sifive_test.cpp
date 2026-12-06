@@ -36,4 +36,8 @@ void SifiveTest::Write(uint64_t offset, uint8_t /*size*/, uint64_t value) {
   }
 }
 
+void SifiveTest::Reset() {
+  // SiFive Test Finisher is stateless; poweroff callback wiring is preserved.
+}
+
 }  // namespace prism
