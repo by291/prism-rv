@@ -139,6 +139,7 @@ add_library(prism_frontend STATIC
   src/frontend/rvc_decoder.cpp
   src/frontend/trans_priv.cpp
   src/frontend/trans_rva.cpp
+  src/frontend/trans_rvb.cpp
   src/frontend/trans_rvd.cpp
   src/frontend/trans_rvf.cpp
   src/frontend/trans_rvi.cpp

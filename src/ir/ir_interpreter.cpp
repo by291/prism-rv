@@ -77,8 +77,19 @@ void RunIrBlock(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hooks
         break;
 
       case IrOp::MOV:
+      case IrOp::SEXT8:
+      case IrOp::SEXT16:
+      case IrOp::ZEXT16:
       case IrOp::SEXT32:
       case IrOp::ZEXT32:
+      case IrOp::CLZ:
+      case IrOp::CLZ_W:
+      case IrOp::CTZ:
+      case IrOp::CTZ_W:
+      case IrOp::CPOP:
+      case IrOp::CPOP_W:
+      case IrOp::REV8:
+      case IrOp::ORC_B:
         temps[inst.dst] = EvalIrAlu(inst.op, temps[inst.src1], 0ULL);
         break;
 
@@ -108,6 +119,20 @@ void RunIrBlock(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hooks
       case IrOp::SHL_W:
       case IrOp::SHR_UW:
       case IrOp::SHR_SW:
+      case IrOp::ANDN:
+      case IrOp::ORN:
+      case IrOp::XNOR:
+      case IrOp::MIN:
+      case IrOp::MIN_U:
+      case IrOp::MAX:
+      case IrOp::MAX_U:
+      case IrOp::ROL:
+      case IrOp::ROR:
+      case IrOp::ROL_W:
+      case IrOp::ROR_W:
+      case IrOp::CLMUL:
+      case IrOp::CLMUL_H:
+      case IrOp::CLMUL_R:
         temps[inst.dst] = EvalIrAlu(inst.op, temps[inst.src1], temps[inst.src2]);
         break;
 

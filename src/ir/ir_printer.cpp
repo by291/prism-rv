@@ -146,6 +146,9 @@ std::string PrintIr(const IrBlock& block) {
         if (IrOpIsBinaryAlu(inst.op)) {
           out += fmt::format("{} = {} {}, {}\n", FormatTemp(inst.dst), IrOpName(inst.op),
                              FormatTemp(inst.src1), FormatTemp(inst.src2));
+        } else if (IrOpIsUnaryAlu(inst.op)) {
+          out += fmt::format("{} = {} {}\n", FormatTemp(inst.dst), IrOpName(inst.op),
+                             FormatTemp(inst.src1));
         } else {
           out += fmt::format("unknown_op({})\n", static_cast<unsigned>(inst.op));
         }

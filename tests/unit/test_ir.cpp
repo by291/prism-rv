@@ -1232,4 +1232,79 @@ TEST(IrTest, OptimizerPreservesGprCacheAcrossPreservesGprHelperAndTracksLoadSetC
   }
 }
 
+TEST(IrTest, BitmanipEvalAluVerifyPrintAndConstantFold) {
+  using prism::EvalIrAlu;
+  using prism::IrOp;
+
+  // Verify exact `EvalIrAlu` edge-case semantics across all 25 new Bitmanip IR ops.
+  EXPECT_EQ(EvalIrAlu(IrOp::SEXT8, 0x1234'5680ULL, 0ULL), 0xFFFF'FFFF'FFFF'FF80ULL);
+  EXPECT_EQ(EvalIrAlu(IrOp::SEXT8, 0x1234'567FULL, 0ULL), 0x7FULL);
+  EXPECT_EQ(EvalIrAlu(IrOp::SEXT16, 0x1234'8001ULL, 0ULL), 0xFFFF'FFFF'FFFF'8001ULL);
+  EXPECT_EQ(EvalIrAlu(IrOp::ZEXT16, 0xFFFF'FFFF'FFFF'8001ULL, 0ULL), 0x8001ULL);
+
+  EXPECT_EQ(EvalIrAlu(IrOp::ANDN, 0xF0F0ULL, 0x0FF0ULL), 0xF000ULL);
+  EXPECT_EQ(EvalIrAlu(IrOp::ORN, 0xF0F0ULL, 0xFFFF'FFFF'FFFF'0FF0ULL), 0xF0FFULL);
+  EXPECT_EQ(EvalIrAlu(IrOp::XNOR, 0xF0F0ULL, 0x0FF0ULL), ~0xFF00ULL);
+
+  EXPECT_EQ(EvalIrAlu(IrOp::MIN, static_cast<uint64_t>(-5), 3ULL), static_cast<uint64_t>(-5));
+  EXPECT_EQ(EvalIrAlu(IrOp::MIN_U, static_cast<uint64_t>(-5), 3ULL), 3ULL);
+  EXPECT_EQ(EvalIrAlu(IrOp::MAX, static_cast<uint64_t>(-5), 3ULL), 3ULL);
+  EXPECT_EQ(EvalIrAlu(IrOp::MAX_U, static_cast<uint64_t>(-5), 3ULL), static_cast<uint64_t>(-5));
+
+  EXPECT_EQ(EvalIrAlu(IrOp::CLZ, 0ULL, 0ULL), 64ULL);
+  EXPECT_EQ(EvalIrAlu(IrOp::CLZ, 1ULL << 63, 0ULL), 0ULL);
+  EXPECT_EQ(EvalIrAlu(IrOp::CLZ_W, 0xFFFF'FFFF'0000'0000ULL, 0ULL), 32ULL);
+  EXPECT_EQ(EvalIrAlu(IrOp::CLZ_W, 0x0080'0000ULL, 0ULL), 8ULL);
+  EXPECT_EQ(EvalIrAlu(IrOp::CTZ, 0ULL, 0ULL), 64ULL);
+  EXPECT_EQ(EvalIrAlu(IrOp::CTZ, 1ULL << 40, 0ULL), 40ULL);
+  EXPECT_EQ(EvalIrAlu(IrOp::CTZ_W, 0xFFFF'FFFF'0000'0000ULL, 0ULL), 32ULL);
+  EXPECT_EQ(EvalIrAlu(IrOp::CTZ_W, 0x0000'0010ULL, 0ULL), 4ULL);
+  EXPECT_EQ(EvalIrAlu(IrOp::CPOP, 0xF0F0'5555'AAAA'00FFULL, 0ULL), 32ULL);
+  EXPECT_EQ(EvalIrAlu(IrOp::CPOP_W, 0xFFFF'FFFF'0000'0007ULL, 0ULL), 3ULL);
+
+  EXPECT_EQ(EvalIrAlu(IrOp::ROL, 0x8000'0000'0000'0001ULL, 1ULL), 0x0000'0000'0000'0003ULL);
+  EXPECT_EQ(EvalIrAlu(IrOp::ROR, 0x8000'0000'0000'0001ULL, 1ULL), 0xC000'0000'0000'0000ULL);
+  EXPECT_EQ(EvalIrAlu(IrOp::ROL_W, 0x1234'5678'4000'0001ULL, 1ULL), 0xFFFF'FFFF'8000'0002ULL);
+  EXPECT_EQ(EvalIrAlu(IrOp::ROR_W, 0x1234'5678'0000'0001ULL, 1ULL), 0xFFFF'FFFF'8000'0000ULL);
+
+  EXPECT_EQ(EvalIrAlu(IrOp::REV8, 0x0123'4567'89AB'CDEFULL, 0ULL), 0xEFCD'AB89'6745'2301ULL);
+  EXPECT_EQ(EvalIrAlu(IrOp::ORC_B, 0x0001'0080'0000'FF00ULL, 0ULL), 0x00FF'00FF'0000'FF00ULL);
+
+  // Carry-less multiply identity: `clmulr(a, b) == (clmulh(a, b) << 1) | (clmul(a, b) >> 63)`.
+  const uint64_t ca = 0xD3A7'91F5'4C2E'8B03ULL;
+  const uint64_t cb = 0x9E37'79B9'7F4A'7C15ULL;
+  const uint64_t clo = EvalIrAlu(IrOp::CLMUL, ca, cb);
+  const uint64_t chi = EvalIrAlu(IrOp::CLMUL_H, ca, cb);
+  const uint64_t crev = EvalIrAlu(IrOp::CLMUL_R, ca, cb);
+  EXPECT_EQ(crev, (chi << 1) | (clo >> 63));
+  EXPECT_EQ(EvalIrAlu(IrOp::CLMUL, 0x5ULL, 0x3ULL), 0xFULL);
+  EXPECT_EQ(EvalIrAlu(IrOp::CLMUL_H, 1ULL << 63, 1ULL << 63), 1ULL << 62);
+
+  // Build an `IrBlock` using representative unary & binary Bitmanip ops,
+  // verify `VerifyIr`, `PrintIr`, constant folding, and `RunIrBlock`.
+  prism::IrBuilder b(0x8000'4000ULL);
+  const prism::IrTemp c1 = b.EmitConst(ca);
+  const prism::IrTemp c2 = b.EmitConst(cb);
+  const prism::IrTemp t_rev = b.EmitAlu(IrOp::REV8, c1);
+  const prism::IrTemp t_clm = b.EmitAlu(IrOp::CLMUL, c1, c2);
+  b.EmitWriteGpr(5, t_rev);
+  b.EmitWriteGpr(6, t_clm);
+  b.EmitExitDirect(0, 0x8000'4008ULL, 2);
+
+  prism::IrBlock blk = b.TakeBlock();
+  std::string err;
+  ASSERT_TRUE(prism::VerifyIr(blk, &err)) << err;
+  const std::string printed = prism::PrintIr(blk);
+  EXPECT_NE(printed.find("rev8"), std::string::npos);
+  EXPECT_NE(printed.find("clmul"), std::string::npos);
+
+  prism::OptimizeIr(blk);
+  ASSERT_TRUE(prism::VerifyIr(blk, &err)) << err;
+
+  prism::CpuState cpu{};
+  prism::RunIrBlock(blk, cpu, prism::IrRuntimeHooks{});
+  EXPECT_EQ(cpu.gpr[5], EvalIrAlu(IrOp::REV8, ca, 0ULL));
+  EXPECT_EQ(cpu.gpr[6], clo);
+}
+
 }  // namespace

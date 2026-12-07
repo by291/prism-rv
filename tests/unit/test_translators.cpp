@@ -1421,4 +1421,114 @@ TEST(TranslatorExtTest, FpCommonElidesZeroImmAddrAndRdZeroWritesAndTagsPreserves
   }
 }
 
+TEST(TranslatorExtTest, Rv64BitmanipAll43InstructionsAndRdZeroElision) {
+  const IsaConfig b_isa = IsaConfig::Parse("rv64gc_zba_zbb_zbc_zbs_zicntr_sstc").Value();
+  const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
+
+  auto exec_one = [&](uint32_t word, uint64_t v1, uint64_t v2) -> uint64_t {
+    const DecodedInst decoded = prism::DecodeInstruction(word, b_isa);
+    EXPECT_NE(decoded.op, prism::RvOpcode::ILLEGAL);
+    EXPECT_EQ(decoded.group, prism::InstGroup::RVB);
+
+    prism::IrBuilder ir(0x8000'0000ULL);
+    prism::TransContext ctx{ir, helpers, 0x8000'0000ULL, 0U};
+    EXPECT_EQ(prism::TranslateInstruction(ctx, decoded), prism::TransStatus::CONTINUE);
+    ir.EmitExitDirect(0, 0x8000'0004ULL, 1);
+
+    IrBlock blk = ir.TakeBlock();
+    std::string err;
+    EXPECT_TRUE(prism::VerifyIr(blk, &err)) << err;
+    prism::OptimizeIr(blk);
+    EXPECT_TRUE(prism::VerifyIr(blk, &err)) << err;
+
+    prism::CpuState cpu{};
+    cpu.gpr[1] = v1;
+    cpu.gpr[2] = v2;
+    prism::RunIrBlock(blk, cpu, prism::IrRuntimeHooks{});
+    return cpu.gpr[3];
+  };
+
+  const auto enc_r = [](uint32_t match, uint32_t rd, uint32_t rs1, uint32_t rs2) -> uint32_t {
+    return match | (rd << 7) | (rs1 << 15) | (rs2 << 20);
+  };
+  const auto enc_u = [](uint32_t match, uint32_t rd, uint32_t rs1) -> uint32_t {
+    return match | (rd << 7) | (rs1 << 15);
+  };
+  const auto enc_sh = [](uint32_t match, uint32_t rd, uint32_t rs1, uint32_t shamt) -> uint32_t {
+    return match | (rd << 7) | (rs1 << 15) | (shamt << 20);
+  };
+
+  // Zba (8 instructions).
+  EXPECT_EQ(exec_one(enc_r(0x0800003BU, 3, 1, 2), 0xFFFF'FFFF'0000'0010ULL, 5ULL), 0x15ULL);
+  EXPECT_EQ(exec_one(enc_r(0x20002033U, 3, 1, 2), 7ULL, 10ULL), 24ULL);
+  EXPECT_EQ(exec_one(enc_r(0x2000203BU, 3, 1, 2), 0xFFFF'FFFF'0000'0007ULL, 10ULL), 24ULL);
+  EXPECT_EQ(exec_one(enc_r(0x20004033U, 3, 1, 2), 7ULL, 10ULL), 38ULL);
+  EXPECT_EQ(exec_one(enc_r(0x2000403BU, 3, 1, 2), 0xFFFF'FFFF'0000'0007ULL, 10ULL), 38ULL);
+  EXPECT_EQ(exec_one(enc_r(0x20006033U, 3, 1, 2), 7ULL, 10ULL), 66ULL);
+  EXPECT_EQ(exec_one(enc_r(0x2000603BU, 3, 1, 2), 0xFFFF'FFFF'0000'0007ULL, 10ULL), 66ULL);
+  EXPECT_EQ(exec_one(enc_sh(0x0800101BU, 3, 1, 35U), 0xFFFF'FFFF'0000'0003ULL, 0ULL), 3ULL << 35);
+
+  // Zbb (24 instructions).
+  EXPECT_EQ(exec_one(enc_r(0x40007033U, 3, 1, 2), 0xFF00ULL, 0x0FF0ULL), 0xF000ULL);
+  EXPECT_EQ(exec_one(enc_r(0x40006033U, 3, 1, 2), 0x00FFULL, ~0xFF00ULL), 0xFFFFULL);
+  EXPECT_EQ(exec_one(enc_r(0x40004033U, 3, 1, 2), 0xF0F0ULL, 0x0FF0ULL), ~0xFF00ULL);
+  EXPECT_EQ(exec_one(enc_u(0x60001013U, 3, 1), 0x0000'0010'0000'0000ULL, 0ULL), 27ULL);
+  EXPECT_EQ(exec_one(enc_u(0x60101013U, 3, 1), 0x0000'0010'0000'0000ULL, 0ULL), 36ULL);
+  EXPECT_EQ(exec_one(enc_u(0x60201013U, 3, 1), 0xF00F'0000'0000'0003ULL, 0ULL), 10ULL);
+  EXPECT_EQ(exec_one(enc_u(0x6000101BU, 3, 1), 0xFFFF'FFFF'0010'0000ULL, 0ULL), 11ULL);
+  EXPECT_EQ(exec_one(enc_u(0x6010101BU, 3, 1), 0xFFFF'FFFF'0010'0000ULL, 0ULL), 20ULL);
+  EXPECT_EQ(exec_one(enc_u(0x6020101BU, 3, 1), 0xFFFF'FFFF'0000'000FULL, 0ULL), 4ULL);
+  EXPECT_EQ(exec_one(enc_r(0x0A004033U, 3, 1, 2), static_cast<uint64_t>(-10), 2ULL),
+            static_cast<uint64_t>(-10));
+  EXPECT_EQ(exec_one(enc_r(0x0A005033U, 3, 1, 2), static_cast<uint64_t>(-10), 2ULL), 2ULL);
+  EXPECT_EQ(exec_one(enc_r(0x0A006033U, 3, 1, 2), static_cast<uint64_t>(-10), 2ULL), 2ULL);
+  EXPECT_EQ(exec_one(enc_r(0x0A007033U, 3, 1, 2), static_cast<uint64_t>(-10), 2ULL),
+            static_cast<uint64_t>(-10));
+  EXPECT_EQ(exec_one(enc_u(0x60401013U, 3, 1), 0x0000'0081ULL, 0ULL), 0xFFFF'FFFF'FFFF'FF81ULL);
+  EXPECT_EQ(exec_one(enc_u(0x60501013U, 3, 1), 0x0000'8001ULL, 0ULL), 0xFFFF'FFFF'FFFF'8001ULL);
+  EXPECT_EQ(exec_one(enc_u(0x0800403BU, 3, 1), 0xFFFF'FFFF'FFFF'8001ULL, 0ULL), 0x8001ULL);
+  EXPECT_EQ(exec_one(enc_r(0x60001033U, 3, 1, 2), 0x8000'0000'0000'0001ULL, 1ULL), 3ULL);
+  EXPECT_EQ(exec_one(enc_r(0x60005033U, 3, 1, 2), 0x8000'0000'0000'0001ULL, 1ULL),
+            0xC000'0000'0000'0000ULL);
+  EXPECT_EQ(exec_one(enc_sh(0x60005013U, 3, 1, 4U), 0x0000'0000'0000'000FULL, 0ULL),
+            0xF000'0000'0000'0000ULL);
+  EXPECT_EQ(exec_one(enc_r(0x6000103BU, 3, 1, 2), 0x0000'0000'4000'0001ULL, 1ULL),
+            0xFFFF'FFFF'8000'0002ULL);
+  EXPECT_EQ(exec_one(enc_r(0x6000503BU, 3, 1, 2), 0x0000'0000'0000'0001ULL, 1ULL),
+            0xFFFF'FFFF'8000'0000ULL);
+  EXPECT_EQ(exec_one(enc_sh(0x6000501BU, 3, 1, 1U), 0x0000'0000'0000'0001ULL, 0ULL),
+            0xFFFF'FFFF'8000'0000ULL);
+  EXPECT_EQ(exec_one(enc_u(0x28705013U, 3, 1), 0x0001'0000'8000'00FFULL, 0ULL),
+            0x00FF'0000'FF00'00FFULL);
+  EXPECT_EQ(exec_one(enc_u(0x6B805013U, 3, 1), 0x0102'0304'0506'0708ULL, 0ULL),
+            0x0807'0605'0403'0201ULL);
+
+  // Zbc (3 instructions).
+  const uint64_t clm = exec_one(enc_r(0x0A001033U, 3, 1, 2), 0x8000'0000'0000'0005ULL, 0x3ULL);
+  const uint64_t clmh = exec_one(enc_r(0x0A003033U, 3, 1, 2), 0x8000'0000'0000'0005ULL, 0x3ULL);
+  const uint64_t clmr = exec_one(enc_r(0x0A002033U, 3, 1, 2), 0x8000'0000'0000'0005ULL, 0x3ULL);
+  EXPECT_EQ(clm, 0x8000'0000'0000'000FULL);
+  EXPECT_EQ(clmh, 1ULL);
+  EXPECT_EQ(clmr, (clmh << 1) | (clm >> 63));
+
+  // Zbs (8 instructions).
+  EXPECT_EQ(exec_one(enc_r(0x28001033U, 3, 1, 2), 0x10ULL, 64ULL + 3ULL), 0x18ULL);
+  EXPECT_EQ(exec_one(enc_sh(0x28001013U, 3, 1, 40U), 0x10ULL, 0ULL), (1ULL << 40) | 0x10ULL);
+  EXPECT_EQ(exec_one(enc_r(0x48001033U, 3, 1, 2), 0x18ULL, 3ULL), 0x10ULL);
+  EXPECT_EQ(exec_one(enc_sh(0x48001013U, 3, 1, 40U), (1ULL << 40) | 0x10ULL, 0ULL), 0x10ULL);
+  EXPECT_EQ(exec_one(enc_r(0x68001033U, 3, 1, 2), 0x18ULL, 3ULL), 0x10ULL);
+  EXPECT_EQ(exec_one(enc_sh(0x68001013U, 3, 1, 40U), 0x10ULL, 0ULL), (1ULL << 40) | 0x10ULL);
+  EXPECT_EQ(exec_one(enc_r(0x48005033U, 3, 1, 2), 0x18ULL, 3ULL), 1ULL);
+  EXPECT_EQ(exec_one(enc_sh(0x48005013U, 3, 1, 40U), (1ULL << 40), 0ULL), 1ULL);
+
+  // `rd == x0` must elide all IR ops cleanly (0 instructions emitted before exit).
+  {
+    const DecodedInst rd0 = prism::DecodeInstruction(enc_u(0x60001013U, 0, 1), b_isa);
+    prism::IrBuilder ir(0x8000'0000ULL);
+    prism::TransContext ctx{ir, helpers, 0x8000'0000ULL, 0U};
+    EXPECT_EQ(prism::TranslateInstruction(ctx, rd0), prism::TransStatus::CONTINUE);
+    EXPECT_TRUE(ir.Block().insts.empty());
+  }
+}
+
 }  // namespace

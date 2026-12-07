@@ -889,6 +889,13 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
 
     case IrOp::COUNT:
       return;
+
+    default:
+      if (ctx.error.IsOk()) {
+        ctx.error = Status::Errorf(ErrorCode::UNIMPLEMENTED,
+                                   "X86_64Backend: unhandled IR opcode '{}'", IrOpName(inst.op));
+      }
+      return;
   }
 }
 

@@ -24,6 +24,7 @@
 // =============================================================================
 
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -99,9 +100,36 @@ enum class IrOp : uint8_t {
   SHR_UW,  // `dst = sext32(uint32(src1) >> (src2 & 31))`
   SHR_SW,  // `dst = sext32(int32(src1) >> (src2 & 31))`
 
-  // Explicit 32->64 width conversions.
+  // Explicit width conversions (sign- and zero-extension).
+  SEXT8,   // `dst = sext8(uint8(src1))`
+  SEXT16,  // `dst = sext16(uint16(src1))`
+  ZEXT16,  // `dst = uint64(uint16(src1))`
   SEXT32,  // `dst = sext32(uint32(src1))`
   ZEXT32,  // `dst = uint64(uint32(src1))`
+
+  // RV64 Bitmanip (`Zbb` / `Zbc`) pure integer ALU ops.
+  ANDN,     // `dst = src1 & ~src2`
+  ORN,      // `dst = src1 | ~src2`
+  XNOR,     // `dst = ~(src1 ^ src2)`
+  MIN,      // `dst = min(int64(src1), int64(src2))`
+  MIN_U,    // `dst = min(uint64(src1), uint64(src2))`
+  MAX,      // `dst = max(int64(src1), int64(src2))`
+  MAX_U,    // `dst = max(uint64(src1), uint64(src2))`
+  ROL,      // `dst = rotl64(src1, src2 & 63)`
+  ROR,      // `dst = rotr64(src1, src2 & 63)`
+  ROL_W,    // `dst = sext32(rotl32(uint32(src1), src2 & 31))`
+  ROR_W,    // `dst = sext32(rotr32(uint32(src1), src2 & 31))`
+  CLZ,      // `dst = countl_zero(uint64(src1))` (`0 -> 64`)
+  CLZ_W,    // `dst = countl_zero(uint32(src1))` (`0 -> 32`)
+  CTZ,      // `dst = countr_zero(uint64(src1))` (`0 -> 64`)
+  CTZ_W,    // `dst = countr_zero(uint32(src1))` (`0 -> 32`)
+  CPOP,     // `dst = popcount(uint64(src1))` (`0..64`)
+  CPOP_W,   // `dst = popcount(uint32(src1))` (`0..32`)
+  REV8,     // `dst = byteswap64(src1)`
+  ORC_B,    // Per-byte `dst[i] = (src1[i] != 0) ? 0xFF : 0x00`
+  CLMUL,    // Low 64 bits of 128-bit carry-less product `clmul128(src1, src2)`
+  CLMUL_H,  // High 64 bits of 128-bit carry-less product `clmul128(src1, src2) >> 64`
+  CLMUL_R,  // Bits `[126:63]` of 128-bit carry-less product (`clmul128(src1, src2) >> 63`)
 
   // Comparisons.
   SET_COND,  // `dst = eval_cond(CondCode(subop), src1, src2) ? 1 : 0`
@@ -205,9 +233,36 @@ inline constexpr std::array<IrOpDesc, static_cast<size_t>(IrOp::COUNT)> kIrOpTab
     {"shruw", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu | ir_op_flag::kSext32},
     {"shrsw", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu | ir_op_flag::kSext32},
 
-    // Explicit 32->64 width conversions.
+    // Explicit width conversions (sign- and zero-extension).
+    {"sext8", 1, IrOpDstKind::REQUIRED, ir_op_flag::kUnaryAlu | ir_op_flag::kSext32},
+    {"sext16", 1, IrOpDstKind::REQUIRED, ir_op_flag::kUnaryAlu | ir_op_flag::kSext32},
+    {"zext16", 1, IrOpDstKind::REQUIRED, ir_op_flag::kUnaryAlu | ir_op_flag::kSext32},
     {"sext32", 1, IrOpDstKind::REQUIRED, ir_op_flag::kUnaryAlu | ir_op_flag::kSext32},
     {"zext32", 1, IrOpDstKind::REQUIRED, ir_op_flag::kUnaryAlu},
+
+    // RV64 Bitmanip (`Zbb` / `Zbc`) pure integer ALU ops.
+    {"andn", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu},
+    {"orn", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu},
+    {"xnor", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu},
+    {"min", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu},
+    {"minu", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu},
+    {"max", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu},
+    {"maxu", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu},
+    {"rol", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu},
+    {"ror", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu},
+    {"rolw", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu | ir_op_flag::kSext32},
+    {"rorw", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu | ir_op_flag::kSext32},
+    {"clz", 1, IrOpDstKind::REQUIRED, ir_op_flag::kUnaryAlu | ir_op_flag::kSext32},
+    {"clzw", 1, IrOpDstKind::REQUIRED, ir_op_flag::kUnaryAlu | ir_op_flag::kSext32},
+    {"ctz", 1, IrOpDstKind::REQUIRED, ir_op_flag::kUnaryAlu | ir_op_flag::kSext32},
+    {"ctzw", 1, IrOpDstKind::REQUIRED, ir_op_flag::kUnaryAlu | ir_op_flag::kSext32},
+    {"cpop", 1, IrOpDstKind::REQUIRED, ir_op_flag::kUnaryAlu | ir_op_flag::kSext32},
+    {"cpopw", 1, IrOpDstKind::REQUIRED, ir_op_flag::kUnaryAlu | ir_op_flag::kSext32},
+    {"rev8", 1, IrOpDstKind::REQUIRED, ir_op_flag::kUnaryAlu},
+    {"orc_b", 1, IrOpDstKind::REQUIRED, ir_op_flag::kUnaryAlu},
+    {"clmul", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu},
+    {"clmulh", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu},
+    {"clmulr", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu},
 
     // Comparisons.
     {"set_cond", 2, IrOpDstKind::REQUIRED, ir_op_flag::kNone},
@@ -378,6 +433,59 @@ constexpr uint64_t Mulhu64(uint64_t a, uint64_t b) noexcept {
   return p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
 }
 
+// Portable 64-bit byte reversal (RV64 `Zbb` `rev8`).
+constexpr uint64_t ByteSwap64(uint64_t x) noexcept {
+  return ((x & 0x00000000000000FFULL) << 56) | ((x & 0x000000000000FF00ULL) << 40) |
+         ((x & 0x0000000000FF0000ULL) << 24) | ((x & 0x00000000FF000000ULL) << 8) |
+         ((x & 0x000000FF00000000ULL) >> 8) | ((x & 0x0000FF0000000000ULL) >> 24) |
+         ((x & 0x00FF000000000000ULL) >> 40) | ((x & 0xFF00000000000000ULL) >> 56);
+}
+
+// Per-byte bitwise OR-combine (RV64 `Zbb` `orc.b`): each non-zero byte becomes
+// `0xFF` and each zero byte stays `0x00`.
+constexpr uint64_t OrcB64(uint64_t x) noexcept {
+  uint64_t out = 0;
+  for (unsigned shift = 0; shift < 64U; shift += 8U) {
+    if (((x >> shift) & 0xFFULL) != 0ULL) {
+      out |= (0xFFULL << shift);
+    }
+  }
+  return out;
+}
+
+// Low 64 bits of 64x64 carry-less product (RV64 `Zbc` `clmul`).
+constexpr uint64_t Clmul64(uint64_t a, uint64_t b) noexcept {
+  uint64_t out = 0;
+  for (unsigned i = 0; i < 64U; ++i) {
+    if (((b >> i) & 1ULL) != 0ULL) {
+      out ^= (a << i);
+    }
+  }
+  return out;
+}
+
+// High 64 bits of 64x64 carry-less product (RV64 `Zbc` `clmulh`).
+constexpr uint64_t Clmulh64(uint64_t a, uint64_t b) noexcept {
+  uint64_t out = 0;
+  for (unsigned i = 1; i < 64U; ++i) {
+    if (((b >> i) & 1ULL) != 0ULL) {
+      out ^= (a >> (64U - i));
+    }
+  }
+  return out;
+}
+
+// Bits `[126:63]` of 64x64 carry-less product (RV64 `Zbc` `clmulr`).
+constexpr uint64_t Clmulr64(uint64_t a, uint64_t b) noexcept {
+  uint64_t out = 0;
+  for (unsigned i = 0; i < 64U; ++i) {
+    if (((b >> i) & 1ULL) != 0ULL) {
+      out ^= (a >> (63U - i));
+    }
+  }
+  return out;
+}
+
 // Normalizes a raw guest memory load value according to `width`.
 constexpr uint64_t NormalizeLoadValue(MemWidth width, uint64_t raw) noexcept {
   switch (width) {
@@ -537,10 +645,60 @@ constexpr uint64_t EvalIrAlu(IrOp op, uint64_t lhs, uint64_t rhs) noexcept {
       const int32_t a = static_cast<int32_t>(static_cast<uint32_t>(lhs));
       return static_cast<uint64_t>(static_cast<int64_t>(a >> (rhs & 31ULL)));
     }
+    case IrOp::SEXT8:
+      return static_cast<uint64_t>(static_cast<int64_t>(static_cast<int8_t>(lhs)));
+    case IrOp::SEXT16:
+      return static_cast<uint64_t>(static_cast<int64_t>(static_cast<int16_t>(lhs)));
+    case IrOp::ZEXT16:
+      return static_cast<uint64_t>(static_cast<uint16_t>(lhs));
     case IrOp::SEXT32:
       return Sext32(static_cast<uint32_t>(lhs));
     case IrOp::ZEXT32:
       return static_cast<uint64_t>(static_cast<uint32_t>(lhs));
+    case IrOp::ANDN:
+      return lhs & ~rhs;
+    case IrOp::ORN:
+      return lhs | ~rhs;
+    case IrOp::XNOR:
+      return ~(lhs ^ rhs);
+    case IrOp::MIN:
+      return (static_cast<int64_t>(lhs) < static_cast<int64_t>(rhs)) ? lhs : rhs;
+    case IrOp::MIN_U:
+      return (lhs < rhs) ? lhs : rhs;
+    case IrOp::MAX:
+      return (static_cast<int64_t>(lhs) > static_cast<int64_t>(rhs)) ? lhs : rhs;
+    case IrOp::MAX_U:
+      return (lhs > rhs) ? lhs : rhs;
+    case IrOp::ROL:
+      return std::rotl(lhs, static_cast<int>(rhs & 63ULL));
+    case IrOp::ROR:
+      return std::rotr(lhs, static_cast<int>(rhs & 63ULL));
+    case IrOp::ROL_W:
+      return Sext32(std::rotl(static_cast<uint32_t>(lhs), static_cast<int>(rhs & 31ULL)));
+    case IrOp::ROR_W:
+      return Sext32(std::rotr(static_cast<uint32_t>(lhs), static_cast<int>(rhs & 31ULL)));
+    case IrOp::CLZ:
+      return static_cast<uint64_t>(std::countl_zero(lhs));
+    case IrOp::CLZ_W:
+      return static_cast<uint64_t>(std::countl_zero(static_cast<uint32_t>(lhs)));
+    case IrOp::CTZ:
+      return static_cast<uint64_t>(std::countr_zero(lhs));
+    case IrOp::CTZ_W:
+      return static_cast<uint64_t>(std::countr_zero(static_cast<uint32_t>(lhs)));
+    case IrOp::CPOP:
+      return static_cast<uint64_t>(std::popcount(lhs));
+    case IrOp::CPOP_W:
+      return static_cast<uint64_t>(std::popcount(static_cast<uint32_t>(lhs)));
+    case IrOp::REV8:
+      return ByteSwap64(lhs);
+    case IrOp::ORC_B:
+      return OrcB64(lhs);
+    case IrOp::CLMUL:
+      return Clmul64(lhs, rhs);
+    case IrOp::CLMUL_H:
+      return Clmulh64(lhs, rhs);
+    case IrOp::CLMUL_R:
+      return Clmulr64(lhs, rhs);
     default:
       return 0;
   }

@@ -51,6 +51,7 @@ struct TransContext {
 TransStatus TranslateRvi(TransContext& ctx, const DecodedInst& inst);
 TransStatus TranslateRvm(TransContext& ctx, const DecodedInst& inst);
 TransStatus TranslateRva(TransContext& ctx, const DecodedInst& inst);
+TransStatus TranslateRvb(TransContext& ctx, const DecodedInst& inst);
 TransStatus TranslateRvf(TransContext& ctx, const DecodedInst& inst);
 TransStatus TranslateRvd(TransContext& ctx, const DecodedInst& inst);
 TransStatus TranslateZicsr(TransContext& ctx, const DecodedInst& inst);
@@ -117,7 +118,7 @@ inline TransStatus TranslateInstruction(TransContext& ctx, const DecodedInst& in
     case InstGroup::RVA:
       return TranslateRva(ctx, inst);
     case InstGroup::RVB:
-      return EmitTrapExit(ctx, static_cast<uint64_t>(ExceptionCode::ILLEGAL_INSTRUCTION), inst.raw);
+      return TranslateRvb(ctx, inst);
     case InstGroup::RVF:
       return TranslateRvf(ctx, inst);
     case InstGroup::RVD:
