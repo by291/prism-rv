@@ -45,7 +45,9 @@ Living gap tracker comparing `prism-rv` against `qemu-system-riscv64` across per
 
 ## 3. Devices, VirtIO & Debugging Gaps
 
-- [ ] **Networking & Entropy:** `virtio-net`, `virtio-rng`, `virtio-console`, RTC (`goldfish-rtc`), PCIe ECAM (`virt` PCIe bus).
+- [x] **Core Linux VM Peripherals:** `goldfish-rtc`, `virtio-rng`, `virtio-console` (+ `SIGWINCH` resize), `virtio-net` (rootless `lwIP` user-mode NAT + `hostfwd`), and `virtio-fs` (embedded sandboxed FUSE v7.31 server, up to 4 `--share` mounts in Slots `4..7`).
+- [ ] **Async `VirtIO-fs` / `VirtIO-blk` I/O Worker Pool (`vhost-user-fs` / `virtiofsd` Parity):** QEMU offloads `virtio-fs` to an asynchronous multi-threaded `virtiofsd` worker pool over `vhost-user-fs` (and executes `virtio-blk` / `virtio-9p` asynchronously via coroutine + thread pool / `io_uring`), whereas `prism-rv` currently runs `VirtioBlkBackend` and `VirtioFsBackend` synchronously inside `OnQueueNotify` on the notifying vCPU hart (`FuseServer` is decoupled from `VirtioFsBackend` so switching to a bounded worker thread pool + `WithLockedAccess` completions will not touch FUSE protocol/sandbox code). DAX windows (`FUSE_SETUPMAPPING`) and multi-queue `virtio-fs` sharding (`num_request_queues > 1`) are also not yet implemented.
+- [ ] **PCIe ECAM Bus:** QEMU `virt` PCIe ECAM transport (`virtio-pci`).
 - [ ] **Multi-hart GDB debugging:** Per-hart thread awareness (`Hg`/`Hc`/`qfThreadInfo`) in `GdbStub` under `--smp > 1`.
 - [ ] **Block storage features:** Multiple drives, read-only / snapshot / qcow2 backing modes.
 

@@ -9,7 +9,7 @@ flowchart LR
     P7["Phase 7 ✅<br/>Device, VirtIO-MMIO &<br/>Async I/O Architecture"]
     P8["Phase 8 ✅<br/>Interactive TTY, Goldfish RTC<br/>& VirtIO-RNG"]
     P9["Phase 9 ✅<br/>User-Mode Networking &<br/>Port Forwarding (VirtIO-net)"]
-    P10["Phase 10 📋<br/>Host Shared Directory<br/>(VirtIO-fs) & Persistent Rootfs"]
+    P10["Phase 10 ✅<br/>Host Shared Directory<br/>(VirtIO-fs) & Persistent Rootfs"]
 
     P7 --> P8
     P8 --> P9
@@ -85,18 +85,23 @@ flowchart LR
 
 ---
 
-## Phase 10 — Host Shared Directory (`VirtIO-fs`) & Persistent Rootfs *(Planned 📋)*
+## Phase 10 — Host Shared Directory (`VirtIO-fs`) & Persistent Rootfs *(Completed ✅)*
 
-**Why here:** Completes the practical headless VM workflow by enabling native host-guest directory sharing compatible with upstream Alpine `linux-lts` (`CONFIG_VIRTIO_FS=m`; `CONFIG_9P_FS` is disabled in Alpine's kernel) and optional persistent rootfs storage.
+**Why here:** Completed the practical headless Linux VM workflow by adding native host-guest directory sharing compatible with upstream Alpine `linux-lts` (`CONFIG_VIRTIO_FS=m`; `CONFIG_9P_FS` is disabled) and an optional persistent Alpine ext4 rootfs mode.
 
-- **Scope:**
-  1. **VirtIO-fs Device & Embedded Sandboxed FUSE Server (`src/devices/virtio_fs.{hpp,cpp}`)**
-     - Multi-queue VirtIO-MMIO v2 filesystem device (DeviceID `26`: hiprio queue `0` + request queue `1`, 36-byte tag config space) built on `VirtioMmioTransport`.
-     - Cross-platform (macOS + Linux) embedded FUSE v7.x request handler supporting directory/file operations (`INIT`, `LOOKUP`, `GETATTR`, `SETATTR`, `OPEN`/`OPENDIR`, `READ`/`WRITE`, `READDIR`/`READDIRPLUS`, `CREATE`, `MKDIR`, `UNLINK`, `RMDIR`, `RENAME`, `FLUSH`, `FSYNC`, `RELEASE`, `FORGET`, `STATFS`), strictly anchored to the exported host directory (`openat`-based confinement preventing symlink/`..` escape).
-     - CLI `--share <host_dir>[:<tag>]` and `scripts/run-linux.sh --share <dir>`, mounted in guest via `mount -t virtiofs <tag> /mnt/host` (`fuse.ko` + `virtiofs.ko`).
-  2. **Persistent Alpine Rootfs Mode (`scripts/fetch-linux.sh` & `scripts/run-linux.sh`)**
-     - Optional persistent ext4 rootfs image with `apk-tools` so installed packages, configs, and services survive across guest reboots alongside the fast ephemeral initramfs mode.
-- **Dependencies:** None (pure C++20 + FUSE v7 wire protocol + POSIX `openat`/`fstatat`/`readdir`; no host `libfuse` or `macFUSE` required).
-- **Exit Criteria:**
-  - Unit tests for FUSE opcode marshaling, inode lifecycle (`FORGET` refcounting), scatter-gather DMA, and path-traversal / symlink-escape rejection.
-  - End-to-end Linux system test (`--smp 1` & `--smp 3`) mounting a host temp directory via `virtiofs`, performing bidirectional create/read/write/rename/unlink operations, and verifying byte-identical host/guest visibility.
+- **Delivered:**
+  1. **Embedded Cross-Platform Sandboxed FUSE v7.31 Server (`prism_fs`: `src/fs/{fuse_protocol.hpp,fuse_abi_translate.hpp,share_config.{hpp,cpp},fuse_server.{hpp,cpp}}`)**
+     - Pure C++20 + POSIX `openat`/`fstatat`/`readdir`/`unlinkat`/`renameat`/`mkdirat`/`symlinkat`/`linkat` FUSE v7.31 server with zero external dependencies (no `libfuse` or `macFUSE`).
+     - Strict root-fd & `dir_fd` + `O_NOFOLLOW` confinement preventing `..`, `/`, and host-symlink escapes, deterministic `OPENDIR`/`READDIR`/`READDIRPLUS` snapshot pagination, open-then-unlink POSIX semantics, read-only (`:ro`) `-EROFS` enforcement, and full Linux RISC-V ↔ host `errno`/`O_*` ABI translation (including macOS `O_APPEND` stripping).
+     - Repeatable `--share <host_dir>[:<tag>][:ro|:rw]` parser and validator (up to 4 concurrent shares, unique tags `<= 36` bytes).
+  2. **`VirtioFsBackend` & VirtIO-MMIO Slots `4..7` (`src/devices/virtio_fs.{hpp,cpp}`, `src/devices/virt_map.hpp`, `src/machine/virt_board.{hpp,cpp}`, `src/machine/machine.{hpp,cpp}`, `src/main.cpp`)**
+     - Implemented VirtIO 1.2 §5.11 filesystem backend (`DeviceID = 26`, 40-byte config space, hiprio queue `0` + request queue `1`, scatter-gather DMA with automatic SMC code-page notification, zero-writable-descriptor `FORGET` completion, and warm-reboot `OnReset()` cleanup).
+     - Decoupled `FuseServer` from `VirtioFsBackend` and documented the async worker-pool (`vhost-user-fs` / `virtiofsd`) evolution gap in `docs/QEMU_GAPS.md`.
+  3. **Linux `virtiofs` Bring-Up & Persistent Alpine Rootfs Mode (`scripts/fetch-linux.sh`, `scripts/run-linux.sh`)**
+     - Bundled Alpine `fuse.ko` and `virtiofs.ko` into `initramfs.cpio.gz` and added `root=<dev>` → `switch_root` support in `/init` while preserving fast ephemeral initramfs boot by default.
+     - Added `scripts/fetch-linux.sh --rootfs` (official `alpine-minirootfs` + `apk-tools` + kernel modules -> `tmp/linux/rootfs.ext4`, with zero-host-dependency `prism-rv` + `VirtIO-fs` self-bootstrap fallback when host `mke2fs` is absent) and `scripts/run-linux.sh --rootfs` / `--share`.
+- **Verified Results (Apple Silicon ARM64):**
+  - `clang-format --dry-run --Werror` clean across entire repo; zero compiler warnings.
+  - CTest (`prism_unit_tests` + `prism_diff_tests`): **251 / 251 pass** across **Release** (`1.66 s`), **Debug** (`5.73 s`), and **ASan/UBSan** (`5.07 s`, zero leaks/UAF/UB).
+  - Fast system test suite (**436 / 436 pass**): `riscv-tests` + `riscv64-elf-gdb` stub (**428 / 428**, `1.77 s`) and Linux 6.12 tests (**8 / 8**, `15.18 s`) including fully offline `--smp 1` & `--smp 3` multi-share `VirtIO-fs` (`rw` + `:ro`, 192 KiB SHA-256, host-symlink confinement, warm-reboot remount) and offline `switch_root` persistent ext4 rootfs survival across warm reboot.
+  - Unmodified `xv6-riscv --smp 3` (`test_xv6_smp.py`: boot + 2× `usertests -q` + full `usertests` + `Ctrl-A x` shutdown): **pass** in **61.99 s**.
