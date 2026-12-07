@@ -6,30 +6,28 @@ Living gap tracker comparing `prism-rv` against `qemu-system-riscv64` across per
 
 ## 1. Performance Gaps
 
-**Reference Snapshot:** `89eb350` (2026-12-07, macOS Apple Silicon ARM64, `Release` `-O2`, `--isa rv64gc_zicntr_sstc`, `--console uart --net none`) vs. `qemu-system-riscv64 11.1.4` (TCG / MTTCG) on OpenSBI + Linux 6.12.120 LTS + BusyBox 1.37.0 + ext4 `VirtIO-blk` (`256 MiB` RAM, 3-run median via `scripts/bench-qemu.sh`).
+**Reference Snapshot:** `af6f1ce` (2026-12-07, macOS Apple Silicon ARM64, `Release` `-O2`, `--isa rv64gc_zicntr_sstc`, `--console uart --net none`) vs. `qemu-system-riscv64 11.1.4` (TCG / MTTCG) on OpenSBI + Linux 6.12.120 LTS + BusyBox 1.37.0 + ext4 `VirtIO-blk` (`256 MiB` RAM, 3-run median via `scripts/bench-qemu.sh`).
 
-| # | Workload | `prism-rv` | `QEMU 11.1.4` | Ratio (`prism/qemu`) | Status |
-|---|---|---:|---:|---:|---|
-| P1 | Linux cold boot (`--smp 3`) | 0.884 s (0.862–0.898 s, loaded host; prev 0.910 s idle) | 0.817 s (0.800–0.830 s, loaded host; prev 0.725 s idle) | **1.08×** (down from 1.25×; pending idle re-bench) | Improved — pending idle re-bench |
+**Open Apple Silicon ARM64 performance gaps vs. QEMU 11.1.4:** **None** (all 5 Linux workloads + `xv6` + `compute_bench` are at parity or faster).
 
-### Closed / Remaining Performance Bottlenecks
+### Recently Closed Performance Gaps
 
-- **P1 (`--smp 3` Linux cold boot, 1.25× → 1.08× loaded-host preliminary):**
-  - **Closed:** `SmpCoordinator::HandleWfiIdle` now honors each hart's own pending `MTIP`/`Sstc` `STIP` deadline instead of sleeping a flat `2 ms` when sibling harts are active (`f23e767`).
-  - **Closed:** `--smp > 1` now shares a `64 MiB` `CodeCache` and physical TB pool (`SharedTbStore`) with lock-free parallel `CompileToBuffer`, hart-private 3-bank `LocalVaddrCache`, atomic `SAME_PAGE` direct chaining (ARM64 `B` & 4-byte-aligned `x86_64` `jmp+1` `disp32`), and a deadlock-free safepoint flush barrier (`6471c5c`..`af6f1ce`). `boot3 --stats` dropped `tbs_compiled` from `139,439` → **`71,443`** (**−48.8%**, matching `--smp 1`'s `71,334`).
-  - **Remaining (if any after clean idle re-bench):** Remaining ~8% gap on loaded host is expected to stem from `asmjit::a64::Assembler::_emit` codegen overhead + disallowed `CROSS_PAGE` direct chaining in shared SMP mode; re-measure on an idle host first before deciding whether further work is needed.
+- **P1 (`--smp 3` Linux cold boot, `1.25×` → `1.01×`, Closed):**
+  - `SmpCoordinator::HandleWfiIdle` honors each hart's own pending `MTIP`/`Sstc` `STIP` deadline instead of sleeping a flat `2 ms` when sibling harts are active (`f23e767`).
+  - `--smp > 1` shares a `64 MiB` `CodeCache` and physical TB pool (`SharedTbStore`) with lock-free parallel `CompileToBuffer`, hart-private 3-bank `LocalVaddrCache`, atomic `SAME_PAGE` direct chaining (ARM64 `B` & 4-byte-aligned `x86_64` `jmp+1` `disp32`), lock-free unchainable-edge filtering, and a deadlock-free safepoint flush barrier (`6471c5c`..`af6f1ce`). `boot3 --stats` dropped `tbs_compiled` from `139,439` → **`71,443`** (**−48.8%**, matching `--smp 1`'s `71,334`).
 
-### Already At Parity / Ahead (Regression Guardrails)
+### At Parity / Ahead (Regression Guardrails)
 
 | Workload | `prism-rv` | `QEMU 11.1.4` | Ratio (`prism/qemu`) |
 |---|---:|---:|---:|
 | `compute_bench` (4.16B insns) | **1.000 s** (4,161 MIPS) | 1.483 s (2,805 MIPS) | **0.67×** (1.48× faster) |
 | `xv6` `usertests -q` (`--smp 1`) | **14.740 s** (1,994 MIPS) | 43.805 s | **0.34×** (2.97× faster) |
 | `xv6` `usertests -q` (`--smp 3`) | **13.879 s** (2,287 MIPS) | 42.881 s | **0.32×** (3.09× faster) |
-| `sha256sum 64 MiB` (file / `dd\|pipe`, `--smp 1`) | **0.736 s** / **0.814 s** | 1.066 s / 1.185 s | **0.69×** (1.45× faster) |
-| `10× e2fsck + mount + umount` (`--smp 1`) | **0.343 s** (0.342–0.369 s) | 0.361 s (0.352–0.365 s) | **0.95×** (1.05× faster) |
-| `200× /bin/true` (`--smp 1`) | **0.330 s** (0.324–0.352 s) | 0.343 s (0.326–0.344 s) | **0.96×** (1.04× faster) |
-| Linux cold boot (`--smp 1`) | **0.674 s** (0.661–0.680 s) | 0.682 s (0.682–0.704 s) | **0.99×** (Parity / ahead) |
+| `sha256sum 64 MiB` (`--smp 1`) | **0.795 s** (0.775–0.799 s) | 1.093 s (1.081–1.097 s) | **0.73×** (1.37× faster) |
+| `10× e2fsck + mount + umount` (`--smp 1`) | **0.379 s** (0.344–0.385 s) | 0.386 s (0.363–0.394 s) | **0.98×** (1.02× faster) |
+| `200× /bin/true` (`--smp 1`) | **0.399 s** (0.354–0.436 s) | 0.404 s (0.381–0.454 s) | **0.99×** (1.01× faster) |
+| Linux cold boot (`--smp 1`) | **0.752 s** (0.751–0.755 s) | 0.746 s (0.746–0.747 s) | **1.01×** (Parity) |
+| Linux cold boot (`--smp 3`) | **0.779 s** (0.766–0.831 s) | 0.770 s (0.733–0.775 s) | **1.01×** (Parity, down from 1.25×) |
 
 ---
 
