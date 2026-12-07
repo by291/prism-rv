@@ -12,10 +12,11 @@
 namespace prism {
 namespace {
 
-constexpr std::array<std::span<const DecodeEntry>, 7> kExtensionTables = {{
+constexpr std::array<std::span<const DecodeEntry>, 8> kExtensionTables = {{
     kRviTable,
     kRvmTable,
     kRvaTable,
+    kRvbTable,
     kRvfTable,
     kRvdTable,
     kZicsrTable,
@@ -24,8 +25,8 @@ constexpr std::array<std::span<const DecodeEntry>, 7> kExtensionTables = {{
 
 constexpr size_t kNumMajorOpcodes = 32;
 constexpr size_t kTotalDecodeEntries = kRviTable.size() + kRvmTable.size() + kRvaTable.size() +
-                                       kRvfTable.size() + kRvdTable.size() + kZicsrTable.size() +
-                                       kPrivTable.size();
+                                       kRvbTable.size() + kRvfTable.size() + kRvdTable.size() +
+                                       kZicsrTable.size() + kPrivTable.size();
 
 // Compile-time 32-bucket major-opcode index over all declarative decode tables.
 // Every 32-bit RISC-V instruction fixes bits `[6:0]` (`(mask & 0x7F) == 0x7F`

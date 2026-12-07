@@ -1020,9 +1020,9 @@ TEST(MachineElfTest, RejectsInvalidMachineConfigWithoutExceptions) {
     EXPECT_EQ(res.GetStatus().Code(), prism::ErrorCode::INVALID_ARGUMENT);
   }
   {
-    // Reserved but unimplemented ISA extensions (`V`, `Zbb`) must be rejected
-    // cleanly at machine creation rather than silently advertised in `misa`/DTB.
-    for (const char* isa : {"rv64gcv", "rv64gc_zbb", "rv64gcv_zbb"}) {
+    // Reserved but unimplemented ISA extension (`V`) must be rejected cleanly
+    // at machine creation rather than silently advertised in `misa`/DTB.
+    for (const char* isa : {"rv64gcv", "rv64gcv_zbb"}) {
       MachineConfig cfg;
       cfg.kernel_path = "/nonexistent/kernel.elf";
       cfg.isa_str = isa;
@@ -1134,7 +1134,7 @@ TEST(MachineElfTest, DefaultIsaRv64gcExecutesFpAndDynamicFrmAndFsTbCacheInvalida
     cfg.enable_stdin = false;
     cfg.max_insns = 10000;
 
-    EXPECT_EQ(cfg.isa_str, "rv64gc_zicntr_sstc");
+    EXPECT_EQ(cfg.isa_str, "rv64gc_zba_zbb_zbc_zbs_zicntr_sstc");
     auto machine_res = Machine::Create(cfg);
     ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
     Machine& machine = *machine_res.Value();

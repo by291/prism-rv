@@ -1091,10 +1091,11 @@ TEST(DecoderTest, DecodeRvdAll32InstructionsAndRvcFpGating) {
 }
 
 TEST(DecoderTest, MajorOpcodeBucketsMatchEveryTableEntryAndPriority) {
-  const std::array<std::span<const DecodeEntry>, 7> all_tables = {{
+  const std::array<std::span<const DecodeEntry>, 8> all_tables = {{
       prism::kRviTable,
       prism::kRvmTable,
       prism::kRvaTable,
+      prism::kRvbTable,
       prism::kRvfTable,
       prism::kRvdTable,
       prism::kZicsrTable,
@@ -1123,7 +1124,7 @@ TEST(DecoderTest, MajorOpcodeBucketsMatchEveryTableEntryAndPriority) {
       EXPECT_EQ(hi.op, entry.op);
     }
   }
-  EXPECT_EQ(total_entries, 160U);
+  EXPECT_EQ(total_entries, 203U);
 
   // 2. Illegal words across all 32 5-bit major opcodes (`(word >> 2) & 0x1F`)
   //    must match a reference linear scan over `all_tables` (including all
@@ -1158,6 +1159,74 @@ TEST(DecoderTest, MajorOpcodeBucketsMatchEveryTableEntryAndPriority) {
   for (uint32_t low = 0; low < 3U; ++low) {
     EXPECT_EQ(prism::DecodeRv32(0x0000'0010U | low).op, RvOpcode::ILLEGAL);
   }
+}
+
+TEST(DecoderTest, DecodeRvbAll43InstructionsGatingAndRv32Rejections) {
+  const IsaConfig full_b = IsaConfig::Parse("rv64gc_zba_zbb_zbc_zbs_zicntr_sstc").Value();
+  const IsaConfig base_gc = IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+  const IsaConfig only_zba = IsaConfig::Parse("rv64i_zba").Value();
+  const IsaConfig only_zbb = IsaConfig::Parse("rv64i_zbb").Value();
+  const IsaConfig only_zbc = IsaConfig::Parse("rv64i_zbc").Value();
+  const IsaConfig only_zbs = IsaConfig::Parse("rv64i_zbs").Value();
+
+  auto only_ext_isa = [&](IsaExt ext) -> const IsaConfig& {
+    switch (ext) {
+      case IsaExt::ZBA:
+        return only_zba;
+      case IsaExt::ZBB:
+        return only_zbb;
+      case IsaExt::ZBC:
+        return only_zbc;
+      case IsaExt::ZBS:
+        return only_zbs;
+      default:
+        return base_gc;
+    }
+  };
+
+  // Every entry in `kRvbTable` must decode cleanly with its own sub-extension,
+  // carry `InstGroup::RVB`, and trap as `ILLEGAL` when its extension is disabled.
+  for (const DecodeEntry& entry : prism::kRvbTable) {
+    // Populate realistic `rd = 3`, `rs1 = 5`, plus `rs2 = 7` or shamt where unmasked.
+    uint32_t word = entry.match | (3U << 7) | (5U << 15);
+    if ((entry.mask & (0x1FU << 20)) == 0U) {
+      word |= (7U << 20);
+    }
+    if ((entry.mask & (1U << 25)) == 0U) {
+      word |= (1U << 25);  // Exercise 6-bit shamt bit 5 (`shamt = 39`) on `I_SHAMT6` ops.
+    }
+
+    const DecodedInst full = prism::DecodeInstruction(word, full_b);
+    EXPECT_EQ(full.op, entry.op) << prism::RvOpcodeName(entry.op);
+    EXPECT_EQ(full.group, InstGroup::RVB);
+    EXPECT_EQ(full.ext, entry.ext);
+    EXPECT_EQ(full.rd, 3U);
+    EXPECT_EQ(full.rs1, 5U);
+    if (entry.format == prism::InstFormat::I_SHAMT6) {
+      EXPECT_EQ(full.imm, 39);
+    } else if (entry.format == prism::InstFormat::I_SHAMT5) {
+      EXPECT_EQ(full.imm, 7);
+    }
+
+    EXPECT_EQ(prism::DecodeInstruction(word, only_ext_isa(entry.ext)).op, entry.op);
+    EXPECT_EQ(prism::DecodeInstruction(word, base_gc).op, RvOpcode::ILLEGAL);
+  }
+
+  // RV32-only encodings MUST remain illegal on RV64 even when `Zbb` is enabled:
+  //   - RV32 `zext.h` uses OP (`0x33`) instead of OP-32 (`0x3B`).
+  //   - RV32 `rev8` uses `imm12 = 0x698` instead of RV64 `0x6B8`.
+  //   - `roriw` with bit 25 set (`shamt >= 32`) is reserved on RV64.
+  EXPECT_EQ(prism::DecodeInstruction(0x08004033U | (3U << 7) | (5U << 15), full_b).op,
+            RvOpcode::ILLEGAL);
+  EXPECT_EQ(prism::DecodeInstruction(0x69805013U | (3U << 7) | (5U << 15), full_b).op,
+            RvOpcode::ILLEGAL);
+  EXPECT_EQ(prism::DecodeInstruction(0x6200501BU | (3U << 7) | (5U << 15), full_b).op,
+            RvOpcode::ILLEGAL);
+  // Unary Zbb encodings with non-zero reserved `rs2` bits must also reject.
+  EXPECT_EQ(prism::DecodeInstruction(0x60301013U | (3U << 7) | (5U << 15), full_b).op,
+            RvOpcode::ILLEGAL);
+  EXPECT_EQ(prism::DecodeInstruction(0x0810403BU | (3U << 7) | (5U << 15), full_b).op,
+            RvOpcode::ILLEGAL);
 }
 
 }  // namespace

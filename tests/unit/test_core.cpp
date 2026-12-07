@@ -104,21 +104,49 @@ TEST(IsaConfigTest, RejectsInvalidIsaStrings) {
 }
 
 TEST(IsaConfigTest, ImplementedVsReservedExtensions) {
-  // All extensions in the default profile are implemented.
-  const auto default_res = prism::IsaConfig::Parse("rv64gc_zicntr_sstc");
+  // All extensions in the default profile (including Zba/Zbb/Zbc/Zbs) are implemented.
+  const auto default_res = prism::IsaConfig::Parse("rv64gc_zba_zbb_zbc_zbs_zicntr_sstc");
   ASSERT_TRUE(default_res.IsOk()) << default_res.GetStatus().Message();
   EXPECT_EQ(default_res.Value().UnimplementedMask(), 0ULL);
   EXPECT_TRUE(default_res.Value().FormatUnimplemented().empty());
+  EXPECT_TRUE(default_res.Value().Has(prism::IsaExt::ZBA));
+  EXPECT_TRUE(default_res.Value().Has(prism::IsaExt::ZBB));
+  EXPECT_TRUE(default_res.Value().Has(prism::IsaExt::ZBC));
+  EXPECT_TRUE(default_res.Value().Has(prism::IsaExt::ZBS));
+  EXPECT_NE(default_res.Value().MisaValue() & (1ULL << ('B' - 'A')), 0ULL);
 
-  // Reserved extensions (`V`, `Zbb`) remain parseable for forward-compatibility
-  // but must be surfaced via `UnimplementedMask()` so `Machine::Create` rejects them.
+  // Ratified single-letter `B` expands to `Zba + Zbb + Zbs` (excluding `Zbc`)
+  // and sets `misa.B` (bit 1) iff all three are enabled.
+  const auto b_res = prism::IsaConfig::Parse("rv64gcb");
+  ASSERT_TRUE(b_res.IsOk()) << b_res.GetStatus().Message();
+  const prism::IsaConfig& b_cfg = b_res.Value();
+  EXPECT_TRUE(b_cfg.Has(prism::IsaExt::ZBA));
+  EXPECT_TRUE(b_cfg.Has(prism::IsaExt::ZBB));
+  EXPECT_TRUE(b_cfg.Has(prism::IsaExt::ZBS));
+  EXPECT_FALSE(b_cfg.Has(prism::IsaExt::ZBC));
+  EXPECT_NE(b_cfg.MisaValue() & (1ULL << ('B' - 'A')), 0ULL);
+
+  // Partial Bitmanip (`Zba + Zbb` without `Zbs`) must NOT set `misa.B`.
+  const auto partial_b = prism::IsaConfig::Parse("rv64gc_zba_zbb");
+  ASSERT_TRUE(partial_b.IsOk());
+  EXPECT_EQ(partial_b.Value().MisaValue() & (1ULL << ('B' - 'A')), 0ULL);
+
+  // Verify `FormatFdtIsa` emits canonical `zba/zbb/zbc/zbs` plus composite `b`.
+  std::string fdt_isa;
+  std::vector<std::string_view> fdt_exts;
+  default_res.Value().FormatFdtIsa(fdt_isa, fdt_exts);
+  EXPECT_EQ(fdt_isa, "rv64imafdc_zicsr_zifencei_zicntr_zba_zbb_zbc_zbs_sstc");
+  EXPECT_EQ(fdt_exts.back(), "b");
+
+  // Reserved extension `V` remains parseable for forward-compatibility but must
+  // still be surfaced via `UnimplementedMask()` so `Machine::Create` rejects it.
   const auto reserved_res = prism::IsaConfig::Parse("rv64gcv_zbb");
   ASSERT_TRUE(reserved_res.IsOk()) << reserved_res.GetStatus().Message();
   EXPECT_NE(reserved_res.Value().UnimplementedMask(), 0ULL);
 
   const std::string missing = reserved_res.Value().FormatUnimplemented();
   EXPECT_NE(missing.find("v"), std::string::npos);
-  EXPECT_NE(missing.find("zbb"), std::string::npos);
+  EXPECT_EQ(missing.find("zbb"), std::string::npos);
 }
 
 TEST(TbSpecFlagsTest, RoundTripAndFrmStraddlePredicates) {

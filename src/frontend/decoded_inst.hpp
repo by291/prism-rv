@@ -30,6 +30,7 @@ enum class InstGroup : uint8_t {
   RVI = 0,
   RVM,
   RVA,
+  RVB,
   RVF,
   RVD,
   ZICSR,
@@ -213,6 +214,57 @@ enum class RvOpcode : uint16_t {
   SRET,
   WFI,
   SFENCE_VMA,
+
+  // RV64 Bitmanip (`Zba`: address generation).
+  ADD_UW,
+  SH1ADD,
+  SH1ADD_UW,
+  SH2ADD,
+  SH2ADD_UW,
+  SH3ADD,
+  SH3ADD_UW,
+  SLLI_UW,
+
+  // RV64 Bitmanip (`Zbb`: basic bit manipulation).
+  ANDN,
+  ORN,
+  XNOR,
+  CLZ,
+  CTZ,
+  CPOP,
+  CLZW,
+  CTZW,
+  CPOPW,
+  MIN,
+  MINU,
+  MAX,
+  MAXU,
+  SEXT_B,
+  SEXT_H,
+  ZEXT_H,
+  ROL,
+  ROR,
+  RORI,
+  ROLW,
+  RORW,
+  RORIW,
+  ORC_B,
+  REV8,
+
+  // RV64 Bitmanip (`Zbc`: carry-less multiplication).
+  CLMUL,
+  CLMULR,
+  CLMULH,
+
+  // RV64 Bitmanip (`Zbs`: single-bit instructions).
+  BSET,
+  BSETI,
+  BCLR,
+  BCLRI,
+  BINV,
+  BINVI,
+  BEXT,
+  BEXTI,
 };
 
 // Canonical decoded RISC-V instruction produced by `decode_rvc`, `decode_rv32`,
@@ -272,6 +324,8 @@ constexpr std::string_view InstGroupName(InstGroup group) noexcept {
       return "rvm";
     case InstGroup::RVA:
       return "rva";
+    case InstGroup::RVB:
+      return "rvb";
     case InstGroup::RVF:
       return "rvf";
     case InstGroup::RVD:
@@ -610,6 +664,92 @@ constexpr std::string_view RvOpcodeName(RvOpcode op) noexcept {
       return "wfi";
     case RvOpcode::SFENCE_VMA:
       return "sfence.vma";
+    case RvOpcode::ADD_UW:
+      return "add.uw";
+    case RvOpcode::SH1ADD:
+      return "sh1add";
+    case RvOpcode::SH1ADD_UW:
+      return "sh1add.uw";
+    case RvOpcode::SH2ADD:
+      return "sh2add";
+    case RvOpcode::SH2ADD_UW:
+      return "sh2add.uw";
+    case RvOpcode::SH3ADD:
+      return "sh3add";
+    case RvOpcode::SH3ADD_UW:
+      return "sh3add.uw";
+    case RvOpcode::SLLI_UW:
+      return "slli.uw";
+    case RvOpcode::ANDN:
+      return "andn";
+    case RvOpcode::ORN:
+      return "orn";
+    case RvOpcode::XNOR:
+      return "xnor";
+    case RvOpcode::CLZ:
+      return "clz";
+    case RvOpcode::CTZ:
+      return "ctz";
+    case RvOpcode::CPOP:
+      return "cpop";
+    case RvOpcode::CLZW:
+      return "clzw";
+    case RvOpcode::CTZW:
+      return "ctzw";
+    case RvOpcode::CPOPW:
+      return "cpopw";
+    case RvOpcode::MIN:
+      return "min";
+    case RvOpcode::MINU:
+      return "minu";
+    case RvOpcode::MAX:
+      return "max";
+    case RvOpcode::MAXU:
+      return "maxu";
+    case RvOpcode::SEXT_B:
+      return "sext.b";
+    case RvOpcode::SEXT_H:
+      return "sext.h";
+    case RvOpcode::ZEXT_H:
+      return "zext.h";
+    case RvOpcode::ROL:
+      return "rol";
+    case RvOpcode::ROR:
+      return "ror";
+    case RvOpcode::RORI:
+      return "rori";
+    case RvOpcode::ROLW:
+      return "rolw";
+    case RvOpcode::RORW:
+      return "rorw";
+    case RvOpcode::RORIW:
+      return "roriw";
+    case RvOpcode::ORC_B:
+      return "orc.b";
+    case RvOpcode::REV8:
+      return "rev8";
+    case RvOpcode::CLMUL:
+      return "clmul";
+    case RvOpcode::CLMULR:
+      return "clmulr";
+    case RvOpcode::CLMULH:
+      return "clmulh";
+    case RvOpcode::BSET:
+      return "bset";
+    case RvOpcode::BSETI:
+      return "bseti";
+    case RvOpcode::BCLR:
+      return "bclr";
+    case RvOpcode::BCLRI:
+      return "bclri";
+    case RvOpcode::BINV:
+      return "binv";
+    case RvOpcode::BINVI:
+      return "binvi";
+    case RvOpcode::BEXT:
+      return "bext";
+    case RvOpcode::BEXTI:
+      return "bexti";
   }
 
   return "unknown";

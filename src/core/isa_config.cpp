@@ -23,7 +23,7 @@ struct IsaExtMeta {
   const char* dt_name;  // Canonical lowercase name for parsing, diagnostics, and FDT.
 };
 
-constexpr std::array<IsaExtMeta, 12> kIsaExtTable{{
+constexpr std::array<IsaExtMeta, 15> kIsaExtTable{{
     {IsaExt::I, 'i', 'I', "i"},
     {IsaExt::M, 'm', 'M', "m"},
     {IsaExt::A, 'a', 'A', "a"},
@@ -34,7 +34,10 @@ constexpr std::array<IsaExtMeta, 12> kIsaExtTable{{
     {IsaExt::ZICSR, '\0', '\0', "zicsr"},
     {IsaExt::ZIFENCEI, '\0', '\0', "zifencei"},
     {IsaExt::ZICNTR, '\0', '\0', "zicntr"},
+    {IsaExt::ZBA, '\0', '\0', "zba"},
     {IsaExt::ZBB, '\0', '\0', "zbb"},
+    {IsaExt::ZBC, '\0', '\0', "zbc"},
+    {IsaExt::ZBS, '\0', '\0', "zbs"},
     {IsaExt::SSTC, '\0', '\0', "sstc"},
 }};
 
@@ -85,6 +88,15 @@ Status EnableSingleLetterExt(IsaConfig& cfg, char letter) {
     cfg.Enable(IsaExt::D);
     cfg.Enable(IsaExt::ZICSR);
     cfg.Enable(IsaExt::ZIFENCEI);
+    return Status::Ok();
+  }
+
+  if (letter == 'b') {
+    // Per the ratified RISC-V B Extension v1.0, single-letter `B` is shorthand
+    // for `Zba + Zbb + Zbs` (excluding carry-less multiply `Zbc`).
+    cfg.Enable(IsaExt::ZBA);
+    cfg.Enable(IsaExt::ZBB);
+    cfg.Enable(IsaExt::ZBS);
     return Status::Ok();
   }
 
@@ -188,6 +200,12 @@ uint64_t IsaConfig::MisaValue() const noexcept {
     }
   }
 
+  // Per RISC-V B Extension v1.0, `misa.B` (bit 1) is set iff `Zba`, `Zbb`, and
+  // `Zbs` are all enabled.
+  if (Has(IsaExt::ZBA) && Has(IsaExt::ZBB) && Has(IsaExt::ZBS)) {
+    misa |= MisaLetterBit('B');
+  }
+
   // Supervisor and User privilege modes are represented directly in `misa` bits
   // 'S' (18) and 'U' (20) rather than as instruction-set `IsaExt` entries.
   if (has_supervisor_) {
@@ -241,6 +259,12 @@ void IsaConfig::FormatFdtIsa(std::string& isa_str,
       isa_str += meta.dt_name;
     }
     extensions.emplace_back(meta.dt_name);
+  }
+
+  // Advertise the ratified `b` composite extension in `riscv,isa-extensions`
+  // whenever `Zba`, `Zbb`, and `Zbs` are all present.
+  if (Has(IsaExt::ZBA) && Has(IsaExt::ZBB) && Has(IsaExt::ZBS)) {
+    extensions.emplace_back("b");
   }
 }
 

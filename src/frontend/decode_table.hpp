@@ -318,6 +318,75 @@ inline constexpr std::array<DecodeEntry, 7> kPrivTable = {{
      InstFormat::RS1_RS2},
 }};
 
+// -----------------------------------------------------------------------------
+// RV64 Bitmanip Extension Table (`Zba` / `Zbb` / `Zbc` / `Zbs` — 43 opcodes)
+// -----------------------------------------------------------------------------
+// RV32-only encodings (`zext.h` under opcode `0x33` and `rev8` with `imm12 = 0x698`)
+// are intentionally excluded so they trap as `IllegalInstruction` on RV64.
+inline constexpr std::array<DecodeEntry, 43> kRvbTable = {{
+    // Zba: address generation (8 instructions).
+    {0xFE00707FU, 0x0800003BU, RvOpcode::ADD_UW, InstGroup::RVB, IsaExt::ZBA, InstFormat::R},
+    {0xFE00707FU, 0x20002033U, RvOpcode::SH1ADD, InstGroup::RVB, IsaExt::ZBA, InstFormat::R},
+    {0xFE00707FU, 0x2000203BU, RvOpcode::SH1ADD_UW, InstGroup::RVB, IsaExt::ZBA, InstFormat::R},
+    {0xFE00707FU, 0x20004033U, RvOpcode::SH2ADD, InstGroup::RVB, IsaExt::ZBA, InstFormat::R},
+    {0xFE00707FU, 0x2000403BU, RvOpcode::SH2ADD_UW, InstGroup::RVB, IsaExt::ZBA, InstFormat::R},
+    {0xFE00707FU, 0x20006033U, RvOpcode::SH3ADD, InstGroup::RVB, IsaExt::ZBA, InstFormat::R},
+    {0xFE00707FU, 0x2000603BU, RvOpcode::SH3ADD_UW, InstGroup::RVB, IsaExt::ZBA, InstFormat::R},
+    {0xFC00707FU, 0x0800101BU, RvOpcode::SLLI_UW, InstGroup::RVB, IsaExt::ZBA,
+     InstFormat::I_SHAMT6},
+
+    // Zbb: logical with negate (3 instructions).
+    {0xFE00707FU, 0x40007033U, RvOpcode::ANDN, InstGroup::RVB, IsaExt::ZBB, InstFormat::R},
+    {0xFE00707FU, 0x40006033U, RvOpcode::ORN, InstGroup::RVB, IsaExt::ZBB, InstFormat::R},
+    {0xFE00707FU, 0x40004033U, RvOpcode::XNOR, InstGroup::RVB, IsaExt::ZBB, InstFormat::R},
+
+    // Zbb: count leading/trailing zeros and popcount (6 instructions).
+    {0xFFF0707FU, 0x60001013U, RvOpcode::CLZ, InstGroup::RVB, IsaExt::ZBB, InstFormat::R},
+    {0xFFF0707FU, 0x60101013U, RvOpcode::CTZ, InstGroup::RVB, IsaExt::ZBB, InstFormat::R},
+    {0xFFF0707FU, 0x60201013U, RvOpcode::CPOP, InstGroup::RVB, IsaExt::ZBB, InstFormat::R},
+    {0xFFF0707FU, 0x6000101BU, RvOpcode::CLZW, InstGroup::RVB, IsaExt::ZBB, InstFormat::R},
+    {0xFFF0707FU, 0x6010101BU, RvOpcode::CTZW, InstGroup::RVB, IsaExt::ZBB, InstFormat::R},
+    {0xFFF0707FU, 0x6020101BU, RvOpcode::CPOPW, InstGroup::RVB, IsaExt::ZBB, InstFormat::R},
+
+    // Zbb: signed/unsigned min and max (4 instructions).
+    {0xFE00707FU, 0x0A004033U, RvOpcode::MIN, InstGroup::RVB, IsaExt::ZBB, InstFormat::R},
+    {0xFE00707FU, 0x0A005033U, RvOpcode::MINU, InstGroup::RVB, IsaExt::ZBB, InstFormat::R},
+    {0xFE00707FU, 0x0A006033U, RvOpcode::MAX, InstGroup::RVB, IsaExt::ZBB, InstFormat::R},
+    {0xFE00707FU, 0x0A007033U, RvOpcode::MAXU, InstGroup::RVB, IsaExt::ZBB, InstFormat::R},
+
+    // Zbb: sign- and zero-extension (3 instructions; RV64 `zext.h` uses OP-32 `0x3B`).
+    {0xFFF0707FU, 0x60401013U, RvOpcode::SEXT_B, InstGroup::RVB, IsaExt::ZBB, InstFormat::R},
+    {0xFFF0707FU, 0x60501013U, RvOpcode::SEXT_H, InstGroup::RVB, IsaExt::ZBB, InstFormat::R},
+    {0xFFF0707FU, 0x0800403BU, RvOpcode::ZEXT_H, InstGroup::RVB, IsaExt::ZBB, InstFormat::R},
+
+    // Zbb: 64-bit and 32-bit bitwise rotations (6 instructions).
+    {0xFE00707FU, 0x60001033U, RvOpcode::ROL, InstGroup::RVB, IsaExt::ZBB, InstFormat::R},
+    {0xFE00707FU, 0x60005033U, RvOpcode::ROR, InstGroup::RVB, IsaExt::ZBB, InstFormat::R},
+    {0xFC00707FU, 0x60005013U, RvOpcode::RORI, InstGroup::RVB, IsaExt::ZBB, InstFormat::I_SHAMT6},
+    {0xFE00707FU, 0x6000103BU, RvOpcode::ROLW, InstGroup::RVB, IsaExt::ZBB, InstFormat::R},
+    {0xFE00707FU, 0x6000503BU, RvOpcode::RORW, InstGroup::RVB, IsaExt::ZBB, InstFormat::R},
+    {0xFE00707FU, 0x6000501BU, RvOpcode::RORIW, InstGroup::RVB, IsaExt::ZBB, InstFormat::I_SHAMT5},
+
+    // Zbb: byte-level ops (2 instructions; RV64 `rev8` uses `imm12 = 0x6B8`).
+    {0xFFF0707FU, 0x28705013U, RvOpcode::ORC_B, InstGroup::RVB, IsaExt::ZBB, InstFormat::R},
+    {0xFFF0707FU, 0x6B805013U, RvOpcode::REV8, InstGroup::RVB, IsaExt::ZBB, InstFormat::R},
+
+    // Zbc: carry-less multiplication (3 instructions).
+    {0xFE00707FU, 0x0A001033U, RvOpcode::CLMUL, InstGroup::RVB, IsaExt::ZBC, InstFormat::R},
+    {0xFE00707FU, 0x0A002033U, RvOpcode::CLMULR, InstGroup::RVB, IsaExt::ZBC, InstFormat::R},
+    {0xFE00707FU, 0x0A003033U, RvOpcode::CLMULH, InstGroup::RVB, IsaExt::ZBC, InstFormat::R},
+
+    // Zbs: single-bit set/clear/invert/extract (8 instructions).
+    {0xFE00707FU, 0x28001033U, RvOpcode::BSET, InstGroup::RVB, IsaExt::ZBS, InstFormat::R},
+    {0xFC00707FU, 0x28001013U, RvOpcode::BSETI, InstGroup::RVB, IsaExt::ZBS, InstFormat::I_SHAMT6},
+    {0xFE00707FU, 0x48001033U, RvOpcode::BCLR, InstGroup::RVB, IsaExt::ZBS, InstFormat::R},
+    {0xFC00707FU, 0x48001013U, RvOpcode::BCLRI, InstGroup::RVB, IsaExt::ZBS, InstFormat::I_SHAMT6},
+    {0xFE00707FU, 0x68001033U, RvOpcode::BINV, InstGroup::RVB, IsaExt::ZBS, InstFormat::R},
+    {0xFC00707FU, 0x68001013U, RvOpcode::BINVI, InstGroup::RVB, IsaExt::ZBS, InstFormat::I_SHAMT6},
+    {0xFE00707FU, 0x48005033U, RvOpcode::BEXT, InstGroup::RVB, IsaExt::ZBS, InstFormat::R},
+    {0xFC00707FU, 0x48005013U, RvOpcode::BEXTI, InstGroup::RVB, IsaExt::ZBS, InstFormat::I_SHAMT6},
+}};
+
 // Decodes a 32-bit uncompressed RISC-V instruction (`(word & 0x3) == 0x3`)
 // without applying `IsaConfig` extension gating. Unrecognized words return
 // `RvOpcode::Illegal` with `len = 4` and `raw = word`.

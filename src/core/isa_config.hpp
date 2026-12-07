@@ -7,8 +7,11 @@
 // Models enabled RISC-V ISA extensions explicitly as a bitmask (`IsaExt`) so
 // decoder tables, CSR descriptors, and `misa` generation stay decoupled and
 // extensible:
-//   - Default profile: `rv64gc_zicntr_sstc` (`IMAFDC + Zicsr + Zifencei + Zicntr + Sstc`).
-//   - Reserved future slots: `Zbb` and `V`.
+//   - Default profile: `rv64gc_zba_zbb_zbc_zbs_zicntr_sstc`
+//     (`IMAFDC + Zba/Zbb/Zbc/Zbs + Zicsr + Zifencei + Zicntr + Sstc`).
+//   - Standard single-letter `B` shorthand expands to `Zba + Zbb + Zbs` and
+//     sets `misa.B` (bit 1) whenever all three are enabled.
+//   - Reserved future slot: `V`.
 //   - Any instruction or CSR belonging to a disabled extension traps cleanly
 //     with `IllegalInstruction` rather than relying on scattered ad-hoc checks.
 // =============================================================================
@@ -25,8 +28,8 @@ namespace prism {
 // Individual RISC-V ISA extensions gated explicitly by `IsaConfig`.
 //
 // Implemented extensions: `I`, `M`, `A`, `C`, `F`, `D`, `Zicsr`, `Zifencei`,
-// `Zicntr`, and `Sstc`. `Zbb` and `V` are reserved here so decoder tables, CSR
-// descriptors, and `misa` generation stay extensible for future phases.
+// `Zicntr`, `Zba`, `Zbb`, `Zbc`, `Zbs`, and `Sstc`. `V` remains reserved here
+// so decoder tables, CSR descriptors, and `misa` generation stay extensible.
 enum class IsaExt : uint32_t {
   I = 0,
   M = 1,
@@ -38,8 +41,11 @@ enum class IsaExt : uint32_t {
   SSTC = 7,
   F = 8,
   D = 9,
-  ZBB = 10,
-  V = 11,
+  ZBA = 10,
+  ZBB = 11,
+  ZBC = 12,
+  ZBS = 13,
+  V = 14,
 };
 
 // Parsed RISC-V ISA configuration controlling instruction decoding, CSR access
@@ -75,9 +81,9 @@ class IsaConfig {
   uint64_t IalignMask() const noexcept { return Has(IsaExt::C) ? ~uint64_t{1} : ~uint64_t{3}; }
 
   // Bitmask of `IsaExt` values currently implemented end-to-end by the decoder,
-  // translators, CSR bank, and runtime. Reserved future extensions (`ZBB`, `V`)
-  // remain parseable by `IsaConfig::Parse` but are excluded here so `Machine`
-  // can reject them rather than advertising unsupported hardware to the guest.
+  // translators, CSR bank, and runtime. Reserved future extension (`V`) remains
+  // parseable by `IsaConfig::Parse` but is excluded here so `Machine` rejects
+  // it rather than advertising unsupported hardware to the guest.
   static constexpr uint64_t ImplementedMask() noexcept {
     return (uint64_t{1} << static_cast<uint32_t>(IsaExt::I)) |
            (uint64_t{1} << static_cast<uint32_t>(IsaExt::M)) |
@@ -88,7 +94,11 @@ class IsaConfig {
            (uint64_t{1} << static_cast<uint32_t>(IsaExt::ZICNTR)) |
            (uint64_t{1} << static_cast<uint32_t>(IsaExt::SSTC)) |
            (uint64_t{1} << static_cast<uint32_t>(IsaExt::F)) |
-           (uint64_t{1} << static_cast<uint32_t>(IsaExt::D));
+           (uint64_t{1} << static_cast<uint32_t>(IsaExt::D)) |
+           (uint64_t{1} << static_cast<uint32_t>(IsaExt::ZBA)) |
+           (uint64_t{1} << static_cast<uint32_t>(IsaExt::ZBB)) |
+           (uint64_t{1} << static_cast<uint32_t>(IsaExt::ZBC)) |
+           (uint64_t{1} << static_cast<uint32_t>(IsaExt::ZBS));
   }
 
   // Returns the bitmask of enabled extensions that are not yet implemented.

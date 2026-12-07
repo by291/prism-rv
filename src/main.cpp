@@ -47,7 +47,8 @@ int main(int argc, char** argv) {
   app.add_option("--smp", cfg.num_harts, "Number of RISC-V harts (1..8, default: 1)")
       ->default_val(1U)
       ->check(CLI::Range(1U, prism::Machine::kMaxHarts));
-  app.add_option("--isa", cfg.isa_str, "RV64 ISA string")->default_val("rv64gc_zicntr_sstc");
+  app.add_option("--isa", cfg.isa_str, "RV64 ISA string")
+      ->default_val("rv64gc_zba_zbb_zbc_zbs_zicntr_sstc");
   app.add_option("--exec", exec_mode, "Execution mode: jit or ir-interp")
       ->default_val("jit")
       ->check(CLI::IsMember({"jit", "ir-interp"}));
