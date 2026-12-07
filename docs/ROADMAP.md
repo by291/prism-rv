@@ -7,7 +7,7 @@ This roadmap covers the next evolution of `prism-rv`: upgrading the device and h
 ```mermaid
 flowchart LR
     P7["Phase 7 ✅<br/>Device, VirtIO-MMIO &<br/>Async I/O Architecture"]
-    P8["Phase 8 📋<br/>Interactive TTY, Goldfish RTC<br/>& VirtIO-RNG"]
+    P8["Phase 8 ✅<br/>Interactive TTY, Goldfish RTC<br/>& VirtIO-RNG"]
     P9["Phase 9 📋<br/>User-Mode Networking &<br/>Port Forwarding (VirtIO-net)"]
     P10["Phase 10 📋<br/>Host Shared Directory<br/>(VirtIO-fs) & Persistent Rootfs"]
 
@@ -40,26 +40,26 @@ flowchart LR
 
 ---
 
-## Phase 8 — Interactive Terminal UX, Goldfish RTC & VirtIO-RNG *(Planned 📋)*
+## Phase 8 — Interactive Terminal UX, Goldfish RTC, VirtIO-RNG & Warm Reboot *(Completed ✅)*
 
-**Why here:** Delivers a smooth local-terminal-like Linux shell with accurate wall-clock time and hardware entropy, exercising Phase 7's upgraded I/O loop and multi-slot VirtIO-MMIO transport with self-contained peripherals.
+**Why here:** Delivered a full interactive Linux terminal experience (controlling TTY + job control, raw signal passthrough, live terminal resize), accurate host UTC time, hardware CSPRNG entropy, and true warm reboot on top of Phase 7's `VirtioMmioDevice` transport and `IoEventLoop`.
 
-- **Scope:**
-  1. **Interactive Controlling TTY, Signal Passthrough & Terminal Resize**
-     - Configures guest init to attach the interactive shell to a real controlling TTY (`/dev/ttyS0` via standard BusyBox `init`/`inittab` or `setsid` + `getty`/`cttyhack`) with full job control, eliminating `/bin/sh: can't access tty; job control turned off`.
-     - Disables host `ISIG` in interactive raw TTY mode (matching QEMU `-nographic`) so `Ctrl+C`, `Ctrl+Z`, and `Ctrl+\` pass directly to guest foreground jobs while `Ctrl-A x` exits cleanly (plus `Ctrl-A a` literal passthrough).
-     - Adds terminal resize (`SIGWINCH`) propagation via `VirtioConsole` (`virtio_console.ko`, `VIRTIO_CONSOLE_F_SIZE` config-change IRQ) so full-screen TUIs (`vi`, `top`, `less`) track host terminal dimensions.
-  2. **Goldfish RTC (`src/devices/goldfish_rtc.{hpp,cpp}`)**
-     - QEMU `virt`-compatible Goldfish RTC at `0x0010_1000` (4 KiB, PLIC IRQ 11, DTB `google,goldfish-rtc`), implementing atomic 64-bit host UTC nanosecond latch (`TIME_LOW`/`TIME_HIGH`), guest time offset, and alarm interrupts.
-     - Automatically activates upstream Alpine `linux-lts`'s built-in `CONFIG_RTC_DRV_GOLDFISH=y` + `CONFIG_RTC_HCTOSYS=y` so guest wall-clock time is accurate at boot with zero extra kernel modules.
-  3. **VirtIO-RNG (`src/devices/virtio_rng.{hpp,cpp}`)**
-     - Single-queue VirtIO-MMIO entropy device (DeviceID `4`) built on `VirtioMmioTransport` and backed by host OS CSPRNG (`arc4random_buf` / `getrandom`), exercised with Alpine's `virtio-rng.ko`.
-  4. **Clean Warm Reboot Support**
-     - Wires `SifiveTest` reset (`0x7777`) to full machine reset via `Device::Reset()` (with `--no-reboot` CLI flag matching QEMU).
-- **Dependencies:** None (pure C++20 + POSIX `termios`/`SIGWINCH`/`clock_gettime`).
-- **Exit Criteria:**
-  - Unit tests for Goldfish RTC 64-bit latch/alarm, VirtIO-RNG DMA fill, `HostConsole` `ISIG`/escape handling, and `VirtioConsole` resize events.
-  - End-to-end Linux system test verifying zero `can't access tty` warning, `Ctrl+C` interrupting a guest foreground command without terminating `prism-rv`, guest `date -u` matching host UTC within tolerance, and `/dev/hwrng` reads succeeding.
+- **Delivered:**
+  1. **Interactive Controlling TTY, Raw Signal Passthrough & `VirtioConsole` Resize (`src/devices/virtio_console.{hpp,cpp}`, `src/machine/host_console.{hpp,cpp}`, `scripts/fetch-linux.sh`)**
+     - Upgraded Linux initramfs `/init` to install BusyBox `/sbin/init`, `/sbin/reboot`, `/sbin/poweroff`, and `/etc/inittab` (`respawn:-/bin/sh` on `/dev/hvc0` with `/dev/ttyS0` fallback), eliminating `/bin/sh: can't access tty; job control turned off` and enabling full shell job control.
+     - Cleared host `ISIG` in interactive raw TTY mode (matching QEMU `-nographic`) so `Ctrl+C`, `Ctrl+Z`, and `Ctrl+\` pass directly to guest foreground jobs, while preserving `Ctrl-A x` (exit), `Ctrl-A a` (literal `0x01`), and `Ctrl-A h`/`?` (help).
+     - Implemented single-port `VirtioConsoleBackend` (Slot 2, `0x1000_3000`, IRQ 3, DeviceID `3`, `VIRTIO_CONSOLE_F_SIZE`), async-signal-safe `SIGWINCH` self-pipe + `TIOCGWINSZ` resize propagation via VirtIO config-change IRQ, and `--console <auto|uart|virtio>` input routing.
+  2. **Goldfish RTC (`src/devices/goldfish_rtc.{hpp,cpp}`, `src/loader/fdt_builder.cpp`)**
+     - Implemented QEMU `virt`-compatible Goldfish RTC at `0x0010_1000` (4 KiB, PLIC IRQ 11, `/soc/rtc@101000` `google,goldfish-rtc`) with atomic 64-bit host UTC nanosecond latch (`TIME_LOW`/`TIME_HIGH`), side-effect-free `Peek()`, guest time offset writes, and lock-safe `IoEventLoop` alarm callbacks, activating Alpine's built-in `CONFIG_RTC_DRV_GOLDFISH=y` + `CONFIG_RTC_HCTOSYS=y`.
+  3. **Shared Host CSPRNG & `VirtioRngBackend` (`src/core/host_entropy.{hpp,cpp}`, `src/devices/virtio_rng.{hpp,cpp}`)**
+     - Extracted portable host CSPRNG (`arc4random_buf` / `getrandom` / `/dev/urandom`) shared by FDT `/chosen/rng-seed` and single-queue `VirtioRngBackend` (Slot 1, `0x1000_2000`, IRQ 2, DeviceID `4`, `virtio-rng.ko` -> `/dev/hwrng`).
+  4. **True Warm Reboot (`SifiveTest` `0x7777` + `--no-reboot`)**
+     - Added `CsrBank::Reset()`, `AddressSpace::ClearDram()`, `SifiveTest` distinct `ResetCallback`, `VirtBoard::ReloadBootImages()`, `SmpCoordinator::RequestReboot()` / `PrepareForReboot()`, and `Machine::PerformWarmReboot()`, reloading DRAM/DTB/peripherals/harts cleanly on guest `reboot -f` while preserving `--stats`/`--max-insns` accounting and `--gdb` sessions (or exiting cleanly with `--no-reboot`).
+- **Verified Results (Apple Silicon ARM64):**
+  - `clang-format --dry-run --Werror` clean across entire repo; zero compiler warnings.
+  - CTest (`prism_unit_tests` + `prism_diff_tests`): **238 / 238 pass** across **Release** (`1.13 s`), **Debug** (`4.85 s`), and **ASan/UBSan** (`4.19 s`, zero leaks/UAF/UB).
+  - Fast system test suite (`riscv-tests` 427 + `riscv64-elf-gdb` stub + Linux 6.12 `--smp 1`/`--smp 3` ext4/RTC/RNG/`hvc0` + interactive `Ctrl+C`/`SIGWINCH` resize/warm reboot/`--no-reboot`/`--console uart`): **431 / 431 pass** (`4.29 s` + `0.35 s`).
+  - Unmodified `xv6-riscv --smp 3` (`test_xv6_smp.py`: boot + 2× `usertests -q` + full `usertests` + `Ctrl-A x` shutdown): **pass** in **61.67 s**.
 
 ---
 
