@@ -46,6 +46,7 @@ target_compile_options(prism_warnings INTERFACE
 # Core architectural state, ISA configuration, CSR, trap, and machine runtime.
 add_library(prism_core STATIC
   src/core/csr.cpp
+  src/core/host_entropy.cpp
   src/core/isa_config.cpp
   src/core/trap.cpp
 )
@@ -100,6 +101,7 @@ add_library(prism_devices STATIC
   src/devices/uart16550.cpp
   src/devices/virtio_blk.cpp
   src/devices/virtio_mmio.cpp
+  src/devices/virtio_rng.cpp
 )
 target_link_libraries(prism_devices
   PUBLIC

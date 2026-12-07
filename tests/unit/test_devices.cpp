@@ -21,6 +21,7 @@
 #include "devices/uart16550.hpp"
 #include "devices/virtio_blk.hpp"
 #include "devices/virtio_mmio.hpp"
+#include "devices/virtio_rng.hpp"
 #include "mmu/address_space.hpp"
 
 namespace {
@@ -1274,6 +1275,58 @@ TEST(DevicesTest, VirtioMmioMultiQueueIndirectDescriptorsAsyncPushAndReset) {
   EXPECT_EQ(dev.Read(kVirtioQueueReady, 4), 0ULL);
   dev.Write(kVirtioQueueSel, 4, 1U);
   EXPECT_EQ(dev.Read(kVirtioQueueReady, 4), 0ULL);
+}
+
+TEST(DevicesTest, VirtioRngFillsWritableChainsAndNotifiesCodePages) {
+  constexpr uint64_t kDramBase = 0x8000'0000ULL;
+  AddressSpace bus(kDramBase, 64ULL * 1024ULL);
+  Plic plic;
+  plic.Write(2ULL * 4ULL, 4, 1ULL);
+  plic.Write(kPlicSEnableBase, 4, 1ULL << 2);
+  plic.Write(kPlicSThreshold, 4, 0ULL);
+
+  std::vector<uint64_t> invalidated_pages;
+  VirtioMmioDevice dev(bus, plic, 2U, std::make_unique<prism::VirtioRngBackend>(),
+                       [&](uint64_t page) { invalidated_pages.push_back(page); });
+
+  EXPECT_EQ(dev.Read(kVirtioDeviceId, 4), prism::VirtioRngBackend::kDeviceIdRng);
+  dev.Write(kVirtioQueueSel, 4, 0U);
+  EXPECT_EQ(dev.Read(kVirtioQueueNumMax, 4), prism::VirtioRngBackend::kQueueNumMax);
+
+  constexpr uint64_t kDescPaddr = kDramBase + 0x0000ULL;
+  constexpr uint64_t kAvailPaddr = kDramBase + 0x1000ULL;
+  constexpr uint64_t kUsedPaddr = kDramBase + 0x2000ULL;
+  constexpr uint64_t kBuf1Paddr = kDramBase + 0x3000ULL;
+  constexpr uint64_t kBuf2Paddr = kDramBase + 0x4000ULL;
+
+  SetupVirtioV2Queue(dev, 8U, kDescPaddr, kAvailPaddr, kUsedPaddr);
+
+  // Mark only page 2 (`kBuf2Paddr`) as a JIT code page and submit a 2-segment
+  // writable chain totaling 64 random bytes.
+  bus.MarkCodePage(kBuf2Paddr);
+  WriteVirtqDesc(bus, kDescPaddr, 0U, kBuf1Paddr, 32U, kVirtqDescFlagNext | kVirtqDescFlagWrite,
+                 1U);
+  WriteVirtqDesc(bus, kDescPaddr, 1U, kBuf2Paddr, 32U, kVirtqDescFlagWrite, 0U);
+  WriteDramU16(bus, kAvailPaddr + 4ULL, 0U);
+  WriteDramU16(bus, kAvailPaddr + 2ULL, 1U);
+  dev.Write(kVirtioQueueNotify, 4, 0U);
+
+  EXPECT_EQ(ReadDramU16(bus, kUsedPaddr + 2ULL), 1U);
+  EXPECT_EQ(ReadDramU32(bus, kUsedPaddr + 8ULL), 64U);
+  EXPECT_TRUE(plic.SeipPending());
+  ASSERT_EQ(invalidated_pages.size(), 1U);
+  EXPECT_EQ(invalidated_pages[0], kBuf2Paddr);
+
+  // Verify the filled 64 bytes are not all zeros (probability 2^-512).
+  uint8_t or_accum = 0U;
+  const uint8_t* p1 = bus.DramHostPtr(kBuf1Paddr, 32U);
+  const uint8_t* p2 = bus.DramHostPtr(kBuf2Paddr, 32U);
+  ASSERT_NE(p1, nullptr);
+  ASSERT_NE(p2, nullptr);
+  for (size_t i = 0U; i < 32U; ++i) {
+    or_accum |= p1[i] | p2[i];
+  }
+  EXPECT_NE(or_accum, 0U);
 }
 
 }  // namespace
