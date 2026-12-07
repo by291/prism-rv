@@ -10,13 +10,14 @@ Living gap tracker comparing `prism-rv` against `qemu-system-riscv64` across per
 
 | # | Workload | `prism-rv` | `QEMU 11.1.4` | Ratio (`prism/qemu`) | Status |
 |---|---|---:|---:|---:|---|
-| P1 | Linux cold boot (`--smp 3`) | 0.910 s (0.898–0.925 s) | 0.725 s (0.707–0.732 s) | **1.25×** | Open |
+| P1 | Linux cold boot (`--smp 3`) | 0.884 s (0.862–0.898 s, loaded host; prev 0.910 s idle) | 0.817 s (0.800–0.830 s, loaded host; prev 0.725 s idle) | **1.08×** (down from 1.25×; pending idle re-bench) | Improved — pending idle re-bench |
 
-### Suspected Performance Bottlenecks
+### Closed / Remaining Performance Bottlenecks
 
-- **P1 (`--smp 3` Linux cold boot, 1.25×):**
-  - `SmpCoordinator::HandleWfiIdle` uses a hard-coded `2 ms` `wait_for` timeout when sibling harts are active, ignoring shorter per-hart `Sstc` `next_timer` deadlines (`sample` shows 47%–58% of wall samples per hart in `wait_for(milliseconds(2))`).
-  - Per-hart private `CodeCache` / `TbCache` causes ~2× duplicate TB compilation (`139,439` TBs on `--smp 3` vs. `71,334` on `--smp 1`), with `asmjit::a64::Assembler::_emit` and per-TB `sys_icache_invalidate` / `pthread_jit_write_protect_np` dominating active compile CPU.
+- **P1 (`--smp 3` Linux cold boot, 1.25× → 1.08× loaded-host preliminary):**
+  - **Closed:** `SmpCoordinator::HandleWfiIdle` now honors each hart's own pending `MTIP`/`Sstc` `STIP` deadline instead of sleeping a flat `2 ms` when sibling harts are active (`f23e767`).
+  - **Closed:** `--smp > 1` now shares a `64 MiB` `CodeCache` and physical TB pool (`SharedTbStore`) with lock-free parallel `CompileToBuffer`, hart-private 3-bank `LocalVaddrCache`, atomic `SAME_PAGE` direct chaining (ARM64 `B` & 4-byte-aligned `x86_64` `jmp+1` `disp32`), and a deadlock-free safepoint flush barrier (`6471c5c`..`af6f1ce`). `boot3 --stats` dropped `tbs_compiled` from `139,439` → **`71,443`** (**−48.8%**, matching `--smp 1`'s `71,334`).
+  - **Remaining (if any after clean idle re-bench):** Remaining ~8% gap on loaded host is expected to stem from `asmjit::a64::Assembler::_emit` codegen overhead + disallowed `CROSS_PAGE` direct chaining in shared SMP mode; re-measure on an idle host first before deciding whether further work is needed.
 
 ### Already At Parity / Ahead (Regression Guardrails)
 
