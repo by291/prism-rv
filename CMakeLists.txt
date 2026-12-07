@@ -260,6 +260,22 @@ target_link_libraries(prism_io
     prism_warnings
 )
 
+# Rootless cross-platform user-mode IPv4 NAT, DHCP, DNS, and TCP `hostfwd` (`lwIP` `NO_SYS=1`).
+add_library(prism_net STATIC
+  src/net/dhcp_server.cpp
+  src/net/net_config.cpp
+  src/net/udp_nat.cpp
+)
+target_link_libraries(prism_net
+  PUBLIC
+    prism_core
+    prism_devices
+    prism_io
+  PRIVATE
+    lwip::lwip
+    prism_warnings
+)
+
 # Full-system QEMU `virt` machine orchestration, JIT/IR engines, and SMP runtime.
 add_library(prism_machine STATIC
   src/machine/execution_engine.cpp
@@ -314,6 +330,7 @@ add_executable(prism_unit_tests
   tests/unit/test_machine_components.cpp
   tests/unit/test_machine_elf.cpp
   tests/unit/test_mmu_tlb.cpp
+  tests/unit/test_net.cpp
   tests/unit/test_reg_alloc.cpp
   tests/unit/test_smp.cpp
   tests/unit/test_translator_tb.cpp
@@ -328,6 +345,7 @@ target_link_libraries(prism_unit_tests PRIVATE
   prism_jit
   prism_loader
   prism_mmu
+  prism_net
   prism_runtime
   prism_warnings
   elfio::elfio
