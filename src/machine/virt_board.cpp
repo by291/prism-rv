@@ -229,6 +229,17 @@ Result<std::unique_ptr<VirtBoard>> VirtBoard::Create(const VirtBoardConfig& cfg)
     }
   }
 
+  // Optionally install VirtIO-net into Slot 3 (`0x1000_4000`, IRQ 4).
+  if (cfg.net_backend != nullptr) {
+    auto net_dev_backend = std::make_unique<VirtioNetBackend>(cfg.net_backend);
+    board->virtio_net_backend_ = net_dev_backend.get();
+    if (const Status st =
+            board->AttachVirtioDevice(virt_map::kVirtioNetSlot, std::move(net_dev_backend));
+        !st.IsOk()) {
+      return st;
+    }
+  }
+
   if (!cfg.disk_path.empty() && !board->virtio_blk_backend_->AttachImage(cfg.disk_path)) {
     return Status::Errorf(ErrorCode::IO_ERROR, "VirtBoard: failed to attach VirtIO disk image '{}'",
                           cfg.disk_path);

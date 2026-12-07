@@ -586,4 +586,40 @@ TEST(MachineComponentsTest, IoEventLoopPostRunsTasksOnLoopThreadAndWakesPoll) {
   EXPECT_FALSE(loop.IsRunning());
 }
 
+TEST(MachineComponentsTest, VirtBoardMountsVirtioNetInSlot3WhenBackendProvided) {
+  class StubNetBackend final : public prism::NetBackend {
+   public:
+    void SetRxCallback(RxFrameCallback) override {}
+    void SendFrame(std::span<const uint8_t>) override {}
+    void Reset() override {}
+  };
+
+  StubNetBackend stub_net;
+  prism::VirtBoardConfig cfg{};
+  cfg.ram_mb = 4;
+  cfg.num_harts = 1U;
+  cfg.isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+  cfg.net_backend = &stub_net;
+
+  auto board_res = prism::VirtBoard::Create(cfg);
+  ASSERT_TRUE(board_res.IsOk()) << board_res.GetStatus().Message();
+  prism::VirtBoard& board = *board_res.Value();
+
+  ASSERT_NE(board.VirtioNetDev(), nullptr);
+  ASSERT_NE(board.VirtioNet(), nullptr);
+
+  uint64_t dev_id = 0ULL;
+  ASSERT_TRUE(
+      board.Bus().ReadPhys(prism::virt_map::VirtioSlotBase(prism::virt_map::kVirtioNetSlot) +
+                               prism::VirtioMmioDevice::kRegDeviceId,
+                           4U, dev_id));
+  EXPECT_EQ(dev_id, prism::VirtioNetBackend::kDeviceIdNet);
+
+  const auto active = board.ActiveVirtioSlots();
+  ASSERT_EQ(active.size(), 1U);
+  EXPECT_EQ(active[0].slot, prism::virt_map::kVirtioNetSlot);
+  EXPECT_EQ(active[0].base, prism::virt_map::VirtioSlotBase(prism::virt_map::kVirtioNetSlot));
+  EXPECT_EQ(active[0].irq, prism::virt_map::VirtioSlotIrq(prism::virt_map::kVirtioNetSlot));
+}
+
 }  // namespace

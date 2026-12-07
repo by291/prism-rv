@@ -290,6 +290,7 @@ target_link_libraries(prism_machine
   PUBLIC
     prism_core
     prism_io
+    prism_net
   PRIVATE
     prism_debug
     prism_devices

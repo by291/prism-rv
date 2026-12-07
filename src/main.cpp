@@ -5,11 +5,13 @@
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <vector>
 
 #include <fmt/format.h>
 #include <CLI/CLI.hpp>
 
 #include "machine/machine.hpp"
+#include "net/net_config.hpp"
 
 int main(int argc, char** argv) {
   CLI::App app{"prism-rv — RISC-V RV64 full-system QEMU-inspired JIT emulator", "prism-rv"};
@@ -17,6 +19,8 @@ int main(int argc, char** argv) {
   prism::MachineConfig cfg;
   std::string exec_mode = "jit";
   std::string console_mode = "auto";
+  std::string net_spec = "none";
+  std::vector<std::string> hostfwd_specs;
 
   app.add_option("--bios", cfg.bios_path,
                  "Path to M-mode firmware (OpenSBI fw_dynamic.bin / fw_jump.bin)")
@@ -49,6 +53,13 @@ int main(int argc, char** argv) {
                  "Console input routing: auto (UART -> VirtIO-console), uart, or virtio")
       ->default_val("auto")
       ->check(CLI::IsMember({"auto", "uart", "virtio"}));
+  auto* net_opt = app.add_option(
+      "--net", net_spec,
+      "Networking mode: none, user, or user,hostfwd=tcp:[bind]:<hport>-[gip]:<gport>");
+  net_opt->default_val("none");
+  app.add_option("--hostfwd", hostfwd_specs,
+                 "Host-to-guest TCP port forward (repeatable): "
+                 "tcp:[bind_addr]:<host_port>-[guest_ip]:<guest_port>");
   app.add_flag("--no-reboot", cfg.no_reboot,
                "Exit cleanly on guest reboot (SiFive Test reset) instead of warm rebooting");
   app.add_flag("--htif", cfg.enable_htif, "Enable HTIF tohost exit handling for riscv-tests");
@@ -85,6 +96,33 @@ int main(int argc, char** argv) {
   } else {
     cfg.console_mode = prism::MachineConfig::ConsoleMode::AUTO;
   }
+
+  bool enable_user_net = false;
+  if (const prism::Status net_st =
+          prism::ParseNetOption(net_spec, enable_user_net, cfg.hostfwd_rules);
+      !net_st.IsOk()) {
+    fmt::print(stderr, "Error: {}\n", net_st.Message());
+    return 1;
+  }
+
+  for (const std::string& spec : hostfwd_specs) {
+    auto rule_res = prism::ParseHostFwdRule(spec);
+    if (!rule_res.IsOk()) {
+      fmt::print(stderr, "Error: {}\n", rule_res.GetStatus().Message());
+      return 1;
+    }
+    cfg.hostfwd_rules.push_back(std::move(rule_res).Value());
+  }
+
+  if (!hostfwd_specs.empty()) {
+    if (net_opt->count() > 0 && !enable_user_net) {
+      fmt::print(stderr, "Error: --hostfwd cannot be combined with --net none\n");
+      return 1;
+    }
+    enable_user_net = true;
+  }
+  cfg.net_mode =
+      enable_user_net ? prism::MachineConfig::NetMode::USER : prism::MachineConfig::NetMode::NONE;
 
   auto machine_res = prism::Machine::Create(cfg);
   if (!machine_res.IsOk()) {

@@ -31,6 +31,7 @@
 #include "machine/io_event_loop.hpp"
 #include "machine/smp_coordinator.hpp"
 #include "machine/virt_board.hpp"
+#include "net/user_net_backend.hpp"
 
 namespace prism {
 namespace {
@@ -97,7 +98,18 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
   machine->logger_->set_pattern("%v");
   machine->ConfigureTracing();
 
-  // 2. Assemble the QEMU `virt` board (DRAM, MMIO devices, disk, and boot images).
+  // 2. Optionally initialize user-mode networking (`lwIP` NAT + eager `hostfwd` bind).
+  if (cfg.net_mode == MachineConfig::NetMode::USER) {
+    UserNetConfig net_cfg{};
+    net_cfg.hostfwd_rules = cfg.hostfwd_rules;
+    auto net_res = UserNetBackend::Create(net_cfg);
+    if (!net_res.IsOk()) {
+      return net_res.GetStatus();
+    }
+    machine->user_net_ = std::move(net_res).Value();
+  }
+
+  // 3. Assemble the QEMU `virt` board (DRAM, MMIO devices, disk, NIC, and boot images).
   VirtBoardConfig board_cfg{};
   board_cfg.ram_mb = cfg.ram_mb;
   board_cfg.num_harts = cfg.num_harts;
@@ -110,6 +122,7 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
   board_cfg.disk_path = cfg.disk_path;
   board_cfg.enable_virtio_rng = cfg.enable_virtio_rng;
   board_cfg.enable_virtio_console = (cfg.console_mode != MachineConfig::ConsoleMode::UART);
+  board_cfg.net_backend = machine->user_net_.get();
   board_cfg.uart_tx_callback = cfg.uart_tx_callback;
   board_cfg.on_poweroff = [raw = machine.get()](int exit_code) {
     if (raw->smp_ != nullptr) {
@@ -146,6 +159,18 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
     return board_res.GetStatus();
   }
   machine->board_ = std::move(board_res).Value();
+
+  if (machine->user_net_ != nullptr) {
+    machine->user_net_->SetRxCallback([raw = machine.get()](std::span<const uint8_t> frame) {
+      VirtioMmioDevice* vnic_dev = raw->board_->VirtioNetDev();
+      VirtioNetBackend* vnic = raw->board_->VirtioNet();
+      if (vnic_dev == nullptr || vnic == nullptr) {
+        return;
+      }
+      vnic_dev->WithLockedAccess(
+          [&](VirtioTransportAccess& access) { vnic->PushRxFrame(frame, access); });
+    });
+  }
 
   // 3. Create the SMP coordinator and portable host async I/O event loop.
   machine->smp_ = std::make_unique<SmpCoordinator>(*machine->board_, machine->isa_, machine->harts_,
@@ -255,6 +280,10 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
 
 uint16_t Machine::GdbBoundPort() const noexcept {
   return gdb_stub_ ? gdb_stub_->BoundPort() : 0U;
+}
+
+std::vector<uint16_t> Machine::BoundHostFwdPorts() const {
+  return user_net_ ? user_net_->BoundHostFwdPorts() : std::vector<uint16_t>{};
 }
 
 Uart16550& Machine::Uart() noexcept {
@@ -450,9 +479,12 @@ void Machine::SyncGdbWatch(bool arm) {
 
 Status Machine::PerformWarmReboot() {
   // All hart worker threads and `IoEventLoop` are guaranteed stopped here, so
-  // we can reset peripherals, reload DRAM + boot images, and reinitialize every
-  // hart cleanly without data races.
+  // we can reset peripherals, tear down active guest NAT flows, reload DRAM +
+  // boot images, and reinitialize every hart cleanly without data races.
   board_->ResetDevices();
+  if (user_net_ != nullptr) {
+    user_net_->Reset();
+  }
 
   if (const Status reload_st = board_->ReloadBootImages(); !reload_st.IsOk()) {
     return reload_st;
@@ -740,8 +772,15 @@ Result<int> Machine::Run() {
           sync_console_size(cols, rows, /*notify_guest=*/true);
         });
 
+    if (user_net_ != nullptr) {
+      user_net_->AttachToEventLoop(*io_loop_);
+    }
+
     const Status io_st = io_loop_->Start();
     if (!io_st.IsOk()) {
+      if (user_net_ != nullptr) {
+        user_net_->DetachFromEventLoop();
+      }
       board_->Rtc().SetAlarmScheduler({}, {});
       console_->DetachFromEventLoop();
     }
@@ -749,10 +788,13 @@ Result<int> Machine::Run() {
   };
 
   auto detach_io_and_stop = [&]() {
-    // Tear down all host I/O watches, RTC timers, and join the I/O thread
-    // strictly BEFORE `PerformWarmReboot()`, `console_session` teardown, or
-    // `VirtBoard` destruction.
+    // Tear down all host I/O watches, networking watches, RTC timers, and join
+    // the I/O thread strictly BEFORE `PerformWarmReboot()`, `console_session`
+    // teardown, or `VirtBoard` destruction.
     SyncGdbWatch(false);
+    if (user_net_ != nullptr) {
+      user_net_->DetachFromEventLoop();
+    }
     board_->Rtc().SetAlarmScheduler({}, {});
     console_->DetachFromEventLoop();
     io_loop_->Stop();

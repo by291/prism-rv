@@ -36,6 +36,7 @@
 #include "core/status.hpp"
 #include "core/types.hpp"
 #include "devices/virt_map.hpp"
+#include "net/net_config.hpp"
 
 namespace spdlog {
 class logger;
@@ -53,6 +54,7 @@ class IoEventLoop;
 class MachineGdbAdapter;
 class SmpCoordinator;
 class Uart16550;
+class UserNetBackend;
 class VirtBoard;
 
 // Configuration parameters controlling `Machine` instantiation and execution.
@@ -78,6 +80,13 @@ struct MachineConfig {
     UART,    // Omit VirtIO-console; keep 100% of stdin/stdout on NS16550A UART.
     VIRTIO,  // Mount VirtIO-console; route all host stdin unconditionally to hvc0.
   } console_mode = ConsoleMode::AUTO;
+
+  enum class NetMode {
+    NONE,  // Omit VirtIO-net (zero extra sockets/timers for bare-metal / xv6 / riscv-tests).
+    USER,  // Mount VirtIO-net (Slot 3) backed by rootless `lwIP` user-mode NAT & `hostfwd`.
+  } net_mode = NetMode::NONE;
+
+  std::vector<HostFwdRule> hostfwd_rules;
 
   bool enable_virtio_rng = true;
   bool no_reboot = false;  // Treat `SifiveTest` reset (`0x7777`) as clean poweroff (`exit 0`).
@@ -129,6 +138,9 @@ class Machine {
   // Returns the bound TCP port of the active GDB stub, or `0` if `--gdb` is disabled.
   uint16_t GdbBoundPort() const noexcept;
 
+  // Returns bound host ports for configured `hostfwd` rules (empty when `--net none`).
+  std::vector<uint16_t> BoundHostFwdPorts() const;
+
   uint32_t HartCount() const noexcept { return static_cast<uint32_t>(harts_.size()); }
   Uart16550& Uart() noexcept;
   const CpuState& Cpu(uint32_t hart_id = 0U) const noexcept;
@@ -156,8 +168,10 @@ class Machine {
   std::mutex mmio_amo_mutex_;
 
   // Destruction order is exact reverse of declaration:
-  // `gdb_stub_` -> `gdb_adapter_` -> `io_loop_` -> `smp_` -> `harts_` -> `board_` -> `console_`.
+  // `gdb_stub_` -> `gdb_adapter_` -> `io_loop_` -> `smp_` -> `harts_` -> `board_` -> `user_net_` ->
+  // `console_`.
   std::unique_ptr<HostConsole> console_;
+  std::unique_ptr<UserNetBackend> user_net_;
   std::unique_ptr<VirtBoard> board_;
   std::vector<std::unique_ptr<HartContext>> harts_;
   std::unique_ptr<SmpCoordinator> smp_;
