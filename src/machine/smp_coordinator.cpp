@@ -18,6 +18,7 @@
 
 #include "core/csr.hpp"
 #include "core/isa_config.hpp"
+#include "jit/shared_tb_store.hpp"
 #include "machine/execution_engine.hpp"
 #include "machine/hart_context.hpp"
 #include "machine/host_console.hpp"
@@ -75,6 +76,13 @@ void SmpCoordinator::PrepareForReboot() {
   worker_error_ = Status::Ok();
   sleeping_harts_ = 0;
   hart_next_timer_.fill(std::numeric_limits<uint64_t>::max());
+
+  {
+    std::lock_guard<std::mutex> lock(safepoint_mu_);
+    safepoint_requested_.store(false, std::memory_order_release);
+    total_active_harts_ = static_cast<uint32_t>(harts_.size());
+    parked_harts_ = 0U;
+  }
 }
 
 void SmpCoordinator::RequestStop(int exit_code) {
@@ -156,9 +164,18 @@ void SmpCoordinator::ShootdownRemoteWriteTags(uint32_t self_hart_id) {
 
 void SmpCoordinator::BroadcastCodePageWrite(uint64_t paddr, int32_t origin_hart_id) {
   const uint64_t page_base = paddr & ~kPageMask;
-  const uint32_t mask = board_.Bus().CodePageHartMask(page_base);
+  uint32_t mask = board_.Bus().CodePageHartMask(page_base);
   if (mask == 0U) {
     return;
+  }
+
+  if (shared_store_ != nullptr) {
+    // Invalidate all shared TBs spanning `page_base` FIRST (unconditionally
+    // advancing `SmcWriteSeq()` and clearing `kSharedCodePageBit`), then re-load
+    // the per-hart mask so any sibling hart that marked `page_base` just before
+    // invalidation is guaranteed to receive its pending `LocalVaddrCache` flush.
+    (void)shared_store_->InvalidatePhysPage(page_base);
+    mask = board_.Bus().CodePageHartMask(page_base);
   }
 
   for (const auto& hart : harts_) {
@@ -215,6 +232,87 @@ void SmpCoordinator::FlushAllHartJit(HartContext& hart) {
     hart.engine->FlushAll(hart);
   }
   board_.Bus().ClearAllCodePages(hart.hart_id);
+}
+
+void SmpCoordinator::CheckSafepoint() {
+  if (!safepoint_requested_.load(std::memory_order_acquire)) {
+    return;
+  }
+
+  std::unique_lock<std::mutex> lock(safepoint_mu_);
+  if (!safepoint_requested_.load(std::memory_order_relaxed)) {
+    return;
+  }
+
+  ++parked_harts_;
+  safepoint_cv_.notify_all();
+  safepoint_cv_.wait(lock,
+                     [this]() { return !safepoint_requested_.load(std::memory_order_relaxed); });
+  --parked_harts_;
+}
+
+void SmpCoordinator::EnterWfiSafepoint() {
+  std::lock_guard<std::mutex> lock(safepoint_mu_);
+  ++parked_harts_;
+  safepoint_cv_.notify_all();
+}
+
+void SmpCoordinator::LeaveWfiSafepoint() {
+  std::unique_lock<std::mutex> lock(safepoint_mu_);
+  safepoint_cv_.wait(lock,
+                     [this]() { return !safepoint_requested_.load(std::memory_order_relaxed); });
+  --parked_harts_;
+}
+
+void SmpCoordinator::MarkHartExited() {
+  std::lock_guard<std::mutex> lock(safepoint_mu_);
+  if (total_active_harts_ > 0U) {
+    --total_active_harts_;
+  }
+  safepoint_cv_.notify_all();
+}
+
+bool SmpCoordinator::RunAtSafepoint(const std::function<void()>& action) {
+  std::unique_lock<std::mutex> lock(safepoint_mu_);
+
+  if (safepoint_requested_.load(std::memory_order_relaxed)) {
+    // Another hart is already leading a safepoint flush: park as a follower
+    // until the leader completes so we never double-flush.
+    ++parked_harts_;
+    safepoint_cv_.notify_all();
+    safepoint_cv_.wait(lock,
+                       [this]() { return !safepoint_requested_.load(std::memory_order_relaxed); });
+    --parked_harts_;
+    return false;
+  }
+
+  // Become the safepoint leader and wait until every active sibling hart is
+  // parked in `CheckSafepoint`, `WFI`, or as a follower (or has exited).
+  safepoint_requested_.store(true, std::memory_order_release);
+  ++parked_harts_;
+  safepoint_cv_.wait(lock, [this]() { return parked_harts_ >= total_active_harts_; });
+
+  if (action) {
+    action();
+  }
+
+  safepoint_requested_.store(false, std::memory_order_release);
+  --parked_harts_;
+  safepoint_cv_.notify_all();
+  return true;
+}
+
+void SmpCoordinator::RequestSharedFlush() {
+  if (shared_store_ == nullptr) {
+    return;
+  }
+
+  (void)RunAtSafepoint([this]() {
+    shared_store_->FlushAll();
+    for (const auto& hart : harts_) {
+      board_.Bus().ClearAllCodePages(hart->hart_id);
+    }
+  });
 }
 
 bool SmpCoordinator::ComputeNextTimerDeadline(HartContext& hart,
@@ -306,7 +404,17 @@ WfiOutcome SmpCoordinator::HandleWfiIdle(HartContext& hart,
     return false;
   };
 
+  // Count this hart as parked for global safepoints BEFORE acquiring `wake_mu_`
+  // and leave the safepoint AFTER releasing `wake_mu_`, keeping `safepoint_mu_`
+  // and `wake_mu_` 100% disjoint (mathematically deadlock-free).
+  struct WfiSafepointGuard {
+    SmpCoordinator& self;
+    explicit WfiSafepointGuard(SmpCoordinator& s) : self(s) { self.EnterWfiSafepoint(); }
+    ~WfiSafepointGuard() { self.LeaveWfiSafepoint(); }
+  };
+
   {
+    WfiSafepointGuard safepoint_guard(*this);
     std::unique_lock<std::mutex> lock(wake_mu_);
     hart_next_timer_[hart.hart_id] = next_timer;
     ++sleeping_harts_;

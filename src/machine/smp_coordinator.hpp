@@ -38,6 +38,7 @@ namespace prism {
 struct HartContext;
 class HostConsole;
 class IsaConfig;
+class SharedTbStore;
 class VirtBoard;
 
 // Outcome of one `WFI` idle pass on a hart.
@@ -55,6 +56,9 @@ class SmpCoordinator {
 
   SmpCoordinator(const SmpCoordinator&) = delete;
   SmpCoordinator& operator=(const SmpCoordinator&) = delete;
+
+  // Attaches the machine-owned `SharedTbStore` used when `--smp > 1`.
+  void AttachSharedTbStore(SharedTbStore* shared_store) noexcept { shared_store_ = shared_store; }
 
   // Resets all per-run stop, reboot, error, counter, and WFI coordination state.
   void ResetRunState();
@@ -105,6 +109,16 @@ class SmpCoordinator {
   void InvalidateHartCodePage(HartContext& hart, uint64_t page_base);
   void FlushAllHartJit(HartContext& hart);
 
+  // Deadlock-free global safepoint barrier for shared `CodeCache` resets.
+  // `safepoint_mu_` is NEVER nested with `wake_mu_` or `SharedTbStore::mu_`.
+  bool SafepointRequested() const noexcept {
+    return safepoint_requested_.load(std::memory_order_acquire);
+  }
+  void CheckSafepoint();
+  void MarkHartExited();
+  bool RunAtSafepoint(const std::function<void()>& action);
+  void RequestSharedFlush();
+
   // Unified single-hart and multi-hart `WFI` idle handler backed by `wake_cv_`.
   // `has_external_wake_sources` reports whether host I/O sources (such as open
   // stdin, GDB, or async VirtIO sockets) can still wake an idle guest with no
@@ -118,16 +132,28 @@ class SmpCoordinator {
   // `hart`. Returns `true` if a deadline is already `<= mtime` (immediate wake).
   bool ComputeNextTimerDeadline(HartContext& hart, uint64_t& next_timer_out) const noexcept;
 
+  // Marks/unmarks a hart sleeping inside `HandleWfiIdle` as parked for global
+  // safepoints without ever nesting `safepoint_mu_` with `wake_mu_`.
+  void EnterWfiSafepoint();
+  void LeaveWfiSafepoint();
+
   VirtBoard& board_;
   const IsaConfig& isa_;
   std::vector<std::unique_ptr<HartContext>>& harts_;
   HostConsole& console_;
   std::shared_ptr<spdlog::logger> logger_;
+  SharedTbStore* shared_store_ = nullptr;
 
   std::mutex wake_mu_;
   std::condition_variable wake_cv_;
   uint32_t sleeping_harts_ = 0;
   std::array<uint64_t, virt_map::kMaxHarts> hart_next_timer_{};
+
+  std::mutex safepoint_mu_;
+  std::condition_variable safepoint_cv_;
+  std::atomic<bool> safepoint_requested_{false};
+  uint32_t total_active_harts_ = 0;
+  uint32_t parked_harts_ = 0;
 
   std::atomic<bool> stop_requested_{false};
   std::atomic<bool> reboot_requested_{false};

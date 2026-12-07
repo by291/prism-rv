@@ -684,4 +684,239 @@ TEST(SmpTest, Hart0WfiPollsStdinWhileSiblingHartRemainsActive) {
   EXPECT_EQ(received, static_cast<uint64_t>('Z'));
 }
 
+TEST(SmpTest, SharedTinyCodeCacheSafepointFlushWfiAndSmcStress) {
+  if (!prism::HostHasJitBackend()) {
+    GTEST_SKIP() << "Host JIT backend not available";
+  }
+
+  constexpr Addr kSmcPage = 0x8000'4000ULL;
+  constexpr Addr kStressPagesBase = 0x8001'0000ULL;
+  constexpr uint32_t kNumPages = 64U;
+  constexpr uint32_t kBlocksPerPage = 16U;
+  constexpr uint32_t kNumRounds = 3U;
+  constexpr size_t kTinySharedCacheBytes = 64ULL * 1024ULL;
+
+  // Build 64 contiguous 4 KiB pages (`256 KiB` total) containing 1024 distinct
+  // TBs with same-page direct jumps (`jal x0, +8` between 16-byte blocks) so
+  // 4 concurrent harts repeatedly overflow the 64 KiB shared `CodeCache` and
+  // exercise atomic same-page chaining + global safepoint flushes.
+  constexpr size_t kWordsPerPage = 1024U;
+  std::vector<uint32_t> stress_pages(kNumPages * kWordsPerPage, EncodeNop());
+  for (uint32_t p = 0; p < kNumPages; ++p) {
+    const size_t page_base = static_cast<size_t>(p) * kWordsPerPage;
+    for (uint32_t b = 0; b < kBlocksPerPage; ++b) {
+      const size_t blk = page_base + static_cast<size_t>(b) * 4U;
+      stress_pages[blk + 0U] = EncodeAddi(1, 10, 10);    // addi a0, a0, 1
+      if (b + 1U < kBlocksPerPage) {
+        stress_pages[blk + 1U] = EncodeAddi(1, 31, 31);  // addi t6, t6, 1
+        stress_pages[blk + 2U] = EncodeJal(8, 0);        // jal x0, +8 (next block on same page)
+      } else {
+        stress_pages[blk + 1U] = EncodeJalr(0, 1, 0);    // jalr x0, ra, 0 (ret)
+      }
+    }
+  }
+
+  // Dedicated SMC page: initially returns `1`, patched live by Hart 0 to return `7`.
+  const uint32_t kPatchedAddiInsn = EncodeAddi(7, 0, 10);  // addi a0, x0, 7
+  std::vector<uint32_t> smc_page = {
+      EncodeAddi(1, 0, 10),                                // addi a0, x0, 1
+      EncodeJalr(0, 1, 0),                                 // ret
+  };
+
+  // Main multi-hart stress driver at `kCodeBase`.
+  // Data layout at `kDataBase`:
+  //   +0x00: smc_ready (0 -> 1 after Hart 0 patches `kSmcPage`)
+  //   +0x08: workers_done (0..4)
+  //   +0x10..+0x28: hart_sum[0..3]
+  //   +0x30..+0x48: hart_smc_val[0..3]
+  //   +0x50: pre_smc_barrier (0..3)
+  std::vector<uint32_t> code;
+  EmitLoadAddr32(code, 8, static_cast<uint32_t>(kDataBase));            // s0 = kDataBase
+  code.push_back(EncodeCsrrs(9, prism::csr::kMhartid, 0));              // s1 = mhartid
+  EmitLoadAddr32(code, 18, static_cast<uint32_t>(kStressPagesBase));    // s2 = kStressPagesBase
+  EmitLoadAddr32(code, 19, static_cast<uint32_t>(kSmcPage));            // s3 = kSmcPage
+  code.push_back(EncodeAddi(0, 0, 22));                                 // s6 = 0 (sum)
+  code.push_back(EncodeAddi(static_cast<int32_t>(kNumPages), 0, 23));   // s7 = 64
+  code.push_back(EncodeAddi(static_cast<int32_t>(kNumRounds), 0, 24));  // s8 = 3
+
+  // If `mhartid == 3`, branch to `hart3_wfi` (sleeps in WFI across safepoints).
+  code.push_back(EncodeAddi(3, 0, 5));  // t0 = 3
+  const size_t beq_hart3_idx = code.size();
+  code.push_back(0);                    // Patched: `beq s1, t0, hart3_wfi`
+
+  // Harts 0, 1, 2: first invoke `kSmcPage` before patching so all 3 harts cache
+  // the original TB in `SharedTbStore` and their `LocalVaddrCache`.
+  code.push_back(EncodeJalr(0, 19, 1));   // jalr ra, s3, 0
+  code.push_back(EncodeAdd(22, 22, 10));  // s6 += a0 (+1)
+  code.push_back(EncodeAddi(0, 0, 20));   // s4 = 0 (round)
+
+  const size_t round_loop_idx = code.size();
+  code.push_back(EncodeAddi(0, 0, 21));  // s5 = 0 (page)
+
+  const size_t page_loop_idx = code.size();
+  code.push_back(EncodeSlli(12U, 21, 5));  // t0 = s5 << 12
+  code.push_back(EncodeAdd(5, 18, 5));     // t0 = s2 + (s5 << 12)
+  code.push_back(EncodeAddi(0, 0, 10));    // a0 = 0
+  code.push_back(EncodeJalr(0, 5, 1));     // jalr ra, t0, 0
+  code.push_back(EncodeAdd(22, 22, 10));   // s6 += a0 (+16)
+  code.push_back(EncodeAddi(1, 21, 21));   // s5 += 1
+  code.push_back(EncodeBne(static_cast<int32_t>((page_loop_idx - code.size()) * 4), 23, 21));
+
+  // After round 0, warm `kSmcPage` into `SharedTbStore` + each hart's
+  // `LocalVaddrCache` (in case round 0's 64 KiB flushes evicted it), synchronize
+  // Harts 0..2, and perform live cross-hart SMC on `kSmcPage`.
+  const size_t bne_skip_smc_idx = code.size();
+  code.push_back(0);                                          // Patched: `bne s4, x0, after_smc`
+
+  code.push_back(EncodeJalr(0, 19, 1));                       // Warm `kSmcPage` right before SMC
+  code.push_back(EncodeAddi(1, 0, 6));                        // t1 = 1
+  code.push_back(EncodeAddi(0x50, 8, 7));                     // t2 = &pre_smc_barrier
+  code.push_back(EncodeAmo(0x00U, true, true, 6, 7, 3U, 0));  // pre_smc_barrier++
+  code.push_back(EncodeAddi(3, 0, 28));                       // t3 = 3
+  const size_t wait_pre_smc_idx = code.size();
+  code.push_back(EncodeLd(0x50, 8, 29));                      // t4 = pre_smc_barrier
+  code.push_back(EncodeBne(static_cast<int32_t>((wait_pre_smc_idx - code.size()) * 4), 28, 29));
+
+  const size_t bne_not_hart0_smc_idx = code.size();
+  code.push_back(0);  // Patched: `bne s1, x0, wait_smc_ready`
+
+  // Hart 0 patches `kSmcPage[0]` to `addi a0, x0, 7` and publishes `smc_ready = 1`.
+  EmitLoadAddr32(code, 28, kPatchedAddiInsn);
+  code.push_back(EncodeSw(0, 28, 19));  // *(uint32_t*)kSmcPage = addi a0, x0, 7
+  code.push_back(EncodeFenceRwRw());
+  code.push_back(EncodeSd(0, 6, 8));    // smc_ready = 1
+  const size_t jal_call_smc_idx = code.size();
+  code.push_back(0);                    // Patched: `jal x0, call_smc`
+
+  // Harts 1 & 2 wait for `smc_ready != 0`.
+  const size_t wait_smc_ready_idx = code.size();
+  code.push_back(EncodeLd(0, 8, 29));
+  code.push_back(EncodeBeq(static_cast<int32_t>((wait_smc_ready_idx - code.size()) * 4), 0, 29));
+  code.push_back(EncodeFenceRwRw());
+
+  // All 3 harts invoke patched `kSmcPage` and record `hart_smc_val[mhartid]`.
+  const size_t call_smc_idx = code.size();
+  code.push_back(EncodeJalr(0, 19, 1));   // jalr ra, s3, 0
+  code.push_back(EncodeSlli(3U, 9, 5));   // t0 = mhartid * 8
+  code.push_back(EncodeAdd(5, 8, 5));     // t0 = kDataBase + mhartid * 8
+  code.push_back(EncodeSd(0x30, 10, 5));  // hart_smc_val[mhartid] = a0
+
+  const size_t after_smc_idx = code.size();
+  code.push_back(EncodeAddi(1, 20, 20));  // s4 += 1
+  code.push_back(EncodeBne(static_cast<int32_t>((round_loop_idx - code.size()) * 4), 24, 20));
+
+  // Store `hart_sum[mhartid]` and increment `workers_done`.
+  code.push_back(EncodeSlli(3U, 9, 5));
+  code.push_back(EncodeAdd(5, 8, 5));
+  code.push_back(EncodeSd(0x10, 22, 5));  // hart_sum[mhartid] = s6
+  code.push_back(EncodeAddi(1, 0, 6));
+  code.push_back(EncodeAddi(8, 8, 7));    // t2 = &workers_done
+  code.push_back(EncodeAmo(0x00U, true, true, 6, 7, 3U, 0));
+
+  const size_t bne_worker_park_idx = code.size();
+  code.push_back(0);  // Patched: `bne s1, x0, park_wfi`
+
+  // Hart 0 waits for Harts 0..2 (`workers_done == 3`), wakes Hart 3 via CLINT
+  // MSIP[3], waits for `workers_done == 4`, and triggers `SifiveTest` poweroff.
+  code.push_back(EncodeAddi(3, 0, 28));
+  const size_t wait_3_done_idx = code.size();
+  code.push_back(EncodeLd(8, 8, 29));
+  code.push_back(EncodeBne(static_cast<int32_t>((wait_3_done_idx - code.size()) * 4), 28, 29));
+
+  EmitLoadAddr32(code, 28, static_cast<uint32_t>(prism::Clint::kBaseAddr + 12ULL));
+  code.push_back(EncodeSw(0, 6, 28));  // MSIP[3] = 1
+
+  code.push_back(EncodeAddi(4, 0, 28));
+  const size_t wait_4_done_idx = code.size();
+  code.push_back(EncodeLd(8, 8, 29));
+  code.push_back(EncodeBne(static_cast<int32_t>((wait_4_done_idx - code.size()) * 4), 28, 29));
+
+  EmitSifivePoweroffPass(code, 30, 31);
+
+  // Hart 3: enable `mie.MSIE`, sleep in `WFI` while Harts 0..2 run repeated
+  // safepoint flushes, then wake on MSIP[3], verify patched `kSmcPage`, run
+  // one pass over all 64 pages, record results, and signal `workers_done`.
+  const size_t hart3_wfi_idx = code.size();
+  code.push_back(EncodeAddi(8, 0, 5));                  // t0 = mie.MSIE (bit 3)
+  code.push_back(EncodeCsrrs(0, prism::csr::kMie, 5));  // mie |= MSIE
+  EmitLoadAddr32(code, 28, static_cast<uint32_t>(prism::Clint::kBaseAddr + 12ULL));
+  const size_t hart3_sleep_idx = code.size();
+  code.push_back(EncodeWfi());
+  code.push_back(EncodeI(0, 28, 2U, 29, 0x03U));  // lw t4, 0(t3) (MSIP[3])
+  code.push_back(EncodeBeq(static_cast<int32_t>((hart3_sleep_idx - code.size()) * 4), 0, 29));
+  code.push_back(EncodeSw(0, 0, 28));             // MSIP[3] = 0
+  code.push_back(EncodeFenceRwRw());
+
+  // Call patched `kSmcPage` -> `hart_smc_val[3]`.
+  code.push_back(EncodeJalr(0, 19, 1));
+  code.push_back(EncodeSd(0x48, 10, 8));
+
+  // Execute 1 pass across all 64 pages -> `hart_sum[3]`.
+  code.push_back(EncodeAddi(0, 0, 21));
+  const size_t hart3_page_loop_idx = code.size();
+  code.push_back(EncodeSlli(12U, 21, 5));
+  code.push_back(EncodeAdd(5, 18, 5));
+  code.push_back(EncodeAddi(0, 0, 10));
+  code.push_back(EncodeJalr(0, 5, 1));
+  code.push_back(EncodeAdd(22, 22, 10));
+  code.push_back(EncodeAddi(1, 21, 21));
+  code.push_back(EncodeBne(static_cast<int32_t>((hart3_page_loop_idx - code.size()) * 4), 23, 21));
+
+  code.push_back(EncodeSd(0x28, 22, 8));  // hart_sum[3] = s6
+  code.push_back(EncodeAddi(1, 0, 6));
+  code.push_back(EncodeAddi(8, 8, 7));
+  code.push_back(EncodeAmo(0x00U, true, true, 6, 7, 3U, 0));  // workers_done++
+
+  // Park non-primary harts in `WFI` until Hart 0 shuts down the machine.
+  const size_t park_wfi_idx = code.size();
+  code.push_back(EncodeWfi());
+  code.push_back(EncodeJal(-4, 0));
+
+  // Patch forward branches.
+  code[beq_hart3_idx] = EncodeBeq(static_cast<int32_t>((hart3_wfi_idx - beq_hart3_idx) * 4), 5, 9);
+  code[bne_skip_smc_idx] =
+      EncodeBne(static_cast<int32_t>((after_smc_idx - bne_skip_smc_idx) * 4), 0, 20);
+  code[bne_not_hart0_smc_idx] =
+      EncodeBne(static_cast<int32_t>((wait_smc_ready_idx - bne_not_hart0_smc_idx) * 4), 0, 9);
+  code[jal_call_smc_idx] =
+      EncodeJal(static_cast<int32_t>((call_smc_idx - jal_call_smc_idx) * 4), 0);
+  code[bne_worker_park_idx] =
+      EncodeBne(static_cast<int32_t>((park_wfi_idx - bne_worker_park_idx) * 4), 0, 9);
+
+  TempElfFile elf("shared_tiny_cache_stress", kCodeBase,
+                  {{kCodeBase, code}, {kSmcPage, smc_page}, {kStressPagesBase, stress_pages}});
+
+  MachineConfig cfg{};
+  cfg.kernel_path = elf.Path();
+  cfg.ram_mb = 8;
+  cfg.num_harts = 4;
+  cfg.exec_mode = MachineConfig::ExecMode::JIT;
+  cfg.enable_stdin = false;
+  cfg.shared_code_cache_bytes = kTinySharedCacheBytes;
+
+  auto machine_res = Machine::Create(cfg);
+  ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
+  auto machine = std::move(machine_res).Value();
+
+  auto rc = machine->Run();
+  ASSERT_TRUE(rc.IsOk()) << rc.GetStatus().Message();
+  EXPECT_EQ(rc.Value(), 0);
+
+  // Verify repeated safepoint flushes and live cross-hart SMC invalidation ran.
+  EXPECT_GE(machine->Stats().code_cache_flushes, 2ULL);
+  EXPECT_GE(machine->Stats().page_invalidations, 1ULL);
+
+  // Verify exact deterministic results for all 4 harts.
+  const uint64_t expected_worker_sum = 1ULL + uint64_t{kNumRounds} * kNumPages * kBlocksPerPage;
+  const uint64_t expected_hart3_sum = uint64_t{kNumPages} * kBlocksPerPage;
+  for (uint32_t h = 0; h < 4U; ++h) {
+    uint64_t sum = 0;
+    uint64_t smc_val = 0;
+    ASSERT_TRUE(machine->Bus().ReadPhys(kDataBase + 0x10ULL + h * 8ULL, 8, sum));
+    ASSERT_TRUE(machine->Bus().ReadPhys(kDataBase + 0x30ULL + h * 8ULL, 8, smc_val));
+    EXPECT_EQ(sum, (h < 3U) ? expected_worker_sum : expected_hart3_sum) << "hart " << h;
+    EXPECT_EQ(smc_val, 7ULL) << "hart " << h;
+  }
+}
+
 }  // namespace

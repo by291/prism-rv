@@ -53,6 +53,7 @@ struct HartContext;
 class HostConsole;
 class IoEventLoop;
 class MachineGdbAdapter;
+class SharedTbStore;
 class SmpCoordinator;
 class Uart16550;
 class UserNetBackend;
@@ -111,6 +112,7 @@ struct MachineConfig {
   // match production CLI behavior).
   bool enable_stdin = true;
   uint64_t insns_per_tick = 1;
+  size_t shared_code_cache_bytes = 0;  // 0 selects `SharedTbStore::kDefaultCapacityBytes` (64 MiB).
   std::function<void(uint8_t)> uart_tx_callback;
 };
 
@@ -120,9 +122,9 @@ class Machine {
   static constexpr uint64_t kDramBase = virt_map::kDramBase;
   static constexpr uint32_t kMaxHarts = virt_map::kMaxHarts;
 
-  // Per-hart JIT code cache in SMP mode (32 MiB accommodates a full Linux
-  // kernel + BusyBox working set per hart without code-cache thrashing).
-  static constexpr size_t kSmpCodeCacheBytes = 32ULL * 1024ULL * 1024ULL;
+  // Default shared JIT code cache in SMP mode (`64 MiB`, matching QEMU's
+  // `ram_size / 4` sizing for 256 MiB guests while staying inside ARM64 `±128 MiB` `B` range).
+  static constexpr size_t kSmpCodeCacheBytes = 64ULL * 1024ULL * 1024ULL;
 
   static Result<std::unique_ptr<Machine>> Create(const MachineConfig& cfg);
   ~Machine();
@@ -170,11 +172,12 @@ class Machine {
   std::mutex mmio_amo_mutex_;
 
   // Destruction order is exact reverse of declaration:
-  // `gdb_stub_` -> `gdb_adapter_` -> `io_loop_` -> `smp_` -> `harts_` -> `board_` -> `user_net_` ->
-  // `console_`.
+  // `gdb_stub_` -> `gdb_adapter_` -> `io_loop_` -> `smp_` -> `harts_` ->
+  // `shared_tb_store_` -> `board_` -> `user_net_` -> `console_`.
   std::unique_ptr<HostConsole> console_;
   std::unique_ptr<UserNetBackend> user_net_;
   std::unique_ptr<VirtBoard> board_;
+  std::unique_ptr<SharedTbStore> shared_tb_store_;
   std::vector<std::unique_ptr<HartContext>> harts_;
   std::unique_ptr<SmpCoordinator> smp_;
   std::unique_ptr<IoEventLoop> io_loop_;

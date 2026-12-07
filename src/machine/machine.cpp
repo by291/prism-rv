@@ -24,6 +24,7 @@
 #include "core/trap.hpp"
 #include "debug/gdb_stub.hpp"
 #include "debug/gdb_target.hpp"
+#include "jit/shared_tb_store.hpp"
 #include "machine/execution_engine.hpp"
 #include "machine/gdb_adapter.hpp"
 #include "machine/hart_context.hpp"
@@ -183,9 +184,22 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
   }
   machine->io_loop_ = std::move(io_loop_res).Value();
 
-  // 4. Construct per-hart contexts, pluggable execution engines, and runtime hooks.
+  // 4. Construct shared SMP `CodeCache` (when `--smp > 1`), per-hart contexts,
+  //    pluggable execution engines, and runtime hooks.
   const bool smp_mode = (cfg.num_harts > 1U);
   const VirtBootInfo& boot = machine->board_->BootInfo();
+
+  if (smp_mode && cfg.exec_mode == MachineConfig::ExecMode::JIT) {
+    const size_t shared_bytes =
+        (cfg.shared_code_cache_bytes > 0U) ? cfg.shared_code_cache_bytes : kSmpCodeCacheBytes;
+    auto shared_res = CreateSharedTbStore(shared_bytes, machine->board_->Bus(), machine->helpers_,
+                                          cfg.enable_inline_stats);
+    if (!shared_res.IsOk()) {
+      return shared_res.GetStatus();
+    }
+    machine->shared_tb_store_ = std::move(shared_res).Value();
+    machine->smp_->AttachSharedTbStore(machine->shared_tb_store_.get());
+  }
 
   ExecutionOptions exec_opts{};
   exec_opts.dump_ir = cfg.dump_ir;
@@ -193,11 +207,14 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
   exec_opts.trace_tb = machine->trace_tb_;
   exec_opts.trace_trap = machine->trace_trap_;
   exec_opts.enable_inline_stats = cfg.enable_inline_stats;
-  exec_opts.code_cache_bytes = smp_mode ? kSmpCodeCacheBytes : 0U;
+  exec_opts.code_cache_bytes = 0U;
   exec_opts.logger = machine->logger_;
 
   ExecutionCallbacks exec_cbs{};
   exec_cbs.should_stop = [raw = machine.get()]() { return raw->smp_->ShouldStop(); };
+  exec_cbs.safepoint_requested = [raw = machine.get()]() {
+    return raw->smp_->SafepointRequested();
+  };
   exec_cbs.drain_pending_smc = [raw = machine.get()](HartContext& h) {
     raw->smp_->DrainPendingSmc(h);
   };
@@ -206,6 +223,9 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
   };
   exec_cbs.clear_all_code_pages = [raw = machine.get()](HartContext& h) {
     raw->board_->Bus().ClearAllCodePages(h.hart_id);
+  };
+  exec_cbs.request_shared_flush = [raw = machine.get()](HartContext&) {
+    raw->smp_->RequestSharedFlush();
   };
 
   machine->harts_.reserve(cfg.num_harts);
@@ -218,8 +238,9 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
                                               machine->board_->Bus(), code_page_cb, smp_mode);
 
     if (cfg.exec_mode == MachineConfig::ExecMode::JIT) {
-      auto eng_res = CreateJitExecutionEngine(*hart, machine->isa_, machine->board_->Bus(),
-                                              machine->helpers_, exec_opts, exec_cbs);
+      auto eng_res =
+          CreateJitExecutionEngine(*hart, machine->isa_, machine->board_->Bus(), machine->helpers_,
+                                   exec_opts, exec_cbs, machine->shared_tb_store_.get());
       if (!eng_res.IsOk()) {
         return eng_res.GetStatus();
       }
@@ -491,6 +512,12 @@ Status Machine::PerformWarmReboot() {
     return reload_st;
   }
 
+  // All worker threads are joined here, so resetting the shared `CodeCache`
+  // directly is race-free before reinitializing each hart's local cache.
+  if (shared_tb_store_ != nullptr) {
+    shared_tb_store_->FlushAll();
+  }
+
   const VirtBootInfo& boot = board_->BootInfo();
   for (auto& hart : harts_) {
     smp_->FlushAllHartJit(*hart);
@@ -541,6 +568,16 @@ Status Machine::PerformWarmReboot() {
 }
 
 Status Machine::RunHartLoop(HartContext& hart, bool is_primary, bool initial_gdb_wait) {
+  // Always deregister this hart from the global safepoint barrier on ANY exit
+  // path (normal shutdown, WFI halt, or error) so a sibling hart leading a
+  // shared `CodeCache` flush can never stall waiting for an exited worker.
+  struct HartExitGuard {
+    SmpCoordinator& smp;
+    explicit HartExitGuard(SmpCoordinator& s) : smp(s) {}
+    ~HartExitGuard() { smp.MarkHartExited(); }
+  };
+  HartExitGuard exit_guard(*smp_);
+
   int exit_code = 0;
   const uint64_t base_slice_budget =
       (cfg_.enable_htif && board_->BootInfo().tohost_addr.has_value()) ? kHtifSliceBudget
@@ -588,6 +625,7 @@ Status Machine::RunHartLoop(HartContext& hart, bool is_primary, bool initial_gdb
       break;
     }
 
+    smp_->CheckSafepoint();
     smp_->DrainPendingSmc(hart);
 
     // Primary-hart GDB session servicing (Ctrl-C polling, step, continue, kill).
@@ -699,6 +737,10 @@ Status Machine::RunHartLoop(HartContext& hart, bool is_primary, bool initial_gdb
       smp_->RequestStop(1);
       return slice_res.GetStatus();
     }
+
+    // Park immediately if a sibling hart requested a shared `CodeCache` flush
+    // while this hart was exiting `RunSlice`.
+    smp_->CheckSafepoint();
 
     if (SyncAfterSlice(hart, slice_res.Value().max_expected_insns, exit_code)) {
       if (is_primary && gdb_stub_ != nullptr && should_notify_gdb_exit()) {
@@ -862,7 +904,7 @@ Result<int> Machine::Run() {
   const auto t_end = std::chrono::steady_clock::now();
   wall_seconds_ = std::chrono::duration<double>(t_end - t_start).count();
 
-  // Aggregate execution statistics across all harts.
+  // Aggregate execution statistics across all harts (plus shared SMP store counters).
   stats_ = ExecStats{};
   for (const auto& hart : harts_) {
     stats_.guest_insns += hart->stats.guest_insns;
@@ -873,6 +915,11 @@ Result<int> Machine::Run() {
     stats_.indirect_cache_hits += hart->stats.indirect_cache_hits;
     stats_.code_cache_flushes += hart->stats.code_cache_flushes;
     stats_.page_invalidations += hart->stats.page_invalidations;
+  }
+  if (shared_tb_store_ != nullptr) {
+    stats_.direct_chain_hits += shared_tb_store_->ChainCount();
+    stats_.code_cache_flushes += shared_tb_store_->FlushCount();
+    stats_.page_invalidations += shared_tb_store_->PageInvalidationCount();
   }
 
   if (cfg_.print_stats) {

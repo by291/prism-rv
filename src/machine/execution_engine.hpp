@@ -35,6 +35,7 @@ class AddressSpace;
 struct HartContext;
 class IsaConfig;
 struct RuntimeHelperTable;
+class SharedTbStore;
 struct TrapCause;
 
 // Configuration options shared by JIT and IR-interpreter execution engines.
@@ -52,9 +53,11 @@ struct ExecutionOptions {
 // coupling the execution engine directly to board or SMP internals.
 struct ExecutionCallbacks {
   std::function<bool()> should_stop;
+  std::function<bool()> safepoint_requested;
   std::function<void(HartContext&)> drain_pending_smc;
   std::function<void(HartContext&, Addr)> mark_code_page;
   std::function<void(HartContext&)> clear_all_code_pages;
+  std::function<void(HartContext&)> request_shared_flush;
 };
 
 // Summary returned after executing one slice on a hart.
@@ -89,10 +92,18 @@ class ExecutionEngine {
   virtual void SyncPriv(HartContext& hart, PrivMode priv) = 0;
 };
 
+// Creates a machine-wide thread-safe `SharedTbStore` (used when `--smp > 1`).
+// `capacity_bytes == 0` selects `SharedTbStore::kDefaultCapacityBytes` (`64 MiB`).
+Result<std::unique_ptr<SharedTbStore>> CreateSharedTbStore(size_t capacity_bytes, AddressSpace& bus,
+                                                           const RuntimeHelperTable& helpers,
+                                                           bool enable_inline_stats = false);
+
 // Creates a per-hart host JIT execution engine and binds `hart.cpu.jump_cache_ptr`.
+// When `shared_store != nullptr` (`--smp > 1`), shares `CodeCache` and physical
+// TBs across all harts while keeping each hart's 3-bank `LocalVaddrCache` lock-free.
 Result<std::unique_ptr<ExecutionEngine>> CreateJitExecutionEngine(
     HartContext& hart, const IsaConfig& isa, AddressSpace& bus, const RuntimeHelperTable& helpers,
-    ExecutionOptions opts, ExecutionCallbacks callbacks);
+    ExecutionOptions opts, ExecutionCallbacks callbacks, SharedTbStore* shared_store = nullptr);
 
 // Creates a per-hart reference flat-IR interpreter execution engine.
 std::unique_ptr<ExecutionEngine> CreateIrInterpExecutionEngine(ExecutionOptions opts);
