@@ -33,9 +33,10 @@ Living gap tracker comparing `prism-rv` against `qemu-system-riscv64` across per
 
 ## 2. ISA & Architectural Gaps
 
-- [ ] **MMU modes beyond Sv39:** Sv48 / Sv57 virtual memory and Svpbmt / Svnapot.
-- [x] **Bit-manipulation extensions:** `Zba` / `Zbb` / `Zbc` / `Zbs` (all 43 ratified RV64 instructions, `B` shorthand / `misa.B`, default `--isa rv64gc_zba_zbb_zbc_zbs_zicntr_sstc`, and native ARM64 / `x86_64` lowering with shifted-add fusion, hardware `pmull`/`pclmulqdq`/`bmi1`/`lzcnt`/`popcnt` probing, and inline fallbacks).
-- [ ] **Vector & Crypto extensions:** `RVV 1.0` (`V`), scalar crypto (`Zkn*` / `Zks*`), `Zicbom` / `Zicboz`.
+- [x] **MMU modes beyond Sv39 (`Sv48` / `Sv57`):** 4-level `Sv48` (512 GiB superpages) and 5-level `Sv57` (256 TiB superpages) virtual memory with canonical VA checks, hardware `A`/`D` updates, `satp.MODE` WARL support, and FDT `mmu-type = "riscv,sv57"`. (`Svpbmt` / `Svnapot` remain open.)
+- [x] **Bit-manipulation extensions:** `Zba` / `Zbb` / `Zbc` / `Zbs` (all 43 ratified RV64 instructions, `B` shorthand / `misa.B`, and native ARM64 / `x86_64` lowering with shifted-add fusion, hardware `pmull`/`pclmulqdq`/`bmi1`/`lzcnt`/`popcnt` probing, and inline fallbacks).
+- [x] **Conditional & Cache-Block extensions (`Zicond` / `Zicboz` / `Zicbom`):** `czero.eqz`/`czero.nez` (native ARM64 `cmp+csel` & `x86_64` `test+cmov`), `cbo.zero` (64B cache block, `TbSpecFlags` Bit 6 specialization, inline SoftTLB fast path with 4× `stp xzr, xzr` / 4× `movups xmm0` + `MemSlowStub` fallback), `cbo.clean`/`flush`/`inval`, `menvcfg`/`senvcfg` `CBZE`/`CBCFE`/`CBIE` privilege gating, and FDT 64B block-size properties (default `--isa rv64gc_zba_zbb_zbc_zbs_zicond_zicboz_zicbom_zicntr_sstc`).
+- [ ] **Vector & Crypto extensions:** `RVV 1.0` (`V`), scalar crypto (`Zkn*` / `Zks*`), `Svpbmt` / `Svnapot`.
 - [ ] **PMP & Debug Triggers:** Hardware PMP enforcement (`pmpcfg*`/`pmpaddr*` currently minimal stubs) and Sdtrig hardware watchpoints/triggers.
 - [ ] **Privileged / Hypervisor extensions:** `H` extension (virtualization), full `HPM` performance counters (`mhpmcounter*`).
 
