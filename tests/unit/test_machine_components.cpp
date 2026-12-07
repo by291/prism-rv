@@ -555,13 +555,13 @@ TEST(MachineComponentsTest, IoEventLoopPostRunsTasksOnLoopThreadAndWakesPoll) {
   prism::IoEventLoop& loop = *loop_res.Value();
 
   // 1. Synchronous `PollOnce` runs posted tasks immediately without waiting for timeout.
-  std::vector<int> order;
-  loop.Post([&]() { order.push_back(1); });
-  loop.Post([&]() { order.push_back(2); });
+  std::vector<uint32_t> order;
+  loop.Post([&]() { order.push_back(1U); });
+  loop.Post([&]() { order.push_back(2U); });
   EXPECT_EQ(loop.PollOnce(500), 2U);
   ASSERT_EQ(order.size(), 2U);
-  EXPECT_EQ(order[0], 1);
-  EXPECT_EQ(order[1], 2);
+  EXPECT_EQ(order[0], 1U);
+  EXPECT_EQ(order[1], 2U);
 
   // 2. Background thread `Post` wakes sleeping `::poll()` immediately and executes on I/O thread.
   ASSERT_TRUE(loop.Start().IsOk());
