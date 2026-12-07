@@ -59,6 +59,7 @@ class IrBuilder {
   // SoftTLB-backed guest memory accesses.
   IrTemp EmitGuestLoad(MemWidth width, IrTemp vaddr);
   void EmitGuestStore(MemWidth width, IrTemp vaddr, IrTemp val);
+  void EmitCboZero(IrTemp vaddr);
 
   // Intra-block forward conditional branch. Returns the instruction index of
   // the emitted `BranchCond` so callers can later call `patch_branch_target`.

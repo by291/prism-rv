@@ -212,6 +212,10 @@ IrRuntimeHooks MakeRealIrHooks() {
     (void)prism::HelperStoreSlow(&cpu, vaddr, val, prism::PackMemArg(width, insns), pc);
     return !cpu.trap_pending;
   };
+  hooks.cbo_zero = [](CpuState& cpu, uint64_t vaddr, uint16_t insns, uint64_t pc) -> bool {
+    (void)prism::HelperCboZero(&cpu, vaddr, insns, pc, 0);
+    return !cpu.trap_pending;
+  };
   return hooks;
 }
 

@@ -94,6 +94,11 @@ std::string PrintIr(const IrBlock& block) {
                            inst.guest_pc, inst.insns_so_far);
         break;
 
+      case IrOp::CBO_ZERO:
+        out += fmt::format("cbo.zero [{}] ; pc=0x{:x} insns={}\n", FormatTemp(inst.src1),
+                           inst.guest_pc, inst.insns_so_far);
+        break;
+
       case IrOp::BRANCH_COND:
         out += fmt::format("br_cond.{} {}, {}, @{}\n", FormatCond(inst.subop),
                            FormatTemp(inst.src1), FormatTemp(inst.src2), inst.imm);

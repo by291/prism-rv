@@ -1531,4 +1531,83 @@ TEST(TranslatorExtTest, Rv64BitmanipAll43InstructionsAndRdZeroElision) {
   }
 }
 
+TEST(TranslatorExtTest, ZicondAndCmoTranslateAndSpecializeCboz) {
+  const IsaConfig isa = IsaConfig::Parse("rv64gc_zicond_zicboz_zicbom").Value();
+  const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
+
+  // 1. `czero.eqz` and `czero.nez` execute exact conditional-zero semantics.
+  auto run_zicond = [&](uint32_t word, uint64_t rs1, uint64_t rs2) -> uint64_t {
+    const DecodedInst inst = prism::DecodeInstruction(word, isa);
+    EXPECT_NE(inst.op, RvOpcode::ILLEGAL);
+    prism::IrBuilder ir(0x8000'0000ULL);
+    prism::TransContext ctx{ir, helpers, 0x8000'0000ULL, 0U};
+    EXPECT_EQ(prism::TranslateInstruction(ctx, inst), prism::TransStatus::CONTINUE);
+    ir.EmitExitDirect(0, 0x8000'0004ULL, 1);
+
+    CpuState cpu{};
+    cpu.gpr[1] = rs1;
+    cpu.gpr[2] = rs2;
+    prism::RunIrBlock(ir.Block(), cpu, prism::IrRuntimeHooks{});
+    return cpu.gpr[3];
+  };
+
+  const uint32_t czero_eqz = 0x0E005033U | (3U << 7) | (1U << 15) | (2U << 20);
+  const uint32_t czero_nez = 0x0E007033U | (3U << 7) | (1U << 15) | (2U << 20);
+  EXPECT_EQ(run_zicond(czero_eqz, 0x1234'5678ULL, 0ULL), 0ULL);
+  EXPECT_EQ(run_zicond(czero_eqz, 0x1234'5678ULL, 99ULL), 0x1234'5678ULL);
+  EXPECT_EQ(run_zicond(czero_nez, 0x1234'5678ULL, 0ULL), 0x1234'5678ULL);
+  EXPECT_EQ(run_zicond(czero_nez, 0x1234'5678ULL, 99ULL), 0ULL);
+
+  // 2. `cbo.zero`: `cboz_enabled == false` emits `EXIT_TRAP` (IllegalInstruction),
+  //    whereas `cboz_enabled == true` emits `IrOp::CBO_ZERO` and continues TB.
+  const DecodedInst cbo_zero = prism::DecodeInstruction(0x0040200FU | (5U << 15), isa);
+  ASSERT_EQ(cbo_zero.op, RvOpcode::CBO_ZERO);
+  {
+    prism::IrBuilder ir(0x8000'0000ULL);
+    prism::TransContext ctx{ir,
+                            helpers,
+                            0x8000'0000ULL,
+                            0U,
+                            0U,
+                            false,
+                            false,
+                            /*cboz_enabled=*/false};
+    EXPECT_EQ(prism::TranslateInstruction(ctx, cbo_zero), prism::TransStatus::END_BLOCK);
+    ASSERT_FALSE(ir.Block().insts.empty());
+    EXPECT_EQ(ir.Block().insts.back().op, prism::IrOp::EXIT_TRAP);
+  }
+  {
+    prism::IrBuilder ir(0x8000'0000ULL);
+    prism::TransContext ctx{ir,
+                            helpers,
+                            0x8000'0000ULL,
+                            0U,
+                            0U,
+                            false,
+                            false,
+                            /*cboz_enabled=*/true};
+    EXPECT_EQ(prism::TranslateInstruction(ctx, cbo_zero), prism::TransStatus::CONTINUE);
+    bool found_cbo_zero = false;
+    for (const prism::IrInst& ii : ir.Block().insts) {
+      if (ii.op == prism::IrOp::CBO_ZERO) {
+        found_cbo_zero = true;
+      }
+    }
+    EXPECT_TRUE(found_cbo_zero);
+  }
+
+  // 3. `cbo.inval` / `cbo.clean` / `cbo.flush` emit `CALL_HELPER(cbo_m, PRESERVES_GPR)`.
+  for (const uint32_t word :
+       {0x0000200FU | (5U << 15), 0x0010200FU | (5U << 15), 0x0020200FU | (5U << 15)}) {
+    const DecodedInst cbo_m = prism::DecodeInstruction(word, isa);
+    prism::IrBuilder ir(0x8000'0000ULL);
+    prism::TransContext ctx{ir, helpers, 0x8000'0000ULL, 0U};
+    EXPECT_EQ(prism::TranslateInstruction(ctx, cbo_m), prism::TransStatus::CONTINUE);
+    ASSERT_FALSE(ir.Block().insts.empty());
+    EXPECT_EQ(ir.Block().insts.back().op, prism::IrOp::CALL_HELPER);
+    EXPECT_EQ(ir.Block().insts.back().subop,
+              static_cast<uint8_t>(prism::CallHelperEffect::PRESERVES_GPR));
+  }
+}
+
 }  // namespace

@@ -131,12 +131,17 @@ enum class IrOp : uint8_t {
   CLMUL_H,  // High 64 bits of 128-bit carry-less product `clmul128(src1, src2) >> 64`
   CLMUL_R,  // Bits `[126:63]` of 128-bit carry-less product (`clmul128(src1, src2) >> 63`)
 
+  // RV64 Zicond conditional-zero pure ALU ops.
+  CZERO_EQZ,  // `dst = (src2 == 0) ? 0 : src1`
+  CZERO_NEZ,  // `dst = (src2 != 0) ? 0 : src1`
+
   // Comparisons.
   SET_COND,  // `dst = eval_cond(CondCode(subop), src1, src2) ? 1 : 0`
 
   // SoftTLB-backed guest memory accesses (precise trap boundary).
   GUEST_LOAD,   // `dst = load(MemWidth(subop), vaddr=src1)`
   GUEST_STORE,  // `store(MemWidth(subop), vaddr=src1, val=src2)`
+  CBO_ZERO,     // `cbo.zero [src1 & ~63]` (`Zicboz` 64-byte cache-block clear)
 
   // Control flow and TB exits.
   BRANCH_COND,    // If `eval_cond(CondCode(subop), src1, src2)` jump to IR idx `imm`
@@ -264,6 +269,10 @@ inline constexpr std::array<IrOpDesc, static_cast<size_t>(IrOp::COUNT)> kIrOpTab
     {"clmulh", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu},
     {"clmulr", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu},
 
+    // RV64 Zicond conditional-zero pure ALU ops.
+    {"czero.eqz", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu},
+    {"czero.nez", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu},
+
     // Comparisons.
     {"set_cond", 2, IrOpDstKind::REQUIRED, ir_op_flag::kNone},
 
@@ -271,6 +280,8 @@ inline constexpr std::array<IrOpDesc, static_cast<size_t>(IrOp::COUNT)> kIrOpTab
     {"guest_load", 1, IrOpDstKind::REQUIRED,
      ir_op_flag::kCanTrap | ir_op_flag::kGprBarrier | ir_op_flag::kSideEffect},
     {"guest_store", 2, IrOpDstKind::NONE,
+     ir_op_flag::kCanTrap | ir_op_flag::kGprBarrier | ir_op_flag::kSideEffect},
+    {"cbo.zero", 1, IrOpDstKind::NONE,
      ir_op_flag::kCanTrap | ir_op_flag::kGprBarrier | ir_op_flag::kSideEffect},
 
     // Control flow and TB exits.
@@ -699,6 +710,10 @@ constexpr uint64_t EvalIrAlu(IrOp op, uint64_t lhs, uint64_t rhs) noexcept {
       return Clmulh64(lhs, rhs);
     case IrOp::CLMUL_R:
       return Clmulr64(lhs, rhs);
+    case IrOp::CZERO_EQZ:
+      return (rhs == 0ULL) ? 0ULL : lhs;
+    case IrOp::CZERO_NEZ:
+      return (rhs != 0ULL) ? 0ULL : lhs;
     default:
       return 0;
   }

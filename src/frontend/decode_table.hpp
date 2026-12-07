@@ -56,7 +56,7 @@ struct DecodeEntry {
 // -----------------------------------------------------------------------------
 // RV64I Base Integer Instruction Table
 // -----------------------------------------------------------------------------
-inline constexpr std::array<DecodeEntry, 50> kRviTable = {{
+inline constexpr std::array<DecodeEntry, 52> kRviTable = {{
     // Upper immediates & unconditional jumps
     {0x0000007FU, 0x00000037U, RvOpcode::LUI, InstGroup::RVI, IsaExt::I, InstFormat::U},
     {0x0000007FU, 0x00000017U, RvOpcode::AUIPC, InstGroup::RVI, IsaExt::I, InstFormat::U},
@@ -124,6 +124,10 @@ inline constexpr std::array<DecodeEntry, 50> kRviTable = {{
 
     // Memory ordering (accepts standard FENCE, FENCE.TSO, PAUSE, and forward-compatible hints)
     {0x0000707FU, 0x0000000FU, RvOpcode::FENCE, InstGroup::RVI, IsaExt::I, InstFormat::FENCE},
+
+    // Zicond conditional-zero integer ops (`OP` 0x33, `funct7 = 0x07`, `funct3 = 5/7`).
+    {0xFE00707FU, 0x0E005033U, RvOpcode::CZERO_EQZ, InstGroup::RVI, IsaExt::ZICOND, InstFormat::R},
+    {0xFE00707FU, 0x0E007033U, RvOpcode::CZERO_NEZ, InstGroup::RVI, IsaExt::ZICOND, InstFormat::R},
 }};
 
 // -----------------------------------------------------------------------------
@@ -306,9 +310,14 @@ inline constexpr std::array<DecodeEntry, 6> kZicsrTable = {{
 // -----------------------------------------------------------------------------
 // Zifencei and Privileged / System Instructions Table
 // -----------------------------------------------------------------------------
-inline constexpr std::array<DecodeEntry, 7> kPrivTable = {{
+inline constexpr std::array<DecodeEntry, 11> kPrivTable = {{
     {0x0000707FU, 0x0000100FU, RvOpcode::FENCE_I, InstGroup::PRIV, IsaExt::ZIFENCEI,
      InstFormat::NONE},
+    // Zicbom / Zicboz cache-block ops (`MISC-MEM` 0x0F, `funct3 = 0b010`, `rd = 0`).
+    {0xFFF07FFFU, 0x0000200FU, RvOpcode::CBO_INVAL, InstGroup::PRIV, IsaExt::ZICBOM, InstFormat::I},
+    {0xFFF07FFFU, 0x0010200FU, RvOpcode::CBO_CLEAN, InstGroup::PRIV, IsaExt::ZICBOM, InstFormat::I},
+    {0xFFF07FFFU, 0x0020200FU, RvOpcode::CBO_FLUSH, InstGroup::PRIV, IsaExt::ZICBOM, InstFormat::I},
+    {0xFFF07FFFU, 0x0040200FU, RvOpcode::CBO_ZERO, InstGroup::PRIV, IsaExt::ZICBOZ, InstFormat::I},
     {0xFFFFFFFFU, 0x00000073U, RvOpcode::ECALL, InstGroup::PRIV, IsaExt::I, InstFormat::NONE},
     {0xFFFFFFFFU, 0x00100073U, RvOpcode::EBREAK, InstGroup::PRIV, IsaExt::I, InstFormat::NONE},
     {0xFFFFFFFFU, 0x10200073U, RvOpcode::SRET, InstGroup::PRIV, IsaExt::I, InstFormat::NONE},

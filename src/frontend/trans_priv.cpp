@@ -81,6 +81,36 @@ TransStatus TranslatePriv(TransContext& ctx, const DecodedInst& inst) {
       return EmitSerializedExit(ctx, inst.len);
     }
 
+    case RvOpcode::CBO_ZERO: {
+      // `TbSpecFlags::cboz_enabled` bakes `(priv, menvcfg.CBZE, senvcfg.CBZE)`
+      // into the TB key so disabled modes trap directly without a runtime check,
+      // while enabled modes stay in the same TB via inline SoftTLB `CBO_ZERO`.
+      if (!ctx.cboz_enabled) {
+        return EmitTrapExit(ctx, static_cast<uint64_t>(ExceptionCode::ILLEGAL_INSTRUCTION),
+                            inst.raw);
+      }
+      const IrTemp t_vaddr = ctx.ir.EmitReadGpr(inst.rs1);
+      ctx.ir.EmitCboZero(t_vaddr);
+      return TransStatus::CONTINUE;
+    }
+
+    case RvOpcode::CBO_INVAL:
+    case RvOpcode::CBO_CLEAN:
+    case RvOpcode::CBO_FLUSH: {
+      const CboMOp cbo_op =
+          (inst.op == RvOpcode::CBO_INVAL)
+              ? CboMOp::INVAL
+              : ((inst.op == RvOpcode::CBO_CLEAN) ? CboMOp::CLEAN : CboMOp::FLUSH);
+      const IrTemp t_vaddr = ctx.ir.EmitReadGpr(inst.rs1);
+      const IrTemp t_packed = ctx.ir.EmitConst(PackCboMArg(cbo_op, ctx.insns_so_far));
+      const IrTemp t_pc = EmitPcAddr(ctx, 0);
+      const IrTemp t_raw = ctx.ir.EmitConst(inst.raw);
+      ctx.ir.EmitCallHelper(reinterpret_cast<void*>(ctx.helpers.cbo_m),
+                            {t_vaddr, t_packed, t_pc, t_raw}, /*has_ret=*/false,
+                            CallHelperEffect::PRESERVES_GPR);
+      return TransStatus::CONTINUE;
+    }
+
     default:
       return EmitTrapExit(ctx, static_cast<uint64_t>(ExceptionCode::ILLEGAL_INSTRUCTION), inst.raw);
   }

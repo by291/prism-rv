@@ -156,6 +156,10 @@ std::optional<IrOp> MapRviAluRegOp(RvOpcode op) noexcept {
       return IrOp::SHR_UW;
     case RvOpcode::SRAW:
       return IrOp::SHR_SW;
+    case RvOpcode::CZERO_EQZ:
+      return IrOp::CZERO_EQZ;
+    case RvOpcode::CZERO_NEZ:
+      return IrOp::CZERO_NEZ;
     default:
       return std::nullopt;
   }

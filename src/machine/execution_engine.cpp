@@ -55,6 +55,10 @@ const IrRuntimeHooks& SharedIrRuntimeHooks() {
       (void)HelperStoreSlow(&cpu, vaddr, val, PackMemArg(width, insns), pc);
       return !cpu.trap_pending;
     };
+    h.cbo_zero = [](CpuState& cpu, Addr vaddr, uint16_t insns, Addr pc) -> bool {
+      (void)HelperCboZero(&cpu, vaddr, insns, pc, 0);
+      return !cpu.trap_pending;
+    };
     return h;
   }();
   return kHooks;

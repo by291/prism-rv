@@ -72,7 +72,8 @@ IrBlock Translator::TranslateBlock(const CpuState& cpu, const CsrBank& csrs, Mmu
 
   IrBuilder builder(start_pc);
   builder.SetPcRel(pcrel);
-  TransContext ctx{builder, helpers_, start_pc, 0, spec.fs_state, spec.frm_invalid, pcrel};
+  TransContext ctx{builder,       helpers_,         start_pc, 0,
+                   spec.fs_state, spec.frm_invalid, pcrel,    spec.cboz_enabled};
   Addr pc = start_pc;
   uint16_t insns = 0;
 

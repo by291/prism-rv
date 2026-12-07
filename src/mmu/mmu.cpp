@@ -833,4 +833,149 @@ bool Mmu::Store(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size
   return true;
 }
 
+bool Mmu::CboZero(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint64_t* paddr_out) {
+  const uint64_t vaddr_base = vaddr & ~csr::kCacheBlockMask;
+  const bool use_tlb = SyncTlbContext(cpu, csrs, AccessType::STORE);
+
+  // Fast path: SoftTLB `write_tag` hit guarantees valid writable non-code DRAM.
+  if (use_tlb) {
+    const SoftTlbEntry& entry = tlb_.EntryFor(vaddr_base);
+    if (tlb_.LoadWriteTagAtomic(vaddr_base) == (vaddr_base & ~kPageMask)) {
+      const uintptr_t host_addr = static_cast<uintptr_t>(vaddr_base) + entry.host_addend;
+      std::memset(reinterpret_cast<void*>(host_addr), 0, csr::kCacheBlockSize);
+
+      if (paddr_out != nullptr) {
+        const uintptr_t dram_base_host =
+            reinterpret_cast<uintptr_t>(bus_.DramHostPtr(bus_.DramBase(), 0));
+        *paddr_out = bus_.DramBase() + static_cast<uint64_t>(host_addr - dram_base_host);
+      }
+      return true;
+    }
+  }
+
+  // Slow path: full paged translation (`AccessType::STORE` enforces `W` and
+  // updates `A`/`D`), preserving the exact `rs1` operand as `tval` on faults.
+  const TranslateResult res = Translate(cpu, csrs, vaddr_base, AccessType::STORE);
+  if (!res.ok) {
+    TrapCause fault = res.fault;
+    fault.tval = vaddr;
+    SetTrap(cpu, fault);
+    return false;
+  }
+
+  // Per RISC-V CMO Spec §2.3, memory regions that do not support cache-block
+  // zeroing (non-DRAM MMIO or unmapped gaps) raise `STORE_AMO_ACCESS_FAULT`.
+  uint8_t* dram_ptr = bus_.DramHostPtr(res.paddr, csr::kCacheBlockSize);
+  if (dram_ptr == nullptr) {
+    SetTrap(cpu, AccessFaultFor(AccessType::STORE, vaddr));
+    return false;
+  }
+
+  std::memset(dram_ptr, 0, csr::kCacheBlockSize);
+  HandleStoreTlbAndSmc(vaddr_base, res.paddr, use_tlb);
+
+  if (paddr_out != nullptr) {
+    *paddr_out = res.paddr;
+  }
+  return true;
+}
+
+bool Mmu::CheckCboM(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, bool require_write) const {
+  const uint64_t vaddr_base = vaddr & ~csr::kCacheBlockMask;
+  const PrivMode eff_priv = ResolveEffectivePriv(cpu, csrs, AccessType::STORE);
+  const uint64_t satp = csrs.Satp();
+  const uint64_t mode = satp >> csr::kSatpModeShift;
+
+  // Bare / M-mode: verify physical reachability of the 64-byte cache block.
+  if (eff_priv == PrivMode::MACHINE || mode == csr::kSatpModeBare) {
+    if (!bus_.IsPhysMapped(vaddr_base, csr::kCacheBlockSize)) {
+      SetTrap(cpu, AccessFaultFor(AccessType::STORE, vaddr));
+      return false;
+    }
+    return true;
+  }
+
+  // Paged walk: per RISC-V CMO Spec §2.3, ALL `cbo.*` faults report
+  // `STORE_AMO_PAGE_FAULT` / `STORE_AMO_ACCESS_FAULT` with `tval = vaddr`,
+  // and `cbo.clean`/`flush` (or `CBIE=01` `cbo.inval`) succeed when EITHER
+  // read (`R` or `MXR && X`) OR write (`W`) permission is granted.
+  const std::optional<PagedModeGeometry> geom = ResolvePagedMode(mode);
+  if (!geom.has_value() || !IsCanonicalPagedVaddr(vaddr_base, geom->va_bits)) {
+    SetTrap(cpu, PageFaultFor(AccessType::STORE, vaddr));
+    return false;
+  }
+
+  const uint64_t sstatus = csrs.Sstatus();
+  const bool sum = (sstatus & csr::kSstatusSum) != 0ULL;
+  const bool mxr = (sstatus & csr::kSstatusMxr) != 0ULL;
+  uint64_t table_paddr = (satp & kSatpPpnMask) << kPageShift;
+
+  for (int level = geom->root_level; level >= 0; --level) {
+    const uint64_t vpn =
+        (vaddr_base >> (kPageShift + (static_cast<uint64_t>(level) * 9ULL))) & 0x1FFULL;
+    const uint64_t pte_addr = table_paddr + (vpn * 8ULL);
+
+    uint64_t pte = 0;
+    if (!ReadPteAtomic(bus_, pte_addr, pte)) {
+      SetTrap(cpu, AccessFaultFor(AccessType::STORE, vaddr));
+      return false;
+    }
+
+    if ((pte & kPteV) == 0ULL || ((pte & kPteR) == 0ULL && (pte & kPteW) != 0ULL) ||
+        (pte & kPteReservedMask) != 0ULL) {
+      SetTrap(cpu, PageFaultFor(AccessType::STORE, vaddr));
+      return false;
+    }
+
+    const uint64_t ppn = (pte >> kPtePpnShift) & kPtePpnMask;
+    const bool is_leaf = (pte & (kPteR | kPteX)) != 0ULL;
+    if (!is_leaf) {
+      if (level == 0) {
+        SetTrap(cpu, PageFaultFor(AccessType::STORE, vaddr));
+        return false;
+      }
+      table_paddr = ppn << kPageShift;
+      continue;
+    }
+
+    const bool user_page = (pte & kPteU) != 0ULL;
+    if (eff_priv == PrivMode::USER && !user_page) {
+      SetTrap(cpu, PageFaultFor(AccessType::STORE, vaddr));
+      return false;
+    }
+    if (eff_priv == PrivMode::SUPERVISOR && user_page && !sum) {
+      SetTrap(cpu, PageFaultFor(AccessType::STORE, vaddr));
+      return false;
+    }
+
+    const bool can_write = (pte & kPteW) != 0ULL;
+    const bool can_read = (pte & kPteR) != 0ULL || (mxr && (pte & kPteX) != 0ULL);
+    if (require_write ? !can_write : !(can_read || can_write)) {
+      SetTrap(cpu, PageFaultFor(AccessType::STORE, vaddr));
+      return false;
+    }
+
+    const uint64_t low_ppn_bits = static_cast<uint64_t>(level) * 9ULL;
+    const uint64_t ppn_align_mask = (uint64_t{1} << low_ppn_bits) - 1ULL;
+    if ((ppn & ppn_align_mask) != 0ULL) {
+      SetTrap(cpu, PageFaultFor(AccessType::STORE, vaddr));
+      return false;
+    }
+
+    const uint64_t page_offset_mask = (uint64_t{1} << (kPageShift + low_ppn_bits)) - 1ULL;
+    const uint64_t paddr =
+        ((ppn << kPageShift) & ~page_offset_mask) | (vaddr_base & page_offset_mask);
+
+    if (!bus_.IsPhysMapped(paddr, csr::kCacheBlockSize)) {
+      SetTrap(cpu, AccessFaultFor(AccessType::STORE, vaddr));
+      return false;
+    }
+
+    return true;
+  }
+
+  SetTrap(cpu, PageFaultFor(AccessType::STORE, vaddr));
+  return false;
+}
+
 }  // namespace prism

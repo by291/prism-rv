@@ -128,6 +128,12 @@ void IrBuilder::EmitGuestStore(MemWidth width, IrTemp vaddr, IrTemp val) {
   block_.insts.push_back(inst);
 }
 
+void IrBuilder::EmitCboZero(IrTemp vaddr) {
+  IrInst inst = MakeBaseInst(IrOp::CBO_ZERO);
+  inst.src1 = vaddr;
+  block_.insts.push_back(inst);
+}
+
 size_t IrBuilder::EmitBranchCond(CondCode cc, IrTemp src1, IrTemp src2, uint64_t target_inst_idx) {
   IrInst inst = MakeBaseInst(IrOp::BRANCH_COND);
   inst.src1 = src1;

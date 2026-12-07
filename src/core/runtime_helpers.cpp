@@ -763,12 +763,82 @@ uint64_t HelperWfi(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
   return 0;
 }
 
+uint64_t HelperCboZero(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
+  const uint64_t vaddr = a0;
+  const uint16_t insns = static_cast<uint16_t>(a1);
+  const uint64_t pc = a2;
+  const uint64_t raw_tval = a3;
+
+  RuntimeEnv* env = GetEnv(cpu);
+  if (cpu == nullptr || env == nullptr || env->mmu == nullptr || env->csrs == nullptr) {
+    return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::STORE_AMO_ACCESS_FAULT, vaddr), pc,
+                     insns);
+  }
+
+  // Defensive privilege check for direct helper or interpreter callers;
+  // normal translated TBs already gate `cbo.zero` via `TbSpecFlags::cboz_enabled`.
+  if (!env->csrs->CanExecuteCboZero(cpu->priv)) {
+    return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::ILLEGAL_INSTRUCTION, raw_tval), pc,
+                     insns);
+  }
+
+  if (env->stats != nullptr) {
+    ++env->stats->tlb_misses;
+  }
+
+  uint64_t paddr_base = 0;
+  if (!env->mmu->CboZero(*cpu, *env->csrs, vaddr, &paddr_base)) {
+    return RaiseTrap(cpu, cpu->pending_trap, pc, insns);
+  }
+
+  // Invalidate any overlapping local LR/SC reservation on the zeroed 64-byte block.
+  InvalidateReservationIfOverlapping(*cpu, paddr_base, csr::kCacheBlockSize);
+  return 0;
+}
+
+uint64_t HelperCboM(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
+  const uint64_t vaddr = a0;
+  const CboMOp op = UnpackCboMOp(a1);
+  const uint16_t insns = UnpackCboMInsns(a1);
+  const uint64_t pc = a2;
+  const uint32_t raw = static_cast<uint32_t>(a3);
+
+  RuntimeEnv* env = GetEnv(cpu);
+  if (cpu == nullptr || env == nullptr || env->mmu == nullptr || env->csrs == nullptr) {
+    return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::ILLEGAL_INSTRUCTION, raw), pc, insns);
+  }
+
+  bool require_write = false;
+  if (op == CboMOp::INVAL) {
+    const uint8_t inval_mode = env->csrs->EffectiveCboInvalMode(cpu->priv);
+    if (inval_mode == 0U) {
+      return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::ILLEGAL_INSTRUCTION, raw), pc,
+                       insns);
+    }
+    require_write = (inval_mode == csr::kEnvcfgCbieInval);
+  } else {
+    if (!env->csrs->CanExecuteCboCleanFlush(cpu->priv)) {
+      return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::ILLEGAL_INSTRUCTION, raw), pc,
+                       insns);
+    }
+  }
+
+  if (!env->mmu->CheckCboM(*cpu, *env->csrs, vaddr, require_write)) {
+    return RaiseTrap(cpu, cpu->pending_trap, pc, insns);
+  }
+
+  // Coherent emulator DRAM has no software D-cache to flush or invalidate.
+  return 0;
+}
+
 }  // extern "C"
 
 RuntimeHelperTable MakeDefaultRuntimeHelpers() {
   RuntimeHelperTable table{};
   table.load_slow = &HelperLoadSlow;
   table.store_slow = &HelperStoreSlow;
+  table.cbo_zero = &HelperCboZero;
+  table.cbo_m = &HelperCboM;
   table.csr = &HelperCsr;
   table.amo = &HelperAmo;
   table.lr = &HelperLr;

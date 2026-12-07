@@ -307,6 +307,35 @@ constexpr uint32_t UnpackSfenceRaw(uint64_t packed) noexcept {
   return static_cast<uint32_t>(packed >> 32);
 }
 
+// Zicbom cache-block management operation kind passed to `RuntimeHelperTable::cbo_m`.
+enum class CboMOp : uint8_t {
+  INVAL = 0,  // `cbo.inval`
+  CLEAN = 1,  // `cbo.clean`
+  FLUSH = 2,  // `cbo.flush`
+};
+
+// -----------------------------------------------------------------------------
+// Zicbom Argument Packing (`cbo_m`)
+// -----------------------------------------------------------------------------
+// Layout:
+//   [7:0]   `CboMOp` (`INVAL=0`, `CLEAN=1`, `FLUSH=2`)
+//   [23:8]  `insns_so_far` (`0..65535`)
+//
+// `cbo_m(cpu, a0 = vaddr, a1 = PackCboMArg(op, insns), a2 = pc, a3 = raw) -> 0`
+// -----------------------------------------------------------------------------
+
+constexpr uint64_t PackCboMArg(CboMOp op, uint16_t insns_so_far = 0) noexcept {
+  return (static_cast<uint64_t>(op) & 0xFFULL) | (static_cast<uint64_t>(insns_so_far) << 8);
+}
+
+constexpr CboMOp UnpackCboMOp(uint64_t packed) noexcept {
+  return static_cast<CboMOp>(packed & 0xFFULL);
+}
+
+constexpr uint16_t UnpackCboMInsns(uint64_t packed) noexcept {
+  return static_cast<uint16_t>((packed >> 8) & 0xFFFFULL);
+}
+
 // -----------------------------------------------------------------------------
 // C-ABI Runtime Helper Dispatch Table
 // -----------------------------------------------------------------------------
@@ -320,6 +349,8 @@ constexpr uint32_t UnpackSfenceRaw(uint64_t packed) noexcept {
 struct RuntimeHelperTable {
   HelperFn load_slow = nullptr;
   HelperFn store_slow = nullptr;
+  HelperFn cbo_zero = nullptr;
+  HelperFn cbo_m = nullptr;
   HelperFn csr = nullptr;
   HelperFn amo = nullptr;
   HelperFn lr = nullptr;
@@ -342,6 +373,8 @@ struct RuntimeHelperTable {
 extern "C" {
 uint64_t HelperLoadSlow(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
 uint64_t HelperStoreSlow(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
+uint64_t HelperCboZero(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
+uint64_t HelperCboM(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
 uint64_t HelperCsr(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
 uint64_t HelperAmo(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
 uint64_t HelperLr(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);

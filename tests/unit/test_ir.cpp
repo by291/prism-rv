@@ -1307,4 +1307,92 @@ TEST(IrTest, BitmanipEvalAluVerifyPrintAndConstantFold) {
   EXPECT_EQ(cpu.gpr[6], clo);
 }
 
+TEST(IrTest, ZicondEvalAluAndCboZeroBarrierOptimizerAndInterpreter) {
+  using prism::EvalIrAlu;
+  using prism::IrOp;
+
+  EXPECT_EQ(EvalIrAlu(IrOp::CZERO_EQZ, 0xDEAD'BEEFULL, 0ULL), 0ULL);
+  EXPECT_EQ(EvalIrAlu(IrOp::CZERO_EQZ, 0xDEAD'BEEFULL, 1ULL), 0xDEAD'BEEFULL);
+  EXPECT_EQ(EvalIrAlu(IrOp::CZERO_EQZ, 0xDEAD'BEEFULL, ~uint64_t{0}), 0xDEAD'BEEFULL);
+  EXPECT_EQ(EvalIrAlu(IrOp::CZERO_NEZ, 0xDEAD'BEEFULL, 0ULL), 0xDEAD'BEEFULL);
+  EXPECT_EQ(EvalIrAlu(IrOp::CZERO_NEZ, 0xDEAD'BEEFULL, 1ULL), 0ULL);
+  EXPECT_EQ(EvalIrAlu(IrOp::CZERO_NEZ, 0xDEAD'BEEFULL, ~uint64_t{0}), 0ULL);
+
+  // `IrOptimizer::CoalesceGprsAndInsertBarriers` must flush dirty GPR writes
+  // BEFORE `IrOp::CBO_ZERO` (preserving precise mid-TB traps) while keeping
+  // clean GPR reads cached across it.
+  prism::IrBuilder b(0x0000'0000'0000'0100ULL);
+  b.SetPcRel(true);
+  b.SetCurrentGuestPc(0x0000'0000'0000'0100ULL, 0);
+  const prism::IrTemp t_addr = b.EmitReadGpr(10);
+  const prism::IrTemp t_val = b.EmitReadGpr(11);
+  const prism::IrTemp t_cz = b.EmitAlu(IrOp::CZERO_EQZ, t_val, t_addr);
+  b.EmitWriteGpr(12, t_cz);  // Dirty write BEFORE `cbo.zero` -> must flush before `cbo.zero`.
+  b.SetCurrentGuestPc(0x0000'0000'0000'0104ULL, 1);
+  b.EmitCboZero(t_addr);
+  const prism::IrTemp t_addr2 = b.EmitReadGpr(10);  // Clean read -> coalesced across `cbo.zero`.
+  b.EmitWriteGpr(13, t_addr2);
+  b.EmitExitDirect(0, 0x108ULL, 2);
+
+  prism::IrBlock blk = b.TakeBlock();
+  std::string err;
+  ASSERT_TRUE(prism::VerifyIr(blk, &err)) << err;
+  EXPECT_NE(prism::PrintIr(blk).find("cbo.zero"), std::string::npos);
+
+  prism::OptimizeIr(blk);
+  ASSERT_TRUE(prism::VerifyIr(blk, &err)) << err;
+
+  // Verify `write_gpr x12` appears strictly BEFORE `cbo.zero` in the optimized block.
+  size_t w12_idx = blk.insts.size();
+  size_t cbo_idx = blk.insts.size();
+  for (size_t i = 0; i < blk.insts.size(); ++i) {
+    if (blk.insts[i].op == IrOp::WRITE_GPR && blk.insts[i].subop == 12U) {
+      w12_idx = i;
+    } else if (blk.insts[i].op == IrOp::CBO_ZERO) {
+      cbo_idx = i;
+    }
+  }
+  ASSERT_LT(w12_idx, blk.insts.size());
+  ASSERT_LT(cbo_idx, blk.insts.size());
+  EXPECT_LT(w12_idx, cbo_idx);
+
+  // Verify `IrInterpreter` relocates `fault_pc` via `cpu.pc_page_base` on `pcrel` blocks
+  // and leaves `x12` committed when `cbo.zero` traps.
+  prism::CpuState cpu{};
+  cpu.pc_page_base = 0x0000'0012'3456'0000ULL;
+  cpu.gpr[10] = 0x8000'2018ULL;
+  cpu.gpr[11] = 0x55AA'1122ULL;
+  prism::Addr observed_vaddr = 0;
+  prism::Addr observed_pc = 0;
+  uint16_t observed_insns = 0;
+  prism::IrRuntimeHooks hooks{};
+  hooks.cbo_zero = [&](prism::CpuState& c, prism::Addr va, uint16_t insns, prism::Addr pc) -> bool {
+    observed_vaddr = va;
+    observed_pc = pc;
+    observed_insns = insns;
+    c.trap_pending = true;
+    c.pending_trap = prism::TrapCause::Exception(prism::ExceptionCode::STORE_AMO_PAGE_FAULT, va);
+    c.pc = pc;
+    return false;
+  };
+  prism::RunIrBlock(blk, cpu, hooks);
+  EXPECT_TRUE(cpu.trap_pending);
+  EXPECT_EQ(observed_vaddr, 0x8000'2018ULL);
+  EXPECT_EQ(observed_pc, 0x0000'0012'3456'0104ULL);
+  EXPECT_EQ(observed_insns, 1U);
+  EXPECT_EQ(cpu.gpr[12], 0x55AA'1122ULL);  // Flushed before trap!
+  EXPECT_EQ(cpu.gpr[13], 0ULL);            // Post-trap write never ran.
+
+  // Null `hooks.cbo_zero` raises `STORE_AMO_ACCESS_FAULT` with relocated `fault_pc`.
+  prism::CpuState cpu_null{};
+  cpu_null.pc_page_base = 0x0000'0040'0000'0000ULL;
+  cpu_null.gpr[10] = 0x9999ULL;
+  prism::RunIrBlock(blk, cpu_null, prism::IrRuntimeHooks{});
+  EXPECT_TRUE(cpu_null.trap_pending);
+  EXPECT_EQ(cpu_null.pending_trap.code,
+            static_cast<uint64_t>(prism::ExceptionCode::STORE_AMO_ACCESS_FAULT));
+  EXPECT_EQ(cpu_null.pending_trap.tval, 0x9999ULL);
+  EXPECT_EQ(cpu_null.pc, 0x0000'0040'0000'0104ULL);
+}
+
 }  // namespace

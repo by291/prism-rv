@@ -1360,4 +1360,110 @@ TEST(MmuTlbTest, Sv48AndSv57MultiLevelWalkSuperpagesCanonicalAndMprv) {
   EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(prism::ExceptionCode::LOAD_PAGE_FAULT));
 }
 
+TEST(MmuTlbTest, CboZeroAndCheckCboMPermissionsSmcAndMmioFaults) {
+  AddressSpace bus(kDramBase, kDramSize);
+  SoftTlb tlb;
+  std::vector<uint64_t> smc_pages;
+  Mmu mmu(bus, tlb, [&](uint64_t page) { smc_pages.push_back(page); });
+  CsrBank csrs(MakePhase1Isa());
+  CpuState cpu{};
+  cpu.priv = PrivMode::SUPERVISOR;
+  bool ctx_changed = false;
+
+  MockMmioDevice mmio;
+  const uint64_t mmio_base = 0x1000'0000ULL;
+  ASSERT_TRUE(bus.RegisterMmio(mmio_base, 0x1000ULL, &mmio).IsOk());
+
+  // Set up Sv39 pages: RW DRAM, RO DRAM, X-only DRAM, and RW MMIO.
+  const uint64_t l2_pt = kDramBase + 0x4000ULL;
+  const uint64_t l1_pt = kDramBase + 0x5000ULL;
+  const uint64_t l0_pt = kDramBase + 0x6000ULL;
+  const uint64_t rw_pa = kDramBase + 0x8000ULL;
+  const uint64_t ro_pa = kDramBase + 0x9000ULL;
+  const uint64_t xo_pa = kDramBase + 0xA000ULL;
+
+  const uint64_t va_rw = 0x0000'0000'2000'0000ULL;
+  const uint64_t va_ro = 0x0000'0000'2000'1000ULL;
+  const uint64_t va_xo = 0x0000'0000'2000'2000ULL;
+  const uint64_t va_mmio = 0x0000'0000'2000'3000ULL;
+
+  MapSv394k(bus, l2_pt, l1_pt, l0_pt, va_rw, rw_pa, kPteV | kPteR | kPteW | kPteA | kPteD);
+  MapSv394k(bus, l2_pt, l1_pt, l0_pt, va_ro, ro_pa, kPteV | kPteR | kPteA);
+  MapSv394k(bus, l2_pt, l1_pt, l0_pt, va_xo, xo_pa, kPteV | kPteX | kPteA);
+  MapSv394k(bus, l2_pt, l1_pt, l0_pt, va_mmio, mmio_base, kPteV | kPteR | kPteW | kPteA | kPteD);
+  ASSERT_TRUE(csrs.Write(prism::csr::kSatp, cpu, MakeSv39Satp(l2_pt), ctx_changed));
+
+  // Fill `[rw_pa + 0x00 .. rw_pa + 0xC0)` with sentinel 0xA5, then `cbo.zero`
+  // with an unaligned offset (`+0x5B`, inside `[0x40, 0x80)`).
+  uint8_t* rw_host = bus.DramHostPtr(rw_pa, 0x100U);
+  ASSERT_NE(rw_host, nullptr);
+  std::memset(rw_host, 0xA5, 0x100U);
+
+  uint64_t zeroed_pa = 0;
+  ASSERT_TRUE(mmu.CboZero(cpu, csrs, va_rw + 0x5BULL, &zeroed_pa));
+  EXPECT_EQ(zeroed_pa, rw_pa + 0x40ULL);
+  for (size_t i = 0; i < 0xC0U; ++i) {
+    const uint8_t expected = (i >= 0x40U && i < 0x80U) ? 0x00U : 0xA5U;
+    EXPECT_EQ(rw_host[i], expected) << "byte offset 0x" << std::hex << i;
+  }
+
+  // Second `cbo.zero` on the same page hits the warm SoftTLB `write_tag` fast path.
+  ASSERT_TRUE(mmu.CboZero(cpu, csrs, va_rw + 0x83ULL, &zeroed_pa));
+  EXPECT_EQ(zeroed_pa, rw_pa + 0x80ULL);
+  EXPECT_EQ(rw_host[0x80], 0x00U);
+  EXPECT_EQ(rw_host[0xBF], 0x00U);
+  EXPECT_EQ(rw_host[0xC0], 0xA5U);
+
+  // Code page SMC: `CboZero` fires `on_code_page_write` and leaves `write_tag` invalid.
+  bus.MarkCodePage(rw_pa);
+  tlb.InvalidateWriteTag(va_rw);
+  smc_pages.clear();
+  ASSERT_TRUE(mmu.CboZero(cpu, csrs, va_rw + 0x08ULL, &zeroed_pa));
+  ASSERT_EQ(smc_pages.size(), 1U);
+  EXPECT_EQ(smc_pages[0], rw_pa);
+  EXPECT_EQ(tlb.EntryFor(va_rw).write_tag, prism::kInvalidTlbTag);
+
+  // `CboZero` on RO page raises `STORE_AMO_PAGE_FAULT` with exact `tval == rs1`.
+  cpu.trap_pending = false;
+  EXPECT_FALSE(mmu.CboZero(cpu, csrs, va_ro + 0x17ULL));
+  EXPECT_TRUE(cpu.trap_pending);
+  EXPECT_EQ(cpu.pending_trap.code,
+            static_cast<uint64_t>(prism::ExceptionCode::STORE_AMO_PAGE_FAULT));
+  EXPECT_EQ(cpu.pending_trap.tval, va_ro + 0x17ULL);
+
+  // `CboZero` on MMIO raises `STORE_AMO_ACCESS_FAULT` with exact `tval == rs1`.
+  cpu.trap_pending = false;
+  EXPECT_FALSE(mmu.CboZero(cpu, csrs, va_mmio + 0x0CULL));
+  EXPECT_TRUE(cpu.trap_pending);
+  EXPECT_EQ(cpu.pending_trap.code,
+            static_cast<uint64_t>(prism::ExceptionCode::STORE_AMO_ACCESS_FAULT));
+  EXPECT_EQ(cpu.pending_trap.tval, va_mmio + 0x0CULL);
+
+  // `CheckCboM`: RO page passes when `require_write == false` (`clean`/`flush`/`CBIE=01`),
+  // but fails with `STORE_AMO_PAGE_FAULT` when `require_write == true` (`CBIE=11`).
+  cpu.trap_pending = false;
+  EXPECT_TRUE(mmu.CheckCboM(cpu, csrs, va_ro + 0x13ULL, /*require_write=*/false));
+  EXPECT_FALSE(mmu.CheckCboM(cpu, csrs, va_ro + 0x13ULL, /*require_write=*/true));
+  EXPECT_EQ(cpu.pending_trap.code,
+            static_cast<uint64_t>(prism::ExceptionCode::STORE_AMO_PAGE_FAULT));
+  EXPECT_EQ(cpu.pending_trap.tval, va_ro + 0x13ULL);
+
+  // Execute-only page fails when `MXR == 0` and passes when `MXR == 1` (`require_write == false`).
+  cpu.trap_pending = false;
+  EXPECT_FALSE(mmu.CheckCboM(cpu, csrs, va_xo + 0x04ULL, /*require_write=*/false));
+  EXPECT_EQ(cpu.pending_trap.code,
+            static_cast<uint64_t>(prism::ExceptionCode::STORE_AMO_PAGE_FAULT));
+  ASSERT_TRUE(csrs.Write(prism::csr::kSstatus, cpu, prism::csr::kSstatusMxr, ctx_changed));
+  EXPECT_TRUE(mmu.CheckCboM(cpu, csrs, va_xo + 0x04ULL, /*require_write=*/false));
+
+  // Mapped MMIO passes `CheckCboM`, while unmapped Bare PA raises `STORE_AMO_ACCESS_FAULT`.
+  EXPECT_TRUE(mmu.CheckCboM(cpu, csrs, va_mmio + 0x04ULL, /*require_write=*/true));
+  cpu.priv = PrivMode::MACHINE;
+  cpu.trap_pending = false;
+  EXPECT_FALSE(mmu.CheckCboM(cpu, csrs, 0x5000'0024ULL, /*require_write=*/false));
+  EXPECT_EQ(cpu.pending_trap.code,
+            static_cast<uint64_t>(prism::ExceptionCode::STORE_AMO_ACCESS_FAULT));
+  EXPECT_EQ(cpu.pending_trap.tval, 0x5000'0024ULL);
+}
+
 }  // namespace

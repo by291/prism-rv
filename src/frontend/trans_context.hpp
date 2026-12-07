@@ -42,9 +42,10 @@ struct TransContext {
   const RuntimeHelperTable& helpers;
   Addr pc = 0;
   uint16_t insns_so_far = 0;
-  uint8_t fs_state = 0;      // `CsrBank::FsState()`: 0=Off, 1=Initial/Clean, 2=Dirty
-  bool frm_invalid = false;  // True when `fcsr.frm >= 5` (reserved dynamic rounding mode)
-  bool pcrel = false;        // True when emitting VA-page-independent PC-relative IR
+  uint8_t fs_state = 0;       // `CsrBank::FsState()`: 0=Off, 1=Initial/Clean, 2=Dirty
+  bool frm_invalid = false;   // True when `fcsr.frm >= 5` (reserved dynamic rounding mode)
+  bool pcrel = false;         // True when emitting VA-page-independent PC-relative IR
+  bool cboz_enabled = false;  // True when `cbo.zero` is permitted at current `(priv, envcfg)`
 };
 
 // Per-extension translator entry points partitioned by `DecodedInst::group`.

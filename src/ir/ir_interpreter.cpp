@@ -133,6 +133,8 @@ void RunIrBlock(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hooks
       case IrOp::CLMUL:
       case IrOp::CLMUL_H:
       case IrOp::CLMUL_R:
+      case IrOp::CZERO_EQZ:
+      case IrOp::CZERO_NEZ:
         temps[inst.dst] = EvalIrAlu(inst.op, temps[inst.src1], temps[inst.src2]);
         break;
 
@@ -183,6 +185,28 @@ void RunIrBlock(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hooks
         }
 
         const bool ok = hooks.guest_store(cpu, vaddr, val, width, fault_pc, inst.insns_so_far);
+        if (!ok || cpu.trap_pending) {
+          if (!cpu.trap_pending) {
+            cpu.trap_pending = true;
+          }
+          return;
+        }
+        break;
+      }
+
+      case IrOp::CBO_ZERO: {
+        const Addr vaddr = temps[inst.src1];
+        const Addr fault_pc =
+            block.pcrel ? (cpu.pc_page_base + (inst.guest_pc & kPageMask)) : inst.guest_pc;
+        if (!hooks.cbo_zero) {
+          cpu.trap_pending = true;
+          cpu.pending_trap = TrapCause::Exception(ExceptionCode::STORE_AMO_ACCESS_FAULT, vaddr);
+          cpu.pc = fault_pc;
+          cpu.instret += inst.insns_so_far;
+          return;
+        }
+
+        const bool ok = hooks.cbo_zero(cpu, vaddr, inst.insns_so_far, fault_pc);
         if (!ok || cpu.trap_pending) {
           if (!cpu.trap_pending) {
             cpu.trap_pending = true;

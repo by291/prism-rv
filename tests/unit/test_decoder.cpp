@@ -1124,7 +1124,7 @@ TEST(DecoderTest, MajorOpcodeBucketsMatchEveryTableEntryAndPriority) {
       EXPECT_EQ(hi.op, entry.op);
     }
   }
-  EXPECT_EQ(total_entries, 203U);
+  EXPECT_EQ(total_entries, 209U);
 
   // 2. Illegal words across all 32 5-bit major opcodes (`(word >> 2) & 0x1F`)
   //    must match a reference linear scan over `all_tables` (including all
@@ -1227,6 +1227,57 @@ TEST(DecoderTest, DecodeRvbAll43InstructionsGatingAndRv32Rejections) {
             RvOpcode::ILLEGAL);
   EXPECT_EQ(prism::DecodeInstruction(0x0810403BU | (3U << 7) | (5U << 15), full_b).op,
             RvOpcode::ILLEGAL);
+}
+
+TEST(DecoderTest, ZicondAndCmoExtensionsDecodeAndGateCleanly) {
+  const IsaConfig base_gc = IsaConfig::Parse("rv64gc").Value();
+  const IsaConfig zicond_isa = IsaConfig::Parse("rv64gc_zicond").Value();
+  const IsaConfig zicboz_isa = IsaConfig::Parse("rv64gc_zicboz").Value();
+  const IsaConfig zicbom_isa = IsaConfig::Parse("rv64gc_zicbom").Value();
+
+  // `czero.eqz x3, x5, x6` and `czero.nez x3, x5, x6`.
+  const uint32_t czero_eqz = 0x0E005033U | (3U << 7) | (5U << 15) | (6U << 20);
+  const uint32_t czero_nez = 0x0E007033U | (3U << 7) | (5U << 15) | (6U << 20);
+
+  const DecodedInst d_eqz = prism::DecodeInstruction(czero_eqz, zicond_isa);
+  EXPECT_EQ(d_eqz.op, RvOpcode::CZERO_EQZ);
+  EXPECT_EQ(d_eqz.group, InstGroup::RVI);
+  EXPECT_EQ(d_eqz.ext, IsaExt::ZICOND);
+  EXPECT_EQ(d_eqz.rd, 3U);
+  EXPECT_EQ(d_eqz.rs1, 5U);
+  EXPECT_EQ(d_eqz.rs2, 6U);
+  EXPECT_EQ(prism::DecodeInstruction(czero_eqz, base_gc).op, RvOpcode::ILLEGAL);
+
+  const DecodedInst d_nez = prism::DecodeInstruction(czero_nez, zicond_isa);
+  EXPECT_EQ(d_nez.op, RvOpcode::CZERO_NEZ);
+  EXPECT_EQ(d_nez.rd, 3U);
+  EXPECT_EQ(d_nez.rs1, 5U);
+  EXPECT_EQ(d_nez.rs2, 6U);
+  EXPECT_EQ(prism::DecodeInstruction(czero_nez, base_gc).op, RvOpcode::ILLEGAL);
+
+  // `cbo.inval/clean/flush/zero 0(x9)`.
+  const uint32_t cbo_inval = 0x0000200FU | (9U << 15);
+  const uint32_t cbo_clean = 0x0010200FU | (9U << 15);
+  const uint32_t cbo_flush = 0x0020200FU | (9U << 15);
+  const uint32_t cbo_zero = 0x0040200FU | (9U << 15);
+
+  EXPECT_EQ(prism::DecodeInstruction(cbo_inval, zicbom_isa).op, RvOpcode::CBO_INVAL);
+  EXPECT_EQ(prism::DecodeInstruction(cbo_inval, zicbom_isa).rs1, 9U);
+  EXPECT_EQ(prism::DecodeInstruction(cbo_clean, zicbom_isa).op, RvOpcode::CBO_CLEAN);
+  EXPECT_EQ(prism::DecodeInstruction(cbo_flush, zicbom_isa).op, RvOpcode::CBO_FLUSH);
+  EXPECT_EQ(prism::DecodeInstruction(cbo_inval, zicboz_isa).op, RvOpcode::ILLEGAL);
+
+  const DecodedInst d_zero = prism::DecodeInstruction(cbo_zero, zicboz_isa);
+  EXPECT_EQ(d_zero.op, RvOpcode::CBO_ZERO);
+  EXPECT_EQ(d_zero.group, InstGroup::PRIV);
+  EXPECT_EQ(d_zero.ext, IsaExt::ZICBOZ);
+  EXPECT_EQ(d_zero.rs1, 9U);
+  EXPECT_EQ(prism::DecodeInstruction(cbo_zero, zicbom_isa).op, RvOpcode::ILLEGAL);
+
+  // Non-zero `rd` or reserved `imm12 = 0x003` must trap as illegal instruction.
+  EXPECT_EQ(prism::DecodeInstruction(cbo_zero | (1U << 7), zicboz_isa).op, RvOpcode::ILLEGAL);
+  EXPECT_EQ(prism::DecodeInstruction(cbo_inval | (2U << 7), zicbom_isa).op, RvOpcode::ILLEGAL);
+  EXPECT_EQ(prism::DecodeInstruction(0x0030200FU | (9U << 15), zicboz_isa).op, RvOpcode::ILLEGAL);
 }
 
 }  // namespace

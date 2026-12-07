@@ -103,6 +103,18 @@ class Mmu {
              StorePhysInfo* phys_out = nullptr);
   bool Fetch(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size, uint64_t& out);
 
+  // Zeroes the 64-byte cache block containing `vaddr` (`Zicboz` `cbo.zero`).
+  // Enforces store permission (updating PTE `A`/`D`), rejects non-DRAM MMIO
+  // with `STORE_AMO_ACCESS_FAULT`, maintains SoftTLB/SMC coherence, and reports
+  // the 64-byte-aligned physical base via `paddr_out` for LR/SC invalidation.
+  bool CboZero(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint64_t* paddr_out = nullptr);
+
+  // Validates translation and cache-management permission for `Zicbom`
+  // (`cbo.clean`, `cbo.flush`, `cbo.inval`) on the 64-byte block containing
+  // `vaddr`. Always reports `STORE_AMO_PAGE_FAULT` or `STORE_AMO_ACCESS_FAULT`
+  // with `tval = vaddr` per RISC-V CMO Spec §2.3 without mutating memory.
+  bool CheckCboM(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, bool require_write) const;
+
   // Physical read/write helpers for callers that already performed and validated
   // `Mmu::Translate` (e.g. `HelperLr`/`HelperSc`/`HelperAmo` non-DRAM fallbacks),
   // avoiding redundant Sv39 page-table walks. Neither method mutates

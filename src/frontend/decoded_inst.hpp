@@ -265,6 +265,16 @@ enum class RvOpcode : uint16_t {
   BINVI,
   BEXT,
   BEXTI,
+
+  // Zicond conditional-zero instructions (`CZERO.EQZ`, `CZERO.NEZ`).
+  CZERO_EQZ,
+  CZERO_NEZ,
+
+  // Zicbom / Zicboz cache-block management & zeroing instructions.
+  CBO_INVAL,
+  CBO_CLEAN,
+  CBO_FLUSH,
+  CBO_ZERO,
 };
 
 // Canonical decoded RISC-V instruction produced by `decode_rvc`, `decode_rv32`,
@@ -750,6 +760,18 @@ constexpr std::string_view RvOpcodeName(RvOpcode op) noexcept {
       return "bext";
     case RvOpcode::BEXTI:
       return "bexti";
+    case RvOpcode::CZERO_EQZ:
+      return "czero.eqz";
+    case RvOpcode::CZERO_NEZ:
+      return "czero.nez";
+    case RvOpcode::CBO_INVAL:
+      return "cbo.inval";
+    case RvOpcode::CBO_CLEAN:
+      return "cbo.clean";
+    case RvOpcode::CBO_FLUSH:
+      return "cbo.flush";
+    case RvOpcode::CBO_ZERO:
+      return "cbo.zero";
   }
 
   return "unknown";

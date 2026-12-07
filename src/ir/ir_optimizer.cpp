@@ -486,6 +486,7 @@ void CoalesceGprsAndInsertBarriers(IrBlock& block, IrOptScratch& s) {
 
       case IrOp::GUEST_LOAD:
       case IrOp::GUEST_STORE:
+      case IrOp::CBO_ZERO:
         // Flush all modified GPRs/FPRs before potentially trapping memory ops;
         // cached read values remain valid if no trap occurs.
         flush_dirty();

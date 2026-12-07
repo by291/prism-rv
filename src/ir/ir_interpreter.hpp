@@ -38,6 +38,10 @@ struct IrRuntimeHooks {
                      uint16_t insns)>
       guest_store;
 
+  // Zeroes the 64-byte cache block containing guest virtual address `vaddr`
+  // (`Zicboz` `cbo.zero`). Returns `false` on synchronous trap (updating `cpu`).
+  std::function<bool(CpuState& cpu, Addr vaddr, uint16_t insns, Addr pc)> cbo_zero;
+
   // Invokes a C-ABI helper `(CpuState*, a0, a1, a2, a3) -> uint64_t`.
   // When left unset, `run_ir_block` invokes `fn` directly via `IrHelperFn`.
   std::function<uint64_t(void* fn, CpuState& cpu, const uint64_t args[4])> invoke_helper;
