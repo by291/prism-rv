@@ -16,6 +16,7 @@
 
 #include "core/types.hpp"
 #include "devices/clint.hpp"
+#include "devices/goldfish_rtc.hpp"
 #include "devices/plic.hpp"
 #include "devices/sifive_test.hpp"
 #include "devices/uart16550.hpp"
@@ -1327,6 +1328,82 @@ TEST(DevicesTest, VirtioRngFillsWritableChainsAndNotifiesCodePages) {
     or_accum |= p1[i] | p2[i];
   }
   EXPECT_NE(or_accum, 0U);
+}
+
+TEST(DevicesTest, GoldfishRtcAtomicLatchOffsetAlarmAndReset) {
+  Plic plic;
+  const uint32_t kRtcIrq = prism::GoldfishRtc::kDefaultIrq;
+  plic.Write(static_cast<uint64_t>(kRtcIrq) * 4ULL, 4, 1ULL);
+  plic.Write(kPlicSEnableBase, 4, 1ULL << kRtcIrq);
+  plic.Write(kPlicSThreshold, 4, 0ULL);
+
+  uint64_t mock_now_ns = 0x0000'0005'FFFF'FFF0ULL;
+  prism::GoldfishRtc rtc(plic, kRtcIrq, [&]() { return mock_now_ns; });
+
+  // 1. Atomic 64-bit `TIME_LOW` / `TIME_HIGH` latch survives a carry between reads.
+  const uint64_t lo = rtc.Read(prism::GoldfishRtc::kRegTimeLow, 4);
+  mock_now_ns = 0x0000'0006'0000'0010ULL;  // Crosses 32-bit boundary before TIME_HIGH read!
+  const uint64_t hi = rtc.Read(prism::GoldfishRtc::kRegTimeHigh, 4);
+  EXPECT_EQ((hi << 32) | lo, 0x0000'0005'FFFF'FFF0ULL);
+
+  // `Peek(TIME_LOW)` must NOT mutate `time_high_latch_`.
+  EXPECT_EQ(rtc.Peek(prism::GoldfishRtc::kRegTimeLow, 4), 0x0000'0010ULL);
+  EXPECT_EQ(rtc.Peek(prism::GoldfishRtc::kRegTimeHigh, 4), 0x0000'0005ULL);
+
+  // 2. Writing `TIME_HIGH` / `TIME_LOW` updates guest time offset cleanly.
+  rtc.Write(prism::GoldfishRtc::kRegTimeHigh, 4, 0x0000'0010ULL);
+  rtc.Write(prism::GoldfishRtc::kRegTimeLow, 4, 0x0000'1000ULL);
+  EXPECT_EQ(rtc.CurrentTimeNs(), 0x0000'0010'0000'1000ULL);
+
+  // 3. Scheduled future alarm fires via host scheduler callback and raises PLIC IRQ 11.
+  uint64_t scheduled_delay_ms = 0ULL;
+  uint64_t next_tid = 1ULL;
+  uint64_t canceled_tid = 0ULL;
+  std::function<void()> pending_fire;
+  rtc.SetAlarmScheduler(
+      [&](uint64_t delay_ms, std::function<void()> cb) {
+        scheduled_delay_ms = delay_ms;
+        pending_fire = std::move(cb);
+        return next_tid++;
+      },
+      [&](uint64_t tid) { canceled_tid = tid; });
+
+  rtc.Write(prism::GoldfishRtc::kRegIrqEnabled, 4, 1ULL);
+  const uint64_t alarm_ts = rtc.CurrentTimeNs() + 25'000'000ULL;      // +25 ms
+  rtc.Write(prism::GoldfishRtc::kRegAlarmHigh, 4, alarm_ts >> 32);
+  EXPECT_EQ(rtc.Read(prism::GoldfishRtc::kRegAlarmStatus, 4), 0ULL);  // Not armed until ALARM_LOW.
+  rtc.Write(prism::GoldfishRtc::kRegAlarmLow, 4, alarm_ts & 0xFFFF'FFFFULL);
+  EXPECT_EQ(rtc.Read(prism::GoldfishRtc::kRegAlarmStatus, 4), 1ULL);
+  EXPECT_EQ(scheduled_delay_ms, 25ULL);
+  EXPECT_FALSE(plic.SeipPending());
+  ASSERT_TRUE(static_cast<bool>(pending_fire));
+
+  pending_fire();
+  EXPECT_EQ(rtc.Read(prism::GoldfishRtc::kRegAlarmStatus, 4), 0ULL);
+  EXPECT_TRUE(plic.SeipPending());
+
+  rtc.Write(prism::GoldfishRtc::kRegClearInterrupt, 4, 1ULL);
+  EXPECT_FALSE(plic.SeipPending());
+
+  // 4. Arming an already-expired alarm fires immediately, and `CLEAR_ALARM` / `Reset`
+  //    cancel pending timers cleanly.
+  const uint64_t past_ts = rtc.CurrentTimeNs() - 1000ULL;
+  rtc.Write(prism::GoldfishRtc::kRegAlarmHigh, 4, past_ts >> 32);
+  rtc.Write(prism::GoldfishRtc::kRegAlarmLow, 4, past_ts & 0xFFFF'FFFFULL);
+  EXPECT_TRUE(plic.SeipPending());
+
+  const uint64_t future_ts = rtc.CurrentTimeNs() + 50'000'000ULL;
+  rtc.Write(prism::GoldfishRtc::kRegAlarmHigh, 4, future_ts >> 32);
+  rtc.Write(prism::GoldfishRtc::kRegAlarmLow, 4, future_ts & 0xFFFF'FFFFULL);
+  EXPECT_EQ(rtc.Read(prism::GoldfishRtc::kRegAlarmStatus, 4), 1ULL);
+
+  prism::Device& rtc_dev = rtc;
+  rtc_dev.Reset();
+  EXPECT_EQ(canceled_tid, 2ULL);
+  EXPECT_EQ(rtc.Read(prism::GoldfishRtc::kRegAlarmStatus, 4), 0ULL);
+  EXPECT_EQ(rtc.Read(prism::GoldfishRtc::kRegIrqEnabled, 4), 0ULL);
+  EXPECT_FALSE(plic.SeipPending());
+  EXPECT_EQ(rtc.CurrentTimeNs(), mock_now_ns);
 }
 
 }  // namespace

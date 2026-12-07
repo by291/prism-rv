@@ -40,6 +40,7 @@ VirtBoard::VirtBoard(AddressSpace bus, const VirtBoardConfig& cfg)
       clint_(cfg.num_harts),
       plic_(cfg.num_harts, {}, virt_map::kPlicNumSources),
       sifive_test_(cfg.on_poweroff),
+      rtc_(plic_, virt_map::kGoldfishRtcIrq),
       uart_(plic_, virt_map::kUartIrq),
       on_dma_code_page_write_(cfg.on_dma_code_page_write) {}
 
@@ -88,6 +89,7 @@ void VirtBoard::ResetDevices() {
     }
   }
 
+  rtc_.Reset();
   uart_.Reset();
   sifive_test_.Reset();
   plic_.Reset();
@@ -120,9 +122,11 @@ Result<std::unique_ptr<VirtBoard>> VirtBoard::Create(const VirtBoardConfig& cfg)
   }
 
   // Register every core QEMU `virt` MMIO peripheral strictly from `virt_map`.
-  const std::array<Status, 4> mmio_statuses = {
+  const std::array<Status, 5> mmio_statuses = {
       board->bus_.RegisterMmio(virt_map::kSifiveTestBase, virt_map::kSifiveTestSize,
                                &board->sifive_test_),
+      board->bus_.RegisterMmio(virt_map::kGoldfishRtcBase, virt_map::kGoldfishRtcSize,
+                               &board->rtc_),
       board->bus_.RegisterMmio(virt_map::kClintBase, virt_map::kClintSize, &board->clint_),
       board->bus_.RegisterMmio(virt_map::kPlicBase, virt_map::kPlicSize, &board->plic_),
       board->bus_.RegisterMmio(virt_map::kUartBase, virt_map::kUartSize, &board->uart_),

@@ -38,6 +38,11 @@ inline constexpr uint32_t kSifiveFinisherFail = 0x3333U;
 inline constexpr uint32_t kSifiveFinisherPass = 0x5555U;
 inline constexpr uint32_t kSifiveFinisherReset = 0x7777U;
 
+// Goldfish Real-Time Clock (`0x0010_1000`, 4 KiB, PLIC IRQ 11, QEMU `virt`).
+inline constexpr uint64_t kGoldfishRtcBase = 0x0010'1000ULL;
+inline constexpr uint64_t kGoldfishRtcSize = 0x1000ULL;
+inline constexpr uint32_t kGoldfishRtcIrq = 11U;
+
 // Core Local Interruptor (`0x0200_0000`, 64 KiB) for `msip`, `mtimecmp`, and `mtime`.
 inline constexpr uint64_t kClintBase = 0x0200'0000ULL;
 inline constexpr uint64_t kClintSize = 0x10000ULL;

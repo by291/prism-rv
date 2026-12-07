@@ -412,6 +412,17 @@ Result<std::vector<uint8_t>> BuildVirtFdt(const VirtFdtConfig& cfg) {
     fdt.EndNode();
   }
 
+  // Goldfish Real-Time Clock (`google,goldfish-rtc`, PLIC IRQ 11).
+  {
+    fdt.BeginNode(fmt::format("rtc@{:x}", virt_map::kGoldfishRtcBase));
+    fdt.PropString("compatible", "google,goldfish-rtc");
+    const std::array<uint64_t, 2> reg{virt_map::kGoldfishRtcBase, virt_map::kGoldfishRtcSize};
+    fdt.PropU64Array("reg", reg);
+    fdt.PropU32("interrupt-parent", kPlicPhandle);
+    fdt.PropU32("interrupts", virt_map::kGoldfishRtcIrq);
+    fdt.EndNode();
+  }
+
   // Active VirtIO-MMIO v2 device slots emitted from the board's single-source topology.
   for (const virt_map::VirtioMmioSlotDesc& slot : cfg.virtio_mmio_slots) {
     fdt.BeginNode(fmt::format("virtio_mmio@{:x}", slot.base));

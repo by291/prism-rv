@@ -32,6 +32,7 @@
 #include "core/status.hpp"
 #include "core/types.hpp"
 #include "devices/clint.hpp"
+#include "devices/goldfish_rtc.hpp"
 #include "devices/plic.hpp"
 #include "devices/sifive_test.hpp"
 #include "devices/uart16550.hpp"
@@ -97,6 +98,9 @@ class VirtBoard {
   Uart16550& Uart() noexcept { return uart_; }
   const Uart16550& Uart() const noexcept { return uart_; }
 
+  GoldfishRtc& Rtc() noexcept { return rtc_; }
+  const GoldfishRtc& Rtc() const noexcept { return rtc_; }
+
   // Attaches a `VirtioDeviceBackend` into QEMU `virt` MMIO slot `0..7`
   // (`VirtioSlotBase(slot)`, `VirtioSlotIrq(slot)`) and registers its MMIO window.
   Status AttachVirtioDevice(uint32_t slot, std::unique_ptr<VirtioDeviceBackend> backend);
@@ -133,6 +137,7 @@ class VirtBoard {
   Clint clint_;
   Plic plic_;
   SifiveTest sifive_test_;
+  GoldfishRtc rtc_;
   Uart16550 uart_;
   std::function<void(uint64_t paddr)> on_dma_code_page_write_;
   std::array<std::unique_ptr<VirtioMmioDevice>, virt_map::kVirtioSlotCount> virtio_slots_{};

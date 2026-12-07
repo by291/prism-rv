@@ -232,6 +232,8 @@ TEST(FdtBootTest, BuildVirtFdtSingleAndMultiHartValidatesWithDtc) {
       EXPECT_NE(dts.find("interrupt-controller@c000000"), std::string::npos);
       EXPECT_NE(dts.find("serial@10000000"), std::string::npos);
       EXPECT_NE(dts.find("test@100000"), std::string::npos);
+      EXPECT_NE(dts.find("rtc@101000"), std::string::npos);
+      EXPECT_NE(dts.find("google,goldfish-rtc"), std::string::npos);
       EXPECT_NE(dts.find("syscon-poweroff"), std::string::npos);
       EXPECT_NE(dts.find("syscon-reboot"), std::string::npos);
       EXPECT_EQ(dts.find("virtio_mmio@10001000"), std::string::npos);
