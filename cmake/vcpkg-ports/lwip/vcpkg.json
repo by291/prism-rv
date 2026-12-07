@@ -1,0 +1,17 @@
+{
+  "name": "lwip",
+  "version": "2.2.1",
+  "description": "Lightweight TCP/IP stack (NO_SYS=1 IPv4/TCP static library with transparent proxy support for prism-rv user-mode NAT).",
+  "homepage": "https://savannah.nongnu.org/projects/lwip/",
+  "license": "BSD-3-Clause",
+  "dependencies": [
+    {
+      "name": "vcpkg-cmake",
+      "host": true
+    },
+    {
+      "name": "vcpkg-cmake-config",
+      "host": true
+    }
+  ]
+}

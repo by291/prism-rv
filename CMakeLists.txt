@@ -15,6 +15,7 @@ find_package(CLI11 CONFIG REQUIRED)
 find_package(elfio CONFIG REQUIRED)
 find_package(fmt CONFIG REQUIRED)
 find_package(GTest CONFIG REQUIRED)
+find_package(lwip CONFIG REQUIRED)
 find_package(spdlog CONFIG REQUIRED)
 find_package(Threads REQUIRED)
 
@@ -29,6 +30,7 @@ foreach(_prism_dep IN ITEMS
     fmt::fmt
     GTest::gtest
     GTest::gtest_main
+    lwip::lwip
     spdlog::spdlog)
   if(NOT TARGET "${_prism_dep}")
     message(FATAL_ERROR "Expected vcpkg target '${_prism_dep}' was not defined.")

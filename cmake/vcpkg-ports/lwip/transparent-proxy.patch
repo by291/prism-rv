@@ -1,0 +1,45 @@
+diff --git a/src/core/ipv4/ip4.c b/src/core/ipv4/ip4.c
+--- a/src/core/ipv4/ip4.c
++++ b/src/core/ipv4/ip4.c
+@@ -599,6 +599,14 @@
+     }
+   }
+ 
++#if LWIP_TCP_TRANSPARENT_PROXY
++  if (netif == NULL && netif_is_up(inp) && IPH_PROTO(iphdr) == IP_PROTO_TCP &&
++      !ip4_addr_isbroadcast(ip4_current_dest_addr(), inp) &&
++      !ip4_addr_ismulticast(ip4_current_dest_addr())) {
++    netif = inp;
++  }
++#endif /* LWIP_TCP_TRANSPARENT_PROXY */
++
+ #if IP_ACCEPT_LINK_LAYER_ADDRESSING
+   /* Pass DHCP messages regardless of destination address. DHCP traffic is addressed
+    * using link layer addressing (such as Ethernet MAC) so we must not filter on IP.
+diff --git a/src/core/tcp_in.c b/src/core/tcp_in.c
+--- a/src/core/tcp_in.c
++++ b/src/core/tcp_in.c
+@@ -323,7 +323,11 @@
+         continue;
+       }
+ 
++#if LWIP_TCP_TRANSPARENT_PROXY
++      if (lpcb->local_port == tcphdr->dest || lpcb->local_port == 0) {
++#else
+       if (lpcb->local_port == tcphdr->dest) {
++#endif
+         if (IP_IS_ANY_TYPE_VAL(lpcb->local_ip)) {
+           /* found an ANY TYPE (IPv4/IPv6) match */
+ #if SO_REUSE
+@@ -675,7 +679,11 @@
+     /* Set up the new PCB. */
+     ip_addr_copy(npcb->local_ip, *ip_current_dest_addr());
+     ip_addr_copy(npcb->remote_ip, *ip_current_src_addr());
++#if LWIP_TCP_TRANSPARENT_PROXY
++    npcb->local_port = (pcb->local_port != 0) ? pcb->local_port : tcphdr->dest;
++#else
+     npcb->local_port = pcb->local_port;
++#endif
+     npcb->remote_port = tcphdr->src;
+     npcb->state = SYN_RCVD;
+     npcb->rcv_nxt = seqno + 1;
