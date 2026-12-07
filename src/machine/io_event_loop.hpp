@@ -72,6 +72,7 @@ constexpr bool HasEvent(PollEvents mask, PollEvents flag) noexcept {
 
 using FdCallback = std::function<void(int fd, PollEvents revents)>;
 using TimerCallback = std::function<void()>;
+using TaskCallback = std::function<void()>;
 
 // Portable POSIX `poll()` + self-pipe host I/O multiplexer and timer runner.
 class IoEventLoop {
@@ -110,6 +111,11 @@ class IoEventLoop {
 
   // Removes timer `id` with the same synchronous barrier semantics as `RemoveFd`.
   void RemoveTimer(TimerId id);
+
+  // Enqueues `task` to run on the `IoEventLoop` thread (or on the next
+  // `PollOnce()` call when stopped) and wakes `::poll()` immediately.
+  // Safe to call from any thread or re-entrantly from inside a callback.
+  void Post(TaskCallback task);
 
   // Returns `true` if at least one armed fd watch is currently registered.
   bool HasActiveFdWatches() const noexcept;
@@ -164,6 +170,7 @@ class IoEventLoop {
 
   std::vector<FdWatch> watches_;
   std::vector<TimerEntry> timers_;
+  std::vector<TaskCallback> pending_tasks_;
 };
 
 }  // namespace prism

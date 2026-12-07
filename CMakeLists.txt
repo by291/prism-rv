@@ -103,6 +103,7 @@ add_library(prism_devices STATIC
   src/devices/virtio_blk.cpp
   src/devices/virtio_console.cpp
   src/devices/virtio_mmio.cpp
+  src/devices/virtio_net.cpp
   src/devices/virtio_rng.cpp
 )
 target_link_libraries(prism_devices
@@ -246,12 +247,22 @@ target_link_libraries(prism_loader
     prism_warnings
 )
 
+# Portable POSIX `poll()` host async I/O event loop shared by `prism_machine` and `prism_net`.
+add_library(prism_io STATIC
+  src/machine/io_event_loop.cpp
+)
+target_link_libraries(prism_io
+  PUBLIC
+    prism_core
+  PRIVATE
+    prism_warnings
+)
+
 # Full-system QEMU `virt` machine orchestration, JIT/IR engines, and SMP runtime.
 add_library(prism_machine STATIC
   src/machine/execution_engine.cpp
   src/machine/gdb_adapter.cpp
   src/machine/host_console.cpp
-  src/machine/io_event_loop.cpp
   src/machine/machine.cpp
   src/machine/smp_coordinator.cpp
   src/machine/virt_board.cpp
@@ -259,6 +270,7 @@ add_library(prism_machine STATIC
 target_link_libraries(prism_machine
   PUBLIC
     prism_core
+    prism_io
   PRIVATE
     prism_debug
     prism_devices

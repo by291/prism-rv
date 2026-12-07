@@ -549,4 +549,41 @@ TEST(MachineComponentsTest, IoEventLoopThreadSafeReentrantAndCrossThreadRemove) 
   EXPECT_FALSE(loop.IsRunning());
 }
 
+TEST(MachineComponentsTest, IoEventLoopPostRunsTasksOnLoopThreadAndWakesPoll) {
+  auto loop_res = prism::IoEventLoop::Create();
+  ASSERT_TRUE(loop_res.IsOk()) << loop_res.GetStatus().Message();
+  prism::IoEventLoop& loop = *loop_res.Value();
+
+  // 1. Synchronous `PollOnce` runs posted tasks immediately without waiting for timeout.
+  std::vector<int> order;
+  loop.Post([&]() { order.push_back(1); });
+  loop.Post([&]() { order.push_back(2); });
+  EXPECT_EQ(loop.PollOnce(500), 2U);
+  ASSERT_EQ(order.size(), 2U);
+  EXPECT_EQ(order[0], 1);
+  EXPECT_EQ(order[1], 2);
+
+  // 2. Background thread `Post` wakes sleeping `::poll()` immediately and executes on I/O thread.
+  ASSERT_TRUE(loop.Start().IsOk());
+  std::atomic<bool> done{false};
+  std::thread::id caller_tid = std::this_thread::get_id();
+  std::thread::id worker_tid{};
+
+  loop.Post([&]() {
+    worker_tid = std::this_thread::get_id();
+    // Re-entrant `Post` inside a posted task must also run cleanly.
+    loop.Post([&]() { done.store(true, std::memory_order_release); });
+  });
+
+  for (int i = 0; i < 100 && !done.load(std::memory_order_acquire); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  EXPECT_TRUE(done.load(std::memory_order_acquire));
+  EXPECT_NE(worker_tid, std::thread::id{});
+  EXPECT_NE(worker_tid, caller_tid);
+
+  loop.Stop();
+  EXPECT_FALSE(loop.IsRunning());
+}
+
 }  // namespace

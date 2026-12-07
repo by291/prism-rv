@@ -134,6 +134,7 @@ void IoEventLoop::Stop() {
     running_ = false;
     stop_requested_ = false;
     io_thread_id_ = std::thread::id{};
+    pending_tasks_.clear();
     sync_cv_.notify_all();
   }
 }
@@ -258,6 +259,16 @@ void IoEventLoop::RemoveTimer(TimerId id) {
   sync_cv_.wait(lock, [&]() { return thread_exited_ || active_callback_timer_id_ != id; });
 }
 
+void IoEventLoop::Post(TaskCallback task) {
+  if (!task) {
+    return;
+  }
+
+  std::lock_guard<std::mutex> lock(mu_);
+  pending_tasks_.push_back(std::move(task));
+  SignalWake();
+}
+
 bool IoEventLoop::HasActiveFdWatches() const noexcept {
   std::lock_guard<std::mutex> lock(mu_);
   for (const FdWatch& watch : watches_) {
@@ -366,7 +377,7 @@ size_t IoEventLoop::RunIteration(int max_timeout_ms) {
       snapshot.push_back(PollSnapshot{.id = watch.id, .fd = watch.fd});
     }
 
-    timeout_ms = ComputeEffectiveTimeoutMsLocked(max_timeout_ms);
+    timeout_ms = pending_tasks_.empty() ? ComputeEffectiveTimeoutMsLocked(max_timeout_ms) : 0;
   }
 
   const int ready = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), timeout_ms);
@@ -376,6 +387,7 @@ size_t IoEventLoop::RunIteration(int max_timeout_ms) {
 
   // Advance `poll_epoch_` immediately after `::poll()` returns so any thread
   // blocked in `RemoveFd` knows the kernel is no longer polling the old fd set.
+  std::vector<TaskCallback> tasks;
   {
     std::lock_guard<std::mutex> lock(mu_);
     ++poll_epoch_;
@@ -383,9 +395,22 @@ size_t IoEventLoop::RunIteration(int max_timeout_ms) {
     if (stop_requested_) {
       return 0U;
     }
+    tasks.swap(pending_tasks_);
   }
 
   size_t dispatched = 0U;
+
+  // 0. Dispatch posted cross-thread tasks without holding `mu_` across callbacks.
+  for (TaskCallback& task : tasks) {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (stop_requested_) {
+        return dispatched;
+      }
+    }
+    task();
+    ++dispatched;
+  }
 
   // 1. Dispatch ready fd watches without holding `mu_` across callbacks.
   if (ready > 0) {

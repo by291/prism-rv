@@ -68,6 +68,7 @@ inline constexpr uint32_t kVirtioIrqBase = 1U;
 inline constexpr uint32_t kVirtioBlkSlot = 0U;
 inline constexpr uint32_t kVirtioRngSlot = 1U;
 inline constexpr uint32_t kVirtioConsoleSlot = 2U;
+inline constexpr uint32_t kVirtioNetSlot = 3U;
 
 constexpr uint64_t VirtioSlotBase(uint32_t slot) noexcept {
   return kVirtioMmioBase + static_cast<uint64_t>(slot) * kVirtioMmioStride;

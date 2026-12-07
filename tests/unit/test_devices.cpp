@@ -23,6 +23,7 @@
 #include "devices/virtio_blk.hpp"
 #include "devices/virtio_console.hpp"
 #include "devices/virtio_mmio.hpp"
+#include "devices/virtio_net.hpp"
 #include "devices/virtio_rng.hpp"
 #include "mmu/address_space.hpp"
 
@@ -1529,6 +1530,119 @@ TEST(DevicesTest, SifiveTestDistinctResetCallbackAndPoweroffFallback) {
   dev_fallback.Write(0ULL, 4, prism::SifiveTest::kFinisherReset);
   EXPECT_EQ(fallback_calls, 1);
   EXPECT_EQ(fallback_code, 0);
+}
+
+TEST(DevicesTest, VirtioNetConfigTxRxBufferingSmcAndReset) {
+  class MockNetBackend final : public prism::NetBackend {
+   public:
+    void SetRxCallback(RxFrameCallback cb) override { rx_cb = std::move(cb); }
+    void SendFrame(std::span<const uint8_t> frame) override {
+      tx_frames.emplace_back(frame.begin(), frame.end());
+    }
+    void Reset() override { ++reset_calls; }
+
+    RxFrameCallback rx_cb;
+    std::vector<std::vector<uint8_t>> tx_frames;
+    uint32_t reset_calls = 0U;
+  };
+
+  constexpr uint64_t kDramBase = 0x8000'0000ULL;
+  AddressSpace bus(kDramBase, 1024ULL * 1024ULL);
+  Plic plic;
+  plic.Write(0x000010ULL, 4, 1U);  // Source 4 priority = 1 (Slot 3 -> PLIC IRQ 4).
+  plic.Write(kPlicSEnableBase, 4, 1U << 4);
+  plic.Write(kPlicSThreshold, 4, 0U);
+
+  std::vector<uint64_t> invalidated_pages;
+  MockNetBackend mock_net;
+  const std::array<uint8_t, 6> custom_mac = {0x52U, 0x54U, 0x00U, 0xABU, 0xCDU, 0xEFU};
+  auto owned_backend = std::make_unique<prism::VirtioNetBackend>(&mock_net, custom_mac);
+  prism::VirtioNetBackend* backend = owned_backend.get();
+  VirtioMmioDevice dev(bus, plic, 4U, std::move(owned_backend),
+                       [&](uint64_t paddr) { invalidated_pages.push_back(paddr); });
+
+  // 1. Device ID, feature bits (`MAC` | `STATUS` | `VERSION_1`), MAC & LINK_UP config space.
+  EXPECT_EQ(dev.Read(kVirtioDeviceId, 4), prism::VirtioNetBackend::kDeviceIdNet);
+  dev.Write(kVirtioDeviceFeaturesSel, 4, 0U);
+  const uint64_t feat_lo = dev.Read(kVirtioDeviceFeatures, 4);
+  EXPECT_NE(feat_lo & prism::VirtioNetBackend::kFeatureMac, 0ULL);
+  EXPECT_NE(feat_lo & prism::VirtioNetBackend::kFeatureStatus, 0ULL);
+
+  for (size_t i = 0U; i < 6U; ++i) {
+    EXPECT_EQ(dev.Read(VirtioMmioDevice::kRegConfigBase + i, 1), custom_mac[i]);
+  }
+  EXPECT_EQ(dev.Read(VirtioMmioDevice::kRegConfigBase + 6ULL, 2),
+            prism::VirtioNetBackend::kStatusLinkUp);
+
+  // Inbound frames before queue setup are silently dropped (not buffered across probe).
+  std::vector<uint8_t> eth_frame(20U, 0x42U);
+  dev.WithLockedAccess(
+      [&](VirtioTransportAccess& access) { backend->PushRxFrame(eth_frame, access); });
+
+  // 2. Configure RX queue (0) and TX queue (1).
+  constexpr uint64_t kRxDesc = kDramBase + 0x1000ULL;
+  constexpr uint64_t kRxAvail = kDramBase + 0x2000ULL;
+  constexpr uint64_t kRxUsed = kDramBase + 0x3000ULL;
+  constexpr uint64_t kRxBuf1 = kDramBase + 0x4000ULL;
+  constexpr uint64_t kRxBuf2 = kDramBase + 0x5000ULL;
+
+  constexpr uint64_t kTxDesc = kDramBase + 0x6000ULL;
+  constexpr uint64_t kTxAvail = kDramBase + 0x7000ULL;
+  constexpr uint64_t kTxUsed = kDramBase + 0x8000ULL;
+  constexpr uint64_t kTxHdrBuf = kDramBase + 0x9000ULL;
+  constexpr uint64_t kTxPayloadBuf = kDramBase + 0xA000ULL;
+
+  SetupVirtioV2Queue(dev, 8U, kRxDesc, kRxAvail, kRxUsed, prism::VirtioNetBackend::kQueueRx);
+  SetupVirtioV2Queue(dev, 8U, kTxDesc, kTxAvail, kTxUsed, prism::VirtioNetBackend::kQueueTx);
+
+  // 3. Push RX frame while Queue 0 is ready but has no descriptors -> buffered, then drained on
+  //    refill across a 2-descriptor scatter-gather chain + SMC code-page notification.
+  dev.WithLockedAccess(
+      [&](VirtioTransportAccess& access) { backend->PushRxFrame(eth_frame, access); });
+
+  bus.MarkCodePage(kRxBuf2);
+  WriteVirtqDesc(bus, kRxDesc, 0U, kRxBuf1, prism::VirtioNetBackend::kVirtioNetHdrSize,
+                 kVirtqDescFlagWrite | kVirtqDescFlagNext, 1U);
+  WriteVirtqDesc(bus, kRxDesc, 1U, kRxBuf2, 64U, kVirtqDescFlagWrite, 0U);
+  WriteDramU16(bus, kRxAvail + 4ULL, 0U);
+  WriteDramU16(bus, kRxAvail + 2ULL, 1U);
+  dev.Write(kVirtioQueueNotify, 4, prism::VirtioNetBackend::kQueueRx);
+
+  EXPECT_EQ(ReadDramU16(bus, kRxUsed + 2ULL), 1U);
+  EXPECT_EQ(ReadDramU32(bus, kRxUsed + 8ULL),
+            prism::VirtioNetBackend::kVirtioNetHdrSize + eth_frame.size());
+  EXPECT_EQ(ReadDramU16(bus, kRxBuf1 + 10ULL), 1U);  // `num_buffers = 1` in `virtio_net_hdr_v1`.
+  EXPECT_EQ(
+      std::memcmp(bus.DramHostPtr(kRxBuf2, eth_frame.size()), eth_frame.data(), eth_frame.size()),
+      0);
+  ASSERT_EQ(invalidated_pages.size(), 1U);
+  EXPECT_EQ(invalidated_pages[0], kRxBuf2);
+  EXPECT_TRUE(plic.SeipPending());
+  dev.Write(kVirtioInterruptAck, 4, VirtioMmioDevice::kIrqUsedRing);
+
+  // 4. TX scatter-gather chain (12-byte header in desc 0 + 18-byte L2 frame in desc 1) strips
+  //    `virtio_net_hdr_v1` and forwards the raw Ethernet frame to `NetBackend::SendFrame`.
+  std::vector<uint8_t> tx_payload(18U, 0x99U);
+  std::memset(bus.DramHostPtr(kTxHdrBuf, prism::VirtioNetBackend::kVirtioNetHdrSize), 0,
+              prism::VirtioNetBackend::kVirtioNetHdrSize);
+  std::memcpy(bus.DramHostPtr(kTxPayloadBuf, tx_payload.size()), tx_payload.data(),
+              tx_payload.size());
+  WriteVirtqDesc(bus, kTxDesc, 0U, kTxHdrBuf, prism::VirtioNetBackend::kVirtioNetHdrSize,
+                 kVirtqDescFlagNext, 1U);
+  WriteVirtqDesc(bus, kTxDesc, 1U, kTxPayloadBuf, static_cast<uint32_t>(tx_payload.size()), 0U, 0U);
+  WriteDramU16(bus, kTxAvail + 4ULL, 0U);
+  WriteDramU16(bus, kTxAvail + 2ULL, 1U);
+  dev.Write(kVirtioQueueNotify, 4, prism::VirtioNetBackend::kQueueTx);
+
+  ASSERT_EQ(mock_net.tx_frames.size(), 1U);
+  EXPECT_EQ(mock_net.tx_frames[0], tx_payload);
+  EXPECT_EQ(ReadDramU16(bus, kTxUsed + 2ULL), 1U);
+
+  // 5. Guest `Status = 0` NIC reset clears NIC queues/RX buffer without calling
+  // `NetBackend::Reset`.
+  dev.Write(kVirtioStatus, 4, 0U);
+  EXPECT_EQ(mock_net.reset_calls, 0U);
+  EXPECT_FALSE(dev.IsDriverOkAndQueueReady(prism::VirtioNetBackend::kQueueRx));
 }
 
 }  // namespace
