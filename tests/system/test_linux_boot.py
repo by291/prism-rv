@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
 import re
 import shutil
 import signal
+import socket
 import struct
 import termios
+import threading
 import time
 
 import pytest
@@ -224,3 +228,148 @@ def test_linux_interactive_ctrl_c_resize_and_warm_reboot(
     assert no_reboot_output.count("OpenSBI") == 1, (
         f"Expected single OpenSBI boot under --no-reboot:\n{no_reboot_output[-2000:]}"
     )
+
+
+def _pick_free_tcp_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+@pytest.mark.parametrize("smp", [1, 3], ids=["smp1", "smp3"])
+def test_linux_virtio_net_dhcp_outbound_wget_hostfwd_and_warm_reboot(
+    prism_rv_bin: Path,
+    linux_artifacts: dict[str, Path],
+    smp: int,
+) -> None:
+    """Offline end-to-end VirtIO-net test: DHCP, ping, 68 KiB outbound wget, hostfwd, and reboot."""
+    bulk_payload = bytes(((i * 31 + 17) & 0xFF) for i in range(68 * 1024))
+    expected_sha256 = hashlib.sha256(bulk_payload).hexdigest()
+
+    class _PayloadHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/payload":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(bulk_payload)))
+                self.end_headers()
+                self.wfile.write(bulk_payload)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            pass
+
+    http_server = ThreadingHTTPServer(("127.0.0.1", 0), _PayloadHandler)
+    http_port = int(http_server.server_address[1])
+    http_thread = threading.Thread(target=http_server.serve_forever, daemon=True)
+    http_thread.start()
+
+    fwd_port = _pick_free_tcp_port()
+
+    cmd = [
+        str(prism_rv_bin),
+        "--bios",
+        str(linux_artifacts["bios"]),
+        "--kernel",
+        str(linux_artifacts["kernel"]),
+        "--initrd",
+        str(linux_artifacts["initrd"]),
+        "--cmdline",
+        "console=ttyS0 earlycon=sbi",
+        "--ram-mb",
+        "256",
+        "--smp",
+        str(smp),
+        "--net",
+        "user",
+        "--hostfwd",
+        f"tcp:127.0.0.1:{fwd_port}-:9000",
+    ]
+
+    try:
+        with PtyConsole(cmd) as console:
+            sbi_pos = console.wait_for("OpenSBI", timeout=15.0)
+            linux_pos = console.wait_for("Linux version", timeout=20.0, start_pos=sbi_pos)
+            pos = console.wait_for("\n# ", timeout=25.0, start_pos=linux_pos)
+
+            # 1. Verify DHCP lease (`10.0.2.15/24`), DNS config (`10.0.2.3`), and ICMP ping.
+            net_start = pos
+            console.send_line(
+                'ip addr show eth0; cat /etc/resolv.conf; ping -c 1 -W 2 10.0.2.2 && echo PING""_OK'
+            )
+            pos = console.wait_for("\nPING_OK\n", timeout=15.0, start_pos=net_start)
+            pos = console.wait_for("# ", timeout=10.0, start_pos=pos)
+            net_out = console.output[net_start:pos]
+            assert "10.0.2.15/24" in net_out, f"Missing DHCP address on eth0:\n{net_out}"
+            assert "nameserver 10.0.2.3" in net_out, f"Missing virtual DNS entry:\n{net_out}"
+
+            # 2. Verify outbound TCP NAT (68 KiB HTTP download via gateway alias `10.0.2.2`).
+            wget_start = pos
+            console.send_line(
+                f"wget -qO- http://10.0.2.2:{http_port}/payload | sha256sum"
+            )
+            pos = console.wait_for(expected_sha256, timeout=20.0, start_pos=wget_start)
+            pos = console.wait_for("\n# ", timeout=10.0, start_pos=pos)
+
+            # 3. Verify inbound TCP `hostfwd` (`127.0.0.1:<fwd_port>` -> guest `:9000`).
+            def verify_hostfwd_roundtrip(start_pos: int, tag: str) -> int:
+                console.send_line(
+                    f"nc -l -p 9000 -e /bin/sh -c "
+                    f"\"cat > /tmp/hf_{tag}.txt; printf 'GUEST_REPLY_{tag}\\n'\" < /dev/null & "
+                    f"echo NC_STARTED''_{tag}"
+                )
+                cur = console.wait_for(f"\nNC_STARTED_{tag}\n", timeout=10.0, start_pos=start_pos)
+                cur = console.wait_for("# ", timeout=10.0, start_pos=cur)
+                time.sleep(0.25)
+
+                with socket.create_connection(("127.0.0.1", fwd_port), timeout=5.0) as sock:
+                    sock.settimeout(5.0)
+                    sock.sendall(f"HOST_MSG_{tag}\n".encode())
+                    sock.shutdown(socket.SHUT_WR)
+                    chunks: list[bytes] = []
+                    while True:
+                        data = sock.recv(4096)
+                        if not data:
+                            break
+                        chunks.append(data)
+                reply = b"".join(chunks).decode("utf-8", errors="replace")
+                assert f"GUEST_REPLY_{tag}\n" in reply, f"Unexpected hostfwd reply: {reply!r}"
+
+                chk_start = cur
+                console.send_line(f"wait; cat /tmp/hf_{tag}.txt")
+                cur = console.wait_for(f"HOST_MSG_{tag}\n", timeout=10.0, start_pos=chk_start)
+                return console.wait_for("# ", timeout=10.0, start_pos=cur)
+
+            pos = verify_hostfwd_roundtrip(pos, "boot1")
+
+            # 4. On `--smp 1`, verify warm reboot preserves `hostfwd` and restores DHCP + wget.
+            if smp == 1:
+                reboot_start = pos
+                console.send_line("reboot -f")
+                sbi2_pos = console.wait_for("OpenSBI", timeout=20.0, start_pos=reboot_start)
+                linux2_pos = console.wait_for("Linux version", timeout=20.0, start_pos=sbi2_pos)
+                pos = console.wait_for("\n# ", timeout=25.0, start_pos=linux2_pos)
+
+                wget2_start = pos
+                console.send_line(
+                    f"wget -qO- http://10.0.2.2:{http_port}/payload | sha256sum"
+                )
+                pos = console.wait_for(expected_sha256, timeout=20.0, start_pos=wget2_start)
+                pos = console.wait_for("\n# ", timeout=10.0, start_pos=pos)
+
+                pos = verify_hostfwd_roundtrip(pos, "boot2")
+
+            console.send_line("poweroff -f")
+            exit_code = console.wait_exit(timeout=15.0)
+            full_output = console.output
+    finally:
+        http_server.shutdown()
+        http_server.server_close()
+        http_thread.join(timeout=5.0)
+
+    assert exit_code == 0, f"prism-rv exited with {exit_code}\nstderr:\n{console.stderr_text}"
+    assert "Kernel panic" not in full_output
+    assert "Oops" not in full_output
+    assert "rcu_preempt detected stalls" not in full_output

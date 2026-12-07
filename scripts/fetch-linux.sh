@@ -209,7 +209,9 @@ KERNEL_STAGE="${WORK_DIR}/kernel"
 INITRAMFS_ROOT="${WORK_DIR}/initramfs_root"
 mkdir -p "${KERNEL_STAGE}" "${INITRAMFS_ROOT}/bin" "${INITRAMFS_ROOT}/dev" \
   "${INITRAMFS_ROOT}/etc" "${INITRAMFS_ROOT}/lib/modules" "${INITRAMFS_ROOT}/mnt" \
-  "${INITRAMFS_ROOT}/proc" "${INITRAMFS_ROOT}/sbin" "${INITRAMFS_ROOT}/sys"
+  "${INITRAMFS_ROOT}/proc" "${INITRAMFS_ROOT}/sbin" "${INITRAMFS_ROOT}/sys" \
+  "${INITRAMFS_ROOT}/tmp"
+chmod 1777 "${INITRAMFS_ROOT}/tmp"
 
 # Alpine APKs contain concatenated gzip streams; bsdtar/GNU tar may warn on trailing
 # signatures while extracting the data stream cleanly.
@@ -227,7 +229,7 @@ else
   cp "${KERNEL_STAGE}/boot/vmlinuz-lts" "${OUT_DIR}/Image"
 fi
 
-for mod in virtio_ring virtio virtio_mmio virtio_blk virtio-rng virtio_console; do
+for mod in virtio_ring virtio virtio_mmio virtio_blk virtio-rng virtio_console af_packet failover net_failover virtio_net; do
   mod_src="$(find "${KERNEL_STAGE}/lib/modules" -type f \( -name "${mod}.ko.gz" -o -name "${mod}.ko" \) | head -n 1)"
   if [[ -z "${mod_src}" ]]; then
     echo "error: kernel module '${mod}' not found in ${LINUX_APK}" >&2
@@ -264,6 +266,34 @@ rm -f "${INITRAMFS_ROOT}"/.SIGN.* "${INITRAMFS_ROOT}/.PKGINFO" \
   "${INITRAMFS_ROOT}/.pre-upgrade" "${INITRAMFS_ROOT}/.post-upgrade" \
   "${INITRAMFS_ROOT}/.trigger"
 
+cat > "${INITRAMFS_ROOT}/etc/udhcpc.script" <<'EOF'
+#!/bin/sh
+case "$1" in
+  deconfig)
+    ip addr flush dev "$interface" 2>/dev/null || true
+    ip link set "$interface" up
+    ;;
+  bound|renew)
+    ip addr flush dev "$interface" 2>/dev/null || true
+    ip addr add "$ip/${mask:-24}" dev "$interface"
+    if [ -n "$router" ]; then
+      ip route del default 2>/dev/null || true
+      for r in $router; do
+        ip route add default via "$r" dev "$interface"
+        break
+      done
+    fi
+    if [ -n "$dns" ]; then
+      : > /etc/resolv.conf
+      for d in $dns; do
+        echo "nameserver $d" >> /etc/resolv.conf
+      done
+    fi
+    ;;
+esac
+EOF
+chmod 0755 "${INITRAMFS_ROOT}/etc/udhcpc.script"
+
 cat > "${INITRAMFS_ROOT}/init" <<'EOF'
 #!/bin/busybox sh
 /bin/busybox --install -s /bin
@@ -282,7 +312,18 @@ insmod /lib/modules/virtio_mmio.ko
 insmod /lib/modules/virtio_blk.ko
 insmod /lib/modules/virtio-rng.ko 2>/dev/null || true
 insmod /lib/modules/virtio_console.ko 2>/dev/null || true
+insmod /lib/modules/af_packet.ko 2>/dev/null || true
+insmod /lib/modules/failover.ko 2>/dev/null || true
+insmod /lib/modules/net_failover.ko 2>/dev/null || true
+insmod /lib/modules/virtio_net.ko 2>/dev/null || true
 mdev -s
+
+ip link set lo up 2>/dev/null || true
+ip addr add 127.0.0.1/8 dev lo 2>/dev/null || true
+if [ -d /sys/class/net/eth0 ]; then
+  ip link set eth0 up
+  udhcpc -i eth0 -n -q -t 3 -T 1 -s /etc/udhcpc.script >/dev/null 2>&1 || true
+fi
 
 CONSOLE_DEV="ttyS0"
 if [ -c /dev/hvc0 ]; then

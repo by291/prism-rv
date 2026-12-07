@@ -35,10 +35,12 @@ SHOW_STATS=0
 USE_QEMU=0
 PERSIST_DISK=0
 NO_DISK=0
+NO_NET=0
 NO_REBOOT=0
 CONSOLE_MODE=""
 AUTO_FETCH=0
 GDB_ADDR=""
+HOSTFWD_RULES=()
 EXTRA_ARGS=()
 
 usage() {
@@ -52,6 +54,8 @@ Options:
   --qemu             Launch the same artifacts in qemu-system-riscv64 instead
   --gdb [ADDR]       Start GDB stub on ADDR (default: 1234; prism-rv only)
   --console <MODE>   Console routing: auto, uart, or virtio (prism-rv only)
+  --hostfwd <SPEC>   Host-to-guest TCP forward (repeatable): tcp:[bind]:hport-[gip]:gport
+  --no-net           Disable user-mode VirtIO-net networking (enabled by default)
   --no-reboot        Exit cleanly on guest reboot instead of warm rebooting
   --fetch            Auto-run scripts/fetch-linux.sh if Linux artifacts are missing
   --persist          Attach disk image directly (persist writes instead of temp copy)
@@ -67,12 +71,14 @@ Options:
 
 Examples:
   ./scripts/run-linux.sh
+  ./scripts/run-linux.sh --hostfwd tcp::8080-:80
   ./scripts/run-linux.sh --fetch --smp 3 --stats
   ./scripts/run-linux.sh --qemu --smp 1
   ./scripts/run-linux.sh -- --exec ir-interp
 
 Inside Linux:
   mount -t ext4 /dev/vda /mnt   # Mount the VirtIO-blk ext4 disk
+  ip addr show eth0             # Inspect DHCP IPv4 (10.0.2.15/24)
   reboot -f                     # Warm reboot via OpenSBI SRST
   poweroff -f                   # Clean shutdown via OpenSBI SRST
 EOF
@@ -116,6 +122,14 @@ while [[ $# -gt 0 ]]; do
     --no-disk)
       NO_DISK=1
       shift
+      ;;
+    --no-net)
+      NO_NET=1
+      shift
+      ;;
+    --hostfwd)
+      HOSTFWD_RULES+=("$2")
+      shift 2
       ;;
     --no-reboot)
       NO_REBOOT=1
@@ -272,6 +286,16 @@ if [[ ${USE_QEMU} -eq 1 ]]; then
       -device virtio-blk-device,drive=hd0
     )
   fi
+  if [[ ${NO_NET} -eq 0 ]]; then
+    QEMU_NETDEV="user,id=net0"
+    for rule in "${HOSTFWD_RULES[@]}"; do
+      QEMU_NETDEV+=",hostfwd=${rule}"
+    done
+    CMD+=(
+      -netdev "${QEMU_NETDEV}"
+      -device virtio-net-device,netdev=net0
+    )
+  fi
   if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
     CMD+=("${EXTRA_ARGS[@]}")
   fi
@@ -288,6 +312,12 @@ else
   )
   if [[ -n "${ACTIVE_DISK}" ]]; then
     CMD+=(--drive "${ACTIVE_DISK}")
+  fi
+  if [[ ${NO_NET} -eq 0 ]]; then
+    CMD+=(--net user)
+    for rule in "${HOSTFWD_RULES[@]}"; do
+      CMD+=(--hostfwd "${rule}")
+    done
   fi
   if [[ ${SHOW_STATS} -eq 1 ]]; then
     CMD+=(--stats)
