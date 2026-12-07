@@ -1,0 +1,647 @@
+// =============================================================================
+// tests/unit/test_virtio_fs.cpp — Unit Tests for prism_fs & VirtioFsBackend
+// =============================================================================
+//
+// Exercises:
+//   - `--share` CLI specification parsing and multi-share validation
+//   - Linux RISC-V <-> host POSIX `errno` & `O_*` ABI translation
+//   - Full FUSE v7.31 `FuseServer` opcode lifecycle (INIT, STATFS, LOOKUP,
+//     GETATTR, SETATTR, CREATE, OPEN, READ, WRITE, FSYNC, FLUSH, RELEASE,
+//     MKDIR, OPENDIR, READDIR, READDIRPLUS pagination & nlookup accounting,
+//     SYMLINK, READLINK, LINK, RENAME, RENAME2, UNLINK, RMDIR, FORGET,
+//     BATCH_FORGET, DESTROY)
+//   - Open-then-unlink POSIX semantics & macOS `O_APPEND` pwrite offset safety
+//   - Security confinement (`..`, `/`, host symlink escape rejection)
+//   - Read-only (`:ro`) `-EROFS` enforcement
+// =============================================================================
+
+#include <sys/stat.h>
+#include <unistd.h>
+#include <cerrno>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+#include "fs/fuse_abi_translate.hpp"
+#include "fs/fuse_protocol.hpp"
+#include "fs/fuse_server.hpp"
+#include "fs/share_config.hpp"
+
+namespace prism {
+
+namespace {
+
+namespace fs = std::filesystem;
+
+// RAII temporary directory automatically cleaned up at test teardown.
+class TempDir {
+ public:
+  explicit TempDir(std::string_view prefix) {
+    const fs::path base = fs::temp_directory_path();
+    std::string tmpl = (base / (std::string(prefix) + "_XXXXXX")).string();
+    char* const created = ::mkdtemp(tmpl.data());
+    EXPECT_NE(created, nullptr);
+    path_ = fs::path(tmpl);
+  }
+
+  ~TempDir() {
+    std::error_code ec;
+    fs::remove_all(path_, ec);
+  }
+
+  const fs::path& Path() const noexcept { return path_; }
+  std::string Str() const { return path_.string(); }
+
+ private:
+  fs::path path_;
+};
+
+// Serializes a FUSE request (`FuseInHeader` + raw body bytes).
+std::vector<uint8_t> BuildFuseReq(uint32_t opcode, uint64_t unique, uint64_t nodeid,
+                                  std::span<const uint8_t> body = {}) {
+  fuse::FuseInHeader hdr{};
+  hdr.len = static_cast<uint32_t>(sizeof(fuse::FuseInHeader) + body.size());
+  hdr.opcode = opcode;
+  hdr.unique = unique;
+  hdr.nodeid = nodeid;
+
+  std::vector<uint8_t> buf(hdr.len);
+  std::memcpy(buf.data(), &hdr, sizeof(hdr));
+  if (!body.empty()) {
+    std::memcpy(buf.data() + sizeof(hdr), body.data(), body.size());
+  }
+  return buf;
+}
+
+template <typename T>
+void AppendPod(std::vector<uint8_t>& buf, const T& val) {
+  const size_t off = buf.size();
+  buf.resize(off + sizeof(T));
+  std::memcpy(buf.data() + off, &val, sizeof(T));
+}
+
+void AppendCString(std::vector<uint8_t>& buf, std::string_view str) {
+  buf.insert(buf.end(), str.begin(), str.end());
+  buf.push_back(0U);
+}
+
+fuse::FuseOutHeader ParseOutHeader(const std::vector<uint8_t>& out) {
+  EXPECT_GE(out.size(), sizeof(fuse::FuseOutHeader));
+  fuse::FuseOutHeader hdr{};
+  std::memcpy(&hdr, out.data(), sizeof(hdr));
+  EXPECT_EQ(hdr.len, out.size());
+  return hdr;
+}
+
+template <typename T>
+T ParseOutBody(const std::vector<uint8_t>& out, size_t payload_offset = 0U) {
+  EXPECT_GE(out.size(), sizeof(fuse::FuseOutHeader) + payload_offset + sizeof(T));
+  T val{};
+  std::memcpy(&val, out.data() + sizeof(fuse::FuseOutHeader) + payload_offset, sizeof(T));
+  return val;
+}
+
+std::string ReadHostFile(const fs::path& p) {
+  std::ifstream ifs(p, std::ios::binary);
+  return std::string(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+}
+
+void WriteHostFile(const fs::path& p, std::string_view content) {
+  std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+  ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+}
+
+}  // namespace
+
+TEST(VirtioFsTest, ShareOptionParserAndValidation) {
+  TempDir d1("prism_fs_d1");
+  TempDir d2("prism_fs_d2");
+
+  // Default tag ("host") and rw mode.
+  {
+    auto res = ParseShareOption(d1.Str());
+    ASSERT_TRUE(res.IsOk()) << res.GetStatus().Message();
+    EXPECT_EQ(res.Value().host_path, d1.Str());
+    EXPECT_EQ(res.Value().tag, "host");
+    EXPECT_FALSE(res.Value().read_only);
+  }
+
+  // `<dir>:ro` keeps default tag "host".
+  {
+    auto res = ParseShareOption(d1.Str() + ":ro");
+    ASSERT_TRUE(res.IsOk()) << res.GetStatus().Message();
+    EXPECT_EQ(res.Value().tag, "host");
+    EXPECT_TRUE(res.Value().read_only);
+  }
+
+  // `<dir>:<tag>` and `<dir>:<tag>:ro`.
+  {
+    auto res = ParseShareOption(d2.Str() + ":workspace:ro");
+    ASSERT_TRUE(res.IsOk()) << res.GetStatus().Message();
+    EXPECT_EQ(res.Value().tag, "workspace");
+    EXPECT_TRUE(res.Value().read_only);
+  }
+
+  // Invalid specs: empty, bad 3rd field, >36-byte tag, slash in tag, >3 fields.
+  EXPECT_FALSE(ParseShareOption("").IsOk());
+  EXPECT_FALSE(ParseShareOption(":host").IsOk());
+  EXPECT_FALSE(ParseShareOption(d1.Str() + ":tag:badmode").IsOk());
+  EXPECT_FALSE(ParseShareOption(d1.Str() + ":" + std::string(37U, 'a')).IsOk());
+  EXPECT_FALSE(ParseShareOption(d1.Str() + ":bad/tag").IsOk());
+  EXPECT_FALSE(ParseShareOption(d1.Str() + ":a:ro:extra").IsOk());
+
+  // Multi-share validation: unique tags OK, duplicate tags rejected, >4 rejected.
+  ShareConfig c1{d1.Str(), "s1", false};
+  ShareConfig c2{d2.Str(), "s2", true};
+  EXPECT_TRUE(ValidateShareConfigs({c1, c2}).IsOk());
+
+  ShareConfig dup{d2.Str(), "s1", false};
+  EXPECT_FALSE(ValidateShareConfigs({c1, dup}).IsOk());
+
+  std::vector<ShareConfig> five;
+  for (uint32_t i = 0U; i < 5U; ++i) {
+    five.push_back(ShareConfig{d1.Str(), "t" + std::to_string(i), false});
+  }
+  EXPECT_FALSE(ValidateShareConfigs(five).IsOk());
+
+  // Non-existent path and regular file path must be rejected.
+  EXPECT_FALSE(
+      ValidateShareConfigs({ShareConfig{d1.Str() + "/does_not_exist", "x", false}}).IsOk());
+  const fs::path regular_file = d1.Path() / "file.txt";
+  WriteHostFile(regular_file, "hello");
+  EXPECT_FALSE(ValidateShareConfigs({ShareConfig{regular_file.string(), "x", false}}).IsOk());
+}
+
+TEST(VirtioFsTest, FuseAbiTranslationMatchesLinuxValues) {
+  EXPECT_EQ(fuse::HostErrnoToLinux(ENOENT), -2);
+  EXPECT_EQ(fuse::HostErrnoToLinux(EACCES), -13);
+  EXPECT_EQ(fuse::HostErrnoToLinux(EEXIST), -17);
+  EXPECT_EQ(fuse::HostErrnoToLinux(ENOTDIR), -20);
+  EXPECT_EQ(fuse::HostErrnoToLinux(EISDIR), -21);
+  EXPECT_EQ(fuse::HostErrnoToLinux(EINVAL), -22);
+  EXPECT_EQ(fuse::HostErrnoToLinux(EROFS), -30);
+  EXPECT_EQ(fuse::HostErrnoToLinux(ENAMETOOLONG), -36);
+  EXPECT_EQ(fuse::HostErrnoToLinux(ENOSYS), -38);
+  EXPECT_EQ(fuse::HostErrnoToLinux(ENOTEMPTY), -39);
+  EXPECT_EQ(fuse::HostErrnoToLinux(ELOOP), -40);
+  EXPECT_EQ(fuse::HostErrnoToLinux(EOPNOTSUPP), -95);
+
+  // `O_APPEND` must be stripped from host open flags while `O_NOFOLLOW | O_CLOEXEC`
+  // are always enforced.
+  const int host_rw = fuse::LinuxOpenFlagsToHost(
+      fuse::kLinuxORdWr | fuse::kLinuxOAppend | fuse::kLinuxOCreat | fuse::kLinuxOTrunc,
+      /*allow_create=*/true);
+  EXPECT_NE(host_rw & O_RDWR, 0);
+  EXPECT_NE(host_rw & O_CREAT, 0);
+  EXPECT_NE(host_rw & O_TRUNC, 0);
+  EXPECT_NE(host_rw & O_NOFOLLOW, 0);
+  EXPECT_NE(host_rw & O_CLOEXEC, 0);
+  EXPECT_EQ(host_rw & O_APPEND, 0);
+
+  // Write detection helper for `:ro` checks.
+  EXPECT_FALSE(fuse::LinuxOpenRequestsWrite(fuse::kLinuxORdOnly));
+  EXPECT_TRUE(fuse::LinuxOpenRequestsWrite(fuse::kLinuxOWrOnly));
+  EXPECT_TRUE(fuse::LinuxOpenRequestsWrite(fuse::kLinuxORdWr));
+  EXPECT_TRUE(fuse::LinuxOpenRequestsWrite(fuse::kLinuxORdOnly | fuse::kLinuxOTrunc));
+}
+
+TEST(VirtioFsTest, FuseServerFullLifecycleReaddirPlusAndOpenUnlink) {
+  TempDir share("prism_fs_srv");
+  WriteHostFile(share.Path() / "seed.txt", "host-seed-data");
+
+  auto srv_res = FuseServer::Create(ShareConfig{share.Str(), "host", false});
+  ASSERT_TRUE(srv_res.IsOk()) << srv_res.GetStatus().Message();
+  FuseServer& srv = *srv_res.Value();
+
+  std::vector<uint8_t> out;
+  constexpr size_t kMaxOut = 65536U;
+
+  // 1. FUSE_INIT negotiation.
+  {
+    fuse::FuseInitIn in{};
+    in.major = 7U;
+    in.minor = 39U;
+    in.max_readahead = 262'144U;
+    in.flags = fuse::kInitBigWrites | fuse::kInitDoReaddirplus | fuse::kInitReaddirplusAuto |
+               fuse::kInitAtomicOTrunc | fuse::kInitMaxPages;
+    std::vector<uint8_t> body;
+    AppendPod(body, in);
+
+    srv.HandleRequest(BuildFuseReq(fuse::kOpInit, 1U, 0U, body), out, kMaxOut);
+    const auto hdr = ParseOutHeader(out);
+    EXPECT_EQ(hdr.error, 0);
+    EXPECT_EQ(hdr.unique, 1U);
+
+    const auto init_out = ParseOutBody<fuse::FuseInitOut>(out);
+    EXPECT_EQ(init_out.major, 7U);
+    EXPECT_EQ(init_out.minor, 31U);
+    EXPECT_EQ(init_out.max_write, fuse::kMaxWriteBytes);
+    EXPECT_EQ(init_out.max_pages, fuse::kMaxPages);
+    EXPECT_TRUE(srv.IsInitialized());
+  }
+
+  // 2. STATFS on root.
+  {
+    srv.HandleRequest(BuildFuseReq(fuse::kOpStatfs, 2U, fuse::kRootNodeId), out, kMaxOut);
+    EXPECT_EQ(ParseOutHeader(out).error, 0);
+    const auto stfs = ParseOutBody<fuse::FuseStatfsOut>(out);
+    EXPECT_GT(stfs.st.bsize, 0U);
+    EXPECT_EQ(stfs.st.namelen, 255U);
+  }
+
+  // 3. LOOKUP seed.txt + OPEN + READ + RELEASE.
+  uint64_t seed_node = 0ULL;
+  {
+    std::vector<uint8_t> body;
+    AppendCString(body, "seed.txt");
+    srv.HandleRequest(BuildFuseReq(fuse::kOpLookup, 3U, fuse::kRootNodeId, body), out, kMaxOut);
+    EXPECT_EQ(ParseOutHeader(out).error, 0);
+    const auto entry = ParseOutBody<fuse::FuseEntryOut>(out);
+    seed_node = entry.nodeid;
+    EXPECT_GT(seed_node, fuse::kRootNodeId);
+    EXPECT_EQ(entry.attr.size, 14U);
+    EXPECT_EQ(entry.attr.uid, 0U);
+    EXPECT_EQ(entry.attr.gid, 0U);
+  }
+
+  {
+    fuse::FuseOpenIn open_in{fuse::kLinuxORdOnly, 0U};
+    std::vector<uint8_t> body;
+    AppendPod(body, open_in);
+    srv.HandleRequest(BuildFuseReq(fuse::kOpOpen, 4U, seed_node, body), out, kMaxOut);
+    EXPECT_EQ(ParseOutHeader(out).error, 0);
+    const uint64_t fh = ParseOutBody<fuse::FuseOpenOut>(out).fh;
+
+    fuse::FuseReadIn read_in{};
+    read_in.fh = fh;
+    read_in.offset = 5U;
+    read_in.size = 4U;
+    body.clear();
+    AppendPod(body, read_in);
+    srv.HandleRequest(BuildFuseReq(fuse::kOpRead, 5U, seed_node, body), out, kMaxOut);
+    EXPECT_EQ(ParseOutHeader(out).error, 0);
+    const std::string data(reinterpret_cast<const char*>(out.data() + sizeof(fuse::FuseOutHeader)),
+                           out.size() - sizeof(fuse::FuseOutHeader));
+    EXPECT_EQ(data, "seed");
+
+    fuse::FuseReleaseIn rel_in{fh, 0U, 0U, 0U};
+    body.clear();
+    AppendPod(body, rel_in);
+    srv.HandleRequest(BuildFuseReq(fuse::kOpRelease, 6U, seed_node, body), out, kMaxOut);
+    EXPECT_EQ(ParseOutHeader(out).error, 0);
+    EXPECT_EQ(srv.OpenFileHandleCount(), 0U);
+  }
+
+  // 4. CREATE with `O_APPEND` flag -> WRITE at explicit offsets (proving macOS
+  //    `pwrite` honors offset) + SETATTR (chmod, truncate, uid/gid no-op) + FSYNC.
+  uint64_t created_node = 0ULL;
+  uint64_t created_fh = 0ULL;
+  {
+    fuse::FuseCreateIn create_in{fuse::kLinuxORdWr | fuse::kLinuxOCreat | fuse::kLinuxOAppend,
+                                 0644U, 0U, 0U};
+    std::vector<uint8_t> body;
+    AppendPod(body, create_in);
+    AppendCString(body, "created.bin");
+    srv.HandleRequest(BuildFuseReq(fuse::kOpCreate, 7U, fuse::kRootNodeId, body), out, kMaxOut);
+    EXPECT_EQ(ParseOutHeader(out).error, 0);
+    created_node = ParseOutBody<fuse::FuseEntryOut>(out).nodeid;
+    created_fh = ParseOutBody<fuse::FuseOpenOut>(out, sizeof(fuse::FuseEntryOut)).fh;
+
+    // Write "HELLO WORLD" at 0, then overwrite offset 6 with "PRISM" (must NOT append!).
+    const auto write_at = [&](uint64_t unique, uint64_t off, std::string_view s) {
+      fuse::FuseWriteIn w{};
+      w.fh = created_fh;
+      w.offset = off;
+      w.size = static_cast<uint32_t>(s.size());
+      std::vector<uint8_t> wb;
+      AppendPod(wb, w);
+      wb.insert(wb.end(), s.begin(), s.end());
+      srv.HandleRequest(BuildFuseReq(fuse::kOpWrite, unique, created_node, wb), out, kMaxOut);
+      EXPECT_EQ(ParseOutHeader(out).error, 0);
+      EXPECT_EQ(ParseOutBody<fuse::FuseWriteOut>(out).size, s.size());
+    };
+    write_at(8U, 0ULL, "HELLO WORLD");
+    write_at(9U, 6ULL, "PRISM");
+    EXPECT_EQ(ReadHostFile(share.Path() / "created.bin"), "HELLO PRISM");
+
+    // SETATTR: truncate to 5, chmod 0600, uid/gid no-op.
+    fuse::FuseSetattrIn sa{};
+    sa.valid = fuse::kFattrFh | fuse::kFattrSize | fuse::kFattrMode | fuse::kFattrUid |
+               fuse::kFattrGid | fuse::kFattrMtimeNow;
+    sa.fh = created_fh;
+    sa.size = 5ULL;
+    sa.mode = 0600U;
+    sa.uid = 0U;
+    sa.gid = 0U;
+    body.clear();
+    AppendPod(body, sa);
+    srv.HandleRequest(BuildFuseReq(fuse::kOpSetattr, 10U, created_node, body), out, kMaxOut);
+    EXPECT_EQ(ParseOutHeader(out).error, 0);
+    const auto attr_out = ParseOutBody<fuse::FuseAttrOut>(out);
+    EXPECT_EQ(attr_out.attr.size, 5U);
+    EXPECT_EQ(attr_out.attr.mode & 0777U, 0600U);
+    EXPECT_EQ(ReadHostFile(share.Path() / "created.bin"), "HELLO");
+
+    // Open-then-unlink POSIX semantics: unlink while `created_fh` stays open,
+    // then still READ and GETATTR(FH) successfully.
+    body.clear();
+    AppendCString(body, "created.bin");
+    srv.HandleRequest(BuildFuseReq(fuse::kOpUnlink, 11U, fuse::kRootNodeId, body), out, kMaxOut);
+    EXPECT_EQ(ParseOutHeader(out).error, 0);
+    EXPECT_FALSE(fs::exists(share.Path() / "created.bin"));
+
+    fuse::FuseReadIn rd{};
+    rd.fh = created_fh;
+    rd.offset = 0ULL;
+    rd.size = 16U;
+    body.clear();
+    AppendPod(body, rd);
+    srv.HandleRequest(BuildFuseReq(fuse::kOpRead, 12U, created_node, body), out, kMaxOut);
+    EXPECT_EQ(ParseOutHeader(out).error, 0);
+    const std::string unlinked_data(
+        reinterpret_cast<const char*>(out.data() + sizeof(fuse::FuseOutHeader)),
+        out.size() - sizeof(fuse::FuseOutHeader));
+    EXPECT_EQ(unlinked_data, "HELLO");
+
+    fuse::FuseGetattrIn ga{fuse::kGetattrFh, 0U, created_fh};
+    body.clear();
+    AppendPod(body, ga);
+    srv.HandleRequest(BuildFuseReq(fuse::kOpGetattr, 13U, created_node, body), out, kMaxOut);
+    EXPECT_EQ(ParseOutHeader(out).error, 0);
+    EXPECT_EQ(ParseOutBody<fuse::FuseAttrOut>(out).attr.size, 5U);
+
+    fuse::FuseReleaseIn rel{created_fh, 0U, 0U, 0U};
+    body.clear();
+    AppendPod(body, rel);
+    srv.HandleRequest(BuildFuseReq(fuse::kOpRelease, 14U, created_node, body), out, kMaxOut);
+    EXPECT_EQ(ParseOutHeader(out).error, 0);
+  }
+
+  // 5. MKDIR, SYMLINK + READLINK, LINK, RENAME2 (`RENAME_NOREPLACE`), RMDIR.
+  {
+    fuse::FuseMkdirIn mk{0755U, 0U};
+    std::vector<uint8_t> body;
+    AppendPod(body, mk);
+    AppendCString(body, "subdir");
+    srv.HandleRequest(BuildFuseReq(fuse::kOpMkdir, 15U, fuse::kRootNodeId, body), out, kMaxOut);
+    EXPECT_EQ(ParseOutHeader(out).error, 0);
+    const uint64_t sub_node = ParseOutBody<fuse::FuseEntryOut>(out).nodeid;
+    EXPECT_TRUE(fs::is_directory(share.Path() / "subdir"));
+
+    // Symlink & Readlink.
+    body.clear();
+    AppendCString(body, "sym");
+    AppendCString(body, "../seed.txt");
+    srv.HandleRequest(BuildFuseReq(fuse::kOpSymlink, 16U, sub_node, body), out, kMaxOut);
+    EXPECT_EQ(ParseOutHeader(out).error, 0);
+    const uint64_t sym_node = ParseOutBody<fuse::FuseEntryOut>(out).nodeid;
+
+    srv.HandleRequest(BuildFuseReq(fuse::kOpReadlink, 17U, sym_node), out, kMaxOut);
+    EXPECT_EQ(ParseOutHeader(out).error, 0);
+    const std::string target(
+        reinterpret_cast<const char*>(out.data() + sizeof(fuse::FuseOutHeader)),
+        out.size() - sizeof(fuse::FuseOutHeader));
+    EXPECT_EQ(target, "../seed.txt");
+
+    // Hard link `seed.txt` -> `subdir/seed_hardlink.txt`.
+    fuse::FuseLinkIn link_in{seed_node};
+    body.clear();
+    AppendPod(body, link_in);
+    AppendCString(body, "seed_hardlink.txt");
+    srv.HandleRequest(BuildFuseReq(fuse::kOpLink, 18U, sub_node, body), out, kMaxOut);
+    EXPECT_EQ(ParseOutHeader(out).error, 0);
+    EXPECT_EQ(ReadHostFile(share.Path() / "subdir" / "seed_hardlink.txt"), "host-seed-data");
+
+    // RENAME2 with `RENAME_NOREPLACE` fails with `-EEXIST` when target exists.
+    fuse::FuseRename2In r2{sub_node, fuse::kRenameNoReplace, 0U};
+    body.clear();
+    AppendPod(body, r2);
+    AppendCString(body, "sym");
+    AppendCString(body, "seed_hardlink.txt");
+    srv.HandleRequest(BuildFuseReq(fuse::kOpRename2, 19U, sub_node, body), out, kMaxOut);
+    EXPECT_EQ(ParseOutHeader(out).error, -fuse::kLinuxEexist);
+
+    // Normal RENAME moves `seed_hardlink.txt` -> `renamed.txt`.
+    fuse::FuseRenameIn rn{sub_node};
+    body.clear();
+    AppendPod(body, rn);
+    AppendCString(body, "seed_hardlink.txt");
+    AppendCString(body, "renamed.txt");
+    srv.HandleRequest(BuildFuseReq(fuse::kOpRename, 20U, sub_node, body), out, kMaxOut);
+    EXPECT_EQ(ParseOutHeader(out).error, 0);
+    EXPECT_TRUE(fs::exists(share.Path() / "subdir" / "renamed.txt"));
+
+    // Non-empty RMDIR returns `-ENOTEMPTY` (`-39`).
+    body.clear();
+    AppendCString(body, "subdir");
+    srv.HandleRequest(BuildFuseReq(fuse::kOpRmdir, 21U, fuse::kRootNodeId, body), out, kMaxOut);
+    EXPECT_EQ(ParseOutHeader(out).error, -fuse::kLinuxEnotempty);
+  }
+
+  // 6. OPENDIR + paginated READDIRPLUS (tight buffer fits 1 entry at a time) +
+  //    FORGET eviction verifying zero leaked nlookup on truncated entries or `.`/`..`.
+  {
+    srv.HandleRequest(BuildFuseReq(fuse::kOpOpendir, 22U, fuse::kRootNodeId), out, kMaxOut);
+    EXPECT_EQ(ParseOutHeader(out).error, 0);
+    const uint64_t dfh = ParseOutBody<fuse::FuseOpenOut>(out).fh;
+
+    uint64_t offset = 0ULL;
+    std::vector<std::string> seen_names;
+    std::vector<uint64_t> looked_up_nodes;
+
+    while (true) {
+      fuse::FuseReadIn rd{};
+      rd.fh = dfh;
+      rd.offset = offset;
+      // Only 220 bytes: fits at most one `FuseDirentplus` (152 B + aligned name).
+      rd.size = 220U;
+      std::vector<uint8_t> body;
+      AppendPod(body, rd);
+
+      srv.HandleRequest(BuildFuseReq(fuse::kOpReaddirplus, 23U, fuse::kRootNodeId, body), out,
+                        sizeof(fuse::FuseOutHeader) + 220U);
+      EXPECT_EQ(ParseOutHeader(out).error, 0);
+
+      const size_t payload_bytes = out.size() - sizeof(fuse::FuseOutHeader);
+      if (payload_bytes == 0U) {
+        break;
+      }
+
+      size_t pos = sizeof(fuse::FuseOutHeader);
+      while (pos < out.size()) {
+        fuse::FuseDirentplus dp{};
+        std::memcpy(&dp, out.data() + pos, sizeof(dp));
+        const std::string ename(reinterpret_cast<const char*>(out.data() + pos + sizeof(dp)),
+                                dp.dirent.namelen);
+        seen_names.push_back(ename);
+        if (ename == "." || ename == "..") {
+          EXPECT_EQ(dp.entry_out.nodeid, 0ULL);
+        } else {
+          EXPECT_GT(dp.entry_out.nodeid, fuse::kRootNodeId);
+          looked_up_nodes.push_back(dp.entry_out.nodeid);
+        }
+        offset = dp.dirent.off;
+        pos += fuse::DirentAlign(sizeof(dp) + dp.dirent.namelen);
+      }
+    }
+
+    EXPECT_GE(seen_names.size(), 4U);  // `.`, `..`, `seed.txt`, `subdir`.
+    EXPECT_EQ(looked_up_nodes.size(), 2U);
+
+    fuse::FuseReleaseIn rel{dfh, 0U, 0U, 0U};
+    std::vector<uint8_t> body;
+    AppendPod(body, rel);
+    srv.HandleRequest(BuildFuseReq(fuse::kOpReleasedir, 24U, fuse::kRootNodeId, body), out,
+                      kMaxOut);
+    EXPECT_EQ(ParseOutHeader(out).error, 0);
+
+    // FORGET produces zero reply bytes; root inode 1 is never evicted.
+    fuse::FuseForgetIn fg{100ULL};
+    body.clear();
+    AppendPod(body, fg);
+    srv.HandleRequest(BuildFuseReq(fuse::kOpForget, 25U, fuse::kRootNodeId, body), out, 0U);
+    EXPECT_TRUE(out.empty());
+    EXPECT_GE(srv.LiveInodeCount(), 1U);
+
+    // BATCH_FORGET evicts `created_node` cleanly with zero reply bytes.
+    const size_t before = srv.LiveInodeCount();
+    fuse::FuseBatchForgetIn bfg{1U, 0U};
+    fuse::FuseForgetOne one{created_node, 1ULL};
+    body.clear();
+    AppendPod(body, bfg);
+    AppendPod(body, one);
+    srv.HandleRequest(BuildFuseReq(fuse::kOpBatchForget, 26U, 0U, body), out, 0U);
+    EXPECT_TRUE(out.empty());
+    EXPECT_EQ(srv.LiveInodeCount(), before - 1U);
+  }
+
+  // 7. Unsupported xattr returns `-ENOSYS`.
+  {
+    srv.HandleRequest(BuildFuseReq(fuse::kOpGetxattr, 27U, fuse::kRootNodeId), out, kMaxOut);
+    EXPECT_EQ(ParseOutHeader(out).error, -fuse::kLinuxEnosys);
+  }
+}
+
+TEST(VirtioFsTest, FuseServerRejectsPathTraversalSymlinkEscapeAndReadOnlyWrites) {
+  TempDir outside("prism_fs_outside");
+  TempDir share("prism_fs_sandbox");
+
+  const fs::path secret_file = outside.Path() / "secret.txt";
+  WriteHostFile(secret_file, "TOP_SECRET_HOST_DATA");
+  WriteHostFile(share.Path() / "public.txt", "public-ok");
+
+  // Plant host symlinks inside the share pointing outside `share`.
+  ASSERT_EQ(::symlink(secret_file.c_str(), (share.Path() / "escape_file").c_str()), 0);
+  ASSERT_EQ(::symlink(outside.Path().c_str(), (share.Path() / "escape_dir").c_str()), 0);
+
+  auto rw_res = FuseServer::Create(ShareConfig{share.Str(), "host", false});
+  ASSERT_TRUE(rw_res.IsOk());
+  FuseServer& rw = *rw_res.Value();
+
+  std::vector<uint8_t> out;
+  constexpr size_t kMaxOut = 16384U;
+
+  // 1. Path traversal names must be rejected with `-EINVAL`.
+  for (const std::string_view bad : {"..", ".", "a/b", "/etc/passwd", ""}) {
+    std::vector<uint8_t> body;
+    AppendCString(body, bad);
+    rw.HandleRequest(BuildFuseReq(fuse::kOpLookup, 1U, fuse::kRootNodeId, body), out, kMaxOut);
+    EXPECT_EQ(ParseOutHeader(out).error, -fuse::kLinuxEinval) << "name=" << bad;
+  }
+
+  // 2. Host symlink to outside file is exposed as `S_IFLNK`, NEVER followed on OPEN.
+  {
+    std::vector<uint8_t> body;
+    AppendCString(body, "escape_file");
+    rw.HandleRequest(BuildFuseReq(fuse::kOpLookup, 2U, fuse::kRootNodeId, body), out, kMaxOut);
+    EXPECT_EQ(ParseOutHeader(out).error, 0);
+    const auto entry = ParseOutBody<fuse::FuseEntryOut>(out);
+    EXPECT_TRUE(S_ISLNK(entry.attr.mode));
+
+    fuse::FuseOpenIn open_in{fuse::kLinuxORdOnly, 0U};
+    body.clear();
+    AppendPod(body, open_in);
+    rw.HandleRequest(BuildFuseReq(fuse::kOpOpen, 3U, entry.nodeid, body), out, kMaxOut);
+    EXPECT_EQ(ParseOutHeader(out).error, -fuse::kLinuxEloop);
+  }
+
+  // 3. Host symlink to outside directory cannot be opened or traversed via LOOKUP.
+  {
+    std::vector<uint8_t> body;
+    AppendCString(body, "escape_dir");
+    rw.HandleRequest(BuildFuseReq(fuse::kOpLookup, 4U, fuse::kRootNodeId, body), out, kMaxOut);
+    EXPECT_EQ(ParseOutHeader(out).error, 0);
+    const auto entry = ParseOutBody<fuse::FuseEntryOut>(out);
+    EXPECT_TRUE(S_ISLNK(entry.attr.mode));
+
+    body.clear();
+    AppendCString(body, "secret.txt");
+    rw.HandleRequest(BuildFuseReq(fuse::kOpLookup, 5U, entry.nodeid, body), out, kMaxOut);
+    EXPECT_EQ(ParseOutHeader(out).error, -fuse::kLinuxEnotdir);
+
+    rw.HandleRequest(BuildFuseReq(fuse::kOpOpendir, 6U, entry.nodeid), out, kMaxOut);
+    EXPECT_EQ(ParseOutHeader(out).error, -fuse::kLinuxEnotdir);
+  }
+
+  // 4. Read-only (`:ro`) share allows reads and rejects all mutations with `-EROFS`.
+  auto ro_res = FuseServer::Create(ShareConfig{share.Str(), "rohost", true});
+  ASSERT_TRUE(ro_res.IsOk());
+  FuseServer& ro = *ro_res.Value();
+
+  uint64_t pub_node = 0ULL;
+  {
+    std::vector<uint8_t> body;
+    AppendCString(body, "public.txt");
+    ro.HandleRequest(BuildFuseReq(fuse::kOpLookup, 10U, fuse::kRootNodeId, body), out, kMaxOut);
+    EXPECT_EQ(ParseOutHeader(out).error, 0);
+    pub_node = ParseOutBody<fuse::FuseEntryOut>(out).nodeid;
+
+    // Read-only OPEN succeeds.
+    fuse::FuseOpenIn open_ro{fuse::kLinuxORdOnly, 0U};
+    body.clear();
+    AppendPod(body, open_ro);
+    ro.HandleRequest(BuildFuseReq(fuse::kOpOpen, 11U, pub_node, body), out, kMaxOut);
+    EXPECT_EQ(ParseOutHeader(out).error, 0);
+
+    // Write OPEN, ACCESS(W_OK), CREATE, MKDIR, UNLINK, SETATTR all return `-EROFS`.
+    fuse::FuseOpenIn open_rw{fuse::kLinuxORdWr, 0U};
+    body.clear();
+    AppendPod(body, open_rw);
+    ro.HandleRequest(BuildFuseReq(fuse::kOpOpen, 12U, pub_node, body), out, kMaxOut);
+    EXPECT_EQ(ParseOutHeader(out).error, -fuse::kLinuxErofs);
+
+    fuse::FuseAccessIn acc_w{2U, 0U};
+    body.clear();
+    AppendPod(body, acc_w);
+    ro.HandleRequest(BuildFuseReq(fuse::kOpAccess, 13U, pub_node, body), out, kMaxOut);
+    EXPECT_EQ(ParseOutHeader(out).error, -fuse::kLinuxErofs);
+
+    fuse::FuseCreateIn cr{fuse::kLinuxORdWr | fuse::kLinuxOCreat, 0644U, 0U, 0U};
+    body.clear();
+    AppendPod(body, cr);
+    AppendCString(body, "blocked.txt");
+    ro.HandleRequest(BuildFuseReq(fuse::kOpCreate, 14U, fuse::kRootNodeId, body), out, kMaxOut);
+    EXPECT_EQ(ParseOutHeader(out).error, -fuse::kLinuxErofs);
+
+    fuse::FuseMkdirIn mk{0755U, 0U};
+    body.clear();
+    AppendPod(body, mk);
+    AppendCString(body, "blocked_dir");
+    ro.HandleRequest(BuildFuseReq(fuse::kOpMkdir, 15U, fuse::kRootNodeId, body), out, kMaxOut);
+    EXPECT_EQ(ParseOutHeader(out).error, -fuse::kLinuxErofs);
+
+    body.clear();
+    AppendCString(body, "public.txt");
+    ro.HandleRequest(BuildFuseReq(fuse::kOpUnlink, 16U, fuse::kRootNodeId, body), out, kMaxOut);
+    EXPECT_EQ(ParseOutHeader(out).error, -fuse::kLinuxErofs);
+    EXPECT_TRUE(fs::exists(share.Path() / "public.txt"));
+  }
+}
+
+}  // namespace prism

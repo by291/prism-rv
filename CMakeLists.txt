@@ -95,6 +95,18 @@ target_link_libraries(prism_mmu
 # `uint8_t`-backed guest DRAM.
 target_compile_options(prism_mmu PRIVATE -fno-strict-aliasing)
 
+# Sandboxed cross-platform FUSE v7.31 server and VirtIO-fs share configuration.
+add_library(prism_fs STATIC
+  src/fs/fuse_server.cpp
+  src/fs/share_config.cpp
+)
+target_link_libraries(prism_fs
+  PUBLIC
+    prism_core
+  PRIVATE
+    prism_warnings
+)
+
 # QEMU `virt` memory-mapped I/O peripherals (SiFive Test, CLINT, PLIC, UART, VirtIO-MMIO).
 add_library(prism_devices STATIC
   src/devices/clint.cpp
@@ -337,12 +349,14 @@ add_executable(prism_unit_tests
   tests/unit/test_smp.cpp
   tests/unit/test_translator_tb.cpp
   tests/unit/test_translators.cpp
+  tests/unit/test_virtio_fs.cpp
 )
 target_link_libraries(prism_unit_tests PRIVATE
   prism_machine
   prism_debug
   prism_devices
   prism_frontend
+  prism_fs
   prism_ir
   prism_jit
   prism_loader
