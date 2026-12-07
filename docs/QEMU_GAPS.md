@@ -6,21 +6,17 @@ Living gap tracker comparing `prism-rv` against `qemu-system-riscv64` across per
 
 ## 1. Performance Gaps
 
-**Reference Snapshot:** `edc2bb9` (2026-12-07, macOS Apple Silicon ARM64, `RelWithDebInfo`, `--isa rv64gc_zicntr_sstc`) vs. `qemu-system-riscv64 11.1.4` (TCG / MTTCG) on OpenSBI v1.8.1 + Linux 6.12.120 LTS + BusyBox 1.37.0 + ext4 `VirtIO-blk` (`256 MiB` RAM, 3-run median).
+**Reference Snapshot:** `89eb350` (2026-12-07, macOS Apple Silicon ARM64, `Release` `-O2`, `--isa rv64gc_zicntr_sstc`, `--console uart --net none`) vs. `qemu-system-riscv64 11.1.4` (TCG / MTTCG) on OpenSBI + Linux 6.12.120 LTS + BusyBox 1.37.0 + ext4 `VirtIO-blk` (`256 MiB` RAM, 3-run median via `scripts/bench-qemu.sh`).
 
 | # | Workload | `prism-rv` | `QEMU 11.1.4` | Ratio (`prism/qemu`) | Status |
 |---|---|---:|---:|---:|---|
-| P1 | Linux cold boot (`--smp 3`) | 0.754 s (0.745–0.776 s) | 0.604 s (0.602–0.623 s) | **1.25×** | Open |
-| P2 | `10× e2fsck + mount + umount` (ASLR ON, `--smp 1`) | 0.372 s (0.359–0.376 s) | 0.309 s (0.309–0.335 s) | **1.20×** | Open |
-| P3 | `sha256sum 64 MiB` (`--smp 1`) | 1.422 s (1.406–1.449 s) | 1.191 s (1.164–1.203 s) | **1.19×** | Open |
-| P4 | `200× /bin/true` (`--smp 1`) | 0.362 s (0.325–0.418 s) | 0.337 s (0.318–0.348 s) | **1.08×** | Open |
+| P1 | Linux cold boot (`--smp 3`) | 0.910 s (0.898–0.925 s) | 0.725 s (0.707–0.732 s) | **1.25×** | Open |
 
 ### Suspected Performance Bottlenecks
 
-- **P1 (`--smp 3` Linux cold boot, 1.25×):** Per-hart duplicate JIT compilation (`CodeCache` is hart-private), SMP Dekker SMC / TLB write-tag shootdowns, and CLINT/`WFI` wakeup latency.
-- **P2 (ASLR `e2fsck + mount + umount`, 1.20×):** Cold user-space TB compilation throughput, cross-page `pcrel` `JumpCache` dispatch, and `VirtioBlk`/ext4 MMIO + TLB churn.
-- **P3 (`sha256sum 64 MiB`, 1.19×):** High intra-TB register pressure (spills inside SHA-256 rounds), guest GPR traffic, and missing rotate idiom lowering (`(x >> n) | (x << (32 - n))` → native `ror`) / `Zbb`.
-- **P4 (`200× /bin/true`, 1.08×):** Short-lived process creation/teardown overhead (`satp` switches, cold `SoftTlb` misses, `pcrel` TB lookup/binding).
+- **P1 (`--smp 3` Linux cold boot, 1.25×):**
+  - `SmpCoordinator::HandleWfiIdle` uses a hard-coded `2 ms` `wait_for` timeout when sibling harts are active, ignoring shorter per-hart `Sstc` `next_timer` deadlines (`sample` shows 47%–58% of wall samples per hart in `wait_for(milliseconds(2))`).
+  - Per-hart private `CodeCache` / `TbCache` causes ~2× duplicate TB compilation (`139,439` TBs on `--smp 3` vs. `71,334` on `--smp 1`), with `asmjit::a64::Assembler::_emit` and per-TB `sys_icache_invalidate` / `pthread_jit_write_protect_np` dominating active compile CPU.
 
 ### Already At Parity / Ahead (Regression Guardrails)
 
@@ -29,7 +25,10 @@ Living gap tracker comparing `prism-rv` against `qemu-system-riscv64` across per
 | `compute_bench` (4.16B insns) | **1.000 s** (4,161 MIPS) | 1.483 s (2,805 MIPS) | **0.67×** (1.48× faster) |
 | `xv6` `usertests -q` (`--smp 1`) | **14.740 s** (1,994 MIPS) | 43.805 s | **0.34×** (2.97× faster) |
 | `xv6` `usertests -q` (`--smp 3`) | **13.879 s** (2,287 MIPS) | 42.881 s | **0.32×** (3.09× faster) |
-| Linux cold boot (`--smp 1`) | **0.589 s** (0.584–0.595 s) | 0.588 s (0.578–0.605 s) | **1.00×** (Parity) |
+| `sha256sum 64 MiB` (file / `dd\|pipe`, `--smp 1`) | **0.736 s** / **0.814 s** | 1.066 s / 1.185 s | **0.69×** (1.45× faster) |
+| `10× e2fsck + mount + umount` (`--smp 1`) | **0.343 s** (0.342–0.369 s) | 0.361 s (0.352–0.365 s) | **0.95×** (1.05× faster) |
+| `200× /bin/true` (`--smp 1`) | **0.330 s** (0.324–0.352 s) | 0.343 s (0.326–0.344 s) | **0.96×** (1.04× faster) |
+| Linux cold boot (`--smp 1`) | **0.674 s** (0.661–0.680 s) | 0.682 s (0.682–0.704 s) | **0.99×** (Parity / ahead) |
 
 ---
 
