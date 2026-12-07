@@ -36,6 +36,7 @@
 #include "core/status.hpp"
 #include "core/types.hpp"
 #include "devices/virt_map.hpp"
+#include "fs/share_config.hpp"
 #include "net/net_config.hpp"
 
 namespace spdlog {
@@ -87,6 +88,7 @@ struct MachineConfig {
   } net_mode = NetMode::NONE;
 
   std::vector<HostFwdRule> hostfwd_rules;
+  std::vector<ShareConfig> shares;  // Up to 4 VirtIO-fs shares (`--share`, Slots 4..7).
 
   bool enable_virtio_rng = true;
   bool no_reboot = false;  // Treat `SifiveTest` reset (`0x7777`) as clean poweroff (`exit 0`).

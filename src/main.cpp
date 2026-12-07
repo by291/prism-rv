@@ -10,6 +10,7 @@
 #include <fmt/format.h>
 #include <CLI/CLI.hpp>
 
+#include "fs/share_config.hpp"
 #include "machine/machine.hpp"
 #include "net/net_config.hpp"
 
@@ -21,6 +22,7 @@ int main(int argc, char** argv) {
   std::string console_mode = "auto";
   std::string net_spec = "none";
   std::vector<std::string> hostfwd_specs;
+  std::vector<std::string> share_specs;
 
   app.add_option("--bios", cfg.bios_path,
                  "Path to M-mode firmware (OpenSBI fw_dynamic.bin / fw_jump.bin)")
@@ -60,6 +62,9 @@ int main(int argc, char** argv) {
   app.add_option("--hostfwd", hostfwd_specs,
                  "Host-to-guest TCP port forward (repeatable): "
                  "tcp:[bind_addr]:<host_port>-[guest_ip]:<guest_port>");
+  app.add_option("--share", share_specs,
+                 "Host directory to share via VirtIO-fs (repeatable, max 4): "
+                 "<host_dir>[:<tag>][:ro|:rw]");
   app.add_flag("--no-reboot", cfg.no_reboot,
                "Exit cleanly on guest reboot (SiFive Test reset) instead of warm rebooting");
   app.add_flag("--htif", cfg.enable_htif, "Enable HTIF tohost exit handling for riscv-tests");
@@ -123,6 +128,22 @@ int main(int argc, char** argv) {
   }
   cfg.net_mode =
       enable_user_net ? prism::MachineConfig::NetMode::USER : prism::MachineConfig::NetMode::NONE;
+
+  for (const std::string& spec : share_specs) {
+    auto share_res = prism::ParseShareOption(spec);
+    if (!share_res.IsOk()) {
+      fmt::print(stderr, "Error: {}\n", share_res.GetStatus().Message());
+      return 1;
+    }
+    cfg.shares.push_back(std::move(share_res).Value());
+  }
+
+  if (!cfg.shares.empty()) {
+    if (const prism::Status share_st = prism::ValidateShareConfigs(cfg.shares); !share_st.IsOk()) {
+      fmt::print(stderr, "Error: {}\n", share_st.Message());
+      return 1;
+    }
+  }
 
   auto machine_res = prism::Machine::Create(cfg);
   if (!machine_res.IsOk()) {

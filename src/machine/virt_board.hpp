@@ -39,9 +39,11 @@
 #include "devices/virt_map.hpp"
 #include "devices/virtio_blk.hpp"
 #include "devices/virtio_console.hpp"
+#include "devices/virtio_fs.hpp"
 #include "devices/virtio_mmio.hpp"
 #include "devices/virtio_net.hpp"
 #include "devices/virtio_rng.hpp"
+#include "fs/share_config.hpp"
 #include "mmu/address_space.hpp"
 
 namespace prism {
@@ -63,6 +65,7 @@ struct VirtBoardConfig {
   bool enable_virtio_rng = false;
   bool enable_virtio_console = false;
   NetBackend* net_backend = nullptr;  // Non-null mounts `VirtioNetBackend` in Slot 3.
+  std::vector<ShareConfig> shares;    // Up to 4 VirtIO-fs shares mounted in Slots 4..7.
 
   std::function<void(uint8_t)> uart_tx_callback;
   std::function<void(int)> on_poweroff;

@@ -240,6 +240,27 @@ Result<std::unique_ptr<VirtBoard>> VirtBoard::Create(const VirtBoardConfig& cfg)
     }
   }
 
+  // Optionally install up to 4 VirtIO-fs host shares into Slots 4..7 (`0x1000_5000..0x1000_8000`).
+  if (!cfg.shares.empty()) {
+    if (const Status st = ValidateShareConfigs(cfg.shares); !st.IsOk()) {
+      return st;
+    }
+
+    for (size_t i = 0U; i < cfg.shares.size(); ++i) {
+      auto srv_res = FuseServer::Create(cfg.shares[i]);
+      if (!srv_res.IsOk()) {
+        return srv_res.GetStatus();
+      }
+
+      const uint32_t slot = virt_map::kVirtioFsSlotBase + static_cast<uint32_t>(i);
+      if (const Status st = board->AttachVirtioDevice(
+              slot, std::make_unique<VirtioFsBackend>(std::move(srv_res).Value()));
+          !st.IsOk()) {
+        return st;
+      }
+    }
+  }
+
   if (!cfg.disk_path.empty() && !board->virtio_blk_backend_->AttachImage(cfg.disk_path)) {
     return Status::Errorf(ErrorCode::IO_ERROR, "VirtBoard: failed to attach VirtIO disk image '{}'",
                           cfg.disk_path);

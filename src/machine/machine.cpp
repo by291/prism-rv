@@ -123,6 +123,7 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
   board_cfg.enable_virtio_rng = cfg.enable_virtio_rng;
   board_cfg.enable_virtio_console = (cfg.console_mode != MachineConfig::ConsoleMode::UART);
   board_cfg.net_backend = machine->user_net_.get();
+  board_cfg.shares = cfg.shares;
   board_cfg.uart_tx_callback = cfg.uart_tx_callback;
   board_cfg.on_poweroff = [raw = machine.get()](int exit_code) {
     if (raw->smp_ != nullptr) {

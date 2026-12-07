@@ -9,7 +9,9 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <unordered_set>
@@ -620,6 +622,49 @@ TEST(MachineComponentsTest, VirtBoardMountsVirtioNetInSlot3WhenBackendProvided) 
   EXPECT_EQ(active[0].slot, prism::virt_map::kVirtioNetSlot);
   EXPECT_EQ(active[0].base, prism::virt_map::VirtioSlotBase(prism::virt_map::kVirtioNetSlot));
   EXPECT_EQ(active[0].irq, prism::virt_map::VirtioSlotIrq(prism::virt_map::kVirtioNetSlot));
+}
+
+TEST(MachineComponentsTest, VirtBoardMountsVirtioFsInSlots4To7) {
+  std::string tmpl1 = (std::filesystem::temp_directory_path() / "prism_vb_fs1_XXXXXX").string();
+  std::string tmpl2 = (std::filesystem::temp_directory_path() / "prism_vb_fs2_XXXXXX").string();
+  ASSERT_NE(::mkdtemp(tmpl1.data()), nullptr);
+  ASSERT_NE(::mkdtemp(tmpl2.data()), nullptr);
+
+  struct DirCleanup {
+    std::string p1;
+    std::string p2;
+    ~DirCleanup() {
+      std::error_code ec;
+      std::filesystem::remove_all(p1, ec);
+      std::filesystem::remove_all(p2, ec);
+    }
+  } cleanup{tmpl1, tmpl2};
+
+  prism::VirtBoardConfig cfg{};
+  cfg.ram_mb = 4;
+  cfg.num_harts = 1U;
+  cfg.isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+  cfg.shares = {
+      prism::ShareConfig{tmpl1, "host", false},
+      prism::ShareConfig{tmpl2, "rodata", true},
+  };
+
+  auto board_res = prism::VirtBoard::Create(cfg);
+  ASSERT_TRUE(board_res.IsOk()) << board_res.GetStatus().Message();
+  prism::VirtBoard& board = *board_res.Value();
+
+  const auto active = board.ActiveVirtioSlots();
+  ASSERT_EQ(active.size(), 2U);
+  EXPECT_EQ(active[0].slot, prism::virt_map::kVirtioFsSlotBase);
+  EXPECT_EQ(active[1].slot, prism::virt_map::kVirtioFsSlotBase + 1U);
+
+  for (uint32_t i = 0U; i < 2U; ++i) {
+    const uint32_t slot = prism::virt_map::kVirtioFsSlotBase + i;
+    uint64_t dev_id = 0ULL;
+    ASSERT_TRUE(board.Bus().ReadPhys(
+        prism::virt_map::VirtioSlotBase(slot) + prism::VirtioMmioDevice::kRegDeviceId, 4U, dev_id));
+    EXPECT_EQ(dev_id, prism::VirtioFsBackend::kDeviceIdFs);
+  }
 }
 
 }  // namespace
