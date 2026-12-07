@@ -7,11 +7,12 @@
 // Defines `TbSpecFlags`, the single source of truth for architectural state
 // that compiled Translation Blocks specialize on (and that `TbKey::flags`
 // indexes on):
-//   - Bit 0     (`satp_active`): Sv39 paging active (`satp.MODE != 0`).
-//   - Bit 1     (`straddle`):    TB starts at `pc & 0xFFF == 0xFFE` (may span 2 pages).
-//   - Bits 3:2  (`fs_state`):    `CsrBank::FsState()` (`0=Off`, `1=Initial/Clean`, `2=Dirty`).
-//   - Bit 4     (`frm_invalid`): `fcsr.frm >= 5` (reserved dynamic rounding mode).
-//   - Bit 5     (`pcrel`):       VA-page-independent PC-relative TB (`cpu.pc_page_base`).
+//   - Bit 0     (`satp_active`):  Paged VM active (`satp.MODE != 0`).
+//   - Bit 1     (`straddle`):     TB starts at `pc & 0xFFF == 0xFFE` (may span 2 pages).
+//   - Bits 3:2  (`fs_state`):     `CsrBank::FsState()` (`0=Off`, `1=Initial/Clean`, `2=Dirty`).
+//   - Bit 4     (`frm_invalid`):  `fcsr.frm >= 5` (reserved dynamic rounding mode).
+//   - Bit 5     (`pcrel`):        VA-page-independent PC-relative TB (`cpu.pc_page_base`).
+//   - Bit 6     (`cboz_enabled`): `cbo.zero` permitted at current `(priv, menvcfg, senvcfg)`.
 //
 // Sharing this typed struct across `ExecutionEngine`, `TbCache`, `Translator`, and
 // `runtime_helpers.cpp` guarantees compile-time agreement between what the
@@ -36,6 +37,7 @@ struct TbSpecFlags {
   uint8_t fs_state = 0U;  // 0=Off, 1=Initial/Clean, 2=Dirty
   bool frm_invalid = false;
   bool pcrel = false;
+  bool cboz_enabled = false;
 
   constexpr bool operator==(const TbSpecFlags&) const noexcept = default;
 
@@ -59,6 +61,7 @@ struct TbSpecFlags {
         .fs_state = csrs.FsState(),
         .frm_invalid = IsFrmInvalid(cpu.fcsr),
         .pcrel = allow_pcrel && !is_straddle,
+        .cboz_enabled = csrs.CanExecuteCboZero(cpu.priv),
     };
   }
 
@@ -69,7 +72,8 @@ struct TbSpecFlags {
     const uint32_t b_fs = (static_cast<uint32_t>(fs_state) & 0x3U) << 2;
     const uint32_t b_frm = frm_invalid ? (1U << 4) : 0U;
     const uint32_t b_pcrel = pcrel ? (1U << 5) : 0U;
-    return b_satp | b_straddle | b_fs | b_frm | b_pcrel;
+    const uint32_t b_cboz = cboz_enabled ? (1U << 6) : 0U;
+    return b_satp | b_straddle | b_fs | b_frm | b_pcrel | b_cboz;
   }
 
   // Decodes a raw `TbKey::flags` bitfield back into typed `TbSpecFlags`.
@@ -80,6 +84,7 @@ struct TbSpecFlags {
         .fs_state = static_cast<uint8_t>((raw >> 2) & 0x3U),
         .frm_invalid = (raw & (1U << 4)) != 0U,
         .pcrel = (raw & (1U << 5)) != 0U,
+        .cboz_enabled = (raw & (1U << 6)) != 0U,
     };
   }
 };

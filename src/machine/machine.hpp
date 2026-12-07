@@ -68,7 +68,7 @@ struct MachineConfig {
       cmdline;  // Optional Linux `/chosen/bootargs` (defaults to `console=ttyS0 earlycon=sbi`).
   std::string dtb_dump_path;  // Optional path to write the generated DTB for inspection.
   std::string disk_path;
-  std::string isa_str = "rv64gc_zba_zbb_zbc_zbs_zicntr_sstc";
+  std::string isa_str = "rv64gc_zba_zbb_zbc_zbs_zicond_zicboz_zicbom_zicntr_sstc";
   size_t ram_mb = 128;
   uint32_t num_harts = 1U;  // Number of guest RISC-V harts (`1..kMaxHarts`, default `1`).
 

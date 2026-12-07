@@ -104,8 +104,10 @@ TEST(IsaConfigTest, RejectsInvalidIsaStrings) {
 }
 
 TEST(IsaConfigTest, ImplementedVsReservedExtensions) {
-  // All extensions in the default profile (including Zba/Zbb/Zbc/Zbs) are implemented.
-  const auto default_res = prism::IsaConfig::Parse("rv64gc_zba_zbb_zbc_zbs_zicntr_sstc");
+  // All extensions in the default profile (including Zba/Zbb/Zbc/Zbs, Zicond,
+  // Zicboz, and Zicbom) are implemented.
+  const auto default_res =
+      prism::IsaConfig::Parse("rv64gc_zba_zbb_zbc_zbs_zicond_zicboz_zicbom_zicntr_sstc");
   ASSERT_TRUE(default_res.IsOk()) << default_res.GetStatus().Message();
   EXPECT_EQ(default_res.Value().UnimplementedMask(), 0ULL);
   EXPECT_TRUE(default_res.Value().FormatUnimplemented().empty());
@@ -113,6 +115,9 @@ TEST(IsaConfigTest, ImplementedVsReservedExtensions) {
   EXPECT_TRUE(default_res.Value().Has(prism::IsaExt::ZBB));
   EXPECT_TRUE(default_res.Value().Has(prism::IsaExt::ZBC));
   EXPECT_TRUE(default_res.Value().Has(prism::IsaExt::ZBS));
+  EXPECT_TRUE(default_res.Value().Has(prism::IsaExt::ZICOND));
+  EXPECT_TRUE(default_res.Value().Has(prism::IsaExt::ZICBOZ));
+  EXPECT_TRUE(default_res.Value().Has(prism::IsaExt::ZICBOM));
   EXPECT_NE(default_res.Value().MisaValue() & (1ULL << ('B' - 'A')), 0ULL);
 
   // Ratified single-letter `B` expands to `Zba + Zbb + Zbs` (excluding `Zbc`)
@@ -131,11 +136,12 @@ TEST(IsaConfigTest, ImplementedVsReservedExtensions) {
   ASSERT_TRUE(partial_b.IsOk());
   EXPECT_EQ(partial_b.Value().MisaValue() & (1ULL << ('B' - 'A')), 0ULL);
 
-  // Verify `FormatFdtIsa` emits canonical `zba/zbb/zbc/zbs` plus composite `b`.
+  // Verify `FormatFdtIsa` emits canonical `zba/zbb/zbc/zbs/zicond/zicboz/zicbom` plus composite
+  // `b`.
   std::string fdt_isa;
   std::vector<std::string_view> fdt_exts;
   default_res.Value().FormatFdtIsa(fdt_isa, fdt_exts);
-  EXPECT_EQ(fdt_isa, "rv64imafdc_zicsr_zifencei_zicntr_zba_zbb_zbc_zbs_sstc");
+  EXPECT_EQ(fdt_isa, "rv64imafdc_zicsr_zifencei_zicntr_zba_zbb_zbc_zbs_zicond_zicboz_zicbom_sstc");
   EXPECT_EQ(fdt_exts.back(), "b");
 
   // Reserved extension `V` remains parseable for forward-compatibility but must
@@ -162,15 +168,18 @@ TEST(TbSpecFlagsTest, RoundTripAndFrmStraddlePredicates) {
   EXPECT_FALSE(prism::TbSpecFlags::IsStraddlePc(0x8000'1000U));
 
   // Verify raw bit packing round-trips every field losslessly.
-  const prism::TbSpecFlags flags{/*satp_active=*/true, /*straddle=*/false, /*fs_state=*/2U,
-                                 /*frm_invalid=*/true, /*pcrel=*/true};
+  const prism::TbSpecFlags flags{
+      /*satp_active=*/true, /*straddle=*/false, /*fs_state=*/2U,
+      /*frm_invalid=*/true, /*pcrel=*/true,     /*cboz_enabled=*/true};
   const uint32_t raw = flags.ToRaw();
+  EXPECT_NE(raw & (1U << 6), 0U);
   const prism::TbSpecFlags decoded = prism::TbSpecFlags::FromRaw(raw);
   EXPECT_EQ(decoded.satp_active, flags.satp_active);
   EXPECT_EQ(decoded.straddle, flags.straddle);
   EXPECT_EQ(decoded.fs_state, flags.fs_state);
   EXPECT_EQ(decoded.frm_invalid, flags.frm_invalid);
   EXPECT_EQ(decoded.pcrel, flags.pcrel);
+  EXPECT_EQ(decoded.cboz_enabled, flags.cboz_enabled);
   EXPECT_EQ(decoded, flags);
 }
 

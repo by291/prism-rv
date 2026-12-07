@@ -166,8 +166,21 @@ inline constexpr uint64_t kIrqMtip = uint64_t{1} << 7;
 inline constexpr uint64_t kIrqSeip = uint64_t{1} << 9;
 inline constexpr uint64_t kIrqMeip = uint64_t{1} << 11;
 
-// `menvcfg` (`Sstc` enable), `mcounteren`/`scounteren`, and `satp` constants.
+// `menvcfg` / `senvcfg` (`Sstc` & `Zicboz`/`Zicbom`), `mcounteren`/`scounteren`,
+// and `satp` constants.
+inline constexpr uint64_t kEnvcfgCbieShift = 4;
+inline constexpr uint64_t kEnvcfgCbieMask = uint64_t{3} << kEnvcfgCbieShift;
+inline constexpr uint64_t kEnvcfgCbieOff = 0;
+inline constexpr uint64_t kEnvcfgCbieFlush = 1;
+inline constexpr uint64_t kEnvcfgCbieInval = 3;
+inline constexpr uint64_t kEnvcfgCbcfe = uint64_t{1} << 6;
+inline constexpr uint64_t kEnvcfgCbze = uint64_t{1} << 7;
 inline constexpr uint64_t kMenvcfgStce = uint64_t{1} << 63;
+
+// Architectural cache-block geometry advertised for `Zicboz` and `Zicbom` (64 B).
+inline constexpr uint64_t kCacheBlockSize = 64ULL;
+inline constexpr uint64_t kCacheBlockMask = kCacheBlockSize - 1ULL;
+
 inline constexpr uint64_t kCounterenCy = uint64_t{1} << 0;
 inline constexpr uint64_t kCounterenTm = uint64_t{1} << 1;
 inline constexpr uint64_t kCounterenIr = uint64_t{1} << 2;
@@ -300,9 +313,19 @@ class CsrBank {
   uint64_t Mie() const noexcept { return mie_; }
   uint64_t Stimecmp() const noexcept { return stimecmp_; }
   uint64_t Menvcfg() const noexcept { return menvcfg_; }
+  uint64_t Senvcfg() const noexcept { return senvcfg_; }
   uint64_t Mepc() const noexcept { return mepc_; }
   uint64_t Sepc() const noexcept { return sepc_; }
   const IsaConfig& Isa() const noexcept { return isa_; }
+
+  // RISC-V CMO (`Zicboz`/`Zicbom`) privilege gating per CMO Spec §2.4:
+  //   - M-mode: always permitted when the extension is enabled.
+  //   - S-mode: gated by `menvcfg.{CBZE,CBCFE,CBIE}`.
+  //   - U-mode: gated by BOTH `menvcfg` AND `senvcfg`.
+  bool CanExecuteCboZero(PrivMode priv) const noexcept;
+  bool CanExecuteCboCleanFlush(PrivMode priv) const noexcept;
+  // Returns `0` (illegal), `1` (degraded to flush), or `3` (true invalidate).
+  uint8_t EffectiveCboInvalMode(PrivMode priv) const noexcept;
 
   // Transitions `mstatus.FS` to `Dirty` (`0b11`) and asserts `mstatus.SD` (bit 63)
   // when `IsaExt::F` is enabled and `FS` is not already `Dirty`. Returns `true` iff
@@ -358,6 +381,7 @@ class CsrBank {
 
   uint64_t stvec_ = 0;
   uint64_t scounteren_ = 0;
+  uint64_t senvcfg_ = 0;
   uint64_t sscratch_ = 0;
   uint64_t sepc_ = 0;
   uint64_t scause_ = 0;

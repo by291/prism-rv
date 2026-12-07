@@ -937,4 +937,76 @@ TEST(CsrTrapTest, CsrBankResetRestoresArchitecturalPowerOnState) {
   EXPECT_EQ(csrs.Read(prism::csr::kPmpaddr0, cpu).value, 0ULL);
 }
 
+TEST(CsrTrapTest, MenvcfgAndSenvcfgCmoWarlAndPrivilegeGating) {
+  const IsaConfig cmo_isa = IsaConfig::Parse("rv64gc_zicboz_zicbom_zicntr_sstc").Value();
+  CsrBank csrs(cmo_isa);
+  CpuState cpu{};
+  cpu.priv = PrivMode::MACHINE;
+
+  // M-mode is always allowed regardless of `menvcfg`/`senvcfg`.
+  EXPECT_TRUE(csrs.CanExecuteCboZero(PrivMode::MACHINE));
+  EXPECT_TRUE(csrs.CanExecuteCboCleanFlush(PrivMode::MACHINE));
+  EXPECT_EQ(csrs.EffectiveCboInvalMode(PrivMode::MACHINE), 3U);
+
+  // S-mode and U-mode start disallowed while `menvcfg == 0` / `senvcfg == 0`.
+  EXPECT_FALSE(csrs.CanExecuteCboZero(PrivMode::SUPERVISOR));
+  EXPECT_FALSE(csrs.CanExecuteCboZero(PrivMode::USER));
+  EXPECT_FALSE(csrs.CanExecuteCboCleanFlush(PrivMode::SUPERVISOR));
+  EXPECT_EQ(csrs.EffectiveCboInvalMode(PrivMode::SUPERVISOR), 0U);
+
+  // Reserved `CBIE == 0b10` must be legalized to `0b00` per RISC-V CMO Spec §2.4.
+  const auto m_res = csrs.WriteWithEffects(
+      prism::csr::kMenvcfg, cpu,
+      prism::csr::kEnvcfgCbze | prism::csr::kEnvcfgCbcfe | (uint64_t{2} << 4));
+  ASSERT_TRUE(m_res.ok);
+  EXPECT_EQ(m_res.effects, prism::csr_effect::kFlushVaddr | prism::csr_effect::kExitSlice);
+  EXPECT_EQ(csrs.Menvcfg(), prism::csr::kEnvcfgCbze | prism::csr::kEnvcfgCbcfe);
+  EXPECT_TRUE(csrs.CanExecuteCboZero(PrivMode::SUPERVISOR));
+  EXPECT_TRUE(csrs.CanExecuteCboCleanFlush(PrivMode::SUPERVISOR));
+  EXPECT_EQ(csrs.EffectiveCboInvalMode(PrivMode::SUPERVISOR), 0U);
+  EXPECT_FALSE(csrs.CanExecuteCboZero(PrivMode::USER));  // Still gated by `senvcfg`.
+
+  // Enable `CBIE = 3` (inval) in `menvcfg`, and `CBZE + CBCFE + CBIE = 1` (flush) in `senvcfg`.
+  ASSERT_TRUE(csrs.WriteWithEffects(prism::csr::kMenvcfg, cpu,
+                                    prism::csr::kEnvcfgCbze | prism::csr::kEnvcfgCbcfe |
+                                        prism::csr::kEnvcfgCbieMask)
+                  .ok);
+  cpu.priv = PrivMode::SUPERVISOR;
+  const auto s_res =
+      csrs.WriteWithEffects(prism::csr::kSenvcfg, cpu,
+                            prism::csr::kEnvcfgCbze | prism::csr::kEnvcfgCbcfe |
+                                (prism::csr::kEnvcfgCbieFlush << prism::csr::kEnvcfgCbieShift));
+  ASSERT_TRUE(s_res.ok);
+  EXPECT_EQ(s_res.effects, prism::csr_effect::kFlushVaddr | prism::csr_effect::kExitSlice);
+  EXPECT_TRUE(csrs.CanExecuteCboZero(PrivMode::USER));
+  EXPECT_TRUE(csrs.CanExecuteCboCleanFlush(PrivMode::USER));
+  EXPECT_EQ(csrs.EffectiveCboInvalMode(PrivMode::SUPERVISOR), 3U);
+  EXPECT_EQ(csrs.EffectiveCboInvalMode(PrivMode::USER), 1U);  // Degraded by `senvcfg.CBIE == 1`.
+
+  // `senvcfg.CBIE = 3` promotes U-mode to full invalidate; `CBIE = 2` legalizes to 0.
+  ASSERT_TRUE(csrs.WriteWithEffects(prism::csr::kSenvcfg, cpu, prism::csr::kEnvcfgCbieMask).ok);
+  EXPECT_EQ(csrs.EffectiveCboInvalMode(PrivMode::USER), 3U);
+  ASSERT_TRUE(
+      csrs.WriteWithEffects(prism::csr::kSenvcfg, cpu, uint64_t{2} << prism::csr::kEnvcfgCbieShift)
+          .ok);
+  EXPECT_EQ(csrs.Senvcfg(), 0ULL);
+  EXPECT_EQ(csrs.EffectiveCboInvalMode(PrivMode::USER), 0U);
+
+  // `Reset()` clears both `menvcfg` and `senvcfg`.
+  csrs.Reset();
+  EXPECT_EQ(csrs.Menvcfg(), 0ULL);
+  EXPECT_EQ(csrs.Senvcfg(), 0ULL);
+
+  // Without `Zicboz`/`Zicbom`, CMO bits in `menvcfg`/`senvcfg` remain hardwired 0.
+  CsrBank no_cmo_csrs(MakePhase1Isa());
+  cpu.priv = PrivMode::MACHINE;
+  ASSERT_TRUE(no_cmo_csrs.WriteWithEffects(prism::csr::kMenvcfg, cpu, ~uint64_t{0}).ok);
+  EXPECT_EQ(no_cmo_csrs.Menvcfg(), prism::csr::kMenvcfgStce);
+  ASSERT_TRUE(no_cmo_csrs.WriteWithEffects(prism::csr::kSenvcfg, cpu, ~uint64_t{0}).ok);
+  EXPECT_EQ(no_cmo_csrs.Senvcfg(), 0ULL);
+  EXPECT_FALSE(no_cmo_csrs.CanExecuteCboZero(PrivMode::MACHINE));
+  EXPECT_FALSE(no_cmo_csrs.CanExecuteCboCleanFlush(PrivMode::MACHINE));
+  EXPECT_EQ(no_cmo_csrs.EffectiveCboInvalMode(PrivMode::MACHINE), 0U);
+}
+
 }  // namespace

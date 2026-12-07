@@ -295,6 +295,12 @@ Result<std::vector<uint8_t>> BuildVirtFdt(const VirtFdtConfig& cfg) {
     if (!isa_extensions.empty()) {
       fdt.PropStringList("riscv,isa-extensions", isa_extensions);
     }
+    if (cfg.isa.Has(IsaExt::ZICBOZ)) {
+      fdt.PropU32("riscv,cboz-block-size", 64U);
+    }
+    if (cfg.isa.Has(IsaExt::ZICBOM)) {
+      fdt.PropU32("riscv,cbom-block-size", 64U);
+    }
 
     fdt.BeginNode("interrupt-controller");
     fdt.PropU32("#interrupt-cells", 1U);

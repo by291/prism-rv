@@ -7,8 +7,8 @@
 // Models enabled RISC-V ISA extensions explicitly as a bitmask (`IsaExt`) so
 // decoder tables, CSR descriptors, and `misa` generation stay decoupled and
 // extensible:
-//   - Default profile: `rv64gc_zba_zbb_zbc_zbs_zicntr_sstc`
-//     (`IMAFDC + Zba/Zbb/Zbc/Zbs + Zicsr + Zifencei + Zicntr + Sstc`).
+//   - Default profile: `rv64gc_zba_zbb_zbc_zbs_zicond_zicboz_zicbom_zicntr_sstc`
+//     (`IMAFDC + Zba/Zbb/Zbc/Zbs + Zicond + Zicboz/Zicbom + Zicsr + Zifencei + Zicntr + Sstc`).
 //   - Standard single-letter `B` shorthand expands to `Zba + Zbb + Zbs` and
 //     sets `misa.B` (bit 1) whenever all three are enabled.
 //   - Reserved future slot: `V`.
@@ -28,8 +28,9 @@ namespace prism {
 // Individual RISC-V ISA extensions gated explicitly by `IsaConfig`.
 //
 // Implemented extensions: `I`, `M`, `A`, `C`, `F`, `D`, `Zicsr`, `Zifencei`,
-// `Zicntr`, `Zba`, `Zbb`, `Zbc`, `Zbs`, and `Sstc`. `V` remains reserved here
-// so decoder tables, CSR descriptors, and `misa` generation stay extensible.
+// `Zicntr`, `Zba`, `Zbb`, `Zbc`, `Zbs`, `Zicond`, `Zicboz`, `Zicbom`, and
+// `Sstc`. `V` remains reserved here so decoder tables, CSR descriptors, and
+// `misa` generation stay extensible.
 enum class IsaExt : uint32_t {
   I = 0,
   M = 1,
@@ -45,7 +46,10 @@ enum class IsaExt : uint32_t {
   ZBB = 11,
   ZBC = 12,
   ZBS = 13,
-  V = 14,
+  ZICOND = 14,
+  ZICBOZ = 15,
+  ZICBOM = 16,
+  V = 17,
 };
 
 // Parsed RISC-V ISA configuration controlling instruction decoding, CSR access
@@ -98,7 +102,10 @@ class IsaConfig {
            (uint64_t{1} << static_cast<uint32_t>(IsaExt::ZBA)) |
            (uint64_t{1} << static_cast<uint32_t>(IsaExt::ZBB)) |
            (uint64_t{1} << static_cast<uint32_t>(IsaExt::ZBC)) |
-           (uint64_t{1} << static_cast<uint32_t>(IsaExt::ZBS));
+           (uint64_t{1} << static_cast<uint32_t>(IsaExt::ZBS)) |
+           (uint64_t{1} << static_cast<uint32_t>(IsaExt::ZICOND)) |
+           (uint64_t{1} << static_cast<uint32_t>(IsaExt::ZICBOZ)) |
+           (uint64_t{1} << static_cast<uint32_t>(IsaExt::ZICBOM));
   }
 
   // Returns the bitmask of enabled extensions that are not yet implemented.

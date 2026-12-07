@@ -704,6 +704,19 @@ TEST(FdtBootTest, BuildVirtFdtOrdersZbbBeforeSstcInCanonicalIsaString) {
     EXPECT_NE(dts.find("riscv,ndev = <0x5f>"),
               std::string::npos);  // 95 == virt_map::kPlicNumSources
     EXPECT_NE(dts.find("0xc000000 0x00 0x600000"), std::string::npos);
+    EXPECT_EQ(dts.find("riscv,cboz-block-size"), std::string::npos);
+    EXPECT_EQ(dts.find("riscv,cbom-block-size"), std::string::npos);
+  }
+
+  // With `Zicboz` & `Zicbom` enabled, FDT advertises 64-byte block sizes.
+  cfg.isa = IsaConfig::Parse("rv64gc_zicond_zicboz_zicbom_zicntr_sstc").Value();
+  auto cmo_dtb_res = BuildVirtFdt(cfg);
+  ASSERT_TRUE(cmo_dtb_res.IsOk()) << cmo_dtb_res.GetStatus().Message();
+  std::string cmo_dts;
+  if (DecompileDtbWithDtc(cmo_dtb_res.Value(), "cmo_block_size", cmo_dts)) {
+    EXPECT_NE(cmo_dts.find("riscv,cboz-block-size = <0x40>"), std::string::npos);
+    EXPECT_NE(cmo_dts.find("riscv,cbom-block-size = <0x40>"), std::string::npos);
+    EXPECT_NE(cmo_dts.find("zicond"), std::string::npos);
   }
 }
 

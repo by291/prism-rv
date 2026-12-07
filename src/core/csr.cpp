@@ -244,6 +244,7 @@ void CsrBank::Reset() noexcept {
 
   stvec_ = 0ULL;
   scounteren_ = 0ULL;
+  senvcfg_ = 0ULL;
   sscratch_ = 0ULL;
   sepc_ = 0ULL;
   scause_ = 0ULL;
@@ -400,6 +401,64 @@ uint64_t CsrBank::ReadMtime() const {
 
 bool CsrBank::SstcTimerActive() const noexcept {
   return isa_.Has(IsaExt::SSTC) && (menvcfg_ & csr::kMenvcfgStce) != 0;
+}
+
+bool CsrBank::CanExecuteCboZero(PrivMode priv) const noexcept {
+  if (!isa_.Has(IsaExt::ZICBOZ)) {
+    return false;
+  }
+
+  if (priv == PrivMode::MACHINE) {
+    return true;
+  }
+  if (priv == PrivMode::SUPERVISOR) {
+    return (menvcfg_ & csr::kEnvcfgCbze) != 0ULL;
+  }
+
+  return ((menvcfg_ & senvcfg_) & csr::kEnvcfgCbze) != 0ULL;
+}
+
+bool CsrBank::CanExecuteCboCleanFlush(PrivMode priv) const noexcept {
+  if (!isa_.Has(IsaExt::ZICBOM)) {
+    return false;
+  }
+
+  if (priv == PrivMode::MACHINE) {
+    return true;
+  }
+  if (priv == PrivMode::SUPERVISOR) {
+    return (menvcfg_ & csr::kEnvcfgCbcfe) != 0ULL;
+  }
+
+  return ((menvcfg_ & senvcfg_) & csr::kEnvcfgCbcfe) != 0ULL;
+}
+
+uint8_t CsrBank::EffectiveCboInvalMode(PrivMode priv) const noexcept {
+  if (!isa_.Has(IsaExt::ZICBOM)) {
+    return 0U;
+  }
+
+  if (priv == PrivMode::MACHINE) {
+    return static_cast<uint8_t>(csr::kEnvcfgCbieInval);
+  }
+
+  const uint8_t m_cbie =
+      static_cast<uint8_t>((menvcfg_ & csr::kEnvcfgCbieMask) >> csr::kEnvcfgCbieShift);
+  if (priv == PrivMode::SUPERVISOR) {
+    return m_cbie;
+  }
+
+  // U-mode requires BOTH `menvcfg.CBIE != 0` and `senvcfg.CBIE != 0`; if either
+  // degrades `cbo.inval` to flush (`0b01`), the effective U-mode action is flush.
+  const uint8_t s_cbie =
+      static_cast<uint8_t>((senvcfg_ & csr::kEnvcfgCbieMask) >> csr::kEnvcfgCbieShift);
+  if (m_cbie == 0U || s_cbie == 0U) {
+    return 0U;
+  }
+
+  return (m_cbie == csr::kEnvcfgCbieFlush || s_cbie == csr::kEnvcfgCbieFlush)
+             ? static_cast<uint8_t>(csr::kEnvcfgCbieFlush)
+             : static_cast<uint8_t>(csr::kEnvcfgCbieInval);
 }
 
 uint64_t CsrBank::EffectiveMip() const {
@@ -626,14 +685,32 @@ void CsrBank::RegisterSupervisorCsrs() {
       .name = "scounteren",
   });
 
-  // Supervisor Configuration (`senvcfg`, WARL 0 in Phase 1).
+  // Supervisor Configuration (`senvcfg`): exposes `Zicboz` (`CBZE`) and
+  // `Zicbom` (`CBCFE`, `CBIE` with reserved `0b10` legalized to `0b00`).
+  // Changing `CBZE` alters `TbSpecFlags::cboz_enabled`, so flush vaddr TBs.
   RegisterCsrUnchecked(CsrDescriptor{
       .addr = csr::kSenvcfg,
       .min_priv = PrivMode::SUPERVISOR,
       .read_only = false,
-      .read = [](const CsrBank&, const CpuState&) { return 0ULL; },
-      .write = [](CsrBank&, CpuState&, uint64_t) {},
+      .read = [](const CsrBank& bank, const CpuState&) { return bank.senvcfg_; },
+      .write =
+          [](CsrBank& bank, CpuState&, uint64_t val) {
+            uint64_t writable = 0ULL;
+            if (bank.isa_.Has(IsaExt::ZICBOZ)) {
+              writable |= csr::kEnvcfgCbze;
+            }
+            if (bank.isa_.Has(IsaExt::ZICBOM)) {
+              writable |= csr::kEnvcfgCbcfe | csr::kEnvcfgCbieMask;
+            }
+
+            uint64_t next = val & writable;
+            if (((next & csr::kEnvcfgCbieMask) >> csr::kEnvcfgCbieShift) == 2ULL) {
+              next &= ~csr::kEnvcfgCbieMask;
+            }
+            bank.senvcfg_ = next;
+          },
       .name = "senvcfg",
+      .write_effects = csr_effect::kFlushVaddr | csr_effect::kExitSlice,
   });
 
   // Supervisor Trap Handling.
@@ -879,9 +956,24 @@ void CsrBank::RegisterMachineCsrs() {
       .read = [](const CsrBank& bank, const CpuState&) { return bank.menvcfg_; },
       .write =
           [](CsrBank& bank, CpuState&, uint64_t val) {
-            const uint64_t writable = bank.isa_.Has(IsaExt::SSTC) ? csr::kMenvcfgStce : 0ULL;
-            bank.menvcfg_ = val & writable;
-            if ((bank.menvcfg_ & csr::kMenvcfgStce) != 0) {
+            uint64_t writable = 0ULL;
+            if (bank.isa_.Has(IsaExt::SSTC)) {
+              writable |= csr::kMenvcfgStce;
+            }
+            if (bank.isa_.Has(IsaExt::ZICBOZ)) {
+              writable |= csr::kEnvcfgCbze;
+            }
+            if (bank.isa_.Has(IsaExt::ZICBOM)) {
+              writable |= csr::kEnvcfgCbcfe | csr::kEnvcfgCbieMask;
+            }
+
+            uint64_t next = val & writable;
+            // Per RISC-V CMO Spec §2.4, `CBIE == 0b10` is reserved (WARL -> `0b00`).
+            if (((next & csr::kEnvcfgCbieMask) >> csr::kEnvcfgCbieShift) == 2ULL) {
+              next &= ~csr::kEnvcfgCbieMask;
+            }
+            bank.menvcfg_ = next;
+            if ((bank.menvcfg_ & csr::kMenvcfgStce) != 0ULL) {
               // Clear any legacy software-written `STIP` once `Sstc` owns `STIP`.
               bank.mip_ &= ~csr::kIrqStip;
             }
