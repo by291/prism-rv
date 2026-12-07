@@ -363,9 +363,16 @@ WfiOutcome SmpCoordinator::HandleWfiIdle(HartContext& hart,
                             [&]() { return has_enabled_wake() || !ext_sources_active(); });
         }
       } else {
-        // At least one sibling hart is actively running; wait quietly for an
-        // IPI, PLIC IRQ, timer match, or shutdown signal.
-        wake_cv_.wait_for(lock, std::chrono::milliseconds(2), has_enabled_wake);
+        // At least one sibling hart is actively running; honor this hart's own
+        // pending `MTIP`/`STIP` deadline instead of sleeping a flat 2 ms so
+        // short SMP timers (`hrtimer`, `usleep`, RCU sync) never oversleep.
+        uint64_t wait_us = 2000ULL;
+        if (clint.WallClockEnabled() && next_timer != std::numeric_limits<uint64_t>::max()) {
+          const uint64_t cur = clint.Mtime();
+          const uint64_t ticks_left = (next_timer > cur) ? (next_timer - cur) : 0ULL;
+          wait_us = ComputeWallWfiWaitUs(ticks_left, clint.WallClockHz());
+        }
+        wake_cv_.wait_for(lock, std::chrono::microseconds(wait_us), has_enabled_wake);
       }
     }
 

@@ -669,4 +669,45 @@ TEST(MachineComponentsTest, VirtBoardMountsVirtioFsInSlots4To7) {
   }
 }
 
+TEST(MachineComponentsTest, SmpWfiHonorsShortTimerWhenSiblingActive) {
+  const prism::IsaConfig isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+  const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
+
+  prism::VirtBoardConfig bcfg{};
+  bcfg.ram_mb = 4;
+  bcfg.num_harts = 2U;
+  bcfg.isa = isa;
+  auto board_res = prism::VirtBoard::Create(bcfg);
+  ASSERT_TRUE(board_res.IsOk()) << board_res.GetStatus().Message();
+  prism::VirtBoard& board = *board_res.Value();
+  board.ClintDev().EnableWallClock(prism::virt_map::kTimebaseHz);
+
+  HostConsole console(/*enable_stdin=*/false, /*stdin_fd=*/-1);
+  std::vector<std::unique_ptr<prism::HartContext>> harts;
+  harts.push_back(std::make_unique<prism::HartContext>(0U, isa, helpers, board.Bus(), nullptr,
+                                                       /*smp_mode=*/true));
+  harts.push_back(std::make_unique<prism::HartContext>(1U, isa, helpers, board.Bus(), nullptr,
+                                                       /*smp_mode=*/true));
+
+  prism::SmpCoordinator smp(board, isa, harts, console, /*logger=*/nullptr);
+
+  // Hart 0 remains active (not parked in WFI), while Hart 1 arms a short 150 us
+  // `MTIP` timer (`1500` ticks at 10 MHz) and enters `HandleWfiIdle`.
+  harts[1]->env.wfi_requested = true;
+  ASSERT_TRUE(
+      harts[1]
+          ->csrs.DebugWriteWithEffects(prism::csr::kMie, harts[1]->cpu, prism::csr::kIrqMtip)
+          .ok);
+  const uint64_t now = board.ClintDev().Mtime();
+  const uint64_t deadline_ticks = now + 1500ULL;  // 150 us at 10 MHz.
+  ASSERT_TRUE(board.Bus().WritePhys(
+      prism::virt_map::kClintBase + prism::Clint::kMtimecmpOffset + 8ULL, 8U, deadline_ticks));
+
+  const prism::WfiOutcome out = smp.HandleWfiIdle(*harts[1]);
+  EXPECT_TRUE(out.keep_running);
+  EXPECT_FALSE(harts[1]->env.wfi_requested);
+  EXPECT_GE(board.ClintDev().Mtime(), deadline_ticks);
+  EXPECT_TRUE(board.ClintDev().MtipPending(1U));
+}
+
 }  // namespace
