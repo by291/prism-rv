@@ -116,6 +116,7 @@ add_library(prism_devices STATIC
   src/devices/uart16550.cpp
   src/devices/virtio_blk.cpp
   src/devices/virtio_console.cpp
+  src/devices/virtio_fs.cpp
   src/devices/virtio_mmio.cpp
   src/devices/virtio_net.cpp
   src/devices/virtio_rng.cpp
@@ -123,6 +124,7 @@ add_library(prism_devices STATIC
 target_link_libraries(prism_devices
   PUBLIC
     prism_core
+    prism_fs
     prism_mmu
   PRIVATE
     prism_warnings

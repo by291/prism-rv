@@ -28,10 +28,14 @@
 
 #include <gtest/gtest.h>
 
+#include "devices/plic.hpp"
+#include "devices/virtio_fs.hpp"
+#include "devices/virtio_mmio.hpp"
 #include "fs/fuse_abi_translate.hpp"
 #include "fs/fuse_protocol.hpp"
 #include "fs/fuse_server.hpp"
 #include "fs/share_config.hpp"
+#include "mmu/address_space.hpp"
 
 namespace prism {
 
@@ -642,6 +646,217 @@ TEST(VirtioFsTest, FuseServerRejectsPathTraversalSymlinkEscapeAndReadOnlyWrites)
     EXPECT_EQ(ParseOutHeader(out).error, -fuse::kLinuxErofs);
     EXPECT_TRUE(fs::exists(share.Path() / "public.txt"));
   }
+}
+
+TEST(VirtioFsTest, VirtioFsTransportConfigScatterGatherSmcForgetAndReset) {
+  TempDir share("prism_fs_mmio");
+  const std::string payload = "VirtIO-fs scatter-gather DMA payload!";
+  WriteHostFile(share.Path() / "hello.txt", payload);
+
+  auto srv_res = FuseServer::Create(ShareConfig{share.Str(), "myshare", false});
+  ASSERT_TRUE(srv_res.IsOk());
+
+  AddressSpace bus(virt_map::kDramBase, 2ULL * 1024ULL * 1024ULL);
+  Plic plic(1U);
+  std::vector<uint64_t> smc_pages;
+
+  auto backend = std::make_unique<VirtioFsBackend>(std::move(srv_res).Value());
+  VirtioFsBackend* const fs_raw = backend.get();
+  VirtioMmioDevice dev(bus, plic, virt_map::VirtioSlotIrq(virt_map::kVirtioFsSlotBase),
+                       std::move(backend),
+                       [&](uint64_t paddr) { smc_pages.push_back(paddr & ~0xFFFULL); });
+
+  // 1. Verify VirtIO identity and 40-byte `virtio_fs_config` (`tag[36]` + `num_request_queues`).
+  EXPECT_EQ(dev.Read(VirtioMmioDevice::kRegDeviceId, 4U), VirtioFsBackend::kDeviceIdFs);
+
+  std::string cfg_tag;
+  for (uint64_t i = 0ULL; i < fuse::kMaxTagLength; ++i) {
+    const auto ch = static_cast<char>(dev.Read(VirtioMmioDevice::kRegConfigBase + i, 1U));
+    if (ch != '\0') {
+      cfg_tag.push_back(ch);
+    }
+  }
+  EXPECT_EQ(cfg_tag, "myshare");
+  EXPECT_EQ(dev.Read(VirtioMmioDevice::kRegConfigBase + fuse::kMaxTagLength, 4U), 1U);
+
+  // Helper to configure a split virtqueue in guest DRAM.
+  const auto setup_queue = [&](uint32_t qidx, uint32_t qnum, uint64_t desc_pa, uint64_t avail_pa,
+                               uint64_t used_pa) {
+    dev.Write(VirtioMmioDevice::kRegQueueSel, 4U, qidx);
+    EXPECT_GE(dev.Read(VirtioMmioDevice::kRegQueueNumMax, 4U), qnum);
+    dev.Write(VirtioMmioDevice::kRegQueueNum, 4U, qnum);
+    dev.Write(VirtioMmioDevice::kRegQueueDescLow, 4U, static_cast<uint32_t>(desc_pa));
+    dev.Write(VirtioMmioDevice::kRegQueueDescHigh, 4U, static_cast<uint32_t>(desc_pa >> 32));
+    dev.Write(VirtioMmioDevice::kRegQueueDriverLow, 4U, static_cast<uint32_t>(avail_pa));
+    dev.Write(VirtioMmioDevice::kRegQueueDriverHigh, 4U, static_cast<uint32_t>(avail_pa >> 32));
+    dev.Write(VirtioMmioDevice::kRegQueueDeviceLow, 4U, static_cast<uint32_t>(used_pa));
+    dev.Write(VirtioMmioDevice::kRegQueueDeviceHigh, 4U, static_cast<uint32_t>(used_pa >> 32));
+    dev.Write(VirtioMmioDevice::kRegQueueReady, 4U, 1U);
+  };
+
+  constexpr uint64_t kQ0Desc = virt_map::kDramBase + 0x10000ULL;
+  constexpr uint64_t kQ0Avail = virt_map::kDramBase + 0x11000ULL;
+  constexpr uint64_t kQ0Used = virt_map::kDramBase + 0x12000ULL;
+
+  constexpr uint64_t kQ1Desc = virt_map::kDramBase + 0x20000ULL;
+  constexpr uint64_t kQ1Avail = virt_map::kDramBase + 0x21000ULL;
+  constexpr uint64_t kQ1Used = virt_map::kDramBase + 0x22000ULL;
+
+  setup_queue(VirtioFsBackend::kQueueHiprio, 16U, kQ0Desc, kQ0Avail, kQ0Used);
+  setup_queue(VirtioFsBackend::kQueueRequest, 16U, kQ1Desc, kQ1Avail, kQ1Used);
+  dev.Write(VirtioMmioDevice::kRegStatus, 4U, VirtioMmioDevice::kStatusDriverOk);
+
+  uint16_t q0_avail_idx = 0U;
+  uint16_t q1_avail_idx = 0U;
+
+  // Submits a 2-in + 2-out scatter-gather FUSE request on request queue 1.
+  const auto submit_q1_sg = [&](const std::vector<uint8_t>& req, size_t split_in, size_t out0_len,
+                                size_t out1_len, std::vector<uint8_t>& out0,
+                                std::vector<uint8_t>& out1) {
+    constexpr uint64_t kIn0 = virt_map::kDramBase + 0x30000ULL;
+    constexpr uint64_t kIn1 = virt_map::kDramBase + 0x31000ULL;
+    constexpr uint64_t kOut0 = virt_map::kDramBase + 0x34000ULL;
+    constexpr uint64_t kOut1 = virt_map::kDramBase + 0x38000ULL;
+
+    const size_t part0 = std::min(split_in, req.size());
+    const size_t part1 = req.size() - part0;
+    std::memcpy(bus.DramHostPtr(kIn0, part0), req.data(), part0);
+    if (part1 > 0U) {
+      std::memcpy(bus.DramHostPtr(kIn1, part1), req.data() + part0, part1);
+    }
+
+    const auto write_desc = [&](uint16_t idx, uint64_t pa, uint32_t len, uint16_t flags,
+                                uint16_t next) {
+      VirtqDesc d{pa, len, flags, next};
+      std::memcpy(bus.DramHostPtr(kQ1Desc + idx * sizeof(VirtqDesc), sizeof(d)), &d, sizeof(d));
+    };
+
+    write_desc(0U, kIn0, static_cast<uint32_t>(part0), VirtioMmioDevice::kDescFlagNext, 1U);
+    write_desc(1U, kIn1, static_cast<uint32_t>(part1), VirtioMmioDevice::kDescFlagNext, 2U);
+    write_desc(2U, kOut0, static_cast<uint32_t>(out0_len),
+               VirtioMmioDevice::kDescFlagWrite | VirtioMmioDevice::kDescFlagNext, 3U);
+    write_desc(3U, kOut1, static_cast<uint32_t>(out1_len), VirtioMmioDevice::kDescFlagWrite, 0U);
+
+    const uint16_t slot = q1_avail_idx % 16U;
+    uint16_t head = 0U;
+    std::memcpy(bus.DramHostPtr(kQ1Avail + 4U + slot * 2U, 2U), &head, 2U);
+    ++q1_avail_idx;
+    std::memcpy(bus.DramHostPtr(kQ1Avail + 2U, 2U), &q1_avail_idx, 2U);
+
+    dev.Write(VirtioMmioDevice::kRegQueueNotify, 4U, VirtioFsBackend::kQueueRequest);
+
+    uint16_t used_idx = 0U;
+    std::memcpy(&used_idx, bus.DramHostPtr(kQ1Used + 2U, 2U), 2U);
+    EXPECT_EQ(used_idx, q1_avail_idx);
+
+    uint32_t used_len = 0U;
+    std::memcpy(&used_len, bus.DramHostPtr(kQ1Used + 4U + slot * 8U + 4U, 4U), 4U);
+    out0.resize(out0_len);
+    out1.resize(out1_len);
+    std::memcpy(out0.data(), bus.DramHostPtr(kOut0, out0_len), out0_len);
+    std::memcpy(out1.data(), bus.DramHostPtr(kOut1, out1_len), out1_len);
+    dev.Write(VirtioMmioDevice::kRegInterruptAck, 4U, VirtioMmioDevice::kIrqUsedRing);
+    return used_len;
+  };
+
+  // 2. LOOKUP + OPEN + scatter-gather READ across two writable pages (`0x34000` & `0x38000`)
+  //    verifying both SMC code-page notifications fire.
+  std::vector<uint8_t> out0;
+  std::vector<uint8_t> out1;
+  uint64_t nodeid = 0ULL;
+  {
+    std::vector<uint8_t> body;
+    AppendCString(body, "hello.txt");
+    const uint32_t n =
+        submit_q1_sg(BuildFuseReq(fuse::kOpLookup, 1U, fuse::kRootNodeId, body), 20U,
+                     sizeof(fuse::FuseOutHeader), sizeof(fuse::FuseEntryOut), out0, out1);
+    EXPECT_EQ(n, sizeof(fuse::FuseOutHeader) + sizeof(fuse::FuseEntryOut));
+    fuse::FuseOutHeader oh{};
+    std::memcpy(&oh, out0.data(), sizeof(oh));
+    EXPECT_EQ(oh.error, 0);
+    fuse::FuseEntryOut eo{};
+    std::memcpy(&eo, out1.data(), sizeof(eo));
+    nodeid = eo.nodeid;
+    EXPECT_GT(nodeid, fuse::kRootNodeId);
+  }
+
+  uint64_t fh = 0ULL;
+  {
+    fuse::FuseOpenIn oi{fuse::kLinuxORdOnly, 0U};
+    std::vector<uint8_t> body;
+    AppendPod(body, oi);
+    const uint32_t n =
+        submit_q1_sg(BuildFuseReq(fuse::kOpOpen, 2U, nodeid, body), 24U,
+                     sizeof(fuse::FuseOutHeader), sizeof(fuse::FuseOpenOut), out0, out1);
+    EXPECT_EQ(n, sizeof(fuse::FuseOutHeader) + sizeof(fuse::FuseOpenOut));
+    fuse::FuseOpenOut oo{};
+    std::memcpy(&oo, out1.data(), sizeof(oo));
+    fh = oo.fh;
+    EXPECT_EQ(fs_raw->Server().OpenFileHandleCount(), 1U);
+  }
+
+  {
+    smc_pages.clear();
+    bus.MarkCodePage(virt_map::kDramBase + 0x34000ULL);
+    bus.MarkCodePage(virt_map::kDramBase + 0x38000ULL);
+    fuse::FuseReadIn ri{};
+    ri.fh = fh;
+    ri.offset = 0ULL;
+    ri.size = static_cast<uint32_t>(payload.size());
+    std::vector<uint8_t> body;
+    AppendPod(body, ri);
+    const uint32_t n = submit_q1_sg(BuildFuseReq(fuse::kOpRead, 3U, nodeid, body), 40U,
+                                    sizeof(fuse::FuseOutHeader), 64U, out0, out1);
+    EXPECT_EQ(n, sizeof(fuse::FuseOutHeader) + payload.size());
+    EXPECT_EQ(std::string(reinterpret_cast<const char*>(out1.data()), payload.size()), payload);
+    EXPECT_NE(std::find(smc_pages.begin(), smc_pages.end(), virt_map::kDramBase + 0x34000ULL),
+              smc_pages.end());
+    EXPECT_NE(std::find(smc_pages.begin(), smc_pages.end(), virt_map::kDramBase + 0x38000ULL),
+              smc_pages.end());
+  }
+
+  // 3. Submit zero-writable-descriptor `FUSE_FORGET` on hiprio queue 0.
+  {
+    fuse::FuseForgetIn fg{1ULL};
+    std::vector<uint8_t> body;
+    AppendPod(body, fg);
+    const std::vector<uint8_t> req = BuildFuseReq(fuse::kOpForget, 4U, nodeid, body);
+
+    constexpr uint64_t kFgIn = virt_map::kDramBase + 0x3C000ULL;
+    std::memcpy(bus.DramHostPtr(kFgIn, req.size()), req.data(), req.size());
+    VirtqDesc d{kFgIn, static_cast<uint32_t>(req.size()), 0U, 0U};
+    std::memcpy(bus.DramHostPtr(kQ0Desc, sizeof(d)), &d, sizeof(d));
+
+    uint16_t head = 0U;
+    std::memcpy(bus.DramHostPtr(kQ0Avail + 4U, 2U), &head, 2U);
+    ++q0_avail_idx;
+    std::memcpy(bus.DramHostPtr(kQ0Avail + 2U, 2U), &q0_avail_idx, 2U);
+
+    dev.Write(VirtioMmioDevice::kRegQueueNotify, 4U, VirtioFsBackend::kQueueHiprio);
+
+    uint16_t used_idx = 0U;
+    uint32_t used_len = 99U;
+    std::memcpy(&used_idx, bus.DramHostPtr(kQ0Used + 2U, 2U), 2U);
+    std::memcpy(&used_len, bus.DramHostPtr(kQ0Used + 8U, 4U), 4U);
+    EXPECT_EQ(used_idx, 1U);
+    EXPECT_EQ(used_len, 0U);
+    EXPECT_EQ(fs_raw->Server().LiveInodeCount(), 1U);  // Only root remains.
+  }
+
+  // 4. `Device::Reset()` closes open handles and resets server while keeping
+  //    `root_fd_` usable after reboot.
+  dev.Reset();
+  EXPECT_EQ(fs_raw->Server().OpenFileHandleCount(), 0U);
+  EXPECT_EQ(fs_raw->Server().LiveInodeCount(), 1U);
+  EXPECT_FALSE(fs_raw->Server().IsInitialized());
+
+  // Re-initialize after reset to confirm `root_fd_` stayed open.
+  std::vector<uint8_t> out;
+  std::vector<uint8_t> body;
+  AppendCString(body, "hello.txt");
+  fs_raw->Server().HandleRequest(BuildFuseReq(fuse::kOpLookup, 10U, fuse::kRootNodeId, body), out,
+                                 4096U);
+  EXPECT_EQ(ParseOutHeader(out).error, 0);
 }
 
 }  // namespace prism

@@ -69,6 +69,9 @@ inline constexpr uint32_t kVirtioBlkSlot = 0U;
 inline constexpr uint32_t kVirtioRngSlot = 1U;
 inline constexpr uint32_t kVirtioConsoleSlot = 2U;
 inline constexpr uint32_t kVirtioNetSlot = 3U;
+inline constexpr uint32_t kVirtioFsSlotBase = 4U;  // Slots 4..7 reserved for VirtIO-fs shares.
+inline constexpr uint32_t kVirtioFsMaxShares =
+    4U;  // Matches `kVirtioSlotCount - kVirtioFsSlotBase`.
 
 constexpr uint64_t VirtioSlotBase(uint32_t slot) noexcept {
   return kVirtioMmioBase + static_cast<uint64_t>(slot) * kVirtioMmioStride;
