@@ -101,7 +101,8 @@ void BuildLiveIntervals(const IrBlock& block, const TargetRegInfo& target,
 
     if (inst.op == IrOp::CALL_HELPER) {
       s.call_sites.push_back(i);
-    } else if (inst.op == IrOp::GUEST_LOAD || inst.op == IrOp::GUEST_STORE) {
+    } else if (inst.op == IrOp::GUEST_LOAD || inst.op == IrOp::GUEST_STORE ||
+               inst.op == IrOp::CBO_ZERO) {
       if (target.preserve_caller_saved_in_mem_slow_stub) {
         s.mem_slow_sites.push_back(i);
       } else {

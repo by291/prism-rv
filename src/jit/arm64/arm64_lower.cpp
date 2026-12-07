@@ -934,6 +934,20 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
       EmitArm64Clmul(ctx, inst);
       return;
 
+    case IrOp::CZERO_EQZ:
+    case IrOp::CZERO_NEZ: {
+      // Branchless 2-instruction ARM64 lowering: `cmp a2, #0; csel d, xzr, a1, eq/ne`.
+      const asmjit::a64::GpX a1 = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
+      const asmjit::a64::GpX a2 = ctx.ReadTemp(inst.src2, asmjit::a64::x17);
+      const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x16);
+      ctx.Check(a.cmp(a2, 0), "cmp czero");
+      const asmjit::arm::CondCode cc =
+          (inst.op == IrOp::CZERO_EQZ) ? asmjit::arm::CondCode::kEQ : asmjit::arm::CondCode::kNE;
+      ctx.Check(a.csel(d, asmjit::a64::xzr, a1, cc), "csel czero");
+      ctx.CommitDst(inst.dst, d);
+      return;
+    }
+
     case IrOp::SEXT32: {
       const asmjit::a64::GpX s = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
       const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x16);
@@ -1037,6 +1051,29 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
           break;
       }
       ctx.Check(a.bind(resume_label), "bind store_resume");
+      ctx.mem_slow_stubs.push_back(MemSlowStub{idx, inst, slow_label, resume_label});
+      return;
+    }
+
+    case IrOp::CBO_ZERO: {
+      const asmjit::Label slow_label = a.newLabel();
+      const asmjit::Label resume_label = a.newLabel();
+      const SoftTlbFastRegs fast = EmitSoftTlbFastPath(ctx, inst, /*is_store=*/true, slow_label);
+
+      // Compute 64-byte-aligned host pointer `host_addend + (vaddr & ~63)` and
+      // clear the entire cache block with 4 paired zero-register stores.
+      ctx.Check(a.and_(asmjit::a64::x16, fast.vaddr, ~uint64_t{63}), "and cbo_zero align");
+      ctx.Check(a.add(asmjit::a64::x16, fast.host_addend, asmjit::a64::x16), "add cbo_zero ptr");
+      ctx.Check(a.stp(asmjit::a64::xzr, asmjit::a64::xzr, asmjit::a64::ptr(asmjit::a64::x16, 0)),
+                "stp cbo_zero 0");
+      ctx.Check(a.stp(asmjit::a64::xzr, asmjit::a64::xzr, asmjit::a64::ptr(asmjit::a64::x16, 16)),
+                "stp cbo_zero 16");
+      ctx.Check(a.stp(asmjit::a64::xzr, asmjit::a64::xzr, asmjit::a64::ptr(asmjit::a64::x16, 32)),
+                "stp cbo_zero 32");
+      ctx.Check(a.stp(asmjit::a64::xzr, asmjit::a64::xzr, asmjit::a64::ptr(asmjit::a64::x16, 48)),
+                "stp cbo_zero 48");
+
+      ctx.Check(a.bind(resume_label), "bind cbo_zero_resume");
       ctx.mem_slow_stubs.push_back(MemSlowStub{idx, inst, slow_label, resume_label});
       return;
     }
@@ -1152,13 +1189,6 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
       return;
 
     case IrOp::COUNT:
-      return;
-
-    default:
-      if (ctx.error.IsOk()) {
-        ctx.error = Status::Errorf(ErrorCode::UNIMPLEMENTED,
-                                   "Arm64Backend: unhandled IR opcode '{}'", IrOpName(inst.op));
-      }
       return;
   }
 }

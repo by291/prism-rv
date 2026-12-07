@@ -385,18 +385,18 @@ struct ExecEnv {
     std::memcpy(dst, bytes.data(), bytes.size());
   }
 
-  void StepIrTb() {
-    IrBlock block = translator.TranslateBlock(cpu, csrs, mmu, cpu.pc);
+  void StepIrTb(bool pcrel = false) {
+    IrBlock block = translator.TranslateBlock(cpu, csrs, mmu, cpu.pc, nullptr, 0U, pcrel);
     prism::RunIrBlock(block, cpu, ir_hooks);
   }
 
-  CompiledTb StepJitTb(uint64_t budget = 1000) {
+  CompiledTb StepJitTb(uint64_t budget = 1000, bool pcrel = false) {
     cpu.exec_budget = budget;
     // Mirror `JitExecutionEngine::RunSlice` by synchronizing `cpu.tlb_ptr` to
     // the active `(priv, satp, sstatus.SUM)` bank before entering the trampoline
     // so `x21` starts aligned with `cpu.tlb_ptr` after direct test mutations.
     mmu.SyncActiveTlb(cpu, csrs);
-    IrBlock block = translator.TranslateBlock(cpu, csrs, mmu, cpu.pc);
+    IrBlock block = translator.TranslateBlock(cpu, csrs, mmu, cpu.pc, nullptr, 0U, pcrel);
     auto tb_res = backend.Compile(block, code_cache);
     EXPECT_TRUE(tb_res.IsOk()) << tb_res.GetStatus().Message();
     if (!tb_res.IsOk()) {
@@ -2218,6 +2218,225 @@ TEST(IrVsJitDiffTest, Rv64BitmanipScalarFallbackParity) {
     }
   }
 #endif
+}
+
+TEST(IrVsJitDiffTest, Rv64ZicondAndCmoInlineFastPathSlowPathSmcLrScAndTraps) {
+  const IsaConfig isa =
+      IsaConfig::Parse("rv64gc_zba_zbb_zbc_zbs_zicond_zicboz_zicbom_zicntr_sstc").Value();
+  auto enc_r = [](uint32_t base, uint32_t rd, uint32_t rs1, uint32_t rs2) -> uint32_t {
+    return base | (rd << 7) | (rs1 << 15) | (rs2 << 20);
+  };
+  auto enc_cbo = [](uint32_t base, uint32_t rs1) -> uint32_t { return base | (rs1 << 15); };
+  constexpr uint32_t kCzeroEqz = 0x0E005033U;
+  constexpr uint32_t kCzeroNez = 0x0E007033U;
+  constexpr uint32_t kCboInval = 0x0000200FU;
+  constexpr uint32_t kCboClean = 0x0010200FU;
+  constexpr uint32_t kCboFlush = 0x0020200FU;
+  constexpr uint32_t kCboZero = 0x0040200FU;
+
+  // 1. `Zicond` (`czero.eqz` / `czero.nez`): edge inputs, aliasing (`rd == rs1`,
+  //    `rd == rs2`, `rs1 == rs2`), and spilled operands under register pressure.
+  {
+    std::vector<uint8_t> prog;
+    PushU32(prog, enc_r(kCzeroEqz, 3, 1, 2));  // Distinct regs
+    PushU32(prog, enc_r(kCzeroNez, 4, 1, 2));  // Distinct regs
+    PushU32(prog, enc_r(kCzeroEqz, 5, 5, 2));  // `rd == rs1`
+    PushU32(prog, enc_r(kCzeroNez, 6, 1, 6));  // `rd == rs2`
+    PushU32(prog, enc_r(kCzeroEqz, 7, 7, 7));  // `rd == rs1 == rs2`
+    PushU32(prog, enc_r(kCzeroNez, 8, 8, 8));  // `rd == rs1 == rs2`
+    // Live chain creating register pressure across 22 temps.
+    for (uint32_t r = 10; r <= 28; ++r) {
+      PushU32(prog, enc_r((r % 2U == 0U) ? kCzeroEqz : kCzeroNez, r, r - 9U, (r % 3U) + 1U));
+    }
+
+    const std::array<std::pair<uint64_t, uint64_t>, 5> cases = {{
+        {0ULL, 0ULL},
+        {0xDEAD'BEEF'CAFE'BABEULL, 0ULL},
+        {0xDEAD'BEEF'CAFE'BABEULL, 1ULL},
+        {0x8000'0000'0000'0000ULL, 0x8000'0000'0000'0000ULL},
+        {0x1234'5678'9ABC'DEF0ULL, ~uint64_t{0}},
+    }};
+
+    for (const auto& [v1, v2] : cases) {
+      ExecEnv ir(isa);
+      ExecEnv jit(isa);
+      ir.WriteBytes(kDramBase, prog);
+      jit.WriteBytes(kDramBase, prog);
+      ir.cpu.pc = jit.cpu.pc = kDramBase;
+      for (size_t r = 1; r < 10U; ++r) {
+        const uint64_t val = (r % 2U == 1U) ? v1 : v2;
+        ir.cpu.gpr[r] = jit.cpu.gpr[r] = val;
+      }
+      ir.StepIrTb();
+      jit.StepJitTb();
+      AssertStatesIdentical(ir, jit, "Zicond edge/aliasing/pressure");
+    }
+  }
+
+  // 2. `Zicboz` (`cbo.zero`): cold SoftTLB miss -> warm inline SoftTLB hit,
+  //    unaligned `rs1`, surrounding guard bytes, and LR/SC reservation invalidation.
+  {
+    const uint64_t buf_pa = kDramBase + 0x10000ULL;
+    // `cbo.zero (x10)` (cold miss, clears [buf_pa+0x40..0x80)),
+    // `cbo.zero (x11)` (warm inline SoftTLB hit on same page, clears [buf_pa+0x80..0xC0)),
+    // `lr.d x12, (x13)`, `cbo.zero (x13)` (must invalidate reservation), `sc.d x14, x15, (x13)`.
+    std::vector<uint8_t> prog;
+    PushU32(prog, enc_cbo(kCboZero, 10));
+    PushU32(prog, enc_cbo(kCboZero, 11));
+    PushU32(prog, 0x1000302FU | (12U << 7) | (13U << 15));                // lr.d x12, (x13)
+    PushU32(prog, enc_cbo(kCboZero, 13));                                 // cbo.zero (x13)
+    PushU32(prog, 0x1800302FU | (14U << 7) | (13U << 15) | (15U << 20));  // sc.d x14, x15, (x13)
+
+    ExecEnv ir(isa);
+    ExecEnv jit(isa);
+    ir.WriteBytes(kDramBase, prog);
+    jit.WriteBytes(kDramBase, prog);
+    std::memset(ir.bus.DramHostPtr(buf_pa, 0x200U), 0xA5, 0x200U);
+    std::memset(jit.bus.DramHostPtr(buf_pa, 0x200U), 0xA5, 0x200U);
+
+    ir.cpu.pc = jit.cpu.pc = kDramBase;
+    ir.cpu.gpr[10] = jit.cpu.gpr[10] = buf_pa + 0x5BULL;   // Unaligned inside [0x40, 0x80)
+    ir.cpu.gpr[11] = jit.cpu.gpr[11] = buf_pa + 0x87ULL;   // Unaligned inside [0x80, 0xC0)
+    ir.cpu.gpr[13] = jit.cpu.gpr[13] = buf_pa + 0x100ULL;  // LR/SC + cbo.zero block [0x100, 0x140)
+    ir.cpu.gpr[15] = jit.cpu.gpr[15] = 0x1122'3344'5566'7788ULL;
+
+    ir.StepIrTb();
+    jit.StepJitTb();
+    AssertStatesIdentical(ir, jit, "Zicboz fast+slow+LR/SC");
+    EXPECT_EQ(jit.cpu.gpr[14], 1ULL);  // `sc.d` MUST fail after overlapping `cbo.zero`!
+
+    const uint8_t* jit_mem = jit.bus.DramHostPtr(buf_pa, 0x200U);
+    const uint8_t* ir_mem = ir.bus.DramHostPtr(buf_pa, 0x200U);
+    ASSERT_EQ(std::memcmp(jit_mem, ir_mem, 0x200U), 0);
+    EXPECT_EQ(jit_mem[0x3F], 0xA5U);
+    EXPECT_EQ(jit_mem[0x40], 0x00U);
+    EXPECT_EQ(jit_mem[0xBF], 0x00U);
+    EXPECT_EQ(jit_mem[0xC0], 0xA5U);
+    EXPECT_EQ(jit_mem[0x100], 0x00U);
+    EXPECT_EQ(jit_mem[0x13F], 0x00U);
+    EXPECT_EQ(jit_mem[0x140], 0xA5U);
+  }
+
+  // 3. `cbo.zero` mid-TB page fault in a `pcrel` U-mode TB with prior dirty GPR
+  //    write + `menvcfg.CBZE == 0` illegal trap + `Zicbom` `CBIE=01` vs `CBIE=11`.
+  {
+    const uint64_t l2_pt = kDramBase + 0x18000ULL;
+    const uint64_t l1_pt = kDramBase + 0x19000ULL;
+    const uint64_t l0_pt = kDramBase + 0x1A000ULL;
+    const uint64_t code_pa = kDramBase + 0x1C000ULL;
+    const uint64_t ro_pa = kDramBase + 0x1D000ULL;
+    const uint64_t va_code = 0x0000'0000'1000'0000ULL;
+    const uint64_t va_ro = 0x0000'0000'1000'1000ULL;
+
+    auto setup_paged = [&](ExecEnv& e, PrivMode priv, uint64_t menvcfg, uint64_t senvcfg,
+                           const std::vector<uint8_t>& code) {
+      e.WriteBytes(code_pa, code);
+      constexpr uint64_t kV = 1ULL << 0;
+      constexpr uint64_t kR = 1ULL << 1;
+      constexpr uint64_t kX = 1ULL << 3;
+      constexpr uint64_t kU = 1ULL << 4;
+      constexpr uint64_t kA = 1ULL << 6;
+      const uint64_t u_flag = (priv == PrivMode::USER) ? kU : 0ULL;
+      auto map = [&](uint64_t va, uint64_t pa, uint64_t flags) {
+        const uint64_t vpn2 = (va >> 30) & 0x1FFULL;
+        const uint64_t vpn1 = (va >> 21) & 0x1FFULL;
+        const uint64_t vpn0 = (va >> 12) & 0x1FFULL;
+        ASSERT_TRUE(e.bus.WritePhys(l2_pt + vpn2 * 8, 8, ((l1_pt >> 12) << 10) | kV));
+        ASSERT_TRUE(e.bus.WritePhys(l1_pt + vpn1 * 8, 8, ((l0_pt >> 12) << 10) | kV));
+        ASSERT_TRUE(e.bus.WritePhys(l0_pt + vpn0 * 8, 8, ((pa >> 12) << 10) | flags));
+      };
+      map(va_code, code_pa, kV | kR | kX | u_flag | kA);
+      map(va_ro, ro_pa, kV | kR | u_flag | kA);
+
+      bool ctx = false;
+      e.cpu.priv = PrivMode::MACHINE;
+      ASSERT_TRUE(e.csrs.Write(prism::csr::kMenvcfg, e.cpu, menvcfg, ctx));
+      ASSERT_TRUE(e.csrs.Write(prism::csr::kSenvcfg, e.cpu, senvcfg, ctx));
+      ASSERT_TRUE(e.csrs.Write(
+          prism::csr::kSatp, e.cpu,
+          (prism::csr::kSatpModeSv39 << prism::csr::kSatpModeShift) | (l2_pt >> 12), ctx));
+      e.cpu.priv = priv;
+      e.cpu.pc = va_code;
+      e.cpu.pc_page_base = va_code & ~prism::kPageMask;
+      e.mmu.SyncActiveTlb(e.cpu, e.csrs);
+    };
+
+    // 3a. Prior dirty GPR (`addi x5, x0, 77`) + faulting `cbo.zero (x10)` on RO page in U-mode
+    // `pcrel`.
+    std::vector<uint8_t> fault_prog;
+    PushU32(fault_prog, 0x04D00293U);            // addi x5, x0, 77
+    PushU32(fault_prog, enc_cbo(kCboZero, 10));  // cbo.zero (x10) -> STORE_AMO_PAGE_FAULT
+    PushU32(fault_prog, 0x00100313U);            // addi x6, x0, 1 (must NOT run)
+
+    ExecEnv ir_f(isa);
+    ExecEnv jit_f(isa);
+    setup_paged(ir_f, PrivMode::USER, prism::csr::kEnvcfgCbze, prism::csr::kEnvcfgCbze, fault_prog);
+    setup_paged(jit_f, PrivMode::USER, prism::csr::kEnvcfgCbze, prism::csr::kEnvcfgCbze,
+                fault_prog);
+    ir_f.cpu.gpr[10] = jit_f.cpu.gpr[10] = va_ro + 0x25ULL;
+    ir_f.StepIrTb(/*pcrel=*/true);
+    jit_f.StepJitTb(/*budget=*/1000, /*pcrel=*/true);
+    AssertStatesIdentical(ir_f, jit_f, "cbo.zero mid-TB fault + pcrel");
+    EXPECT_TRUE(jit_f.cpu.trap_pending);
+    EXPECT_EQ(jit_f.cpu.pending_trap.code,
+              static_cast<uint64_t>(prism::ExceptionCode::STORE_AMO_PAGE_FAULT));
+    EXPECT_EQ(jit_f.cpu.pending_trap.tval, va_ro + 0x25ULL);
+    EXPECT_EQ(jit_f.cpu.pc, va_code + 4ULL);
+    EXPECT_EQ(jit_f.cpu.gpr[5], 77ULL);
+    EXPECT_EQ(jit_f.cpu.gpr[6], 0ULL);
+
+    // 3b. U-mode `senvcfg.CBZE == 0` -> `IllegalInstruction` with exact `raw` as `tval`.
+    ExecEnv ir_ill(isa);
+    ExecEnv jit_ill(isa);
+    setup_paged(ir_ill, PrivMode::USER, prism::csr::kEnvcfgCbze, 0ULL, fault_prog);
+    setup_paged(jit_ill, PrivMode::USER, prism::csr::kEnvcfgCbze, 0ULL, fault_prog);
+    ir_ill.cpu.gpr[10] = jit_ill.cpu.gpr[10] = va_ro;
+    ir_ill.StepIrTb();
+    jit_ill.StepJitTb();
+    AssertStatesIdentical(ir_ill, jit_ill, "cbo.zero senvcfg.CBZE==0 trap");
+    EXPECT_TRUE(jit_ill.cpu.trap_pending);
+    EXPECT_EQ(jit_ill.cpu.pending_trap.code,
+              static_cast<uint64_t>(prism::ExceptionCode::ILLEGAL_INSTRUCTION));
+    EXPECT_EQ(jit_ill.cpu.pending_trap.tval, enc_cbo(kCboZero, 10));
+
+    // 3c. `Zicbom`: `cbo.clean`, `cbo.flush`, and `cbo.inval` with `CBIE=01` succeed on RO page,
+    //     while `cbo.inval` with `CBIE=11` faults with `STORE_AMO_PAGE_FAULT` (`tval == rs1`).
+    std::vector<uint8_t> cbom_prog;
+    PushU32(cbom_prog, enc_cbo(kCboClean, 10));
+    PushU32(cbom_prog, enc_cbo(kCboFlush, 10));
+    PushU32(cbom_prog, enc_cbo(kCboInval, 10));
+    PushU32(cbom_prog, 0x02A00293U);  // addi x5, x0, 42
+    PushU32(cbom_prog, 0x0000006FU);  // jal x0, 0 (terminates TB cleanly)
+
+    const uint64_t cbie_flush =
+        prism::csr::kEnvcfgCbcfe | (prism::csr::kEnvcfgCbieFlush << prism::csr::kEnvcfgCbieShift);
+    ExecEnv ir_m1(isa);
+    ExecEnv jit_m1(isa);
+    setup_paged(ir_m1, PrivMode::SUPERVISOR, cbie_flush, 0ULL, cbom_prog);
+    setup_paged(jit_m1, PrivMode::SUPERVISOR, cbie_flush, 0ULL, cbom_prog);
+    ir_m1.cpu.gpr[10] = jit_m1.cpu.gpr[10] = va_ro + 0x11ULL;
+    ir_m1.StepIrTb();
+    jit_m1.StepJitTb();
+    AssertStatesIdentical(ir_m1, jit_m1, "Zicbom CBIE=01 RO page");
+    EXPECT_FALSE(jit_m1.cpu.trap_pending);
+    EXPECT_EQ(jit_m1.cpu.gpr[5], 42ULL);
+
+    const uint64_t cbie_inval =
+        prism::csr::kEnvcfgCbcfe | (prism::csr::kEnvcfgCbieInval << prism::csr::kEnvcfgCbieShift);
+    ExecEnv ir_m3(isa);
+    ExecEnv jit_m3(isa);
+    setup_paged(ir_m3, PrivMode::SUPERVISOR, cbie_inval, 0ULL, cbom_prog);
+    setup_paged(jit_m3, PrivMode::SUPERVISOR, cbie_inval, 0ULL, cbom_prog);
+    ir_m3.cpu.gpr[10] = jit_m3.cpu.gpr[10] = va_ro + 0x11ULL;
+    ir_m3.StepIrTb();
+    jit_m3.StepJitTb();
+    AssertStatesIdentical(ir_m3, jit_m3, "Zicbom CBIE=11 RO page fault");
+    EXPECT_TRUE(jit_m3.cpu.trap_pending);
+    EXPECT_EQ(jit_m3.cpu.pending_trap.code,
+              static_cast<uint64_t>(prism::ExceptionCode::STORE_AMO_PAGE_FAULT));
+    EXPECT_EQ(jit_m3.cpu.pending_trap.tval, va_ro + 0x11ULL);
+    EXPECT_EQ(jit_m3.cpu.gpr[5], 0ULL);
+  }
 }
 
 }  // namespace

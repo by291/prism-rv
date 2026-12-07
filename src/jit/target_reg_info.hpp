@@ -126,9 +126,10 @@ inline TargetRegInfo MakeX86_64TargetRegInfo() {
   auto& ops = info.op_constraints;
 
   // Two-address ALU ops and `MOV` prefer `dst == src1` to eliminate pre-op `mov`.
-  for (IrOp op : {IrOp::MOV, IrOp::ADD, IrOp::SUB, IrOp::MUL, IrOp::AND, IrOp::OR, IrOp::XOR,
-                  IrOp::ADD_W, IrOp::SUB_W, IrOp::MUL_W, IrOp::ANDN, IrOp::ORN, IrOp::XNOR,
-                  IrOp::MIN, IrOp::MIN_U, IrOp::MAX, IrOp::MAX_U}) {
+  for (IrOp op :
+       {IrOp::MOV, IrOp::ADD, IrOp::SUB, IrOp::MUL, IrOp::AND, IrOp::OR, IrOp::XOR, IrOp::ADD_W,
+        IrOp::SUB_W, IrOp::MUL_W, IrOp::ANDN, IrOp::ORN, IrOp::XNOR, IrOp::MIN, IrOp::MIN_U,
+        IrOp::MAX, IrOp::MAX_U, IrOp::CZERO_EQZ, IrOp::CZERO_NEZ}) {
     ops[static_cast<size_t>(op)].tie_dst_to_src1 = true;
   }
 

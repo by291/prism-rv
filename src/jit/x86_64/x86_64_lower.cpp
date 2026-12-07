@@ -1059,6 +1059,28 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
       EmitX86Clmul(ctx, inst);
       return;
 
+    case IrOp::CZERO_EQZ:
+    case IrOp::CZERO_NEZ: {
+      // Branchless x86_64 lowering preserving EFLAGS across `mov`:
+      // `test a2, a2` sets ZF before `d` is written (safe even when `d == a2`),
+      // `mov d, a1` and `mov r11d, 0` preserve ZF, then `cmovz`/`cmovnz` selects 0.
+      const x86::Gpq a1 = ctx.ReadTemp(inst.src1, x86::r10);
+      const x86::Gpq a2 = ctx.ReadTemp(inst.src2, x86::r11);
+      const x86::Gpq d = ctx.DstReg(inst.dst, x86::r10);
+      ctx.Check(a.test(a2, a2), "test czero");
+      if (d.id() != a1.id()) {
+        ctx.Check(a.mov(d, a1), "mov czero lhs");
+      }
+      ctx.Check(a.mov(x86::r11d, 0), "mov czero zero");
+      if (inst.op == IrOp::CZERO_EQZ) {
+        ctx.Check(a.cmovz(d, x86::r11), "cmovz czero_eqz");
+      } else {
+        ctx.Check(a.cmovnz(d, x86::r11), "cmovnz czero_nez");
+      }
+      ctx.CommitDst(inst.dst, d);
+      return;
+    }
+
     case IrOp::SEXT32: {
       const x86::Gpq s = ctx.ReadTemp(inst.src1, x86::r10);
       const x86::Gpq d = ctx.DstReg(inst.dst, x86::r10);
@@ -1164,6 +1186,24 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
       }
 
       ctx.Check(a.bind(resume_label), "bind store_resume");
+      ctx.mem_slow_stubs.push_back(MemSlowStub{idx, inst, slow_label, resume_label});
+      return;
+    }
+
+    case IrOp::CBO_ZERO: {
+      const Label slow_label = a.newLabel();
+      const Label resume_label = a.newLabel();
+      const x86::Gpq host_ptr = EmitSoftTlbFastPath(ctx, inst, /*is_store=*/true, slow_label);
+
+      // `EmitSoftTlbFastPath` returns `r11 = host_addend + (vaddr & ~63)`; clear
+      // the 64-byte cache block with 4 baseline-SSE2 unaligned 16-byte stores.
+      ctx.Check(a.pxor(x86::xmm0, x86::xmm0), "pxor cbo_zero");
+      ctx.Check(a.movups(x86::xmmword_ptr(host_ptr, 0), x86::xmm0), "movups cbo_zero 0");
+      ctx.Check(a.movups(x86::xmmword_ptr(host_ptr, 16), x86::xmm0), "movups cbo_zero 16");
+      ctx.Check(a.movups(x86::xmmword_ptr(host_ptr, 32), x86::xmm0), "movups cbo_zero 32");
+      ctx.Check(a.movups(x86::xmmword_ptr(host_ptr, 48), x86::xmm0), "movups cbo_zero 48");
+
+      ctx.Check(a.bind(resume_label), "bind cbo_zero_resume");
       ctx.mem_slow_stubs.push_back(MemSlowStub{idx, inst, slow_label, resume_label});
       return;
     }

@@ -317,8 +317,9 @@ x86::Gpq EmitSoftTlbFastPath(EmitCtx& ctx, const IrInst& inst, bool is_store,
                 "SoftTLB fast path relies on valid tags having bits [11:0] == 0");
 
   x86::Assembler& a = ctx.a;
-  const MemWidth width = static_cast<MemWidth>(inst.subop);
-  const uint8_t size = MemWidthBytes(width);
+  const bool is_cbo_zero = (inst.op == IrOp::CBO_ZERO);
+  // A 64-byte-aligned `cbo.zero` block never crosses a 4 KiB page boundary.
+  const uint8_t size = is_cbo_zero ? 1U : MemWidthBytes(static_cast<MemWidth>(inst.subop));
   const TempLocation& src1_loc = ctx.regalloc.locations[inst.src1];
   const x86::Gpq vaddr_reg = src1_loc.is_spilled ? x86::r11 : x86::gpq(src1_loc.reg);
 
@@ -360,11 +361,20 @@ x86::Gpq EmitSoftTlbFastPath(EmitCtx& ctx, const IrInst& inst, bool is_store,
   ctx.Check(a.cmp(x86::qword_ptr(x86::r14, x86::r10, 0, tag_off), x86::r11), "cmp tlb_tag");
   ctx.Check(a.jne(slow_label), "jne tlb_miss");
 
-  // Collapse `host_ptr = host_addend + vaddr` directly into `r11`, leaving
-  // `r10` free for `GUEST_STORE` spilled value reloads or `GUEST_LOAD` scratch.
+  // Collapse `host_ptr = host_addend + vaddr` (or `host_addend + (vaddr & ~63)`
+  // for `CBO_ZERO`) directly into `r11`, leaving `r10` free for spilled values.
   ctx.Check(a.mov(x86::r11, x86::qword_ptr(x86::r14, x86::r10, 0, kHostAddendOffset)),
             "mov host_addend");
-  if (src1_loc.is_spilled) {
+  if (is_cbo_zero) {
+    if (src1_loc.is_spilled) {
+      ctx.Check(a.mov(x86::r10, x86::qword_ptr(x86::rsp, src1_loc.spill_offset)),
+                "mov spilled cbo_zero vaddr");
+    } else {
+      ctx.Check(a.mov(x86::r10, vaddr_reg), "mov cbo_zero vaddr");
+    }
+    ctx.Check(a.and_(x86::r10, ~static_cast<int32_t>(63)), "and cbo_zero align");
+    ctx.Check(a.add(x86::r11, x86::r10), "add cbo_zero host_ptr");
+  } else if (src1_loc.is_spilled) {
     ctx.Check(a.add(x86::r11, x86::qword_ptr(x86::rsp, src1_loc.spill_offset)),
               "add spilled vaddr");
   } else {
@@ -421,6 +431,19 @@ void EmitOutOfLineStubs(EmitCtx& ctx) {
         EmitCallerRegSaveRestore(ctx, live_mask, save_base_off, /*is_save=*/false);
         ctx.CommitDst(inst.dst, x86::rax);
       }
+    } else if (inst.op == IrOp::CBO_ZERO) {
+      // `HelperCboZero(cpu, a0=vaddr, a1=insns_so_far, a2=guest_pc, a3=0)`.
+      const IrTemp args[1] = {inst.src1};
+      EmitMoveArgsToCAbi(ctx, args, 1U, /*zero_unused=*/false);
+      EmitMovU64(ctx, x86::rdx, inst.insns_so_far);
+      if (ctx.block.pcrel) {
+        EmitLoadPcRelAddr(ctx, x86::rcx, inst.guest_pc & kPageMask);
+      } else {
+        EmitMovU64(ctx, x86::rcx, inst.guest_pc);
+      }
+      ctx.Check(a.xor_(x86::r8d, x86::r8d), "xor cbo_zero a3");
+      EmitHelperCallAndTrapCheck(ctx, reinterpret_cast<uint64_t>(ctx.helpers.cbo_zero));
+      EmitCallerRegSaveRestore(ctx, live_mask, save_base_off, /*is_save=*/false);
     } else {
       // Skip zeroing unused C-ABI slots because `rcx` (`packed_arg`) and `r8`
       // (`guest_pc`) are explicitly populated immediately below.

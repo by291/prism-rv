@@ -356,8 +356,10 @@ SoftTlbFastRegs EmitSoftTlbFastPath(EmitCtx& ctx, const IrInst& inst, bool is_st
                 "Spilled SoftTLB fast path uses bit 0 to reject kInvalidTlbTag");
 
   asmjit::a64::Assembler& a = ctx.a;
-  const MemWidth width = static_cast<MemWidth>(inst.subop);
-  const uint8_t size = MemWidthBytes(width);
+  const bool is_cbo_zero = (inst.op == IrOp::CBO_ZERO);
+  // A 64-byte-aligned `cbo.zero` block never crosses a 4 KiB page boundary, so
+  // set `size = 1` to skip the unaligned cross-page check cleanly.
+  const uint8_t size = is_cbo_zero ? 1U : MemWidthBytes(static_cast<MemWidth>(inst.subop));
   const TempLocation& src1_loc = ctx.regalloc.locations[inst.src1];
   const asmjit::a64::GpX vaddr_reg =
       src1_loc.is_spilled ? asmjit::a64::x28 : asmjit::a64::x(src1_loc.reg);
@@ -462,6 +464,19 @@ void EmitOutOfLineStubs(EmitCtx& ctx) {
         EmitCallerRegSaveRestore(ctx, live_mask, save_base_off, /*is_save=*/false);
         ctx.CommitDst(inst.dst, asmjit::a64::x0);
       }
+    } else if (inst.op == IrOp::CBO_ZERO) {
+      // `HelperCboZero(cpu, a0=vaddr, a1=insns_so_far, a2=guest_pc, a3=0)`.
+      const IrTemp args[1] = {inst.src1};
+      EmitMoveArgsToCAbi(ctx, args, 1, /*zero_unused=*/false);
+      EmitMovU64(ctx, asmjit::a64::x2, inst.insns_so_far);
+      if (ctx.block.pcrel) {
+        EmitLoadPcRelAddr(ctx, asmjit::a64::x3, asmjit::a64::x16, inst.guest_pc & kPageMask);
+      } else {
+        EmitMovU64(ctx, asmjit::a64::x3, inst.guest_pc);
+      }
+      ctx.Check(a.movz(asmjit::a64::x4, 0), "movz cbo_zero a3");
+      EmitHelperBlrAndTrapCheck(ctx, reinterpret_cast<uint64_t>(ctx.helpers.cbo_zero));
+      EmitCallerRegSaveRestore(ctx, live_mask, save_base_off, /*is_save=*/false);
     } else {
       // Skip zeroing unused C-ABI slots here because `x3` (`packed_arg`) and
       // `x4` (`guest_pc`) are explicitly populated immediately below.

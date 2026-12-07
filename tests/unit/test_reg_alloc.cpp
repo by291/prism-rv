@@ -105,7 +105,8 @@ void VerifyAllocationInvariants(const prism::IrBlock& block, const prism::Target
 
     if (inst.op == prism::IrOp::CALL_HELPER) {
       call_sites.push_back(i);
-    } else if (inst.op == prism::IrOp::GUEST_LOAD || inst.op == prism::IrOp::GUEST_STORE) {
+    } else if (inst.op == prism::IrOp::GUEST_LOAD || inst.op == prism::IrOp::GUEST_STORE ||
+               inst.op == prism::IrOp::CBO_ZERO) {
       if (target.preserve_caller_saved_in_mem_slow_stub) {
         mem_slow_sites.push_back(i);
       } else {
@@ -1175,6 +1176,48 @@ TEST(RegAllocTest, X86_64BitmanipRotateAndClmulConstraints) {
       EXPECT_TRUE(res.locations[t_prod].is_spilled);
       EXPECT_EQ(res.spill_bytes_needed, 16U);
     }
+  }
+}
+
+TEST(RegAllocTest, CboZeroTracksMemSlowLiveCallerMasksAndCzeroCoalesces) {
+  const prism::TargetRegInfo x64 = prism::MakeX86_64TargetRegInfo();
+  const prism::TargetRegInfo a64 = prism::MakeArm64TargetRegInfo();
+
+  // 1. `CBO_ZERO` behaves identically to `GUEST_STORE` for cold-path caller-saved
+  //    preservation: 5 live temps across `CBO_ZERO` on x86_64 achieve 0 spills
+  //    and record exact `mem_slow_live_caller_masks`.
+  for (const prism::TargetRegInfo& target : {x64, a64}) {
+    prism::IrBuilder b(0x8000'0000ULL);
+    std::vector<prism::IrTemp> live;
+    for (int i = 0; i < 5; ++i) {
+      live.push_back(b.EmitReadGpr(static_cast<prism::RegIdx>(10 + i)));
+    }
+    const size_t cbo_idx = b.NextInstIndex();
+    b.EmitCboZero(live[0]);
+    for (int i = 0; i < 5; ++i) {
+      b.EmitWriteGpr(static_cast<prism::RegIdx>(20 + i), live[static_cast<size_t>(i)]);
+    }
+    b.EmitExitDirect(0, 0x8000'0004ULL, 1);
+
+    const prism::RegAllocResult res = prism::AllocateRegisters(b.Block(), target);
+    VerifyAllocationInvariants(b.Block(), target, res);
+    EXPECT_EQ(res.spill_bytes_needed, 0U);
+    ASSERT_EQ(res.mem_slow_live_caller_masks.size(), b.Block().insts.size());
+    EXPECT_EQ(std::popcount(res.mem_slow_live_caller_masks[cbo_idx]), 5);
+  }
+
+  // 2. `CZERO_EQZ` / `CZERO_NEZ` coalesce `dst` into dying `src1` on x86_64.
+  for (const prism::IrOp op : {prism::IrOp::CZERO_EQZ, prism::IrOp::CZERO_NEZ}) {
+    prism::IrBuilder b(0x8000'0000ULL);
+    const prism::IrTemp t_a = b.EmitReadGpr(10);
+    const prism::IrTemp t_b = b.EmitReadGpr(11);
+    const prism::IrTemp t_r = b.EmitAlu(op, t_a, t_b);
+    b.EmitWriteGpr(12, t_r);
+    b.EmitExitDirect(0, 0x8000'0004ULL, 1);
+
+    const prism::RegAllocResult res = prism::AllocateRegisters(b.Block(), x64);
+    VerifyAllocationInvariants(b.Block(), x64, res);
+    EXPECT_EQ(res.locations[t_r].reg, res.locations[t_a].reg);
   }
 }
 
