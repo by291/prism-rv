@@ -8,7 +8,7 @@ This roadmap covers the next evolution of `prism-rv`: upgrading the device and h
 flowchart LR
     P7["Phase 7 ✅<br/>Device, VirtIO-MMIO &<br/>Async I/O Architecture"]
     P8["Phase 8 ✅<br/>Interactive TTY, Goldfish RTC<br/>& VirtIO-RNG"]
-    P9["Phase 9 📋<br/>User-Mode Networking &<br/>Port Forwarding (VirtIO-net)"]
+    P9["Phase 9 ✅<br/>User-Mode Networking &<br/>Port Forwarding (VirtIO-net)"]
     P10["Phase 10 📋<br/>Host Shared Directory<br/>(VirtIO-fs) & Persistent Rootfs"]
 
     P7 --> P8
@@ -63,22 +63,25 @@ flowchart LR
 
 ---
 
-## Phase 9 — User-Mode Networking & Port Forwarding (`VirtIO-net`) *(Planned 📋)*
+## Phase 9 — User-Mode Networking & Port Forwarding (`VirtIO-net`) *(Completed ✅)*
 
-**Why here:** Turns `prism-rv` into a connected headless Linux VM capable of `apk add`, outbound HTTP/HTTPS/DNS, and exposing guest services (SSH, HTTP servers) to the host with zero `sudo`/root privileges on macOS and Linux.
+**Why here:** Turned `prism-rv` into a connected headless Linux VM capable of outbound IPv4 TCP/UDP/DNS/ICMP and exposing guest TCP services to the host with zero `sudo`/root privileges on macOS and Linux.
 
-- **Scope:**
-  1. **VirtIO-net Device (`src/devices/virtio_net.{hpp,cpp}`)**
-     - Multi-queue VirtIO-MMIO v2 Ethernet device (DeviceID `1`, RX queue `0` + TX queue `1`, `VIRTIO_NET_F_MAC`, `VIRTIO_NET_F_STATUS`) built on `VirtioMmioTransport` and driven asynchronously by Phase 7's `IoEventLoop`.
-  2. **Pluggable Cross-Platform Rootless `NetBackend` (`lwIP` User-Mode NAT + Hostfwd)**
-     - Abstracts L2 Ethernet frame transport behind a `NetBackend` interface backed by **`lwIP`** (pure C, zero-`glib`, lightweight TCP/IP stack compiled with `NO_SYS=1` and driven directly by Phase 7's `IoEventLoop` timers + host POSIX non-blocking socket proxy): provides guest DHCP (`10.0.2.15/24`), gateway (`10.0.2.2`), DNS forwarder (`10.0.2.3`), outbound TCP/UDP, and `--net user,hostfwd=tcp::<host_port>-:<guest_port>` port forwarding, plus an in-memory mock backend for deterministic unit tests.
-  3. **Linux Guest Networking Bring-Up (`scripts/fetch-linux.sh` & `scripts/run-linux.sh`)**
-     - Bundles Alpine `failover.ko`, `net_failover.ko`, and `virtio_net.ko` in `initramfs.cpio.gz` and configures automatic DHCP (`udhcpc`) when `eth0` is present.
-- **Dependencies:** `lwIP` (pure C TCP/IP stack, zero `glib` dependency; integrated cleanly via vcpkg or local vcpkg overlay port matching `berkeley-softfloat-riscv`).
-- **Exit Criteria:**
-  - Unit tests covering `VirtioNet` RX/TX ring handling, MAC config space, and mock L2 loopback frame delivery.
-  - Fully offline, CI-safe system test (no external internet required) verifying `eth0` DHCP configuration, bidirectional TCP/HTTP traffic between host and guest via `hostfwd`, and SMP stability (`--smp 1` & `--smp 3`).
-  - Manual interactive verification of outbound `apk update` / `apk add` inside guest Linux.
+- **Delivered:**
+  1. **`IoEventLoop::Post`, `NetBackend` Interface & `VirtioNetBackend` (`src/machine/io_event_loop.{hpp,cpp}`, `src/devices/net_backend.hpp`, `src/devices/virtio_net.{hpp,cpp}`)**
+     - Split `IoEventLoop` into `prism_io` static library and added thread-safe `IoEventLoop::Post(TaskCallback)` with self-pipe wakeup so CPU hart threads can safely dispatch guest TX frames to the single I/O loop thread without touching lwIP concurrently.
+     - Implemented `VirtioNetBackend` (Slot 3, `0x1000_4000`, PLIC IRQ 4, DeviceID `1`, RX queue `0` + TX queue `1`, `VIRTIO_NET_F_MAC`, `VIRTIO_NET_F_STATUS`, 12-byte `virtio_net_hdr_v1`, bounded `rx_pending_` tail-drop queue, SMC code-page notification, and NIC-only `OnReset()`).
+  2. **Vendored `lwIP` 2.2.1 `NO_SYS=1` Overlay Port & Rootless C++20 `UserNetBackend` (`cmake/vcpkg-ports/lwip/`, `src/net/`)**
+     - Added local vcpkg overlay port for upstream `lwIP` `STABLE-2_2_1_RELEASE` (`NO_SYS=1`, `MEM_LIBC_MALLOC=1`, `MEMP_MEM_MALLOC=1`, zero `glib`) with a minimal 14-line `LWIP_TCP_TRANSPARENT_PROXY` patch enabling non-local IPv4 TCP acceptance and wildcard `0.0.0.0:0` listening while preserving exact 4-tuples.
+     - Implemented `prism_net`: QEMU-compatible `--net user[,hostfwd=...]` and repeatable `--hostfwd tcp:[hostaddr]:<hostport>-[guestaddr]:<guestport>` parser (`net_config`), Ethernet/ARP/IPv4/UDP/ICMP helpers (`net_packets`), stateless DHCPv4 server (`10.0.2.15/24`, gateway `10.0.2.2`, DNS `10.0.2.3`), UDP NAT/DNS forwarder (`udp_nat`), and `UserNetBackend` (ARP, ICMP Echo, bidirectional non-blocking TCP NAT proxy with backpressure + half-close + `SO_NOSIGPIPE`/`MSG_NOSIGNAL`, eager `hostfwd` listeners preserved across warm reboot).
+  3. **Machine Integration, CLI & Linux Guest Bring-Up (`src/machine/virt_board.{hpp,cpp}`, `src/machine/machine.{hpp,cpp}`, `src/main.cpp`, `scripts/fetch-linux.sh`, `scripts/run-linux.sh`)**
+     - Wired `VirtioNetBackend` into Slot 3, `--net <none|user[,hostfwd=...]>` / `--hostfwd <spec>` CLI options (default `--net none` for `prism-rv`, default `--net user` for `scripts/run-linux.sh` with `--no-net` and `--hostfwd`), and warm-reboot `user_net_->Reset()` teardown.
+     - Bundled Alpine `af_packet.ko`, `failover.ko`, `net_failover.ko`, and `virtio_net.ko`, `/tmp`, and `/etc/udhcpc.script` in `initramfs.cpio.gz` so Linux guests automatically bring up `eth0` via DHCP at boot.
+- **Verified Results (Apple Silicon ARM64):**
+  - `clang-format --dry-run --Werror` clean across entire repo; zero compiler warnings.
+  - CTest (`prism_unit_tests` + `prism_diff_tests`): **245 / 245 pass** across **Release** (`1.62 s`), **Debug** (`5.85 s`), and **ASan/UBSan** (`5.24 s`, zero leaks/UAF/UB).
+  - Fast system test suite (**433 / 433 pass**): `riscv-tests` (**427 / 427**, `1.93 s`), `riscv64-elf-gdb` stub (**1 / 1**, `0.34 s`), and Linux 6.12 tests (**5 / 5**, `9.24 s`) including fully offline `--smp 1` & `--smp 3` VirtIO-net DHCP (`10.0.2.15/24`, `/etc/resolv.conf` `10.0.2.3`), `ping 10.0.2.2`, 68 KiB outbound HTTP `wget` SHA-256 verification, inbound `hostfwd` TCP forwarding, and warm-reboot network recovery.
+  - Unmodified `xv6-riscv --smp 3` (`test_xv6_smp.py`: boot + 2× `usertests -q` + full `usertests` + `Ctrl-A x` shutdown): **pass** in **64.10 s**.
 
 ---
 
