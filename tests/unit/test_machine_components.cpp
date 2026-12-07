@@ -514,7 +514,8 @@ TEST(MachineComponentsTest, IoEventLoopThreadSafeReentrantAndCrossThreadRemove) 
   prism::WatchId self_wid = prism::kInvalidWatchId;
   self_wid = loop.AddFd(p1[0], prism::PollEvents::kRead, [&](int fd, prism::PollEvents) {
     char buf[8];
-    (void)::read(fd, buf, sizeof(buf));
+    const ssize_t n = ::read(fd, buf, sizeof(buf));
+    (void)n;
     loop.RemoveFd(self_wid);
     reentrant_done.store(true, std::memory_order_release);
   });
@@ -532,7 +533,8 @@ TEST(MachineComponentsTest, IoEventLoopThreadSafeReentrantAndCrossThreadRemove) 
   const prism::WatchId barrier_wid =
       loop.AddFd(p2[0], prism::PollEvents::kRead, [&](int fd, prism::PollEvents) {
         char buf[8];
-        (void)::read(fd, buf, sizeof(buf));
+        const ssize_t n = ::read(fd, buf, sizeof(buf));
+        (void)n;
         cb_entered.store(true, std::memory_order_release);
         std::this_thread::sleep_for(std::chrono::milliseconds(30));
         cb_finished.store(true, std::memory_order_release);

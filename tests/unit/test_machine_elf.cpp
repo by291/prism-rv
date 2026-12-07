@@ -1261,7 +1261,8 @@ TEST(MachineElfTest, SingleHartWfiWakesImmediatelyOnAsyncUartIrq) {
         sender = std::thread([write_fd]() {
           std::this_thread::sleep_for(std::chrono::milliseconds(15));
           const char ch = 'Q';
-          (void)::write(write_fd, &ch, 1);
+          const ssize_t written = ::write(write_fd, &ch, 1);
+          (void)written;
         });
       }
     };

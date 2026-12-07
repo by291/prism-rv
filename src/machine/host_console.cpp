@@ -35,7 +35,8 @@ void HandleSigwinch(int /*signum*/) noexcept {
   const int fd = static_cast<int>(g_winch_write_fd);
   if (fd >= 0) {
     const uint8_t token = 1U;
-    (void)::write(fd, &token, 1U);
+    const ssize_t written = ::write(fd, &token, 1U);
+    (void)written;
   }
   errno = saved_errno;
 }
