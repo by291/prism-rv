@@ -11,9 +11,10 @@
 #   - `disk.ext4`         : 8 MiB ext4 VirtIO-blk image seeded with `/seed.txt`
 #
 # Usage:
-#   ./scripts/fetch-linux.sh                  # Build into tmp/linux
-#   ./scripts/fetch-linux.sh --force          # Re-download and rebuild all
-#   ./scripts/fetch-linux.sh --out-dir <DIR>  # Custom output directory
+#   ./scripts/fetch-linux.sh                    # Build into tmp/linux
+#   ./scripts/fetch-linux.sh --rebuild-initramfs # Rebuild initramfs offline from cached APKs
+#   ./scripts/fetch-linux.sh --force            # Re-download and rebuild all
+#   ./scripts/fetch-linux.sh --out-dir <DIR>    # Custom output directory
 # =============================================================================
 
 set -euo pipefail
@@ -26,6 +27,7 @@ ALPINE_MIRROR="${ALPINE_MIRROR:-https://dl-cdn.alpinelinux.org/alpine}"
 ALPINE_BRANCH="${ALPINE_BRANCH:-v3.21}"
 DISK_MB=8
 FORCE=0
+REBUILD_INITRAMFS=0
 PRISM_BIN="${PRISM_RV_BIN:-${REPO_ROOT}/build/prism-rv}"
 BIOS_PATH="${OPENSBI_BIOS:-}"
 
@@ -34,13 +36,14 @@ usage() {
 Usage: $(basename "$0") [options]
 
 Options:
-  --out-dir <DIR>    Output directory (default: ${OUT_DIR})
-  --mirror <URL>     Alpine mirror base URL (default: ${ALPINE_MIRROR})
-  --branch <VER>     Alpine branch (default: ${ALPINE_BRANCH})
-  --disk-mb <MB>     Size of disk.ext4 in MiB (default: ${DISK_MB})
-  --bios <FILE>      OpenSBI firmware (used if self-bootstrapping disk.ext4)
-  --force            Re-download APKs and rebuild all artifacts
-  -h, --help         Show this help message
+  --out-dir <DIR>       Output directory (default: ${OUT_DIR})
+  --mirror <URL>        Alpine mirror base URL (default: ${ALPINE_MIRROR})
+  --branch <VER>        Alpine branch (default: ${ALPINE_BRANCH})
+  --disk-mb <MB>        Size of disk.ext4 in MiB (default: ${DISK_MB})
+  --bios <FILE>         OpenSBI firmware (used if self-bootstrapping disk.ext4)
+  --rebuild-initramfs   Rebuild initramfs.cpio.gz offline using cached APKs
+  --force               Re-download APKs and rebuild all artifacts
+  -h, --help            Show this help message
 EOF
 }
 
@@ -66,6 +69,10 @@ while [[ $# -gt 0 ]]; do
       BIOS_PATH="$2"
       shift 2
       ;;
+    --rebuild-initramfs)
+      REBUILD_INITRAMFS=1
+      shift
+      ;;
     --force)
       FORCE=1
       shift
@@ -81,15 +88,19 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-for tool in curl tar gzip cpio python3; do
+REQUIRED_TOOLS=(tar gzip cpio python3)
+if [[ ${REBUILD_INITRAMFS} -eq 0 ]]; then
+  REQUIRED_TOOLS=(curl "${REQUIRED_TOOLS[@]}")
+fi
+for tool in "${REQUIRED_TOOLS[@]}"; do
   if ! command -v "${tool}" >/dev/null 2>&1; then
     echo "error: required tool '${tool}' not found in PATH." >&2
     exit 1
   fi
 done
 
-if [[ ${FORCE} -eq 0 && -f "${OUT_DIR}/Image" && -f "${OUT_DIR}/initramfs.cpio.gz" && -f "${OUT_DIR}/disk.ext4" ]]; then
-  echo "==> Linux artifacts already present in ${OUT_DIR} (pass --force to rebuild)."
+if [[ ${FORCE} -eq 0 && ${REBUILD_INITRAMFS} -eq 0 && -f "${OUT_DIR}/Image" && -f "${OUT_DIR}/initramfs.cpio.gz" && -f "${OUT_DIR}/disk.ext4" ]]; then
+  echo "==> Linux artifacts already present in ${OUT_DIR} (pass --rebuild-initramfs or --force to rebuild)."
   exit 0
 fi
 
@@ -99,11 +110,6 @@ WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/prism-rv-fetch-linux.XXXXXX")"
 trap 'rm -rf "${WORK_DIR}"' EXIT
 
 mkdir -p "${OUT_DIR}" "${APKS_DIR}"
-
-echo "==> Fetching Alpine ${ALPINE_BRANCH} (riscv64) APKINDEX from ${REPO_URL}"
-INDEX_TAR="${WORK_DIR}/APKINDEX.tar.gz"
-curl -fSL --retry 3 -o "${INDEX_TAR}" "${REPO_URL}/APKINDEX.tar.gz"
-tar -xzf "${INDEX_TAR}" -C "${WORK_DIR}" APKINDEX
 
 PACKAGES=(
   linux-lts
@@ -117,8 +123,35 @@ PACKAGES=(
   libeconf
 )
 
-# Resolve exact `<pkg>-<ver>.apk` filenames from APKINDEX.
-RESOLVED_LIST="$(python3 - "${WORK_DIR}/APKINDEX" "${PACKAGES[@]}" <<'PY'
+declare -a APK_FILES=()
+LINUX_APK=""
+BUSYBOX_APK=""
+
+if [[ ${REBUILD_INITRAMFS} -eq 1 && ${FORCE} -eq 0 ]]; then
+  echo "==> Rebuilding initramfs offline from cached APKs in ${APKS_DIR}"
+  for pkg in "${PACKAGES[@]}"; do
+    cached="$(ls -t "${APKS_DIR}/${pkg}"-[0-9]*.apk 2>/dev/null | head -n 1 || true)"
+    if [[ -z "${cached}" || ! -f "${cached}" ]]; then
+      echo "error: cached APK for '${pkg}' not found in ${APKS_DIR} (run without --rebuild-initramfs to download)" >&2
+      exit 1
+    fi
+    echo "  -> Using cached $(basename "${cached}")"
+    if [[ "${pkg}" == "linux-lts" ]]; then
+      LINUX_APK="${cached}"
+    elif [[ "${pkg}" == "busybox-static" ]]; then
+      BUSYBOX_APK="${cached}"
+    else
+      APK_FILES+=("${cached}")
+    fi
+  done
+else
+  echo "==> Fetching Alpine ${ALPINE_BRANCH} (riscv64) APKINDEX from ${REPO_URL}"
+  INDEX_TAR="${WORK_DIR}/APKINDEX.tar.gz"
+  curl -fSL --retry 3 -o "${INDEX_TAR}" "${REPO_URL}/APKINDEX.tar.gz"
+  tar -xzf "${INDEX_TAR}" -C "${WORK_DIR}" APKINDEX
+
+  # Resolve exact `<pkg>-<ver>.apk` filenames from APKINDEX.
+  RESOLVED_LIST="$(python3 - "${WORK_DIR}/APKINDEX" "${PACKAGES[@]}" <<'PY'
 import sys
 
 index_path = sys.argv[1]
@@ -152,27 +185,24 @@ for p in wanted:
 PY
 )"
 
-declare -a APK_FILES=()
-LINUX_APK=""
-BUSYBOX_APK=""
-
-while read -r pkg filename; do
-  dest="${APKS_DIR}/${filename}"
-  if [[ ${FORCE} -eq 1 || ! -f "${dest}" ]]; then
-    echo "  -> Downloading ${filename}"
-    curl -fSL --retry 3 -o "${dest}.part" "${REPO_URL}/${filename}"
-    mv "${dest}.part" "${dest}"
-  else
-    echo "  -> Using cached ${filename}"
-  fi
-  if [[ "${pkg}" == "linux-lts" ]]; then
-    LINUX_APK="${dest}"
-  elif [[ "${pkg}" == "busybox-static" ]]; then
-    BUSYBOX_APK="${dest}"
-  else
-    APK_FILES+=("${dest}")
-  fi
-done <<< "${RESOLVED_LIST}"
+  while read -r pkg filename; do
+    dest="${APKS_DIR}/${filename}"
+    if [[ ${FORCE} -eq 1 || ! -f "${dest}" ]]; then
+      echo "  -> Downloading ${filename}"
+      curl -fSL --retry 3 -o "${dest}.part" "${REPO_URL}/${filename}"
+      mv "${dest}.part" "${dest}"
+    else
+      echo "  -> Using cached ${filename}"
+    fi
+    if [[ "${pkg}" == "linux-lts" ]]; then
+      LINUX_APK="${dest}"
+    elif [[ "${pkg}" == "busybox-static" ]]; then
+      BUSYBOX_APK="${dest}"
+    else
+      APK_FILES+=("${dest}")
+    fi
+  done <<< "${RESOLVED_LIST}"
+fi
 
 echo "==> Extracting Linux kernel Image and VirtIO modules"
 KERNEL_STAGE="${WORK_DIR}/kernel"
@@ -197,7 +227,7 @@ else
   cp "${KERNEL_STAGE}/boot/vmlinuz-lts" "${OUT_DIR}/Image"
 fi
 
-for mod in virtio_ring virtio virtio_mmio virtio_blk; do
+for mod in virtio_ring virtio virtio_mmio virtio_blk virtio-rng virtio_console; do
   mod_src="$(find "${KERNEL_STAGE}/lib/modules" -type f \( -name "${mod}.ko.gz" -o -name "${mod}.ko" \) | head -n 1)"
   if [[ -z "${mod_src}" ]]; then
     echo "error: kernel module '${mod}' not found in ${LINUX_APK}" >&2
@@ -237,17 +267,42 @@ rm -f "${INITRAMFS_ROOT}"/.SIGN.* "${INITRAMFS_ROOT}/.PKGINFO" \
 cat > "${INITRAMFS_ROOT}/init" <<'EOF'
 #!/bin/busybox sh
 /bin/busybox --install -s /bin
+ln -sf /bin/busybox /sbin/init
+ln -sf /bin/busybox /sbin/poweroff
+ln -sf /bin/busybox /sbin/reboot
+ln -sf /bin/busybox /sbin/halt
+
 mount -t proc none /proc
 mount -t sysfs none /sys
 mount -t devtmpfs none /dev 2>/dev/null || mdev -s
+
 insmod /lib/modules/virtio_ring.ko
 insmod /lib/modules/virtio.ko
 insmod /lib/modules/virtio_mmio.ko
 insmod /lib/modules/virtio_blk.ko
+insmod /lib/modules/virtio-rng.ko 2>/dev/null || true
+insmod /lib/modules/virtio_console.ko 2>/dev/null || true
 mdev -s
+
+CONSOLE_DEV="ttyS0"
+if [ -c /dev/hvc0 ]; then
+  CONSOLE_DEV="hvc0"
+fi
+
+cat > /etc/profile <<'PROFILE'
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 export PS1='# '
-exec /bin/sh
+export TERM=xterm-256color
+PROFILE
+
+cat > /etc/inittab <<INITTAB
+::sysinit:/bin/true
+${CONSOLE_DEV}::respawn:-/bin/sh
+::ctrlaltdel:/sbin/reboot
+::shutdown:/bin/umount -a -r
+INITTAB
+
+exec /sbin/init
 EOF
 chmod 0755 "${INITRAMFS_ROOT}/init"
 
@@ -255,6 +310,14 @@ chmod 0755 "${INITRAMFS_ROOT}/init"
   cd "${INITRAMFS_ROOT}"
   find . | LC_ALL=C sort | cpio -o -H newc --quiet | gzip -9 > "${OUT_DIR}/initramfs.cpio.gz"
 )
+
+if [[ ${REBUILD_INITRAMFS} -eq 1 && ${FORCE} -eq 0 && -f "${OUT_DIR}/disk.ext4" ]]; then
+  echo "==> Preserving existing ${OUT_DIR}/disk.ext4"
+  echo "==> Ready:"
+  ls -lh "${OUT_DIR}/Image" "${OUT_DIR}/initramfs.cpio.gz" "${OUT_DIR}/disk.ext4"
+  echo "==> Launch interactive Linux with: ./scripts/run-linux.sh"
+  exit 0
+fi
 
 echo "==> Creating ${DISK_MB} MiB ext4 disk image (${OUT_DIR}/disk.ext4)"
 DISK_TMP="${WORK_DIR}/disk.ext4"

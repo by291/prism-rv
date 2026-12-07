@@ -35,6 +35,8 @@ SHOW_STATS=0
 USE_QEMU=0
 PERSIST_DISK=0
 NO_DISK=0
+NO_REBOOT=0
+CONSOLE_MODE=""
 AUTO_FETCH=0
 GDB_ADDR=""
 EXTRA_ARGS=()
@@ -49,6 +51,8 @@ Options:
   --stats            Print JIT statistics on exit (prism-rv only)
   --qemu             Launch the same artifacts in qemu-system-riscv64 instead
   --gdb [ADDR]       Start GDB stub on ADDR (default: 1234; prism-rv only)
+  --console <MODE>   Console routing: auto, uart, or virtio (prism-rv only)
+  --no-reboot        Exit cleanly on guest reboot instead of warm rebooting
   --fetch            Auto-run scripts/fetch-linux.sh if Linux artifacts are missing
   --persist          Attach disk image directly (persist writes instead of temp copy)
   --no-disk          Boot without attaching a VirtIO-blk disk image
@@ -69,6 +73,7 @@ Examples:
 
 Inside Linux:
   mount -t ext4 /dev/vda /mnt   # Mount the VirtIO-blk ext4 disk
+  reboot -f                     # Warm reboot via OpenSBI SRST
   poweroff -f                   # Clean shutdown via OpenSBI SRST
 EOF
 }
@@ -111,6 +116,14 @@ while [[ $# -gt 0 ]]; do
     --no-disk)
       NO_DISK=1
       shift
+      ;;
+    --no-reboot)
+      NO_REBOOT=1
+      shift
+      ;;
+    --console)
+      CONSOLE_MODE="$2"
+      shift 2
       ;;
     --linux-dir)
       LINUX_DIR="$2"
@@ -278,6 +291,12 @@ else
   fi
   if [[ ${SHOW_STATS} -eq 1 ]]; then
     CMD+=(--stats)
+  fi
+  if [[ -n "${CONSOLE_MODE}" ]]; then
+    CMD+=(--console "${CONSOLE_MODE}")
+  fi
+  if [[ ${NO_REBOOT} -eq 1 ]]; then
+    CMD+=(--no-reboot)
   fi
   if [[ -n "${GDB_ADDR}" ]]; then
     CMD+=(--gdb "${GDB_ADDR}")
