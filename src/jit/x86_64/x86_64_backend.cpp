@@ -58,7 +58,7 @@ X86_64Backend::X86_64Backend(const JitTrampoline& trampoline, const RuntimeHelpe
 
 X86_64Backend::~X86_64Backend() = default;
 
-Result<CompiledTb> X86_64Backend::Compile(const IrBlock& block, CodeCache& cache) {
+Result<PreparedTb> X86_64Backend::CompileToBuffer(const IrBlock& block) {
   if (block.temp_overflow) {
     return Status::Error(ErrorCode::INVALID_ARGUMENT,
                          "X86_64Backend::Compile: IrBlock temporary overflow");
@@ -162,29 +162,24 @@ Result<CompiledTb> X86_64Backend::Compile(const IrBlock& block, CodeCache& cache
     return ctx.error;
   }
 
-  // Stage 4: Copy executable bytes into `CodeCache` (16-byte aligned) and
-  // resolve runtime addresses of any patchable 5-byte `0xE9 rel32` exit slots.
-  uint8_t* const entry = cache.Emit(s.emit_buf.data(), code_size, 16);
-  if (entry == nullptr) {
-    return CompiledTb{};
-  }
-
-  CompiledTb tb{};
-  tb.entry = entry;
-  tb.code_size = code_size;
-  tb.start_pc = block.start_pc;
-  tb.guest_insns = block.guest_insn_count;
-  tb.pcrel = block.pcrel;
+  // Stage 4: Package position-independent machine code and patch-slot offsets
+  // into `PreparedTb` (backed by `s.emit_buf`) without touching any `CodeCache`.
+  PreparedTb prepared{};
+  prepared.bytes = std::span<const uint8_t>(s.emit_buf.data(), code_size);
+  prepared.start_pc = block.start_pc;
+  prepared.guest_insns = block.guest_insn_count;
+  prepared.pcrel = block.pcrel;
 
   for (uint8_t slot = 0; slot < 2U; ++slot) {
     if (ctx.direct_slot_used[slot]) {
       const size_t patch_off =
           static_cast<size_t>(s.code.labelOffsetFromBase(ctx.direct_patch_labels[slot]));
-      tb.exit_patch_addrs[slot] = entry + patch_off;
-      tb.exit_targets[slot] = ctx.direct_exit_targets[slot];
+      prepared.exit_slot_used[slot] = true;
+      prepared.exit_patch_offsets[slot] = static_cast<uint32_t>(patch_off);
+      prepared.exit_targets[slot] = ctx.direct_exit_targets[slot];
     }
   }
-  return tb;
+  return prepared;
 }
 
 Status X86_64Backend::PatchDirectJump(CodeCache& cache, void* patch_addr, void* target_entry,
@@ -232,12 +227,26 @@ Status X86_64Backend::PatchDirectJump(CodeCache& cache, void* patch_addr, void* 
     captured.size = static_cast<uint8_t>(kJmpRel32Size);
   }
 
-  // Assemble little-endian `{0xE9, disp32_le}` and patch atomically via `CodeCache`.
-  std::array<uint8_t, kJmpRel32Size> jmp_bytes{};
-  jmp_bytes[0] = 0xE9U;
-  std::memcpy(&jmp_bytes[1], &rel32, sizeof(rel32));
+  // When `patch_addr + 1` is 4-byte aligned and byte 0 is already `0xE9` (always
+  // true for TBs emitted by `X86_64Backend`), atomically update only the 4-byte
+  // `disp32` operand so concurrent x86_64 cores never observe a torn jump target.
+  uint8_t existing_opcode = 0U;
+  void* const disp_addr = static_cast<uint8_t*>(patch_addr) + 1U;
+  const bool can_atomic_disp =
+      ((reinterpret_cast<uintptr_t>(disp_addr) % sizeof(uint32_t)) == 0U) &&
+      cache.ReadBytes(patch_addr, &existing_opcode, 1U).IsOk() && (existing_opcode == 0xE9U);
 
-  const Status patch_st = cache.PatchBytes(patch_addr, jmp_bytes.data(), kJmpRel32Size);
+  Status patch_st;
+  if (can_atomic_disp) {
+    uint32_t disp_u32 = 0U;
+    std::memcpy(&disp_u32, &rel32, sizeof(disp_u32));
+    patch_st = cache.PatchU32Atomic(disp_addr, disp_u32);
+  } else {
+    std::array<uint8_t, kJmpRel32Size> jmp_bytes{};
+    jmp_bytes[0] = 0xE9U;
+    std::memcpy(&jmp_bytes[1], &rel32, sizeof(rel32));
+    patch_st = cache.PatchBytes(patch_addr, jmp_bytes.data(), kJmpRel32Size);
+  }
   if (!patch_st.IsOk()) {
     return patch_st;
   }
@@ -246,6 +255,25 @@ Status X86_64Backend::PatchDirectJump(CodeCache& cache, void* patch_addr, void* 
     *out_backup = captured;
   }
   return Status::Ok();
+}
+
+Status X86_64Backend::UnpatchDirectJump(CodeCache& cache, void* patch_addr,
+                                        const PatchBackup& backup) {
+  if (patch_addr == nullptr || backup.size != 5U) {
+    return JitBackend::UnpatchDirectJump(cache, patch_addr, backup);
+  }
+
+  uint8_t existing_opcode = 0U;
+  void* const disp_addr = static_cast<uint8_t*>(patch_addr) + 1U;
+  if (backup.bytes[0] == 0xE9U &&
+      ((reinterpret_cast<uintptr_t>(disp_addr) % sizeof(uint32_t)) == 0U) &&
+      cache.ReadBytes(patch_addr, &existing_opcode, 1U).IsOk() && (existing_opcode == 0xE9U)) {
+    uint32_t orig_disp = 0U;
+    std::memcpy(&orig_disp, backup.bytes.data() + 1U, sizeof(orig_disp));
+    return cache.PatchU32Atomic(disp_addr, orig_disp);
+  }
+
+  return JitBackend::UnpatchDirectJump(cache, patch_addr, backup);
 }
 
 }  // namespace prism

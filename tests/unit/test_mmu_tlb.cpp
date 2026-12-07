@@ -778,6 +778,16 @@ TEST(MmuTlbTest, PerHartCodePageBitmaskTracksAndClearsHartsIndependently) {
   EXPECT_EQ(bus.CodePageHartMask(page_a), 0U);
   EXPECT_EQ(bus.CodePageHartMask(page_b), 0U);
   EXPECT_FALSE(bus.IsCodePage(page_a));
+
+  // Dedicated `kSharedCodePageBit` (bit 31) keeps `IsCodePage()` true even after
+  // individual per-hart bits (`0..7`) are unmarked.
+  EXPECT_TRUE(bus.MarkCodePage(page_a, 0U));
+  EXPECT_FALSE(bus.MarkCodePage(page_a, AddressSpace::kSharedCodePageBit));
+  bus.UnmarkCodePage(page_a, 0U);
+  EXPECT_TRUE(bus.IsCodePage(page_a));
+  EXPECT_EQ(bus.CodePageHartMask(page_a), uint32_t{1} << AddressSpace::kSharedCodePageBit);
+  bus.ClearAllCodePages(AddressSpace::kSharedCodePageBit);
+  EXPECT_FALSE(bus.IsCodePage(page_a));
   EXPECT_FALSE(bus.IsCodePage(page_b));
 
   // Re-marking `page_a` from Hart 1 transitions `0 -> nonzero` again.

@@ -1819,4 +1819,66 @@ TEST(ChainingTest, VariableLengthFiveByteUnalignedChainingAndUnchaining) {
   EXPECT_EQ(cur_bytes, orig_bytes);
 }
 
+TEST(ChainingTest, PatchU32AtomicAndCompileToBufferMaterialize) {
+  auto cache_res = CodeCache::Create(64ULL * 1024ULL);
+  ASSERT_TRUE(cache_res.IsOk());
+  CodeCache cache = std::move(cache_res).Value();
+
+  // 1. `PatchU32Atomic` rejects unaligned/out-of-range pointers and atomically
+  //    updates aligned 32-bit words inside the active emitted span.
+  const std::array<uint32_t, 4> init_words{0x11111111U, 0x22222222U, 0x33333333U, 0x44444444U};
+  uint8_t* const base =
+      cache.Emit(reinterpret_cast<const uint8_t*>(init_words.data()), sizeof(init_words), 16U);
+  ASSERT_NE(base, nullptr);
+
+  EXPECT_FALSE(cache.PatchU32Atomic(base + 1U, 0xDEADBEEFU).IsOk());
+  EXPECT_FALSE(cache.PatchU32Atomic(base + sizeof(init_words), 0xDEADBEEFU).IsOk());
+  ASSERT_TRUE(cache.PatchU32Atomic(base + 4U, 0xCAFEBABEU).IsOk());
+
+  uint32_t read_back = 0U;
+  ASSERT_TRUE(cache.ReadBytes(base + 4U, &read_back, sizeof(read_back)).IsOk());
+  EXPECT_EQ(read_back, 0xCAFEBABEU);
+
+  // 2. Host backend `CompileToBuffer` + `Materialize` produces executable TBs
+  //    with aligned atomic direct-jump patch slots and clean round-trip unpatching.
+  if (!prism::HostHasJitBackend()) {
+    return;
+  }
+
+  auto tramp_res = prism::GetSharedHostTrampoline();
+  ASSERT_TRUE(tramp_res.IsOk());
+  const RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
+  auto backend_res = prism::CreateHostJitBackend(*tramp_res.Value(), helpers);
+  ASSERT_TRUE(backend_res.IsOk());
+  JitBackend& backend = *backend_res.Value();
+
+  prism::IrBuilder builder(kDramBase);
+  builder.SetCurrentGuestPc(kDramBase, 0U);
+  builder.EmitExitDirect(0U, kDramBase + 4ULL, 1U);
+  builder.SetGuestInsnCount(1U);
+  const IrBlock b1 = builder.TakeBlock();
+
+  auto prep_res = backend.CompileToBuffer(b1);
+  ASSERT_TRUE(prep_res.IsOk()) << prep_res.GetStatus().Message();
+  const prism::PreparedTb& prep = prep_res.Value();
+  EXPECT_FALSE(prep.bytes.empty());
+  EXPECT_TRUE(prep.exit_slot_used[0]);
+
+  const CompiledTb tb1 = JitBackend::Materialize(prep, cache);
+  ASSERT_NE(tb1.entry, nullptr);
+  ASSERT_NE(tb1.exit_patch_addrs[0], nullptr);
+
+  if (backend.Arch() == prism::HostArch::ARM64) {
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(tb1.exit_patch_addrs[0]) % 4U, 0U);
+  } else if (backend.Arch() == prism::HostArch::X86_64) {
+    // `patch_addr + 1` (`disp32` operand of `0xE9 rel32`) must be 4-byte aligned.
+    EXPECT_EQ((reinterpret_cast<uintptr_t>(tb1.exit_patch_addrs[0]) + 1U) % 4U, 0U);
+  }
+
+  prism::PatchBackup backup{};
+  ASSERT_TRUE(backend.PatchDirectJump(cache, tb1.exit_patch_addrs[0], tb1.entry, &backup).IsOk());
+  EXPECT_FALSE(backup.Empty());
+  ASSERT_TRUE(backend.UnpatchDirectJump(cache, tb1.exit_patch_addrs[0], backup).IsOk());
+}
+
 }  // namespace

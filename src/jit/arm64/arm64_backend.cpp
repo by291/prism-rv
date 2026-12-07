@@ -55,7 +55,7 @@ Arm64Backend::Arm64Backend(const JitTrampoline& trampoline, const RuntimeHelperT
 
 Arm64Backend::~Arm64Backend() = default;
 
-Result<CompiledTb> Arm64Backend::Compile(const IrBlock& block, CodeCache& cache) {
+Result<PreparedTb> Arm64Backend::CompileToBuffer(const IrBlock& block) {
   if (block.temp_overflow) {
     return Status::Error(ErrorCode::INVALID_ARGUMENT,
                          "Arm64Backend::Compile: IrBlock temporary overflow");
@@ -159,29 +159,24 @@ Result<CompiledTb> Arm64Backend::Compile(const IrBlock& block, CodeCache& cache)
     return ctx.error;
   }
 
-  // Stage 4: Copy executable bytes into `CodeCache` (16-byte aligned) and
-  // resolve the runtime addresses of any patchable direct-chaining `B` slots.
-  uint8_t* const entry = cache.Emit(s.emit_buf.data(), code_size, 16);
-  if (entry == nullptr) {
-    return CompiledTb{};
-  }
-
-  CompiledTb tb{};
-  tb.entry = entry;
-  tb.code_size = code_size;
-  tb.start_pc = block.start_pc;
-  tb.guest_insns = block.guest_insn_count;
-  tb.pcrel = block.pcrel;
+  // Stage 4: Package position-independent machine code and patch-slot offsets
+  // into `PreparedTb` (backed by `s.emit_buf`) without touching any `CodeCache`.
+  PreparedTb prepared{};
+  prepared.bytes = std::span<const uint8_t>(s.emit_buf.data(), code_size);
+  prepared.start_pc = block.start_pc;
+  prepared.guest_insns = block.guest_insn_count;
+  prepared.pcrel = block.pcrel;
 
   for (uint8_t slot = 0; slot < 2; ++slot) {
     if (ctx.direct_slot_used[slot]) {
       const size_t patch_off =
           static_cast<size_t>(s.code.labelOffsetFromBase(ctx.direct_patch_labels[slot]));
-      tb.exit_patch_addrs[slot] = entry + patch_off;
-      tb.exit_targets[slot] = ctx.direct_exit_targets[slot];
+      prepared.exit_slot_used[slot] = true;
+      prepared.exit_patch_offsets[slot] = static_cast<uint32_t>(patch_off);
+      prepared.exit_targets[slot] = ctx.direct_exit_targets[slot];
     }
   }
-  return tb;
+  return prepared;
 }
 
 Status Arm64Backend::PatchDirectJump(CodeCache& cache, void* patch_addr, void* target_entry,
@@ -220,9 +215,11 @@ Status Arm64Backend::PatchDirectJump(CodeCache& cache, void* patch_addr, void* t
   }
 
   // ARM64 unconditional `B #imm26`: opcode `000101` at [31:26] + signed word offset.
+  // ARMv8 ARM §B2.2.5 guarantees aligned 32-bit `B` replacements are safe under
+  // concurrent cross-core execution when written atomically.
   const uint32_t imm26 = static_cast<uint32_t>(delta >> 2) & 0x03FFFFFFU;
   const uint32_t insn = 0x14000000U | imm26;
-  const Status patch_st = cache.PatchBytes(patch_addr, &insn, sizeof(insn));
+  const Status patch_st = cache.PatchU32Atomic(patch_addr, insn);
   if (!patch_st.IsOk()) {
     return patch_st;
   }
@@ -231,6 +228,18 @@ Status Arm64Backend::PatchDirectJump(CodeCache& cache, void* patch_addr, void* t
     *out_backup = captured;
   }
   return Status::Ok();
+}
+
+Status Arm64Backend::UnpatchDirectJump(CodeCache& cache, void* patch_addr,
+                                       const PatchBackup& backup) {
+  if (patch_addr == nullptr || backup.size != sizeof(uint32_t)) {
+    return Status::Error(ErrorCode::INVALID_ARGUMENT,
+                         "Arm64Backend::UnpatchDirectJump: invalid patch_addr or 4-byte backup");
+  }
+
+  uint32_t orig_insn = 0U;
+  std::memcpy(&orig_insn, backup.bytes.data(), sizeof(orig_insn));
+  return cache.PatchU32Atomic(patch_addr, orig_insn);
 }
 
 }  // namespace prism

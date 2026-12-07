@@ -46,15 +46,19 @@ class X86_64Backend final : public JitBackend {
 
   HostArch Arch() const noexcept override { return HostArch::X86_64; }
 
-  // Compiles `block` into executable SysV x86_64 machine code inside `cache`.
-  // Returns `CompiledTb{}` with `entry == nullptr` if `cache` lacks capacity.
-  Result<CompiledTb> Compile(const IrBlock& block, CodeCache& cache) override;
+  // Lowers `block` into position-independent SysV x86_64 code in scratch memory.
+  Result<PreparedTb> CompileToBuffer(const IrBlock& block) override;
 
   // Overwrites the 5-byte `0xE9 rel32` jump at `patch_addr` inside `cache`
-  // with a direct jump to `target_entry` (validating signed 32-bit `rel32`),
-  // optionally capturing the original 5 bytes into `out_backup`.
+  // with a direct jump to `target_entry` (updating `disp32` atomically via
+  // `PatchU32Atomic` when `patch_addr + 1` is 4-byte aligned), optionally
+  // capturing the original 5 bytes into `out_backup`.
   Status PatchDirectJump(CodeCache& cache, void* patch_addr, void* target_entry,
                          PatchBackup* out_backup = nullptr) override;
+
+  // Restores the 5-byte `0xE9 rel32` jump using `PatchU32Atomic` on `disp32`
+  // when `patch_addr + 1` is 4-byte aligned.
+  Status UnpatchDirectJump(CodeCache& cache, void* patch_addr, const PatchBackup& backup) override;
 
  private:
   // Opaque per-hart reusable compilation scratch (`asmjit::CodeHolder`,

@@ -839,6 +839,15 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
       ctx.direct_slot_used[slot] = true;
       ctx.direct_exit_targets[slot] = ctx.block.pcrel ? (start_page + inst.imm) : inst.imm;
 
+      // Align `patch_addr + 1` (the 4-byte `disp32` operand of `0xE9 rel32`) to
+      // a 4-byte boundary (TB entry is 16-byte aligned in `CodeCache::Emit`) so
+      // `PatchDirectJump` / `UnpatchDirectJump` can update `disp32` atomically
+      // across concurrent x86_64 cores via `CodeCache::PatchU32Atomic`.
+      const size_t pad = (3U - (static_cast<size_t>(a.offset()) % 4U)) % 4U;
+      for (size_t p = 0U; p < pad; ++p) {
+        ctx.Check(a.nop(), "align jmp rel32 disp32");
+      }
+
       // Force a strict 5-byte `0xE9 rel32` jump (`long_()`) so `PatchDirectJump`
       // can safely overwrite it in place without colliding with neighboring bytes.
       ctx.Check(a.bind(ctx.direct_patch_labels[slot]), "bind direct_patch");

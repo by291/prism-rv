@@ -4,6 +4,7 @@
 
 #include "jit/code_cache.hpp"
 
+#include <atomic>
 #include <cstring>
 #include <utility>
 
@@ -95,6 +96,33 @@ Status CodeCache::PatchBytes(void* exec_addr, const void* data, size_t len) {
     std::memcpy(write_dst, data, len);
   }
   JitMemory::InvalidateIcache(exec_addr, len);
+  return Status::Ok();
+}
+
+Status CodeCache::PatchU32Atomic(void* exec_addr, uint32_t value) {
+  if (exec_addr == nullptr || (reinterpret_cast<uintptr_t>(exec_addr) % sizeof(uint32_t)) != 0U) {
+    return Status::Error(
+        ErrorCode::INVALID_ARGUMENT,
+        "CodeCache::PatchU32Atomic: exec_addr must be non-null and 4-byte aligned");
+  }
+
+  if (!ContainsActiveSpan(exec_addr, sizeof(uint32_t))) {
+    return Status::Error(ErrorCode::OUT_OF_RANGE,
+                         "CodeCache::PatchU32Atomic: span lies outside active emitted range");
+  }
+
+  uint8_t* const write_dst = memory_.ToWritable(exec_addr);
+  if (write_dst == nullptr || (reinterpret_cast<uintptr_t>(write_dst) % sizeof(uint32_t)) != 0U) {
+    return Status::Error(ErrorCode::OUT_OF_RANGE,
+                         "CodeCache::PatchU32Atomic: exec_addr has no aligned writable alias");
+  }
+
+  {
+    JitMemory::WriteScope write_scope(memory_);
+    auto* const slot = reinterpret_cast<uint32_t*>(write_dst);
+    std::atomic_ref<uint32_t>(*slot).store(value, std::memory_order_release);
+  }
+  JitMemory::InvalidateIcache(exec_addr, sizeof(uint32_t));
   return Status::Ok();
 }
 

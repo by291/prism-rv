@@ -19,6 +19,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 
 #include "core/status.hpp"
 #include "core/types.hpp"
@@ -64,6 +65,20 @@ struct CompiledTb {
   bool pcrel = false;             // True when TB is VA-page-independent.
 };
 
+// Position-independent machine code produced by `JitBackend::CompileToBuffer`
+// before copying into a `CodeCache`. The backing `bytes` view lives inside the
+// calling backend's thread-private scratch buffer until the next compile call,
+// allowing SMP harts to compile TBs in parallel completely outside shared locks.
+struct PreparedTb {
+  std::span<const uint8_t> bytes;
+  Addr start_pc = 0;
+  uint32_t guest_insns = 0;
+  uint32_t exit_patch_offsets[2] = {0U, 0U};
+  bool exit_slot_used[2] = {false, false};
+  Addr exit_targets[2] = {0, 0};
+  bool pcrel = false;
+};
+
 // Target-specific JIT compiler backend interface.
 class JitBackend {
  public:
@@ -77,9 +92,18 @@ class JitBackend {
   // Returns the native host ISA emitted by this backend.
   virtual HostArch Arch() const noexcept = 0;
 
+  // Lowers `block` into position-independent host machine code in the backend's
+  // thread-private scratch buffer without touching any `CodeCache`.
+  virtual Result<PreparedTb> CompileToBuffer(const IrBlock& block);
+
+  // Copies `prepared` into executable `cache` (16-byte aligned) and resolves
+  // absolute `exit_patch_addrs`. Returns `CompiledTb{}` with `entry == nullptr`
+  // if `cache` lacks capacity.
+  static CompiledTb Materialize(const PreparedTb& prepared, CodeCache& cache);
+
   // Lowers `block` into executable host machine code inside `cache`.
   // Returns `CompiledTb{}` with `entry == nullptr` if `cache` lacks capacity.
-  virtual Result<CompiledTb> Compile(const IrBlock& block, CodeCache& cache) = 0;
+  virtual Result<CompiledTb> Compile(const IrBlock& block, CodeCache& cache);
 
   // Overwrites the direct-exit slot at `patch_addr` in `cache` with an
   // unconditional direct jump to `target_entry`. When `out_backup != nullptr`

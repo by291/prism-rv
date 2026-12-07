@@ -84,10 +84,16 @@ class AddressSpace {
   // unsupported.
   bool WritePhys(uint64_t paddr, uint8_t size, uint64_t val);
 
+  // Dedicated bit in `code_page_harts_` reserved for `SharedTbStore` residency
+  // (bits `0..7` track per-hart local vaddr/JumpCache residency). Keeping bit 31
+  // set while any live shared TB spans a page ensures `IsCodePage()` never drops
+  // to `false` when individual harts unmark their own bit during `DrainPendingSmc`.
+  static constexpr uint32_t kSharedCodePageBit = 31U;
+
   // Marks the 4 KiB physical DRAM page containing `paddr` as holding compiled
-  // guest code for `hart_id`. Returns `true` iff the page's hart bitmask
-  // transitioned from `0 -> nonzero` (indicating remote harts may hold cached
-  // `SoftTlbEntry::write_tag` entries that must be shot down under SMP).
+  // guest code for `hart_id` (or `kSharedCodePageBit`). Returns `true` iff the
+  // page's bitmask transitioned from `0 -> nonzero` (indicating remote harts may
+  // hold cached `SoftTlbEntry::write_tag` entries that must be shot down under SMP).
   bool MarkCodePage(uint64_t paddr, uint32_t hart_id = 0U);
 
   // Clears `hart_id`'s code-page marker for the single 4 KiB physical DRAM page

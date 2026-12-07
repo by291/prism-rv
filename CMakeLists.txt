@@ -233,6 +233,9 @@ target_link_libraries(prism_jit
     prism_warnings
     ${PRISM_JIT_EXTRA_LIBS}
 )
+# Atomic 32-bit direct-jump patching (`CodeCache::PatchU32Atomic`) uses
+# `std::atomic_ref<uint32_t>` over `uint8_t`-backed executable JIT memory.
+target_compile_options(prism_jit PRIVATE -fno-strict-aliasing)
 
 # Capstone-backed RV64 & ARM64 disassembler and GDB Remote Serial Protocol stub.
 add_library(prism_debug STATIC

@@ -63,6 +63,12 @@ class CodeCache {
   // Imposes no instruction-alignment restriction (supports 4B ARM64 & 5B x86_64).
   Status PatchBytes(void* exec_addr, const void* data, size_t len);
 
+  // Atomically overwrites one 4-byte-aligned 32-bit word at `exec_addr` inside
+  // the active emitted range using `std::atomic_ref<uint32_t>` (release) under
+  // W^X and flushes I-cache. Used for concurrent-safe SMP direct-jump patching
+  // (ARM64 4-byte `B` and x86_64 4-byte-aligned `jmp rel32` displacement).
+  Status PatchU32Atomic(void* exec_addr, uint32_t value);
+
   // Copies `len` bytes from executable address `exec_addr` inside the active
   // emitted range into `out` (used by `JitBackend` to capture `PatchBackup`).
   Status ReadBytes(const void* exec_addr, void* out, size_t len) const;
