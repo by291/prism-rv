@@ -51,7 +51,7 @@ TbCache::TbCache(CodeCache& code_cache, JitBackend& backend, ExecStats* stats)
 }
 
 TbCache::ChainKind TbCache::ClassifyChain(const CachedTb& from_tb, const CachedTb& to_tb) noexcept {
-  if (from_tb.invalidated || to_tb.invalidated || from_tb.code.entry == nullptr ||
+  if (from_tb.IsInvalidated() || to_tb.IsInvalidated() || from_tb.code.entry == nullptr ||
       to_tb.code.entry == nullptr) {
     return ChainKind::DISALLOWED;
   }
@@ -421,24 +421,22 @@ CachedTb* TbCache::Insert(const TbKey& key, uint64_t vaddr, const CompiledTb& tb
   if (existing != nullptr && existing->code.entry == tb.entry) {
     stored = existing;
   } else {
-    // Wrap the pure `CompiledTb` in a cache-resident `CachedTb`, recording its
+    // Emplace directly into pointer-stable `std::deque<CachedTb>` storage
+    // (`CachedTb` holds a non-copyable `std::atomic<bool>`), recording its
     // 4 KiB physical page(s) and private `TbKey` for O(1) invalidation.
-    CachedTb rec{};
+    // Multiple non-`pcrel` VA aliases (e.g. `0x...FFE` straddle TBs spanning
+    // different second physical pages) intentionally coexist, so `live_tb_count_`
+    // tracks every non-invalidated record independently of `phys_count_`.
+    CachedTb& rec = tbs_.emplace_back();
     rec.code = tb;
     rec.phys_page0 = key.phys_pc & ~kPageMask;
     rec.phys_page1 = (phys_page1 != kInvalidPhysPage && (phys_page1 & ~kPageMask) != rec.phys_page0)
                          ? (phys_page1 & ~kPageMask)
                          : kInvalidPhysPage;
-    rec.invalidated = false;
+    rec.invalidated.store(false, std::memory_order_relaxed);
     rec.key_ = key;
 
-    // Append into pointer-stable `std::deque<CachedTb>` storage and publish
-    // under `key`. Multiple non-`pcrel` VA aliases (e.g. `0x...FFE` straddle
-    // TBs spanning different second physical pages) intentionally coexist, so
-    // `live_tb_count_` tracks every non-invalidated record independently of
-    // `phys_count_`.
-    tbs_.push_back(rec);
-    stored = &tbs_.back();
+    stored = &rec;
     ++live_tb_count_;
     PhysInsertOrReplace(key, stored);
 
@@ -644,11 +642,11 @@ void TbCache::FlushVaddrCache() {
         continue;
       }
       rec->straddle_idx_ = CachedTb::kInvalidListIdx;
-      if (rec->invalidated) {
+      if (rec->IsInvalidated()) {
         continue;
       }
 
-      rec->invalidated = true;
+      rec->MarkInvalidated();
       --live_tb_count_;
       EraseTbPatchOwners(*rec);
       DetachTbFromPage(rec->phys_page0, *rec);
@@ -711,11 +709,11 @@ size_t TbCache::InvalidatePhysPage(uint64_t paddr) {
       if (rec->phys_page1 == page) {
         rec->page1_idx_ = CachedTb::kInvalidListIdx;
       }
-      if (rec->invalidated) {
+      if (rec->IsInvalidated()) {
         continue;
       }
 
-      rec->invalidated = true;
+      rec->MarkInvalidated();
       --live_tb_count_;
       ++invalidated_count;
 

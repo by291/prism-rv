@@ -30,6 +30,7 @@
 // =============================================================================
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -95,18 +96,24 @@ struct TbKeyHash {
   }
 };
 
-// Cache-resident Translation Block descriptor owned by `TbCache` inside
-// pointer-stable `std::deque<CachedTb>` storage. Separates pure backend output
-// (`code`) from physical-page residency, invalidation state, and private O(1)
-// reverse-index bookkeeping.
+// Cache-resident Translation Block descriptor owned by `TbCache` or
+// `SharedTbStore` inside pointer-stable `std::deque<CachedTb>` storage.
+// Separates pure backend output (`code`) from physical-page residency, atomic
+// invalidation state, and private O(1) reverse-index bookkeeping.
 struct CachedTb {
   CompiledTb code{};
   uint64_t phys_page0 = kInvalidPhysPage;
   uint64_t phys_page1 = kInvalidPhysPage;
-  bool invalidated = false;
+  // Atomic so lock-free per-hart readers (`LocalVaddrCache`, `RunSlice`) never
+  // data-race with concurrent `SharedTbStore::InvalidatePhysPage` writers.
+  std::atomic<bool> invalidated{false};
+
+  bool IsInvalidated() const noexcept { return invalidated.load(std::memory_order_acquire); }
+  void MarkInvalidated() noexcept { invalidated.store(true, std::memory_order_release); }
 
  private:
   friend class TbCache;
+  friend class SharedTbStore;
 
   static constexpr uint32_t kInvalidListIdx = ~uint32_t{0};
 

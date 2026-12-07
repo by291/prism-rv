@@ -219,6 +219,7 @@ add_library(prism_jit STATIC
   src/jit/jit_trampoline.cpp
   ${PRISM_JIT_MEMORY_SRC}
   src/jit/reg_alloc.cpp
+  src/jit/shared_tb_store.cpp
   src/jit/tb_cache.cpp
   ${PRISM_JIT_BACKEND_SRCS}
 )
@@ -352,6 +353,7 @@ add_executable(prism_unit_tests
   tests/unit/test_mmu_tlb.cpp
   tests/unit/test_net.cpp
   tests/unit/test_reg_alloc.cpp
+  tests/unit/test_shared_tb_store.cpp
   tests/unit/test_smp.cpp
   tests/unit/test_translator_tb.cpp
   tests/unit/test_translators.cpp

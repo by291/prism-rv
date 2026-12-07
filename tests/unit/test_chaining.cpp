@@ -1546,7 +1546,8 @@ TEST(ChainingTest, PcRelUserTbsReuseCodeAndSamePageChainsAcrossAslrVirtualAddres
   EXPECT_TRUE(h.tb_cache.Chain(*tb_p0, 0, *tb_p1).IsOk());
   EXPECT_EQ(h.tb_cache.ChainCount(), chains_before_refuse);
 
-  CachedTb non_pcrel_stub = *tb_p1;
+  CachedTb non_pcrel_stub{};
+  non_pcrel_stub.code = tb_p1->code;
   non_pcrel_stub.code.pcrel = false;
   non_pcrel_stub.phys_page0 = tb_p0->phys_page0;
   EXPECT_TRUE(h.tb_cache.Chain(*tb_p0, 0, non_pcrel_stub).IsOk());
