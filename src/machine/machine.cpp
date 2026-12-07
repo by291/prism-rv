@@ -108,6 +108,8 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
   board_cfg.cmdline = cfg.cmdline;
   board_cfg.dtb_dump_path = cfg.dtb_dump_path;
   board_cfg.disk_path = cfg.disk_path;
+  board_cfg.enable_virtio_rng = cfg.enable_virtio_rng;
+  board_cfg.enable_virtio_console = (cfg.console_mode != MachineConfig::ConsoleMode::UART);
   board_cfg.uart_tx_callback = cfg.uart_tx_callback;
   board_cfg.on_poweroff = [raw = machine.get()](int exit_code) {
     if (raw->smp_ != nullptr) {
@@ -605,14 +607,59 @@ Result<int> Machine::Run() {
   gdb_wake_requested_.store(false, std::memory_order_release);
   gdb_wfi_interrupted_ = false;
 
-  // Activate raw TTY mode (if interactive) and `SIGINT` capture for this run,
-  // attach stdin to `IoEventLoop`, and start the background host I/O thread.
+  // Activate raw TTY mode (if interactive) and `SIGINT`/`SIGWINCH` capture for
+  // this run, seed initial VirtIO-console dimensions, wire RTC alarms, attach
+  // stdin/resize watches to `IoEventLoop`, and start the host I/O thread.
   auto console_session = console_->BeginSession();
+
+  auto sync_console_size = [this](uint16_t cols, uint16_t rows, bool notify_guest) {
+    VirtioMmioDevice* vcon_dev = board_->VirtioConsoleDev();
+    VirtioConsoleBackend* vcon = board_->VirtioConsole();
+    if (vcon_dev == nullptr || vcon == nullptr) {
+      return;
+    }
+    vcon_dev->WithLockedAccess([&](VirtioTransportAccess& access) {
+      vcon->SetSize(cols, rows, notify_guest ? &access : nullptr);
+    });
+  };
+
+  {
+    uint16_t init_cols = 0U;
+    uint16_t init_rows = 0U;
+    if (console_->QueryTerminalSize(init_cols, init_rows)) {
+      sync_console_size(init_cols, init_rows, /*notify_guest=*/false);
+    }
+  }
+
+  board_->Rtc().SetAlarmScheduler(
+      [this](uint64_t delay_ms, std::function<void()> on_fire) -> uint64_t {
+        return static_cast<uint64_t>(io_loop_->AddTimer(std::chrono::milliseconds(delay_ms),
+                                                        /*repeating=*/false, std::move(on_fire)));
+      },
+      [this](uint64_t timer_id) { io_loop_->RemoveTimer(static_cast<TimerId>(timer_id)); });
+
+  auto route_rx_byte = [this](uint8_t b) {
+    VirtioMmioDevice* vcon_dev = board_->VirtioConsoleDev();
+    VirtioConsoleBackend* vcon = board_->VirtioConsole();
+    const bool use_virtio = (vcon_dev != nullptr && vcon != nullptr) &&
+                            (cfg_.console_mode == MachineConfig::ConsoleMode::VIRTIO ||
+                             (cfg_.console_mode == MachineConfig::ConsoleMode::AUTO &&
+                              vcon_dev->IsDriverOkAndQueueReady(VirtioConsoleBackend::kQueueRx)));
+    if (use_virtio) {
+      vcon_dev->WithLockedAccess(
+          [&](VirtioTransportAccess& access) { vcon->PushRxByte(b, access); });
+    } else {
+      board_->Uart().PushRxByte(b);
+    }
+  };
+
   console_->AttachToEventLoop(
-      *io_loop_, [this](uint8_t b) { board_->Uart().PushRxByte(b); },
-      [this]() { smp_->RequestStop(0); }, [this]() { smp_->NotifyWakeAll(); });
+      *io_loop_, std::move(route_rx_byte), [this]() { smp_->RequestStop(0); },
+      [this]() { smp_->NotifyWakeAll(); },
+      [&](uint16_t cols, uint16_t rows) { sync_console_size(cols, rows, /*notify_guest=*/true); });
 
   if (const Status io_st = io_loop_->Start(); !io_st.IsOk()) {
+    board_->Rtc().SetAlarmScheduler({}, {});
     console_->DetachFromEventLoop();
     return io_st;
   }
@@ -645,9 +692,10 @@ Result<int> Machine::Run() {
     }
   }
 
-  // Tear down all host I/O watches and join the I/O thread strictly BEFORE
-  // `console_session` restores host termios or `VirtBoard` can be destroyed.
+  // Tear down all host I/O watches, RTC timers, and join the I/O thread strictly
+  // BEFORE `console_session` restores host termios or `VirtBoard` can be destroyed.
   SyncGdbWatch(false);
+  board_->Rtc().SetAlarmScheduler({}, {});
   console_->DetachFromEventLoop();
   io_loop_->Stop();
 

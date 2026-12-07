@@ -38,7 +38,9 @@
 #include "devices/uart16550.hpp"
 #include "devices/virt_map.hpp"
 #include "devices/virtio_blk.hpp"
+#include "devices/virtio_console.hpp"
 #include "devices/virtio_mmio.hpp"
+#include "devices/virtio_rng.hpp"
 #include "mmu/address_space.hpp"
 
 namespace prism {
@@ -57,6 +59,8 @@ struct VirtBoardConfig {
   std::string cmdline;
   std::string dtb_dump_path;
   std::string disk_path;
+  bool enable_virtio_rng = false;
+  bool enable_virtio_console = false;
 
   std::function<void(uint8_t)> uart_tx_callback;
   std::function<void(int)> on_poweroff;
@@ -128,6 +132,13 @@ class VirtBoard {
   VirtioBlkBackend& VirtioBlk() noexcept { return *virtio_blk_backend_; }
   const VirtioBlkBackend& VirtioBlk() const noexcept { return *virtio_blk_backend_; }
 
+  VirtioMmioDevice* VirtioConsoleDev() noexcept { return VirtioSlot(virt_map::kVirtioConsoleSlot); }
+  const VirtioMmioDevice* VirtioConsoleDev() const noexcept {
+    return VirtioSlot(virt_map::kVirtioConsoleSlot);
+  }
+  VirtioConsoleBackend* VirtioConsole() noexcept { return virtio_console_backend_; }
+  const VirtioConsoleBackend* VirtioConsole() const noexcept { return virtio_console_backend_; }
+
   const VirtBootInfo& BootInfo() const noexcept { return boot_info_; }
 
  private:
@@ -142,6 +153,7 @@ class VirtBoard {
   std::function<void(uint64_t paddr)> on_dma_code_page_write_;
   std::array<std::unique_ptr<VirtioMmioDevice>, virt_map::kVirtioSlotCount> virtio_slots_{};
   VirtioBlkBackend* virtio_blk_backend_ = nullptr;
+  VirtioConsoleBackend* virtio_console_backend_ = nullptr;
   VirtBootInfo boot_info_{};
 };
 

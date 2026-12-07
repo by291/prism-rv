@@ -21,6 +21,7 @@
 #include "devices/sifive_test.hpp"
 #include "devices/uart16550.hpp"
 #include "devices/virtio_blk.hpp"
+#include "devices/virtio_console.hpp"
 #include "devices/virtio_mmio.hpp"
 #include "devices/virtio_rng.hpp"
 #include "mmu/address_space.hpp"
@@ -1404,6 +1405,92 @@ TEST(DevicesTest, GoldfishRtcAtomicLatchOffsetAlarmAndReset) {
   EXPECT_EQ(rtc.Read(prism::GoldfishRtc::kRegIrqEnabled, 4), 0ULL);
   EXPECT_FALSE(plic.SeipPending());
   EXPECT_EQ(rtc.CurrentTimeNs(), mock_now_ns);
+}
+
+TEST(DevicesTest, VirtioConsoleTxRxBufferingResizeConfigIrqAndReset) {
+  constexpr uint64_t kDramBase = 0x8000'0000ULL;
+  AddressSpace bus(kDramBase, 128ULL * 1024ULL);
+  Plic plic;
+  plic.Write(3ULL * 4ULL, 4, 1ULL);
+  plic.Write(kPlicSEnableBase, 4, 1ULL << 3);
+  plic.Write(kPlicSThreshold, 4, 0ULL);
+
+  std::string tx_output;
+  std::vector<uint64_t> invalidated_pages;
+  auto backend_ptr = std::make_unique<prism::VirtioConsoleBackend>(
+      [&](uint8_t b) { tx_output.push_back(static_cast<char>(b)); }, /*cols=*/100U, /*rows=*/30U);
+  prism::VirtioConsoleBackend* backend = backend_ptr.get();
+  VirtioMmioDevice dev(bus, plic, 3U, std::move(backend_ptr),
+                       [&](uint64_t page) { invalidated_pages.push_back(page); });
+
+  EXPECT_EQ(dev.Read(kVirtioDeviceId, 4), prism::VirtioConsoleBackend::kDeviceIdConsole);
+  EXPECT_FALSE(dev.IsDriverOkAndQueueReady(prism::VirtioConsoleBackend::kQueueRx));
+
+  // Verify `VIRTIO_CONSOLE_F_SIZE` and initial `cols`/`rows` config registers.
+  dev.Write(kVirtioDeviceFeaturesSel, 4, 0U);
+  EXPECT_NE(dev.Read(kVirtioDeviceFeatures, 4) & prism::VirtioConsoleBackend::kFeatureSize, 0ULL);
+  EXPECT_EQ(dev.Read(VirtioMmioDevice::kRegConfigBase + 0ULL, 2), 100ULL);
+  EXPECT_EQ(dev.Read(VirtioMmioDevice::kRegConfigBase + 2ULL, 2), 30ULL);
+
+  constexpr uint64_t kRxDesc = kDramBase + 0x0000ULL;
+  constexpr uint64_t kRxAvail = kDramBase + 0x1000ULL;
+  constexpr uint64_t kRxUsed = kDramBase + 0x2000ULL;
+  constexpr uint64_t kTxDesc = kDramBase + 0x3000ULL;
+  constexpr uint64_t kTxAvail = kDramBase + 0x4000ULL;
+  constexpr uint64_t kTxUsed = kDramBase + 0x5000ULL;
+  constexpr uint64_t kRxBuf = kDramBase + 0x6000ULL;
+  constexpr uint64_t kTxBuf = kDramBase + 0x7000ULL;
+
+  SetupVirtioV2Queue(dev, 8U, kRxDesc, kRxAvail, kRxUsed, prism::VirtioConsoleBackend::kQueueRx);
+  SetupVirtioV2Queue(dev, 8U, kTxDesc, kTxAvail, kTxUsed, prism::VirtioConsoleBackend::kQueueTx);
+  EXPECT_TRUE(dev.IsDriverOkAndQueueReady(prism::VirtioConsoleBackend::kQueueRx));
+
+  // Buffer bytes while RX queue is ready but has zero posted buffers yet
+  // (must queue in `rx_buffer_` and drain on the guest's next Queue 0 notify).
+  dev.WithLockedAccess([&](VirtioTransportAccess& access) {
+    backend->PushRxByte('a', access);
+    backend->PushRxByte('b', access);
+  });
+
+  // Post RX buffer and notify Queue 0 -> buffered `'a','b'` drain immediately + SMC hook.
+  bus.MarkCodePage(kRxBuf);
+  WriteVirtqDesc(bus, kRxDesc, 0U, kRxBuf, 16U, kVirtqDescFlagWrite, 0U);
+  WriteDramU16(bus, kRxAvail + 4ULL, 0U);
+  WriteDramU16(bus, kRxAvail + 2ULL, 1U);
+  dev.Write(kVirtioQueueNotify, 4, prism::VirtioConsoleBackend::kQueueRx);
+
+  EXPECT_EQ(ReadDramU16(bus, kRxUsed + 2ULL), 1U);
+  EXPECT_EQ(ReadDramU32(bus, kRxUsed + 8ULL), 2U);
+  EXPECT_EQ(std::memcmp(bus.DramHostPtr(kRxBuf, 2), "ab", 2), 0);
+  ASSERT_EQ(invalidated_pages.size(), 1U);
+  EXPECT_EQ(invalidated_pages[0], kRxBuf);
+  dev.Write(kVirtioInterruptAck, 4, VirtioMmioDevice::kIrqUsedRing);
+
+  // TX queue delivers guest bytes to `tx_callback_`.
+  std::memcpy(bus.DramHostPtr(kTxBuf, 4), "hi!\n", 4);
+  WriteVirtqDesc(bus, kTxDesc, 0U, kTxBuf, 4U, 0U, 0U);
+  WriteDramU16(bus, kTxAvail + 4ULL, 0U);
+  WriteDramU16(bus, kTxAvail + 2ULL, 1U);
+  dev.Write(kVirtioQueueNotify, 4, prism::VirtioConsoleBackend::kQueueTx);
+
+  EXPECT_EQ(tx_output, "hi!\n");
+  EXPECT_EQ(ReadDramU16(bus, kTxUsed + 2ULL), 1U);
+  dev.Write(kVirtioInterruptAck, 4, VirtioMmioDevice::kIrqUsedRing);
+
+  // Live resize updates `cols`/`rows`, bumps `ConfigGeneration`, and raises `kIrqConfigChange`.
+  dev.WithLockedAccess(
+      [&](VirtioTransportAccess& access) { backend->SetSize(132U, 43U, &access); });
+  EXPECT_EQ(dev.Read(VirtioMmioDevice::kRegConfigBase + 0ULL, 2), 132ULL);
+  EXPECT_EQ(dev.Read(VirtioMmioDevice::kRegConfigBase + 2ULL, 2), 43ULL);
+  EXPECT_EQ(dev.Read(kVirtioConfigGen, 4), 1ULL);
+  EXPECT_EQ(dev.Read(kVirtioInterruptStatus, 4), VirtioMmioDevice::kIrqConfigChange);
+  EXPECT_TRUE(plic.SeipPending());
+
+  // Reset clears queue readiness and IRQs while preserving current terminal dimensions.
+  dev.Reset();
+  EXPECT_FALSE(dev.IsDriverOkAndQueueReady(prism::VirtioConsoleBackend::kQueueRx));
+  EXPECT_EQ(dev.Read(VirtioMmioDevice::kRegConfigBase + 0ULL, 2), 132ULL);
+  EXPECT_EQ(dev.Read(VirtioMmioDevice::kRegConfigBase + 2ULL, 2), 43ULL);
 }
 
 }  // namespace

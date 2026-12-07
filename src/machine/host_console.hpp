@@ -66,15 +66,20 @@ class HostConsole {
   // enters raw terminal mode if `enable_stdin` is true and `stdin_fd_` is a TTY.
   Session BeginSession();
 
-  // Attaches `stdin_fd_` to `loop` when enabled and open (`fcntl(F_GETFD) >= 0`).
-  // If `stdin_fd_` is already closed at attach time, marks EOF immediately
-  // without adding an invalid fd watch.
+  // Attaches `stdin_fd_` (and, when an interactive TTY session is active, the
+  // async-signal-safe `SIGWINCH` resize pipe) to `loop`. If `stdin_fd_` is
+  // already closed at attach time, marks EOF immediately without adding a watch.
   void AttachToEventLoop(IoEventLoop& loop, std::function<void(uint8_t)> on_rx_byte,
                          std::function<void()> on_exit_requested,
-                         std::function<void()> on_eof_notify = {});
+                         std::function<void()> on_eof_notify = {},
+                         std::function<void(uint16_t cols, uint16_t rows)> on_resize = {});
 
-  // Synchronously detaches the active stdin watch from its `IoEventLoop`.
+  // Synchronously detaches active stdin and resize watches from `IoEventLoop`.
   void DetachFromEventLoop();
+
+  // Queries current host terminal dimensions (`cols` x `rows`) via `TIOCGWINSZ`.
+  // Returns `false` when `stdin_fd_` is not an interactive TTY or query fails.
+  bool QueryTerminalSize(uint16_t& cols, uint16_t& rows) const noexcept;
 
   // Returns `true` if `SIGINT` (or a test-injected interrupt) has been observed.
   bool SigintReceived() const noexcept;
@@ -112,6 +117,8 @@ class HostConsole {
 
   IoEventLoop* attached_loop_ = nullptr;
   std::atomic<WatchId> watch_id_{kInvalidWatchId};
+  std::atomic<WatchId> winch_watch_id_{kInvalidWatchId};
+  std::atomic<int> winch_read_fd_{-1};
 
   std::atomic<bool> stdin_eof_{false};
   std::atomic<bool> tty_active_{false};

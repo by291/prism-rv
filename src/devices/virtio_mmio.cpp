@@ -147,6 +147,11 @@ uint32_t VirtioMmioDevice::DeviceId() const noexcept {
   return (backend_ != nullptr) ? backend_->DeviceId() : 0U;
 }
 
+bool VirtioMmioDevice::IsDriverOkAndQueueReady(uint32_t queue_idx) const noexcept {
+  std::lock_guard<std::mutex> lock(mu_);
+  return (status_ & kStatusDriverOk) != 0U && QueueReadyLocked(queue_idx);
+}
+
 void VirtioMmioDevice::Reset() {
   std::lock_guard<std::mutex> lock(mu_);
   ResetLocked();

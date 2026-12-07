@@ -188,12 +188,19 @@ class VirtioMmioDevice final : public Device {
   static constexpr uint32_t kIrqUsedRing = 1U << 0;
   static constexpr uint32_t kIrqConfigChange = 1U << 1;
 
+  // Device status flags (VirtIO 1.2 §2.1).
+  static constexpr uint32_t kStatusDriverOk = 1U << 2;
+
   VirtioMmioDevice(AddressSpace& bus, Plic& plic, uint32_t irq,
                    std::unique_ptr<VirtioDeviceBackend> backend,
                    std::function<void(uint64_t paddr)> on_code_page_write = {});
 
   uint32_t Irq() const noexcept { return irq_; }
   uint32_t DeviceId() const noexcept;
+
+  // Returns `true` iff the guest has completed initialization (`DRIVER_OK`) and
+  // marked `queue_idx` ready with a non-zero ring size.
+  bool IsDriverOkAndQueueReady(uint32_t queue_idx) const noexcept;
 
   VirtioDeviceBackend* Backend() noexcept { return backend_.get(); }
   const VirtioDeviceBackend* Backend() const noexcept { return backend_.get(); }

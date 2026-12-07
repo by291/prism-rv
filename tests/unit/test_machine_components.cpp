@@ -72,6 +72,13 @@ TEST(MachineComponentsTest, HostConsoleEscapeSequenceAndPassthroughBehavior) {
   EXPECT_TRUE(console.ProcessInputBytes(exit_upper, /*tty_active=*/true, sink));
   EXPECT_TRUE(received.empty());
 
+  // 4b. TTY mode: `Ctrl+C` (`0x03`), `Ctrl+Z` (`0x1A`), and `Ctrl+\` (`0x1C`)
+  //     pass straight through to guest jobs, while `Ctrl-A h` does not forward or exit.
+  const std::array<uint8_t, 5> job_ctrl_and_help{0x03U, 0x1AU, 0x1CU, 0x01U, 'h'};
+  EXPECT_FALSE(console.ProcessInputBytes(job_ctrl_and_help, /*tty_active=*/true, sink));
+  EXPECT_EQ(received, std::string("\x03\x1A\x1C", 3));
+  received.clear();
+
   // 5. Test-injected interrupt sets `SigintReceived()` and resets on `ResetRunState()`.
   EXPECT_FALSE(console.SigintReceived());
   console.TriggerInterruptForTest();

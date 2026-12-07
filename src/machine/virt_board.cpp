@@ -145,10 +145,29 @@ Result<std::unique_ptr<VirtBoard>> VirtBoard::Create(const VirtBoardConfig& cfg)
     return st;
   }
 
-  if (cfg.uart_tx_callback) {
-    board->uart_.SetTxCallback(cfg.uart_tx_callback);
-  } else {
-    board->uart_.SetTxCallback(&HostConsole::WriteStdoutByte);
+  // Optionally install VirtIO-RNG into Slot 1 (`0x1000_2000`, IRQ 2).
+  if (cfg.enable_virtio_rng) {
+    if (const Status st = board->AttachVirtioDevice(virt_map::kVirtioRngSlot,
+                                                    std::make_unique<VirtioRngBackend>());
+        !st.IsOk()) {
+      return st;
+    }
+  }
+
+  const std::function<void(uint8_t)> tx_sink =
+      cfg.uart_tx_callback ? cfg.uart_tx_callback
+                           : std::function<void(uint8_t)>(&HostConsole::WriteStdoutByte);
+  board->uart_.SetTxCallback(tx_sink);
+
+  // Optionally install single-port VirtIO-console into Slot 2 (`0x1000_3000`, IRQ 3).
+  if (cfg.enable_virtio_console) {
+    auto console_backend = std::make_unique<VirtioConsoleBackend>(tx_sink);
+    board->virtio_console_backend_ = console_backend.get();
+    if (const Status st =
+            board->AttachVirtioDevice(virt_map::kVirtioConsoleSlot, std::move(console_backend));
+        !st.IsOk()) {
+      return st;
+    }
   }
 
   if (!cfg.disk_path.empty() && !board->virtio_blk_backend_->AttachImage(cfg.disk_path)) {

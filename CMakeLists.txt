@@ -101,6 +101,7 @@ add_library(prism_devices STATIC
   src/devices/sifive_test.cpp
   src/devices/uart16550.cpp
   src/devices/virtio_blk.cpp
+  src/devices/virtio_console.cpp
   src/devices/virtio_mmio.cpp
   src/devices/virtio_rng.cpp
 )

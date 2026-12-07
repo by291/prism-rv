@@ -73,6 +73,13 @@ struct MachineConfig {
     IR_INTERP,
   } exec_mode = ExecMode::JIT;
 
+  enum class ConsoleMode {
+    AUTO,    // Mount VirtIO-console; route stdin to UART until guest activates hvc0.
+    UART,    // Omit VirtIO-console; keep 100% of stdin/stdout on NS16550A UART.
+    VIRTIO,  // Mount VirtIO-console; route all host stdin unconditionally to hvc0.
+  } console_mode = ConsoleMode::AUTO;
+
+  bool enable_virtio_rng = true;
   bool dump_ir = false;
   bool dump_asm = false;
   bool print_stats = false;

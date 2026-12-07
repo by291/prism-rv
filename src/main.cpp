@@ -16,6 +16,7 @@ int main(int argc, char** argv) {
 
   prism::MachineConfig cfg;
   std::string exec_mode = "jit";
+  std::string console_mode = "auto";
 
   app.add_option("--bios", cfg.bios_path,
                  "Path to M-mode firmware (OpenSBI fw_dynamic.bin / fw_jump.bin)")
@@ -44,6 +45,10 @@ int main(int argc, char** argv) {
   app.add_option("--exec", exec_mode, "Execution mode: jit or ir-interp")
       ->default_val("jit")
       ->check(CLI::IsMember({"jit", "ir-interp"}));
+  app.add_option("--console", console_mode,
+                 "Console input routing: auto (UART -> VirtIO-console), uart, or virtio")
+      ->default_val("auto")
+      ->check(CLI::IsMember({"auto", "uart", "virtio"}));
   app.add_flag("--htif", cfg.enable_htif, "Enable HTIF tohost exit handling for riscv-tests");
   app.add_flag("--dump-ir", cfg.dump_ir, "Dump translated flat IR blocks to stderr");
   app.add_flag("--dump-asm", cfg.dump_asm, "Dump compiled ARM64 machine code to stderr");
@@ -71,6 +76,13 @@ int main(int argc, char** argv) {
 
   cfg.exec_mode = (exec_mode == "ir-interp") ? prism::MachineConfig::ExecMode::IR_INTERP
                                              : prism::MachineConfig::ExecMode::JIT;
+  if (console_mode == "uart") {
+    cfg.console_mode = prism::MachineConfig::ConsoleMode::UART;
+  } else if (console_mode == "virtio") {
+    cfg.console_mode = prism::MachineConfig::ConsoleMode::VIRTIO;
+  } else {
+    cfg.console_mode = prism::MachineConfig::ConsoleMode::AUTO;
+  }
 
   auto machine_res = prism::Machine::Create(cfg);
   if (!machine_res.IsOk()) {
