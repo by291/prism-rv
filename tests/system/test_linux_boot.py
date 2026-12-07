@@ -373,3 +373,289 @@ def test_linux_virtio_net_dhcp_outbound_wget_hostfwd_and_warm_reboot(
     assert "Kernel panic" not in full_output
     assert "Oops" not in full_output
     assert "rcu_preempt detected stalls" not in full_output
+
+
+@pytest.mark.parametrize("smp", [1, 3], ids=["smp1", "smp3"])
+def test_linux_virtio_fs_bidirectional_ro_and_warm_reboot(
+    prism_rv_bin: Path, linux_artifacts: dict[str, Path], tmp_path: Path, smp: int
+) -> None:
+    """Verify VirtIO-fs host directory sharing end-to-end (100% offline):
+    - Multi-share mounting (`host` rw + `rodata` ro in Slots 4 & 5)
+    - Host->guest & guest->host reads/writes including 192 KiB multi-page SHA-256
+    - `mkdir`, `ls`, `mv`, `ln -s`, `readlink`, `chmod`, `rm`
+    - Read-only `:ro` `-EROFS` enforcement
+    - Host symlink escape confinement (never leaks outside host secret file)
+    - Clean warm-reboot remount on `--smp 1`
+    """
+    outside_dir = tmp_path / "outside"
+    rw_dir = tmp_path / "rw_share"
+    ro_dir = tmp_path / "ro_share"
+    outside_dir.mkdir()
+    rw_dir.mkdir()
+    ro_dir.mkdir()
+
+    secret_file = outside_dir / "secret.txt"
+    secret_file.write_text("TOP_SECRET_HOST_DATA\n", encoding="utf-8")
+
+    (rw_dir / "seed.txt").write_text("hello-from-host\n", encoding="utf-8")
+    (ro_dir / "ro_seed.txt").write_text("readonly-from-host\n", encoding="utf-8")
+
+    # Seed a 192 KiB binary file on the host (exceeds single 128 KiB FUSE transfer).
+    host_bulk = bytes(((i * 73 + 19) & 0xFF) for i in range(192 * 1024))
+    host_bulk_sha = hashlib.sha256(host_bulk).hexdigest()
+    (rw_dir / "host_bulk.bin").write_bytes(host_bulk)
+
+    # Plant a host symlink inside `rw_dir` pointing to the outside secret file.
+    os.symlink(secret_file, rw_dir / "escape_link")
+
+    cmd = [
+        str(prism_rv_bin),
+        "--bios",
+        str(linux_artifacts["bios"]),
+        "--kernel",
+        str(linux_artifacts["kernel"]),
+        "--initrd",
+        str(linux_artifacts["initrd"]),
+        "--cmdline",
+        "console=ttyS0 earlycon=sbi",
+        "--ram-mb",
+        "256",
+        "--smp",
+        str(smp),
+        "--share",
+        f"{rw_dir}:host",
+        "--share",
+        f"{ro_dir}:rodata:ro",
+    ]
+
+    with PtyConsole(cmd) as console:
+        sbi_pos = console.wait_for("OpenSBI", timeout=15.0)
+        linux_pos = console.wait_for("Linux version", timeout=20.0, start_pos=sbi_pos)
+        pos = console.wait_for("\n# ", timeout=25.0, start_pos=linux_pos)
+
+        # 1. Mount both shares and verify host-seeded reads + 192 KiB SHA-256.
+        mnt_start = pos
+        console.send_line(
+            "mkdir -p /mnt/host /mnt/ro && "
+            "mount -t virtiofs host /mnt/host && "
+            "mount -t virtiofs rodata /mnt/ro && "
+            "cat /mnt/host/seed.txt && cat /mnt/ro/ro_seed.txt && "
+            "sha256sum /mnt/host/host_bulk.bin && echo FS_MOUNT''_OK"
+        )
+        pos = console.wait_for("\nFS_MOUNT_OK\n", timeout=20.0, start_pos=mnt_start)
+        pos = console.wait_for("# ", timeout=10.0, start_pos=pos)
+        mnt_out = console.output[mnt_start:pos]
+        assert "hello-from-host" in mnt_out
+        assert "readonly-from-host" in mnt_out
+        assert host_bulk_sha in mnt_out, f"192 KiB read SHA mismatch:\n{mnt_out}"
+
+        # 2. Guest->host mutations: create/write 192 KiB copy, mkdir, mv, symlink, rm.
+        mut_start = pos
+        console.send_line(
+            "cp /mnt/host/host_bulk.bin /mnt/host/guest_bulk.bin && "
+            "mkdir -p /mnt/host/sub && "
+            "echo guest-written > /mnt/host/sub/tmp.txt && "
+            "mv /mnt/host/sub/tmp.txt /mnt/host/sub/final.txt && "
+            "ln -s ../seed.txt /mnt/host/sub/rel_link && "
+            "readlink /mnt/host/sub/rel_link && "
+            "chmod 0640 /mnt/host/sub/final.txt && "
+            "touch /mnt/host/sub/delete_me && rm /mnt/host/sub/delete_me && "
+            "ls -a /mnt/host/sub && echo FS_MUT''_OK"
+        )
+        pos = console.wait_for("\nFS_MUT_OK\n", timeout=20.0, start_pos=mut_start)
+        pos = console.wait_for("# ", timeout=10.0, start_pos=pos)
+        mut_out = console.output[mut_start:pos]
+        assert "../seed.txt" in mut_out
+        assert "final.txt" in mut_out
+
+        # Verify byte-identical visibility on the host filesystem.
+        assert (rw_dir / "guest_bulk.bin").read_bytes() == host_bulk
+        assert (rw_dir / "sub" / "final.txt").read_text(encoding="utf-8") == "guest-written\n"
+        assert os.readlink(rw_dir / "sub" / "rel_link") == "../seed.txt"
+        assert not (rw_dir / "sub" / "delete_me").exists()
+
+        # 3. Verify read-only enforcement on `/mnt/ro` and host symlink confinement.
+        sec_start = pos
+        console.send_line(
+            "(touch /mnt/ro/should_fail 2>&1 || echo RO_REJECT''_OK); "
+            "(cat /mnt/host/escape_link 2>&1 || echo ESCAPE_BLOCKED''_OK)"
+        )
+        pos = console.wait_for("\nESCAPE_BLOCKED_OK\n", timeout=15.0, start_pos=sec_start)
+        pos = console.wait_for("# ", timeout=10.0, start_pos=pos)
+        sec_out = console.output[sec_start:pos]
+        assert "RO_REJECT_OK" in sec_out
+        assert "TOP_SECRET_HOST_DATA" not in sec_out
+        assert not (ro_dir / "should_fail").exists()
+
+        # 4. On `--smp 1`, verify warm reboot resets server cleanly and remounts.
+        if smp == 1:
+            rb_start = pos
+            console.send_line("umount /mnt/ro; umount /mnt/host; reboot -f")
+            sbi2_pos = console.wait_for("OpenSBI", timeout=20.0, start_pos=rb_start)
+            linux2_pos = console.wait_for("Linux version", timeout=20.0, start_pos=sbi2_pos)
+            pos = console.wait_for("\n# ", timeout=25.0, start_pos=linux2_pos)
+
+            rm_start = pos
+            console.send_line(
+                "mount -t virtiofs host /mnt/host && "
+                "cat /mnt/host/sub/final.txt && echo FS_REBOOT''_OK"
+            )
+            pos = console.wait_for("\nFS_REBOOT_OK\n", timeout=15.0, start_pos=rm_start)
+            pos = console.wait_for("# ", timeout=10.0, start_pos=pos)
+            assert "guest-written" in console.output[rm_start:pos]
+
+        console.send_line("poweroff -f")
+        exit_code = console.wait_exit(timeout=15.0)
+        full_output = console.output
+
+    assert exit_code == 0, f"prism-rv exited with {exit_code}\nstderr:\n{console.stderr_text}"
+    assert "Kernel panic" not in full_output
+    assert "Oops" not in full_output
+    assert "rcu_preempt detected stalls" not in full_output
+
+
+def test_linux_persistent_ext4_switch_root_across_warm_reboot(
+    prism_rv_bin: Path, linux_artifacts: dict[str, Path], tmp_path: Path
+) -> None:
+    """Verify persistent ext4 rootfs boot (`root=/dev/vda` -> `switch_root`)
+    completely offline by self-bootstrapping a temporary 16 MiB ext4 rootfs
+    via `prism-rv` + `VirtIO-fs`, booting into it, writing a file under `/etc`,
+    warm-rebooting (`reboot -f`), and confirming persistence on `/`.
+    """
+    stage_dir = tmp_path / "rootfs_stage"
+    for sub in ("bin", "sbin", "dev", "dev/pts", "etc", "etc/init.d", "mnt", "mnt/host",
+                "proc", "run", "sys", "tmp", "usr/bin", "usr/sbin"):
+        (stage_dir / sub).mkdir(parents=True, exist_ok=True)
+
+    (stage_dir / "etc" / "init.d" / "rcS").write_text(
+        "#!/bin/sh\n"
+        "mount -t proc none /proc 2>/dev/null || true\n"
+        "mount -t sysfs none /sys 2>/dev/null || true\n"
+        "mount -t devtmpfs none /dev 2>/dev/null || true\n"
+        "mkdir -p /dev/pts /run /tmp /mnt/host\n"
+        "chmod 1777 /tmp 2>/dev/null || true\n",
+        encoding="utf-8",
+    )
+    os.chmod(stage_dir / "etc" / "init.d" / "rcS", 0o755)
+
+    (stage_dir / "etc" / "inittab").write_text(
+        "::sysinit:/etc/init.d/rcS\n"
+        "hvc0::respawn:-/bin/sh # prism-rv-console\n"
+        "::ctrlaltdel:/sbin/reboot\n"
+        "::shutdown:/bin/umount -a -r\n",
+        encoding="utf-8",
+    )
+
+    (stage_dir / "etc" / "profile").write_text(
+        "export PATH=/bin:/sbin:/usr/bin:/usr/sbin\n"
+        "export PS1='# '\n",
+        encoding="utf-8",
+    )
+
+    rootfs_img = tmp_path / "test_rootfs.ext4"
+    with rootfs_img.open("wb") as f:
+        f.truncate(16 * 1024 * 1024)
+
+    # Phase A: Format and populate `test_rootfs.ext4` offline using guest `mke2fs`
+    # + our `VirtIO-fs` staging share + static BusyBox from the initramfs.
+    build_cmd = [
+        str(prism_rv_bin),
+        "--bios",
+        str(linux_artifacts["bios"]),
+        "--kernel",
+        str(linux_artifacts["kernel"]),
+        "--initrd",
+        str(linux_artifacts["initrd"]),
+        "--cmdline",
+        "console=ttyS0 earlycon=sbi",
+        "--drive",
+        str(rootfs_img),
+        "--share",
+        f"{stage_dir}:stage:ro",
+        "--ram-mb",
+        "256",
+        "--smp",
+        "1",
+    ]
+
+    with PtyConsole(build_cmd) as console:
+        sbi_pos = console.wait_for("OpenSBI", timeout=15.0)
+        linux_pos = console.wait_for("Linux version", timeout=20.0, start_pos=sbi_pos)
+        pos = console.wait_for("\n# ", timeout=25.0, start_pos=linux_pos)
+
+        console.send_line(
+            "mke2fs -q -t ext4 -F /dev/vda && "
+            "mount -t ext4 /dev/vda /mnt && "
+            "mkdir -p /stage && mount -t virtiofs stage /stage && "
+            "cp -a /stage/. /mnt/ && "
+            "cp /bin/busybox /mnt/bin/busybox && chmod 0755 /mnt/bin/busybox && "
+            "for cmd in sh mount umount mkdir chmod cat echo sync grep sed rm ls; do "
+            "  ln -sf /bin/busybox /mnt/bin/$cmd; "
+            "done && "
+            "ln -sf /bin/busybox /mnt/sbin/init && "
+            "ln -sf /bin/busybox /mnt/sbin/reboot && "
+            "ln -sf /bin/busybox /mnt/sbin/poweroff && "
+            "sync && umount /stage && umount /mnt && echo ROOTFS_BUILD''_OK"
+        )
+        pos = console.wait_for("\nROOTFS_BUILD_OK\n", timeout=25.0, start_pos=pos)
+        pos = console.wait_for("# ", timeout=10.0, start_pos=pos)
+        console.send_line("poweroff -f")
+        rc_build = console.wait_exit(timeout=15.0)
+
+    assert rc_build == 0
+
+    # Phase B: Boot directly into persistent `root=/dev/vda`, verify `/` is ext4,
+    # write a marker file, warm reboot, and confirm the file persists across reboot.
+    boot_cmd = [
+        str(prism_rv_bin),
+        "--bios",
+        str(linux_artifacts["bios"]),
+        "--kernel",
+        str(linux_artifacts["kernel"]),
+        "--initrd",
+        str(linux_artifacts["initrd"]),
+        "--cmdline",
+        "console=ttyS0 earlycon=sbi root=/dev/vda",
+        "--drive",
+        str(rootfs_img),
+        "--ram-mb",
+        "256",
+        "--smp",
+        "1",
+    ]
+
+    with PtyConsole(boot_cmd) as console:
+        sbi_pos = console.wait_for("OpenSBI", timeout=15.0)
+        linux_pos = console.wait_for("Linux version", timeout=20.0, start_pos=sbi_pos)
+        pos = console.wait_for("\n# ", timeout=25.0, start_pos=linux_pos)
+
+        chk1_start = pos
+        console.send_line(
+            "mount | grep ' on / ' && "
+            "echo persistent-marker-42 > /etc/prism_persist.txt && sync && "
+            "echo PERSIST_WRITE''_OK"
+        )
+        pos = console.wait_for("\nPERSIST_WRITE_OK\n", timeout=15.0, start_pos=chk1_start)
+        pos = console.wait_for("# ", timeout=10.0, start_pos=pos)
+        assert "ext4" in console.output[chk1_start:pos]
+
+        # Warm reboot and verify `/etc/prism_persist.txt` survived on `/`.
+        rb_start = pos
+        console.send_line("reboot -f")
+        sbi2_pos = console.wait_for("OpenSBI", timeout=20.0, start_pos=rb_start)
+        linux2_pos = console.wait_for("Linux version", timeout=20.0, start_pos=sbi2_pos)
+        pos = console.wait_for("\n# ", timeout=25.0, start_pos=linux2_pos)
+
+        chk2_start = pos
+        console.send_line("cat /etc/prism_persist.txt && echo PERSIST_READ''_OK")
+        pos = console.wait_for("\nPERSIST_READ_OK\n", timeout=15.0, start_pos=chk2_start)
+        pos = console.wait_for("# ", timeout=10.0, start_pos=pos)
+        assert "persistent-marker-42" in console.output[chk2_start:pos]
+
+        console.send_line("poweroff -f")
+        exit_code = console.wait_exit(timeout=15.0)
+        full_output = console.output
+
+    assert exit_code == 0, f"prism-rv exited with {exit_code}\nstderr:\n{console.stderr_text}"
+    assert "Kernel panic" not in full_output
+    assert "Oops" not in full_output

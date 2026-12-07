@@ -39,8 +39,11 @@ NO_NET=0
 NO_REBOOT=0
 CONSOLE_MODE=""
 AUTO_FETCH=0
+USE_ROOTFS=0
+ROOTFS_PATH=""
 GDB_ADDR=""
 HOSTFWD_RULES=()
+SHARE_SPECS=()
 EXTRA_ARGS=()
 
 usage() {
@@ -55,6 +58,8 @@ Options:
   --gdb [ADDR]       Start GDB stub on ADDR (default: 1234; prism-rv only)
   --console <MODE>   Console routing: auto, uart, or virtio (prism-rv only)
   --hostfwd <SPEC>   Host-to-guest TCP forward (repeatable): tcp:[bind]:hport-[gip]:gport
+  --share <SPEC>     Share host dir via VirtIO-fs (repeatable, max 4): <dir>[:<tag>][:ro|:rw]
+  --rootfs [FILE]    Boot persistent Alpine ext4 rootfs (default: <linux-dir>/rootfs.ext4)
   --no-net           Disable user-mode VirtIO-net networking (enabled by default)
   --no-reboot        Exit cleanly on guest reboot instead of warm rebooting
   --fetch            Auto-run scripts/fetch-linux.sh if Linux artifacts are missing
@@ -71,16 +76,19 @@ Options:
 
 Examples:
   ./scripts/run-linux.sh
+  ./scripts/run-linux.sh --share ./src:src
+  ./scripts/run-linux.sh --rootfs --fetch
   ./scripts/run-linux.sh --hostfwd tcp::8080-:80
   ./scripts/run-linux.sh --fetch --smp 3 --stats
   ./scripts/run-linux.sh --qemu --smp 1
   ./scripts/run-linux.sh -- --exec ir-interp
 
 Inside Linux:
-  mount -t ext4 /dev/vda /mnt   # Mount the VirtIO-blk ext4 disk
-  ip addr show eth0             # Inspect DHCP IPv4 (10.0.2.15/24)
-  reboot -f                     # Warm reboot via OpenSBI SRST
-  poweroff -f                   # Clean shutdown via OpenSBI SRST
+  mount -t ext4 /dev/vda /mnt         # Mount the VirtIO-blk ext4 disk (ephemeral mode)
+  mount -t virtiofs host /mnt/host    # Mount a --share host directory
+  ip addr show eth0                   # Inspect DHCP IPv4 (10.0.2.15/24)
+  reboot -f                           # Warm reboot via OpenSBI SRST
+  poweroff -f                         # Clean shutdown via OpenSBI SRST
 EOF
 }
 
@@ -130,6 +138,19 @@ while [[ $# -gt 0 ]]; do
     --hostfwd)
       HOSTFWD_RULES+=("$2")
       shift 2
+      ;;
+    --share)
+      SHARE_SPECS+=("$2")
+      shift 2
+      ;;
+    --rootfs)
+      USE_ROOTFS=1
+      if [[ $# -ge 2 && "$2" != -* ]]; then
+        ROOTFS_PATH="$2"
+        shift 2
+      else
+        shift
+      fi
       ;;
     --no-reboot)
       NO_REBOOT=1
@@ -192,8 +213,12 @@ if [[ -z "${LINUX_DIR}" ]]; then
 fi
 
 # Auto-fetch artifacts into `${LINUX_DIR}` when requested and missing.
-if [[ ${AUTO_FETCH} -eq 1 && ( ! -f "${KERNEL_PATH:-${LINUX_DIR}/Image}" || ! -f "${INITRD_PATH:-${LINUX_DIR}/initramfs.cpio.gz}" ) ]]; then
-  "${SCRIPT_DIR}/fetch-linux.sh" --out-dir "${LINUX_DIR}"
+if [[ ${AUTO_FETCH} -eq 1 ]]; then
+  if [[ ${USE_ROOTFS} -eq 1 && ! -f "${ROOTFS_PATH:-${LINUX_DIR}/rootfs.ext4}" ]]; then
+    "${SCRIPT_DIR}/fetch-linux.sh" --out-dir "${LINUX_DIR}" --rootfs
+  elif [[ ! -f "${KERNEL_PATH:-${LINUX_DIR}/Image}" || ! -f "${INITRD_PATH:-${LINUX_DIR}/initramfs.cpio.gz}" ]]; then
+    "${SCRIPT_DIR}/fetch-linux.sh" --out-dir "${LINUX_DIR}"
+  fi
 fi
 
 # Resolve OpenSBI firmware if not explicitly provided.
@@ -214,7 +239,20 @@ fi
 
 KERNEL_PATH="${KERNEL_PATH:-${LINUX_DIR}/Image}"
 INITRD_PATH="${INITRD_PATH:-${LINUX_DIR}/initramfs.cpio.gz}"
-DISK_PATH="${DISK_PATH:-${LINUX_DIR}/disk.ext4}"
+if [[ ${USE_ROOTFS} -eq 1 ]]; then
+  DISK_PATH="${ROOTFS_PATH:-${LINUX_DIR}/rootfs.ext4}"
+  PERSIST_DISK=1
+  if [[ "${CMDLINE}" != *"root="* ]]; then
+    CMDLINE="${CMDLINE} root=/dev/vda"
+  fi
+  if [[ ! -f "${DISK_PATH}" ]]; then
+    echo "error: persistent rootfs image not found at '${DISK_PATH}'." >&2
+    echo "Run './scripts/fetch-linux.sh --rootfs' first (or pass --rootfs --fetch)." >&2
+    exit 1
+  fi
+else
+  DISK_PATH="${DISK_PATH:-${LINUX_DIR}/disk.ext4}"
+fi
 
 if [[ ${USE_QEMU} -eq 0 && ! -x "${PRISM_BIN}" ]]; then
   echo "error: prism-rv binary not found at '${PRISM_BIN}'." >&2
@@ -296,6 +334,9 @@ if [[ ${USE_QEMU} -eq 1 ]]; then
       -device virtio-net-device,netdev=net0
     )
   fi
+  if [[ ${#SHARE_SPECS[@]} -gt 0 ]]; then
+    echo "warning: --share requires an external virtiofsd daemon under --qemu and is ignored here." >&2
+  fi
   if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
     CMD+=("${EXTRA_ARGS[@]}")
   fi
@@ -319,6 +360,9 @@ else
       CMD+=(--hostfwd "${rule}")
     done
   fi
+  for share in "${SHARE_SPECS[@]}"; do
+    CMD+=(--share "${share}")
+  done
   if [[ ${SHOW_STATS} -eq 1 ]]; then
     CMD+=(--stats)
   fi
@@ -338,6 +382,13 @@ else
 fi
 
 echo "==> Booting Linux with ${ENGINE} (smp=${SMP}, ram=${RAM_MB} MiB, disk=${DISK_MODE})" >&2
-echo "==> Tip: run 'mount -t ext4 /dev/vda /mnt' inside Linux; 'poweroff -f' to exit cleanly." >&2
+if [[ ${USE_ROOTFS} -eq 1 ]]; then
+  echo "==> Persistent Alpine rootfs mounted at / (/dev/vda); 'poweroff -f' to exit cleanly." >&2
+else
+  echo "==> Tip: run 'mount -t ext4 /dev/vda /mnt' inside Linux; 'poweroff -f' to exit cleanly." >&2
+fi
+if [[ ${#SHARE_SPECS[@]} -gt 0 ]]; then
+  echo "==> Tip: mount shared dir inside Linux with 'mount -t virtiofs <tag> /mnt/host'." >&2
+fi
 
 "${CMD[@]}"
