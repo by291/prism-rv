@@ -28,9 +28,32 @@ constexpr uint64_t kPtePpnMask = (uint64_t{1} << 44) - 1ULL;
 constexpr uint64_t kPteReservedMask = ~((uint64_t{1} << 54) - 1ULL);
 constexpr uint64_t kSatpPpnMask = kPtePpnMask;
 
-// Sv39 canonical VA requires bits [63:39] to equal bit 38 (all 0s or all 1s
-// across bits [63:38]).
-constexpr uint64_t kSv39SignBitsMask = ~((uint64_t{1} << 38) - 1ULL);
+// Page-table geometry for supported paged `satp.MODE` encodings (`Sv39`/`Sv48`/`Sv57`).
+struct PagedModeGeometry {
+  int root_level = 0;    // 2 for Sv39 (3 levels), 3 for Sv48 (4 levels), 4 for Sv57 (5 levels).
+  uint32_t va_bits = 0;  // 39, 48, or 57 canonical virtual address bits.
+};
+
+constexpr std::optional<PagedModeGeometry> ResolvePagedMode(uint64_t satp_mode) noexcept {
+  switch (satp_mode) {
+    case csr::kSatpModeSv39:
+      return PagedModeGeometry{.root_level = 2, .va_bits = 39U};
+    case csr::kSatpModeSv48:
+      return PagedModeGeometry{.root_level = 3, .va_bits = 48U};
+    case csr::kSatpModeSv57:
+      return PagedModeGeometry{.root_level = 4, .va_bits = 57U};
+    default:
+      return std::nullopt;
+  }
+}
+
+// Canonical VA check for Sv39/Sv48/Sv57: bits `[63:va_bits]` must all equal
+// bit `va_bits - 1` (equivalently, bits `[63:va_bits - 1]` are all 0s or all 1s).
+constexpr bool IsCanonicalPagedVaddr(uint64_t vaddr, uint32_t va_bits) noexcept {
+  const uint64_t sign_mask = ~((uint64_t{1} << (va_bits - 1U)) - 1ULL);
+  const uint64_t sign_bits = vaddr & sign_mask;
+  return sign_bits == 0ULL || sign_bits == sign_mask;
+}
 
 // Selects the largest valid bus transaction width (`8`, `4`, `2`, `1`) that
 // fits within `rem` bytes so 64-bit MMIO reads/writes remain atomic.
@@ -89,13 +112,8 @@ PrivMode ResolveEffectivePriv(const CpuState& cpu, const CsrBank& csrs, AccessTy
   return csrs.Isa().HasUser() ? PrivMode::USER : PrivMode::MACHINE;
 }
 
-constexpr bool IsCanonicalSv39Vaddr(uint64_t vaddr) noexcept {
-  const uint64_t sign_bits = vaddr & kSv39SignBitsMask;
-  return sign_bits == 0ULL || sign_bits == kSv39SignBitsMask;
-}
-
-// Atomically reads an 8-byte Sv39 PTE from DRAM so concurrent `CommitAdUpdate`
-// CAS writes on other harts never cause a C++20 data race.
+// Atomically reads an 8-byte Sv39/Sv48/Sv57 PTE from DRAM so concurrent
+// `CommitAdUpdate` CAS writes on other harts never cause a C++20 data race.
 bool ReadPteAtomic(AddressSpace& bus, uint64_t pte_addr, uint64_t& out_pte) {
   if (uint8_t* ptr = bus.DramHostPtr(pte_addr, 8)) {
     if ((reinterpret_cast<uintptr_t>(ptr) & 7ULL) == 0ULL) {
@@ -116,8 +134,8 @@ Mmu::Mmu(AddressSpace& bus, SoftTlb& tlb, std::function<void(uint64_t paddr)> on
       on_code_page_write_(std::move(on_code_page_write)),
       smp_mode_(smp_mode) {}
 
-Mmu::WalkResult Mmu::WalkSv39Core(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr,
-                                  AccessType type, bool debug_mode) const {
+Mmu::WalkResult Mmu::WalkPagedCore(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr,
+                                   AccessType type, bool debug_mode) const {
   // Debugger translations (`debug_mode == true`) inspect `cpu.priv` directly
   // without applying `mstatus.MPRV` data-privilege overrides.
   const PrivMode eff_priv = debug_mode ? cpu.priv : ResolveEffectivePriv(cpu, csrs, type);
@@ -128,7 +146,8 @@ Mmu::WalkResult Mmu::WalkSv39Core(const CpuState& cpu, const CsrBank& csrs, uint
     return WalkResult{TranslateResult{true, vaddr, {}}, 0, 0, 0, false};
   }
 
-  if (mode != csr::kSatpModeSv39 || !IsCanonicalSv39Vaddr(vaddr)) {
+  const std::optional<PagedModeGeometry> geom = ResolvePagedMode(mode);
+  if (!geom.has_value() || !IsCanonicalPagedVaddr(vaddr, geom->va_bits)) {
     return WalkResult{TranslateResult{false, 0, PageFaultFor(type, vaddr)}, 0, 0, 0, false};
   }
 
@@ -138,7 +157,7 @@ Mmu::WalkResult Mmu::WalkSv39Core(const CpuState& cpu, const CsrBank& csrs, uint
 
   uint64_t table_paddr = (satp & kSatpPpnMask) << kPageShift;
 
-  for (int level = 2; level >= 0; --level) {
+  for (int level = geom->root_level; level >= 0; --level) {
     const uint64_t vpn = (vaddr >> (kPageShift + (static_cast<uint64_t>(level) * 9ULL))) & 0x1FFULL;
     const uint64_t pte_addr = table_paddr + (vpn * 8ULL);
 
@@ -192,8 +211,8 @@ Mmu::WalkResult Mmu::WalkSv39Core(const CpuState& cpu, const CsrBank& csrs, uint
       }
     }
 
-    // Misaligned superpage check: `ppn[0]` must be 0 at level 1 (2 MiB), and
-    // `ppn[1:0]` must be 0 at level 2 (1 GiB).
+    // Misaligned superpage check: `ppn[level-1:0]` must be zero (level 1 = 2 MiB,
+    // level 2 = 1 GiB, level 3 = 512 GiB in Sv48/Sv57, level 4 = 256 TiB in Sv57).
     const uint64_t low_ppn_bits = static_cast<uint64_t>(level) * 9ULL;
     const uint64_t ppn_align_mask = (uint64_t{1} << low_ppn_bits) - 1ULL;
     if ((ppn & ppn_align_mask) != 0ULL) {
@@ -217,9 +236,9 @@ Mmu::WalkResult Mmu::WalkSv39Core(const CpuState& cpu, const CsrBank& csrs, uint
   return WalkResult{TranslateResult{false, 0, PageFaultFor(type, vaddr)}, 0, 0, 0, false};
 }
 
-Mmu::WalkResult Mmu::WalkSv39(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr,
-                              AccessType type) const {
-  return WalkSv39Core(cpu, csrs, vaddr, type, /*debug_mode=*/false);
+Mmu::WalkResult Mmu::WalkPaged(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr,
+                               AccessType type) const {
+  return WalkPagedCore(cpu, csrs, vaddr, type, /*debug_mode=*/false);
 }
 
 bool Mmu::CommitAdUpdate(const WalkResult& walk, bool& retry_walk) {
@@ -271,7 +290,7 @@ bool Mmu::CommitAdUpdate(const WalkResult& walk, bool& retry_walk) {
 TranslateResult Mmu::Translate(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr,
                                AccessType type) {
   while (true) {
-    const WalkResult walk = WalkSv39(cpu, csrs, vaddr, type);
+    const WalkResult walk = WalkPaged(cpu, csrs, vaddr, type);
     if (!walk.translate.ok) {
       return walk.translate;
     }
@@ -335,11 +354,12 @@ bool Mmu::CanUseTlb(const CpuState& cpu, const CsrBank& csrs, AccessType type) c
   const uint64_t satp = csrs.Satp();
   const PrivMode data_priv = ResolveEffectivePriv(cpu, csrs, AccessType::LOAD);
 
-  // Under `MPRV == 1` in M-mode with `MPP < M` and Sv39 enabled, instruction
-  // fetches still run in M-mode Bare while `SoftTlb` caches `MPP`'s Sv39 data
-  // mappings; bypass `SoftTlb` on fetch rather than colliding on `host_addend`.
+  // Under `MPRV == 1` in M-mode with `MPP < M` and paged translation enabled
+  // (`Sv39`/`Sv48`/`Sv57`), instruction fetches still run in M-mode Bare while
+  // `SoftTlb` caches `MPP`'s paged data mappings; bypass `SoftTlb` on fetch
+  // rather than colliding on `host_addend`.
   if (type == AccessType::FETCH && cpu.priv == PrivMode::MACHINE &&
-      data_priv != PrivMode::MACHINE && (satp >> csr::kSatpModeShift) == csr::kSatpModeSv39) {
+      data_priv != PrivMode::MACHINE && (satp >> csr::kSatpModeShift) != csr::kSatpModeBare) {
     return false;
   }
 
@@ -562,7 +582,7 @@ FetchResult Mmu::FetchNoTrap(const CpuState& cpu, const CsrBank& csrs, uint64_t 
 
 std::optional<uint64_t> Mmu::TranslateDebug(const CpuState& cpu, const CsrBank& csrs,
                                             uint64_t vaddr) const noexcept {
-  const WalkResult walk = WalkSv39Core(cpu, csrs, vaddr, AccessType::LOAD, /*debug_mode=*/true);
+  const WalkResult walk = WalkPagedCore(cpu, csrs, vaddr, AccessType::LOAD, /*debug_mode=*/true);
   if (!walk.translate.ok) {
     return std::nullopt;
   }
@@ -753,7 +773,7 @@ bool Mmu::Store(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size
   WalkResult walk1{};
   WalkResult walk2{};
   while (true) {
-    walk1 = WalkSv39(cpu, csrs, vaddr, AccessType::STORE);
+    walk1 = WalkPaged(cpu, csrs, vaddr, AccessType::STORE);
     if (!walk1.translate.ok) {
       SetTrap(cpu, walk1.translate.fault);
       return false;
@@ -763,7 +783,7 @@ bool Mmu::Store(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size
       return false;
     }
 
-    walk2 = WalkSv39(cpu, csrs, vaddr2, AccessType::STORE);
+    walk2 = WalkPaged(cpu, csrs, vaddr2, AccessType::STORE);
     if (!walk2.translate.ok) {
       SetTrap(cpu, walk2.translate.fault);
       return false;

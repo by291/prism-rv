@@ -174,6 +174,8 @@ inline constexpr uint64_t kCounterenIr = uint64_t{1} << 2;
 inline constexpr uint64_t kSatpModeShift = 60;
 inline constexpr uint64_t kSatpModeBare = 0;
 inline constexpr uint64_t kSatpModeSv39 = 8;
+inline constexpr uint64_t kSatpModeSv48 = 9;
+inline constexpr uint64_t kSatpModeSv57 = 10;
 
 }  // namespace csr
 

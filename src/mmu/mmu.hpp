@@ -1,23 +1,22 @@
 #pragma once
 
 // =============================================================================
-// mmu/mmu.hpp — RISC-V Sv39 Virtual Memory MMU & Cross-Page Access Engine
+// mmu/mmu.hpp — RISC-V Sv39/Sv48/Sv57 Virtual Memory MMU & Cross-Page Engine
 // =============================================================================
 //
-// Implements RISC-V Sv39 3-level address translation (`translate`), SoftTLB-
-// accelerated `load`/`store`/`fetch`, precise cross-page unaligned access
-// splitting, MMIO passthrough, and self-modifying code (SMC) page tracking:
+// Implements RISC-V Sv39 (3-level), Sv48 (4-level), and Sv57 (5-level) address
+// translation (`Translate`), SoftTLB-accelerated `Load`/`Store`/`Fetch`,
+// precise cross-page unaligned access splitting, MMIO passthrough, and
+// self-modifying code (SMC) page tracking:
 //
-// Sv39 VIRTUAL ADDRESS & PTE BIT LAYOUT (RISC-V Privileged Spec §4.4):
-//   - Virtual Address (39-bit canonical):
-//       [63:39] Sign-extension of bit 38 (MUST all match bit 38, else PageFault)
-//       [38:30] VPN[2] (9 bits, Level 2 root / 1 GiB gigapage index)
-//       [29:21] VPN[1] (9 bits, Level 1 / 2 MiB megapage index)
-//       [20:12] VPN[0] (9 bits, Level 0 / 4 KiB page index)
-//       [11:0]  Page offset (12 bits)
-//   - Page Table Entry (64-bit):
+// PAGED VIRTUAL ADDRESS & PTE BIT LAYOUT (RISC-V Privileged Spec §4.4–§4.6):
+//   - Virtual Address (`va_bits` = 39 for Sv39, 48 for Sv48, 57 for Sv57):
+//       [63:va_bits] Sign-extension of bit `va_bits - 1` (else PageFault)
+//       9-bit VPN slices per level (`VPN[root_level..0]`, root = 2/3/4)
+//       [11:0]       Page offset (12 bits)
+//   - Page Table Entry (64-bit, identical across Sv39/Sv48/Sv57):
 //       [63:54] Reserved (MUST be 0; non-zero triggers PageFault)
-//       [53:10] 44-bit PPN (`PPN[2]`=[53:28], `PPN[1]`=[27:19], `PPN[0]`=[18:10])
+//       [53:10] 44-bit PPN
 //       [9:8]   RSW (ignored by hardware)
 //       [7]     D (Dirty)    [6] A (Accessed)  [5] G (Global)   [4] U (User)
 //       [3]     X (Execute)  [2] W (Write)     [1] R (Read)     [0] V (Valid)
@@ -164,12 +163,13 @@ class Mmu {
     bool needs_ad_write = false;
   };
 
-  // Shared 3-level Sv39 page-table walker backing both architectural `WalkSv39`
-  // (`debug_mode == false`) and side-effect-free `TranslateDebug` (`debug_mode == true`).
-  WalkResult WalkSv39Core(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, AccessType type,
-                          bool debug_mode) const;
-  WalkResult WalkSv39(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr,
-                      AccessType type) const;
+  // Shared 3/4/5-level Sv39/Sv48/Sv57 page-table walker backing both
+  // architectural `WalkPaged` (`debug_mode == false`) and side-effect-free
+  // `TranslateDebug` (`debug_mode == true`).
+  WalkResult WalkPagedCore(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr,
+                           AccessType type, bool debug_mode) const;
+  WalkResult WalkPaged(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr,
+                       AccessType type) const;
   bool CommitAdUpdate(const WalkResult& walk, bool& retry_walk);
 
   // Selects the `TlbBank` matching `(cpu.priv, satp, mstatus.MPRV/MPP,

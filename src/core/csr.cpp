@@ -713,7 +713,7 @@ void CsrBank::RegisterSupervisorCsrs() {
       .write_effects = csr_effect::kFlushVaddr | csr_effect::kExitSlice,
   });
 
-  // Supervisor Address Translation and Protection (`Sv39` / `Bare` WARL):
+  // Supervisor Address Translation and Protection (`Bare` / `Sv39` / `Sv48` / `Sv57` WARL):
   // S-mode access traps when `mstatus.TVM == 1`.
   RegisterCsrUnchecked(CsrDescriptor{
       .addr = csr::kSatp,
@@ -724,7 +724,8 @@ void CsrBank::RegisterSupervisorCsrs() {
           [](CsrBank& bank, CpuState&, uint64_t val) {
             const uint64_t mode = val >> csr::kSatpModeShift;
             // RISC-V Privileged Spec §4.1.11: unsupported `satp.MODE` writes are ignored cleanly.
-            if (mode == csr::kSatpModeBare || mode == csr::kSatpModeSv39) {
+            if (mode == csr::kSatpModeBare || mode == csr::kSatpModeSv39 ||
+                mode == csr::kSatpModeSv48 || mode == csr::kSatpModeSv57) {
               bank.satp_ = val;
             }
           },

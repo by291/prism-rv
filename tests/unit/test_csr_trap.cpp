@@ -280,9 +280,19 @@ TEST(CsrTrapTest, SretAndMretIllegalConditionsAndTvmSatp) {
 
   cpu.priv = PrivMode::MACHINE;
   context_changed = false;
-  // Unsupported `satp.MODE = 9` (Sv48) is ignored per WARL; `MODE = 8` (Sv39) sticks.
-  ASSERT_TRUE(csrs.Write(prism::csr::kSatp, cpu, uint64_t{9} << 60, context_changed));
+  // Unsupported `satp.MODE` values (`1`, `11`, `15`) are ignored per WARL;
+  // `Sv39` (8), `Sv48` (9), `Sv57` (10), and `Bare` (0) all stick.
+  ASSERT_TRUE(csrs.Write(prism::csr::kSatp, cpu, uint64_t{11} << 60, context_changed));
   EXPECT_EQ(csrs.Satp(), 0ULL);
+  ASSERT_TRUE(csrs.Write(prism::csr::kSatp, cpu, uint64_t{1} << 60, context_changed));
+  EXPECT_EQ(csrs.Satp(), 0ULL);
+  ASSERT_TRUE(
+      csrs.Write(prism::csr::kSatp, cpu, (uint64_t{9} << 60) | 0x80002ULL, context_changed));
+  EXPECT_TRUE(context_changed);
+  EXPECT_EQ(csrs.Satp(), (uint64_t{9} << 60) | 0x80002ULL);
+  ASSERT_TRUE(
+      csrs.Write(prism::csr::kSatp, cpu, (uint64_t{10} << 60) | 0x80003ULL, context_changed));
+  EXPECT_EQ(csrs.Satp(), (uint64_t{10} << 60) | 0x80003ULL);
   ASSERT_TRUE(
       csrs.Write(prism::csr::kSatp, cpu, (uint64_t{8} << 60) | 0x80001ULL, context_changed));
   EXPECT_TRUE(context_changed);

@@ -227,7 +227,7 @@ TEST(FdtBootTest, BuildVirtFdtSingleAndMultiHartValidatesWithDtc) {
       EXPECT_NE(dts.find("compatible = \"riscv-virtio\""), std::string::npos);
       EXPECT_NE(dts.find("cpu@0"), std::string::npos);
       EXPECT_EQ(dts.find("cpu@1"), std::string::npos);
-      EXPECT_NE(dts.find("mmu-type = \"riscv,sv39\""), std::string::npos);
+      EXPECT_NE(dts.find("mmu-type = \"riscv,sv57\""), std::string::npos);
       EXPECT_NE(dts.find("clint@2000000"), std::string::npos);
       EXPECT_NE(dts.find("interrupt-controller@c000000"), std::string::npos);
       EXPECT_NE(dts.find("serial@10000000"), std::string::npos);

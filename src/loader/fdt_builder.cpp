@@ -289,7 +289,7 @@ Result<std::vector<uint8_t>> BuildVirtFdt(const VirtFdtConfig& cfg) {
     fdt.PropU32("reg", h);
     fdt.PropString("status", "okay");
     fdt.PropString("compatible", "riscv");
-    fdt.PropString("mmu-type", "riscv,sv39");
+    fdt.PropString("mmu-type", "riscv,sv57");
     fdt.PropString("riscv,isa-base", "rv64i");
     fdt.PropString("riscv,isa", isa_str);
     if (!isa_extensions.empty()) {

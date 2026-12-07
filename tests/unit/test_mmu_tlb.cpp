@@ -1234,4 +1234,130 @@ TEST(MmuTlbTest, AddressSpaceRejectsOverlappingMmioAndDispatchesSortedBinarySear
   EXPECT_FALSE(bus.ReadPhys(0x4000'0000ULL, 4, val));
 }
 
+TEST(MmuTlbTest, Sv48AndSv57MultiLevelWalkSuperpagesCanonicalAndMprv) {
+  auto make_satp = [](uint64_t mode, uint64_t root_pt_paddr) noexcept -> uint64_t {
+    return (mode << prism::csr::kSatpModeShift) | (root_pt_paddr >> 12);
+  };
+
+  AddressSpace bus(kDramBase, kDramSize);
+  SoftTlb tlb;
+  Mmu mmu(bus, tlb);
+  CsrBank csrs(MakePhase1Isa());
+  CpuState cpu{};
+  cpu.priv = PrivMode::SUPERVISOR;
+  bool ctx_changed = false;
+
+  // Allocate 5 distinct page-table pages for Sv48 (L3..L0) and Sv57 (L4..L0).
+  const uint64_t l4_pt = kDramBase + 0x10000ULL;
+  const uint64_t l3_pt = kDramBase + 0x11000ULL;
+  const uint64_t l2_pt = kDramBase + 0x12000ULL;
+  const uint64_t l1_pt = kDramBase + 0x13000ULL;
+  const uint64_t l0_pt = kDramBase + 0x14000ULL;
+  const uint64_t data_pa = kDramBase + 0x18000ULL;
+  WriteU64Dram(bus, data_pa + 0x40ULL, 0xCAFE'BABE'1234'5678ULL);
+
+  // 1. Sv48 (4-level walk): negative canonical VA (bits [63:48] == 0xFFFF, bit 47 == 1).
+  const uint64_t va_sv48 = 0xFFFF'8001'0020'3040ULL;
+  const uint64_t vpn3_48 = (va_sv48 >> 39) & 0x1FFULL;
+  const uint64_t vpn2_48 = (va_sv48 >> 30) & 0x1FFULL;
+  const uint64_t vpn1_48 = (va_sv48 >> 21) & 0x1FFULL;
+  const uint64_t vpn0_48 = (va_sv48 >> 12) & 0x1FFULL;
+  WriteU64Dram(bus, l3_pt + vpn3_48 * 8, MakePte(l2_pt, kPteV));
+  WriteU64Dram(bus, l2_pt + vpn2_48 * 8, MakePte(l1_pt, kPteV));
+  WriteU64Dram(bus, l1_pt + vpn1_48 * 8, MakePte(l0_pt, kPteV));
+  WriteU64Dram(bus, l0_pt + vpn0_48 * 8, MakePte(data_pa, kPteV | kPteR | kPteW));
+
+  ASSERT_TRUE(
+      csrs.Write(prism::csr::kSatp, cpu, make_satp(prism::csr::kSatpModeSv48, l3_pt), ctx_changed));
+
+  uint64_t loaded = 0;
+  ASSERT_TRUE(mmu.Load(cpu, csrs, va_sv48, 8, loaded));
+  EXPECT_EQ(loaded, 0xCAFE'BABE'1234'5678ULL);
+  // Hardware A bit must be set (D still 0 after Load).
+  const uint64_t pte_after_load = ReadU64Dram(bus, l0_pt + vpn0_48 * 8);
+  EXPECT_NE(pte_after_load & kPteA, 0ULL);
+  EXPECT_EQ(pte_after_load & kPteD, 0ULL);
+
+  // Debug translation matches without touching D bit.
+  const auto dbg_sv48 = mmu.TranslateDebug(cpu, csrs, va_sv48);
+  ASSERT_TRUE(dbg_sv48.has_value());
+  EXPECT_EQ(*dbg_sv48, data_pa + 0x40ULL);
+
+  // Non-canonical Sv48 VA (bit 47 == 1, bit 48 == 0) must page-fault.
+  const auto bad_sv48 = mmu.Translate(cpu, csrs, 0x0000'8001'0020'3040ULL, prism::AccessType::LOAD);
+  EXPECT_FALSE(bad_sv48.ok);
+  EXPECT_EQ(bad_sv48.fault.code, static_cast<uint64_t>(prism::ExceptionCode::LOAD_PAGE_FAULT));
+
+  // Sv48 512 GiB superpage (level 3 leaf) & misaligned 512 GiB superpage fault.
+  const uint64_t va_512g = 0x0000'0080'1234'5678ULL;  // vpn3 = 1
+  const uint64_t pa_512g_base = uint64_t{1} << 39;    // 512 GiB aligned
+  WriteU64Dram(bus, l3_pt + 1ULL * 8, MakePte(pa_512g_base, kPteV | kPteR | kPteA));
+  const auto tr_512g = mmu.Translate(cpu, csrs, va_512g, prism::AccessType::LOAD);
+  ASSERT_TRUE(tr_512g.ok);
+  EXPECT_EQ(tr_512g.paddr, pa_512g_base | (va_512g & ((uint64_t{1} << 39) - 1ULL)));
+
+  // Misaligned 512 GiB superpage (`ppn[2:0] != 0`) must page-fault.
+  WriteU64Dram(bus, l3_pt + 2ULL * 8, MakePte(pa_512g_base + 0x1000ULL, kPteV | kPteR | kPteA));
+  const auto tr_512g_bad =
+      mmu.Translate(cpu, csrs, 0x0000'0100'0000'0000ULL, prism::AccessType::LOAD);
+  EXPECT_FALSE(tr_512g_bad.ok);
+  EXPECT_EQ(tr_512g_bad.fault.code, static_cast<uint64_t>(prism::ExceptionCode::LOAD_PAGE_FAULT));
+
+  // `MPRV == 1` in M-mode with `MPP == S` under Sv48: data loads translate via Sv48,
+  // while instruction fetches remain Bare (not polluted by `SoftTlb`'s Sv48 bank).
+  const uint64_t bare_code_pa = kDramBase + 0x1C000ULL;
+  WriteU64Dram(bus, bare_code_pa, 0x0000'0013'0000'0013ULL);
+  cpu.priv = PrivMode::MACHINE;
+  ASSERT_TRUE(csrs.Write(prism::csr::kMstatus, cpu,
+                         prism::csr::kMstatusMprv | (static_cast<uint64_t>(PrivMode::SUPERVISOR)
+                                                     << prism::csr::kMstatusMppShift),
+                         ctx_changed));
+  uint64_t mprv_data = 0;
+  ASSERT_TRUE(mmu.Load(cpu, csrs, va_sv48, 8, mprv_data));
+  EXPECT_EQ(mprv_data, 0xCAFE'BABE'1234'5678ULL);
+  uint64_t mprv_insn = 0;
+  ASSERT_TRUE(mmu.Fetch(cpu, csrs, bare_code_pa, 4, mprv_insn));
+  EXPECT_EQ(mprv_insn, 0x0000'0013ULL);
+
+  // 2. Sv57 (5-level walk): negative canonical VA (bits [63:57] == 0x7F, bit 56 == 1).
+  ASSERT_TRUE(csrs.Write(prism::csr::kMstatus, cpu, 0ULL, ctx_changed));
+  cpu.priv = PrivMode::SUPERVISOR;
+  const uint64_t va_sv57 = 0xFF00'8001'0020'3040ULL;  // bit 56 == 1, bits [63:57] == 0x7F
+  const uint64_t vpn4_57 = (va_sv57 >> 48) & 0x1FFULL;
+  WriteU64Dram(bus, l4_pt + vpn4_57 * 8, MakePte(l3_pt, kPteV));
+  ASSERT_TRUE(
+      csrs.Write(prism::csr::kSatp, cpu, make_satp(prism::csr::kSatpModeSv57, l4_pt), ctx_changed));
+
+  loaded = 0;
+  ASSERT_TRUE(mmu.Load(cpu, csrs, va_sv57, 8, loaded));
+  EXPECT_EQ(loaded, 0xCAFE'BABE'1234'5678ULL);
+
+  // Non-canonical Sv57 VA (bit 56 == 1, bit 57 == 0) must page-fault.
+  const auto bad_sv57 = mmu.Translate(cpu, csrs, 0x0100'8001'0020'3040ULL, prism::AccessType::LOAD);
+  EXPECT_FALSE(bad_sv57.ok);
+  EXPECT_EQ(bad_sv57.fault.code, static_cast<uint64_t>(prism::ExceptionCode::LOAD_PAGE_FAULT));
+
+  // Sv57 256 TiB superpage (level 4 leaf, `level = 4`, `low_ppn_bits = 36`, offset bits `[47:0]`).
+  const uint64_t va_256t = (uint64_t{3} << 48) | 0x0000'1234'5678'9ABCULL;
+  const uint64_t pa_256t_base = uint64_t{1} << 48;  // 256 TiB aligned (`ppn[3:0] == 0`)
+  WriteU64Dram(bus, l4_pt + 3ULL * 8, MakePte(pa_256t_base, kPteV | kPteR | kPteA));
+  const auto tr_256t = mmu.Translate(cpu, csrs, va_256t, prism::AccessType::LOAD);
+  ASSERT_TRUE(tr_256t.ok);
+  EXPECT_EQ(tr_256t.paddr, pa_256t_base | (va_256t & ((uint64_t{1} << 48) - 1ULL)));
+
+  // Misaligned 256 TiB superpage (`ppn[3:0] != 0`) must page-fault.
+  WriteU64Dram(bus, l4_pt + 4ULL * 8, MakePte(pa_256t_base + (uint64_t{1} << 39), kPteV | kPteR));
+  const auto tr_256t_bad = mmu.Translate(cpu, csrs, uint64_t{4} << 48, prism::AccessType::LOAD);
+  EXPECT_FALSE(tr_256t_bad.ok);
+  EXPECT_EQ(tr_256t_bad.fault.code, static_cast<uint64_t>(prism::ExceptionCode::LOAD_PAGE_FAULT));
+
+  // Switching `satp.MODE` from Sv57 -> Sv39 invalidates SoftTLB so `va_sv57` faults
+  // under Sv39 canonical rules rather than hitting a stale Sv57 SoftTLB entry.
+  ASSERT_TRUE(csrs.Write(prism::csr::kSatp, cpu, MakeSv39Satp(l2_pt), ctx_changed));
+  uint64_t stale_out = 0;
+  EXPECT_FALSE(mmu.Load(cpu, csrs, va_sv57, 8, stale_out));
+  EXPECT_TRUE(cpu.trap_pending);
+  EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(prism::ExceptionCode::LOAD_PAGE_FAULT));
+}
+
 }  // namespace
