@@ -966,18 +966,36 @@ TEST(CsrTrapTest, MenvcfgAndSenvcfgCmoWarlAndPrivilegeGating) {
   EXPECT_EQ(csrs.EffectiveCboInvalMode(PrivMode::SUPERVISOR), 0U);
   EXPECT_FALSE(csrs.CanExecuteCboZero(PrivMode::USER));  // Still gated by `senvcfg`.
 
-  // Enable `CBIE = 3` (inval) in `menvcfg`, and `CBZE + CBCFE + CBIE = 1` (flush) in `senvcfg`.
-  ASSERT_TRUE(csrs.WriteWithEffects(prism::csr::kMenvcfg, cpu,
-                                    prism::csr::kEnvcfgCbze | prism::csr::kEnvcfgCbcfe |
-                                        prism::csr::kEnvcfgCbieMask)
-                  .ok);
+  // Enable `CBIE = 3` (inval) in `menvcfg` (`CBZE`/`STCE` unchanged -> zero flush/exit effects),
+  // and `CBZE + CBCFE + CBIE = 1` (flush) in `senvcfg` (`CBZE` 0 -> 1 -> flush + exit).
+  const auto m_cbie_only = csrs.WriteWithEffects(
+      prism::csr::kMenvcfg, cpu,
+      prism::csr::kEnvcfgCbze | prism::csr::kEnvcfgCbcfe | prism::csr::kEnvcfgCbieMask);
+  ASSERT_TRUE(m_cbie_only.ok);
+  EXPECT_EQ(m_cbie_only.effects, prism::csr_effect::kNone);
+
+  // Toggling `menvcfg.STCE` requests vaddr flush + slice exit; repeating the same value is a no-op.
+  const uint64_t menvcfg_full = prism::csr::kMenvcfgStce | prism::csr::kEnvcfgCbze |
+                                prism::csr::kEnvcfgCbcfe | prism::csr::kEnvcfgCbieMask;
+  const auto m_stce_on = csrs.WriteWithEffects(prism::csr::kMenvcfg, cpu, menvcfg_full);
+  ASSERT_TRUE(m_stce_on.ok);
+  EXPECT_EQ(m_stce_on.effects, prism::csr_effect::kFlushVaddr | prism::csr_effect::kExitSlice);
+
+  const auto m_noop = csrs.WriteWithEffects(prism::csr::kMenvcfg, cpu, menvcfg_full);
+  ASSERT_TRUE(m_noop.ok);
+  EXPECT_EQ(m_noop.effects, prism::csr_effect::kNone);
+
   cpu.priv = PrivMode::SUPERVISOR;
-  const auto s_res =
-      csrs.WriteWithEffects(prism::csr::kSenvcfg, cpu,
-                            prism::csr::kEnvcfgCbze | prism::csr::kEnvcfgCbcfe |
-                                (prism::csr::kEnvcfgCbieFlush << prism::csr::kEnvcfgCbieShift));
+  const uint64_t senvcfg_val = prism::csr::kEnvcfgCbze | prism::csr::kEnvcfgCbcfe |
+                               (prism::csr::kEnvcfgCbieFlush << prism::csr::kEnvcfgCbieShift);
+  const auto s_res = csrs.WriteWithEffects(prism::csr::kSenvcfg, cpu, senvcfg_val);
   ASSERT_TRUE(s_res.ok);
   EXPECT_EQ(s_res.effects, prism::csr_effect::kFlushVaddr | prism::csr_effect::kExitSlice);
+
+  // Re-writing identical `senvcfg` (common on Linux `switch_to`) has zero invalidation effects.
+  const auto s_noop = csrs.WriteWithEffects(prism::csr::kSenvcfg, cpu, senvcfg_val);
+  ASSERT_TRUE(s_noop.ok);
+  EXPECT_EQ(s_noop.effects, prism::csr_effect::kNone);
   EXPECT_TRUE(csrs.CanExecuteCboZero(PrivMode::USER));
   EXPECT_TRUE(csrs.CanExecuteCboCleanFlush(PrivMode::USER));
   EXPECT_EQ(csrs.EffectiveCboInvalMode(PrivMode::SUPERVISOR), 3U);

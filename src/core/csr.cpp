@@ -687,14 +687,19 @@ void CsrBank::RegisterSupervisorCsrs() {
 
   // Supervisor Configuration (`senvcfg`): exposes `Zicboz` (`CBZE`) and
   // `Zicbom` (`CBCFE`, `CBIE` with reserved `0b10` legalized to `0b00`).
-  // Changing `CBZE` alters `TbSpecFlags::cboz_enabled`, so flush vaddr TBs.
+  // Only changing `CBZE` alters `TbSpecFlags::cboz_enabled` (`HelperCboM`
+  // queries `CBCFE`/`CBIE` live), so skip vaddr/JumpCache flushes on no-op
+  // writes such as Linux `switch_to` restoring an unchanged `senvcfg`.
   RegisterCsrUnchecked(CsrDescriptor{
       .addr = csr::kSenvcfg,
       .min_priv = PrivMode::SUPERVISOR,
       .read_only = false,
       .read = [](const CsrBank& bank, const CpuState&) { return bank.senvcfg_; },
-      .write =
+      .name = "senvcfg",
+      .write_with_effects =
           [](CsrBank& bank, CpuState&, uint64_t val) {
+            const uint64_t old = bank.senvcfg_;
+
             uint64_t writable = 0ULL;
             if (bank.isa_.Has(IsaExt::ZICBOZ)) {
               writable |= csr::kEnvcfgCbze;
@@ -708,9 +713,11 @@ void CsrBank::RegisterSupervisorCsrs() {
               next &= ~csr::kEnvcfgCbieMask;
             }
             bank.senvcfg_ = next;
+
+            return ((old ^ next) & csr::kEnvcfgCbze) != 0ULL
+                       ? (csr_effect::kFlushVaddr | csr_effect::kExitSlice)
+                       : csr_effect::kNone;
           },
-      .name = "senvcfg",
-      .write_effects = csr_effect::kFlushVaddr | csr_effect::kExitSlice,
   });
 
   // Supervisor Trap Handling.
@@ -949,13 +956,19 @@ void CsrBank::RegisterMachineCsrs() {
       .name = "mcounteren",
   });
 
+  // Machine Configuration (`menvcfg`): exposes `Sstc` (`STCE`), `Zicboz`
+  // (`CBZE`), and `Zicbom` (`CBCFE`, `CBIE`). Only `CBZE` changes
+  // `TbSpecFlags::cboz_enabled`, and only `STCE` alters timer IRQ ownership.
   RegisterCsrUnchecked(CsrDescriptor{
       .addr = csr::kMenvcfg,
       .min_priv = PrivMode::MACHINE,
       .read_only = false,
       .read = [](const CsrBank& bank, const CpuState&) { return bank.menvcfg_; },
-      .write =
+      .name = "menvcfg",
+      .write_with_effects =
           [](CsrBank& bank, CpuState&, uint64_t val) {
+            const uint64_t old = bank.menvcfg_;
+
             uint64_t writable = 0ULL;
             if (bank.isa_.Has(IsaExt::SSTC)) {
               writable |= csr::kMenvcfgStce;
@@ -977,9 +990,12 @@ void CsrBank::RegisterMachineCsrs() {
               // Clear any legacy software-written `STIP` once `Sstc` owns `STIP`.
               bank.mip_ &= ~csr::kIrqStip;
             }
+
+            const uint64_t diff = old ^ next;
+            return (diff & (csr::kEnvcfgCbze | csr::kMenvcfgStce)) != 0ULL
+                       ? static_cast<uint8_t>(csr_effect::kFlushVaddr | csr_effect::kExitSlice)
+                       : csr_effect::kNone;
           },
-      .name = "menvcfg",
-      .write_effects = csr_effect::kFlushVaddr | csr_effect::kExitSlice,
   });
 
   RegisterCsrUnchecked(CsrDescriptor{
