@@ -34,7 +34,7 @@ Living gap tracker comparing `prism-rv` against `qemu-system-riscv64` across per
 ## 2. ISA & Architectural Gaps
 
 - [ ] **MMU modes beyond Sv39:** Sv48 / Sv57 virtual memory and Svpbmt / Svnapot.
-- [ ] **Bit-manipulation extensions:** `Zba` / `Zbb` / `Zbc` / `Zbs` (and native ARM64 / `x86_64` lowering).
+- [x] **Bit-manipulation extensions:** `Zba` / `Zbb` / `Zbc` / `Zbs` (all 43 ratified RV64 instructions, `B` shorthand / `misa.B`, default `--isa rv64gc_zba_zbb_zbc_zbs_zicntr_sstc`, and native ARM64 / `x86_64` lowering with shifted-add fusion, hardware `pmull`/`pclmulqdq`/`bmi1`/`lzcnt`/`popcnt` probing, and inline fallbacks).
 - [ ] **Vector & Crypto extensions:** `RVV 1.0` (`V`), scalar crypto (`Zkn*` / `Zks*`), `Zicbom` / `Zicboz`.
 - [ ] **PMP & Debug Triggers:** Hardware PMP enforcement (`pmpcfg*`/`pmpaddr*` currently minimal stubs) and Sdtrig hardware watchpoints/triggers.
 - [ ] **Privileged / Hypervisor extensions:** `H` extension (virtualization), full `HPM` performance counters (`mhpmcounter*`).
