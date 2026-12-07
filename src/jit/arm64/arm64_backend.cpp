@@ -106,8 +106,12 @@ Result<PreparedTb> Arm64Backend::CompileToBuffer(const IrBlock& block) {
   }
   asmjit::a64::Assembler a(&s.code);
 
+  const bool has_pmull = !cfg_.force_scalar_clmul &&
+                         asmjit::CpuInfo::host().features().has(asmjit::CpuFeatures::ARM::kPMULL);
+
   EmitCtx ctx(a, block, s.folding, s.regalloc_result, helpers_, trampoline_.ExitEpilogueAddr(),
-              cfg_.enable_inline_stats, total_frame_bytes, s.inst_labels, s.mem_slow_stubs);
+              cfg_.enable_inline_stats, has_pmull, total_frame_bytes, s.inst_labels,
+              s.mem_slow_stubs);
 
   // TB Entry Budget Check: if signed `exec_budget` (`x20`) is `<= 0`
   // (including negative overshoot from a chained predecessor TB), exit

@@ -43,6 +43,9 @@
 #include "ir/ir_optimizer.hpp"
 #include "ir/ir_verifier.hpp"
 #include "jit/code_cache.hpp"
+#if defined(PRISM_HOST_ARM64)
+#include "jit/arm64/arm64_backend.hpp"
+#endif
 #include "jit/jit_backend.hpp"
 #include "jit/jit_target.hpp"
 #include "jit/jit_trampoline.hpp"
@@ -1974,6 +1977,164 @@ TEST(IrVsJitDiffTest, Rv64fdFsLifecycleFaultingLoadAndDynamicFrmTrapParity) {
 
     (void)RunAndCompare(prog, init, {}, 16, true, gc_isa);
   }
+}
+
+TEST(IrVsJitDiffTest, Rv64BitmanipAll43InstructionsEdgeCasesAliasingAndSpills) {
+  const IsaConfig b_isa = IsaConfig::Parse("rv64gc_zba_zbb_zbc_zbs_zicntr_sstc").Value();
+
+  auto enc_r = [](uint32_t match, uint32_t rd, uint32_t rs1, uint32_t rs2) -> uint32_t {
+    return match | (rd << 7) | (rs1 << 15) | (rs2 << 20);
+  };
+  auto enc_u = [](uint32_t match, uint32_t rd, uint32_t rs1) -> uint32_t {
+    return match | (rd << 7) | (rs1 << 15);
+  };
+  auto enc_sh = [](uint32_t match, uint32_t rd, uint32_t rs1, uint32_t shamt) -> uint32_t {
+    return match | (rd << 7) | (rs1 << 15) | (shamt << 20);
+  };
+
+  // Block 1: Exercise all 43 instructions across diverse edge inputs (`0`, `-1`,
+  // `INT64_MIN`, `INT32_MIN`, mixed zero/non-zero bytes, high-bit shifts) and
+  // verify bit-identical GPR state between `IrInterpreter` and host JIT.
+  const std::array<std::pair<uint64_t, uint64_t>, 6> input_pairs = {{
+      {0ULL, 0ULL},
+      {0xFFFF'FFFF'FFFF'FFFFULL, 0xFFFF'FFFF'FFFF'FFFFULL},
+      {0x8000'0000'0000'0000ULL, 0x7FFF'FFFF'FFFF'FFFFULL},
+      {0xFFFF'FFFF'8000'0000ULL, 0x0000'0000'7FFF'FFFFULL},
+      {0x0080'0100'FF00'0001ULL, 0x0000'0000'0000'003FULL},
+      {0xD3A7'91F5'4C2E'8B03ULL, 0x9E37'79B9'7F4A'7C15ULL},
+  }};
+
+  std::vector<uint8_t> prog;
+  // Zba (8 instructions): x3..x10 (also exercises adjacent `SHL` + `ADD` fusion).
+  PushU32(prog, enc_r(0x0800003BU, 3, 1, 2));     // add.uw
+  PushU32(prog, enc_r(0x20002033U, 4, 1, 2));     // sh1add
+  PushU32(prog, enc_r(0x2000203BU, 5, 1, 2));     // sh1add.uw
+  PushU32(prog, enc_r(0x20004033U, 6, 1, 2));     // sh2add
+  PushU32(prog, enc_r(0x2000403BU, 7, 1, 2));     // sh2add.uw
+  PushU32(prog, enc_r(0x20006033U, 8, 1, 2));     // sh3add
+  PushU32(prog, enc_r(0x2000603BU, 9, 1, 2));     // sh3add.uw
+  PushU32(prog, enc_sh(0x0800101BU, 10, 1, 37));  // slli.uw #37
+
+  // Zbb (24 instructions): fold into x11..x25 across multiple ops.
+  PushU32(prog, enc_r(0x40007033U, 11, 1, 2));    // andn
+  PushU32(prog, enc_r(0x40006033U, 12, 1, 2));    // orn
+  PushU32(prog, enc_r(0x40004033U, 13, 1, 2));    // xnor
+  PushU32(prog, enc_u(0x60001013U, 14, 1));       // clz
+  PushU32(prog, enc_u(0x60101013U, 15, 1));       // ctz
+  PushU32(prog, enc_u(0x60201013U, 16, 1));       // cpop
+  PushU32(prog, enc_u(0x6000101BU, 17, 1));       // clzw
+  PushU32(prog, enc_u(0x6010101BU, 18, 1));       // ctzw
+  PushU32(prog, enc_u(0x6020101BU, 19, 1));       // cpopw
+  PushU32(prog, enc_r(0x0A004033U, 20, 1, 2));    // min
+  PushU32(prog, enc_r(0x0A005033U, 21, 1, 2));    // minu
+  PushU32(prog, enc_r(0x0A006033U, 22, 1, 2));    // max
+  PushU32(prog, enc_r(0x0A007033U, 23, 1, 2));    // maxu
+  PushU32(prog, enc_u(0x60401013U, 24, 1));       // sext.b
+  PushU32(prog, enc_u(0x60501013U, 25, 1));       // sext.h
+  PushU32(prog, enc_u(0x0800403BU, 26, 1));       // zext.h
+  PushU32(prog, enc_r(0x60001033U, 27, 1, 2));    // rol
+  PushU32(prog, enc_r(0x60005033U, 28, 1, 2));    // ror
+  PushU32(prog, enc_sh(0x60005013U, 29, 1, 19));  // rori #19
+  PushU32(prog, enc_r(0x6000103BU, 30, 1, 2));    // rolw
+  PushU32(prog, enc_r(0x6000503BU, 31, 1, 2));    // rorw
+  // Mix remaining Zbb/Zbc/Zbs ops into live registers (forcing spills + aliasing).
+  PushU32(prog, enc_sh(0x6000501BU, 3, 3, 13));    // roriw #13 (rd == rs1)
+  PushU32(prog, enc_u(0x28705013U, 4, 1));         // orc.b
+  PushU32(prog, enc_u(0x6B805013U, 5, 1));         // rev8
+  PushU32(prog, enc_r(0x0A001033U, 6, 1, 2));      // clmul
+  PushU32(prog, enc_r(0x0A002033U, 7, 1, 2));      // clmulr
+  PushU32(prog, enc_r(0x0A003033U, 8, 1, 2));      // clmulh
+  PushU32(prog, enc_r(0x28001033U, 9, 1, 2));      // bset
+  PushU32(prog, enc_sh(0x28001013U, 10, 1, 41));   // bseti #41
+  PushU32(prog, enc_r(0x48001033U, 11, 11, 2));    // bclr (rd == rs1)
+  PushU32(prog, enc_sh(0x48001013U, 12, 12, 63));  // bclri #63
+  PushU32(prog, enc_r(0x68001033U, 13, 1, 13));    // binv (rd == rs2)
+  PushU32(prog, enc_sh(0x68001013U, 14, 14, 0));   // binvi #0
+  PushU32(prog, enc_r(0x48005033U, 15, 1, 2));     // bext
+  PushU32(prog, enc_sh(0x48005013U, 16, 1, 63));   // bexti #63
+  // Also test `rs1 == rs2` aliasing on `min`/`max`/`clmul`/`rol`/`sh2add` and `rori #0`.
+  PushU32(prog, enc_r(0x0A006033U, 17, 20, 20));  // max x17, x20, x20
+  PushU32(prog, enc_r(0x0A001033U, 18, 21, 21));  // clmul x18, x21, x21
+  PushU32(prog, enc_r(0x20004033U, 19, 22, 22));  // sh2add x19, x22, x22
+  PushU32(prog, enc_sh(0x60005013U, 20, 20, 0));  // rori #0
+  PushU32(prog, enc_sh(0x6000501BU, 21, 21, 0));  // roriw #0
+
+  for (const auto& [v1, v2] : input_pairs) {
+    CpuState init{};
+    init.pc = kDramBase;
+    init.gpr[1] = v1;
+    init.gpr[2] = v2;
+    (void)RunAndCompare(prog, init, {}, 128, true, b_isa);
+  }
+}
+
+TEST(IrVsJitDiffTest, Rv64BitmanipScalarFallbackParity) {
+#if defined(PRISM_HOST_ARM64)
+  const IsaConfig b_isa = IsaConfig::Parse("rv64gc_zba_zbb_zbc_zbs_zicntr_sstc").Value();
+  const RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
+
+  auto tramp_res = prism::GetSharedHostTrampoline();
+  ASSERT_TRUE(tramp_res.IsOk());
+  auto cache_res = CodeCache::Create(64U * 1024U);
+  ASSERT_TRUE(cache_res.IsOk());
+
+  // Force the inline scalar `CLMUL*` fallback on ARM64 to verify parity with `IrInterpreter`.
+  prism::Arm64Backend scalar_backend(
+      *tramp_res.Value(), helpers,
+      prism::Arm64BackendConfig{
+          .enable_inline_stats = false, .verify_ir = true, .force_scalar_clmul = true});
+
+  auto enc_r = [](uint32_t match, uint32_t rd, uint32_t rs1, uint32_t rs2) -> uint32_t {
+    return match | (rd << 7) | (rs1 << 15) | (rs2 << 20);
+  };
+
+  std::vector<uint8_t> prog;
+  PushU32(prog, enc_r(0x0A001033U, 3, 1, 2));  // clmul  x3, x1, x2
+  PushU32(prog, enc_r(0x0A003033U, 4, 1, 2));  // clmulh x4, x1, x2
+  PushU32(prog, enc_r(0x0A002033U, 5, 1, 2));  // clmulr x5, x1, x2
+  PushU32(prog, enc_r(0x0A001033U, 1, 1, 2));  // clmul  x1, x1, x2 (rd == rs1)
+  PushU32(prog, enc_r(0x0A003033U, 2, 1, 2));  // clmulh x2, x1, x2 (rd == rs2)
+  PushU32(prog, enc_r(0x0A002033U, 6, 2, 2));  // clmulr x6, x2, x2 (rs1 == rs2)
+
+  ExecEnv env(b_isa);
+  for (size_t i = 0; i < prog.size(); ++i) {
+    ASSERT_TRUE(env.bus.WritePhys(kDramBase + i, 1, prog[i]));
+  }
+
+  const IrBlock block =
+      env.translator.TranslateBlock(env.cpu, env.csrs, env.mmu, kDramBase, nullptr, 0U, false);
+  auto compiled_res = scalar_backend.Compile(block, cache_res.Value());
+  ASSERT_TRUE(compiled_res.IsOk()) << compiled_res.GetStatus().Message();
+  const CompiledTb tb = compiled_res.Value();
+  ASSERT_NE(tb.entry, nullptr);
+
+  const std::array<std::pair<uint64_t, uint64_t>, 5> cases = {{
+      {0ULL, 0ULL},
+      {0ULL, 0xFFFF'FFFF'FFFF'FFFFULL},
+      {0x8000'0000'0000'0000ULL, 0x8000'0000'0000'0000ULL},
+      {0xFFFF'FFFF'FFFF'FFFFULL, 0xFFFF'FFFF'FFFF'FFFFULL},
+      {0xD3A7'91F5'4C2E'8B03ULL, 0x9E37'79B9'7F4A'7C15ULL},
+  }};
+
+  for (const auto& [v1, v2] : cases) {
+    CpuState ir_cpu{};
+    ir_cpu.pc = kDramBase;
+    ir_cpu.gpr[1] = v1;
+    ir_cpu.gpr[2] = v2;
+    prism::RunIrBlock(block, ir_cpu, prism::IrRuntimeHooks{});
+
+    CpuState jit_cpu{};
+    jit_cpu.pc = kDramBase;
+    jit_cpu.exec_budget = 64;
+    jit_cpu.gpr[1] = v1;
+    jit_cpu.gpr[2] = v2;
+    ASSERT_TRUE(tramp_res.Value()->Enter(jit_cpu, tb.entry).IsOk());
+
+    for (size_t r = 0; r < 32U; ++r) {
+      EXPECT_EQ(jit_cpu.gpr[r], ir_cpu.gpr[r]) << "GPR x" << r;
+    }
+  }
+#endif
 }
 
 }  // namespace

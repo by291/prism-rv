@@ -33,8 +33,11 @@ TransStatus TranslateRvb(TransContext& ctx, const DecodedInst& inst) {
 
   auto emit_zba_shadd = [&](uint64_t shift, bool zero_ext_word) -> TransStatus {
     const IrTemp base = zero_ext_word ? ir.EmitAlu(IrOp::ZEXT32, lhs) : lhs;
-    const IrTemp scaled = (shift == 0ULL) ? base : ir.EmitAlu(IrOp::SHL, base, ir.EmitConst(shift));
+    // Read `rs2` BEFORE emitting `SHL` so `SHL` and `ADD` remain immediately
+    // adjacent in the IR stream, unlocking single-instruction ARM64
+    // `add d, y, x, lsl #k` and `x86_64` `lea d, [y + x*scale]` fusion.
     const IrTemp rhs = ir.EmitReadGpr(inst.rs2);
+    const IrTemp scaled = (shift == 0ULL) ? base : ir.EmitAlu(IrOp::SHL, base, ir.EmitConst(shift));
     ir.EmitWriteGpr(inst.rd, ir.EmitAlu(IrOp::ADD, scaled, rhs));
     return TransStatus::CONTINUE;
   };

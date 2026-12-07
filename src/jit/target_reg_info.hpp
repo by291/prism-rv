@@ -92,11 +92,11 @@ inline TargetRegInfo MakeArm64TargetRegInfo() {
       .preserve_caller_saved_in_mem_slow_stub = true,
   };
 
-  // Multi-instruction signed/unsigned division & remainder lowering reads both
-  // operands across guarded branches before writing `dst`; marking
+  // Multi-instruction signed/unsigned division, remainder, and carry-less
+  // multiply lowering reads both operands before writing `dst`; marking
   // `early_clobber_dst` avoids extra `NonAliasingDst` scratch moves.
   for (IrOp op : {IrOp::DIV, IrOp::DIV_U, IrOp::REM, IrOp::REM_U, IrOp::DIV_W, IrOp::DIV_UW,
-                  IrOp::REM_W, IrOp::REM_UW}) {
+                  IrOp::REM_W, IrOp::REM_UW, IrOp::CLMUL, IrOp::CLMUL_H, IrOp::CLMUL_R}) {
     info.op_constraints[static_cast<size_t>(op)].early_clobber_dst = true;
   }
 

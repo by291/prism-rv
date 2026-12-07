@@ -343,13 +343,104 @@ constexpr bool IrOpPreservesArm64Nzcv(IrOp op) noexcept {
     case IrOp::SHL_W:
     case IrOp::SHR_UW:
     case IrOp::SHR_SW:
+    case IrOp::SEXT8:
+    case IrOp::SEXT16:
+    case IrOp::ZEXT16:
     case IrOp::SEXT32:
     case IrOp::ZEXT32:
+    case IrOp::ANDN:
+    case IrOp::ORN:
+    case IrOp::XNOR:
+    case IrOp::ROL:
+    case IrOp::ROR:
+    case IrOp::ROL_W:
+    case IrOp::ROR_W:
+    case IrOp::CLZ:
+    case IrOp::CLZ_W:
+    case IrOp::CTZ:
+    case IrOp::CTZ_W:
+    case IrOp::CPOP:
+    case IrOp::CPOP_W:
+    case IrOp::REV8:
+    case IrOp::ORC_B:
     case IrOp::FENCE:
       return true;
     default:
       return false;
   }
+}
+
+// Emits `CLMUL` / `CLMUL_H` / `CLMUL_R` using ARMv8 `pmull` (4–6 instructions)
+// when supported by the host CPU, or a counterless 3-register inline shift-xor
+// loop (`d`, `x16`, `x17`) on baseline ARMv8-A hosts without crypto extensions.
+void EmitArm64Clmul(EmitCtx& ctx, const IrInst& inst) {
+  asmjit::a64::Assembler& a = ctx.a;
+  const asmjit::a64::GpX a1 = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
+  const asmjit::a64::GpX a2 = ctx.ReadTemp(inst.src2, asmjit::a64::x17);
+  const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x28);
+
+  if (ctx.has_pmull) {
+    ctx.Check(a.fmov(asmjit::a64::d0, a1), "fmov clmul a1");
+    ctx.Check(a.fmov(asmjit::a64::d1, a2), "fmov clmul a2");
+    ctx.Check(a.pmull(asmjit::a64::v0.q(), asmjit::a64::v0.d(), asmjit::a64::v1.d()),
+              "pmull clmul");
+
+    if (inst.op == IrOp::CLMUL) {
+      ctx.Check(a.umov(d, asmjit::a64::v0.d(0)), "umov clmul lo");
+    } else if (inst.op == IrOp::CLMUL_H) {
+      ctx.Check(a.umov(d, asmjit::a64::v0.d(1)), "umov clmul hi");
+    } else {
+      // `clmulr(a, b)` equals bits `[126:63]` of the 128-bit product `hi:lo`.
+      ctx.Check(a.umov(asmjit::a64::x16, asmjit::a64::v0.d(0)), "umov clmulr lo");
+      ctx.Check(a.umov(asmjit::a64::x17, asmjit::a64::v0.d(1)), "umov clmulr hi");
+      ctx.Check(a.extr(d, asmjit::a64::x17, asmjit::a64::x16, 63), "extr clmulr");
+    }
+    ctx.CommitDst(inst.dst, d);
+    return;
+  }
+
+  // Scalar fallback: move operands into scratch `x16`/`x17` (`d` is marked
+  // `early_clobber_dst` so it never aliases `a1`/`a2` or `x16`/`x17`).
+  if (a1.id() != asmjit::a64::x16.id()) {
+    ctx.Check(a.mov(asmjit::a64::x16, a1), "mov clmul scalar a1");
+  }
+  if (a2.id() != asmjit::a64::x17.id()) {
+    ctx.Check(a.mov(asmjit::a64::x17, a2), "mov clmul scalar a2");
+  }
+
+  const asmjit::Label loop = a.newLabel();
+  const asmjit::Label skip = a.newLabel();
+  const asmjit::Label done = a.newLabel();
+
+  ctx.Check(a.movz(d, 0), "movz clmul acc");
+  ctx.Check(a.cbz(asmjit::a64::x17, done), "cbz clmul b==0");
+
+  if (inst.op == IrOp::CLMUL) {
+    ctx.Check(a.bind(loop), "bind clmul loop");
+    ctx.Check(a.tbz(asmjit::a64::x17, 0, skip), "tbz clmul bit0");
+    ctx.Check(a.eor(d, d, asmjit::a64::x16), "eor clmul");
+    ctx.Check(a.bind(skip), "bind clmul skip");
+    ctx.Check(a.lsl(asmjit::a64::x16, asmjit::a64::x16, 1), "lsl clmul a");
+    ctx.Check(a.lsr(asmjit::a64::x17, asmjit::a64::x17, 1), "lsr clmul b");
+    ctx.Check(a.cbnz(asmjit::a64::x17, loop), "cbnz clmul loop");
+  } else {
+    // Iterate MSB-to-LSB of `b`: `CLMUL_R` starts with `a >> 0`, whereas
+    // `CLMUL_H` pre-shifts `a >> 1` so bit 63 contributes `a >> 1` and bit 0
+    // contributes `0`.
+    if (inst.op == IrOp::CLMUL_H) {
+      ctx.Check(a.lsr(asmjit::a64::x16, asmjit::a64::x16, 1), "lsr clmulh pre");
+    }
+    ctx.Check(a.bind(loop), "bind clmulhr loop");
+    ctx.Check(a.tbz(asmjit::a64::x17, 63, skip), "tbz clmulhr bit63");
+    ctx.Check(a.eor(d, d, asmjit::a64::x16), "eor clmulhr");
+    ctx.Check(a.bind(skip), "bind clmulhr skip");
+    ctx.Check(a.lsr(asmjit::a64::x16, asmjit::a64::x16, 1), "lsr clmulhr a");
+    ctx.Check(a.lsl(asmjit::a64::x17, asmjit::a64::x17, 1), "lsl clmulhr b");
+    ctx.Check(a.cbnz(asmjit::a64::x17, loop), "cbnz clmulhr loop");
+  }
+
+  ctx.Check(a.bind(done), "bind clmul done");
+  ctx.CommitDst(inst.dst, d);
 }
 
 void EmitInstBody(EmitCtx& ctx, size_t idx) {
@@ -362,6 +453,11 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
   // still execute and discard their result via `CommitDst` no-op.
   if (inst.dst != kInvalidTemp && inst.op != IrOp::GUEST_LOAD && inst.op != IrOp::CALL_HELPER &&
       ctx.regalloc.locations[inst.dst].IsUnused()) {
+    return;
+  }
+
+  // Elided `SHL(x, 1..3)` folded directly into the immediately following `ADD`.
+  if (ctx.folding.elided_shl[idx] != 0U) {
     return;
   }
 
@@ -454,10 +550,25 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
     case IrOp::AND:
     case IrOp::OR:
     case IrOp::XOR:
+    case IrOp::ANDN:
+    case IrOp::ORN:
+    case IrOp::XNOR:
     case IrOp::SHL:
     case IrOp::SHR_U:
-    case IrOp::SHR_S: {
+    case IrOp::SHR_S:
+    case IrOp::ROL:
+    case IrOp::ROR: {
       const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x28);
+
+      // Fused shifted-add (`Zba` `sh{1,2,3}add[.uw]` and scaled RV64I indexing).
+      if (inst.op == IrOp::ADD && ctx.folding.shifted_add[idx].shift != 0U) {
+        const ShiftedAddFusion& f = ctx.folding.shifted_add[idx];
+        const asmjit::a64::GpX base_reg = ctx.ReadTemp(f.base, asmjit::a64::x16);
+        const asmjit::a64::GpX scaled_reg = ctx.ReadTemp(f.scaled, asmjit::a64::x17);
+        ctx.Check(a.add(d, base_reg, scaled_reg, asmjit::arm::lsl(f.shift)), "add shifted");
+        ctx.CommitDst(inst.dst, d);
+        return;
+      }
 
       if (fold != FoldSlot::NONE) {
         const IrTemp var_temp = (fold == FoldSlot::SRC2) ? inst.src1 : inst.src2;
@@ -483,8 +594,11 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
             break;
           case IrOp::SHL:
           case IrOp::SHR_U:
-          case IrOp::SHR_S: {
+          case IrOp::SHR_S:
+          case IrOp::ROL:
+          case IrOp::ROR: {
             const uint32_t shamt = static_cast<uint32_t>(imm_val & 63ULL);
+            const uint32_t ror_amt = (inst.op == IrOp::ROL) ? ((64U - shamt) & 63U) : shamt;
             if (shamt == 0U) {
               if (d.id() != a1.id()) {
                 ctx.Check(a.mov(d, a1), "mov shift0");
@@ -493,8 +607,10 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
               ctx.Check(a.lsl(d, a1, shamt), "lsl imm");
             } else if (inst.op == IrOp::SHR_U) {
               ctx.Check(a.lsr(d, a1, shamt), "lsr imm");
-            } else {
+            } else if (inst.op == IrOp::SHR_S) {
               ctx.Check(a.asr(d, a1, shamt), "asr imm");
+            } else {
+              ctx.Check(a.ror(d, a1, ror_amt), "ror imm");
             }
             break;
           }
@@ -532,6 +648,15 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
         case IrOp::XOR:
           ctx.Check(a.eor(d, a1, a2), "eor");
           break;
+        case IrOp::ANDN:
+          ctx.Check(a.bic(d, a1, a2), "bic");
+          break;
+        case IrOp::ORN:
+          ctx.Check(a.orn(d, a1, a2), "orn");
+          break;
+        case IrOp::XNOR:
+          ctx.Check(a.eon(d, a1, a2), "eon");
+          break;
         case IrOp::SHL:
           ctx.Check(a.lsl(d, a1, a2), "lsl");
           break;
@@ -540,6 +665,14 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
           break;
         case IrOp::SHR_S:
           ctx.Check(a.asr(d, a1, a2), "asr");
+          break;
+        case IrOp::ROR:
+          ctx.Check(a.ror(d, a1, a2), "ror");
+          break;
+        case IrOp::ROL:
+          // `rotl64(a, b) == rotr64(a, (-b) & 63)`. `x17` never aliases `a1`.
+          ctx.Check(a.neg(asmjit::a64::x17, a2), "neg rol");
+          ctx.Check(a.ror(d, a1, asmjit::a64::x17), "ror rol");
           break;
         default:
           break;
@@ -591,7 +724,9 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
     case IrOp::MUL_W:
     case IrOp::SHL_W:
     case IrOp::SHR_UW:
-    case IrOp::SHR_SW: {
+    case IrOp::SHR_SW:
+    case IrOp::ROL_W:
+    case IrOp::ROR_W: {
       const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x28);
 
       if (fold != FoldSlot::NONE) {
@@ -611,8 +746,11 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
             break;
           case IrOp::SHL_W:
           case IrOp::SHR_UW:
-          case IrOp::SHR_SW: {
+          case IrOp::SHR_SW:
+          case IrOp::ROL_W:
+          case IrOp::ROR_W: {
             const uint32_t shamt = static_cast<uint32_t>(imm_val & 31ULL);
+            const uint32_t ror_amt = (inst.op == IrOp::ROL_W) ? ((32U - shamt) & 31U) : shamt;
             if (shamt == 0U) {
               ctx.Check(a.sxtw(d, a1.w()), "sxtw shiftw0");
             } else {
@@ -620,8 +758,10 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
                 ctx.Check(a.lsl(d.w(), a1.w(), shamt), "lslw imm");
               } else if (inst.op == IrOp::SHR_UW) {
                 ctx.Check(a.lsr(d.w(), a1.w(), shamt), "lsrw imm");
-              } else {
+              } else if (inst.op == IrOp::SHR_SW) {
                 ctx.Check(a.asr(d.w(), a1.w(), shamt), "asrw imm");
+              } else {
+                ctx.Check(a.ror(d.w(), a1.w(), ror_amt), "rorw imm");
               }
               ctx.Check(a.sxtw(d, d.w()), "sxtw");
             }
@@ -655,6 +795,13 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
         case IrOp::SHR_SW:
           ctx.Check(a.asr(d.w(), a1.w(), a2.w()), "asrw");
           break;
+        case IrOp::ROR_W:
+          ctx.Check(a.ror(d.w(), a1.w(), a2.w()), "rorw");
+          break;
+        case IrOp::ROL_W:
+          ctx.Check(a.neg(asmjit::a64::w17, a2.w()), "neg rolw");
+          ctx.Check(a.ror(d.w(), a1.w(), asmjit::a64::w17), "ror rolw");
+          break;
         default:
           break;
       }
@@ -662,6 +809,130 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
       ctx.CommitDst(inst.dst, d);
       return;
     }
+
+    case IrOp::SEXT8: {
+      const asmjit::a64::GpX s = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
+      const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x16);
+      ctx.Check(a.sxtb(d, s.w()), "sxtb");
+      ctx.CommitDst(inst.dst, d);
+      return;
+    }
+
+    case IrOp::SEXT16: {
+      const asmjit::a64::GpX s = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
+      const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x16);
+      ctx.Check(a.sxth(d, s.w()), "sxth");
+      ctx.CommitDst(inst.dst, d);
+      return;
+    }
+
+    case IrOp::ZEXT16: {
+      const asmjit::a64::GpX s = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
+      const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x16);
+      ctx.Check(a.uxth(d.w(), s.w()), "uxth");
+      ctx.CommitDst(inst.dst, d);
+      return;
+    }
+
+    case IrOp::MIN:
+    case IrOp::MIN_U:
+    case IrOp::MAX:
+    case IrOp::MAX_U: {
+      const asmjit::a64::GpX a1 = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
+      const asmjit::a64::GpX a2 = ctx.ReadTemp(inst.src2, asmjit::a64::x17);
+      const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x28);
+      asmjit::arm::CondCode cc = asmjit::arm::CondCode::kLT;
+      if (inst.op == IrOp::MIN_U) {
+        cc = asmjit::arm::CondCode::kLO;
+      } else if (inst.op == IrOp::MAX) {
+        cc = asmjit::arm::CondCode::kGT;
+      } else if (inst.op == IrOp::MAX_U) {
+        cc = asmjit::arm::CondCode::kHI;
+      }
+      ctx.Check(a.cmp(a1, a2), "cmp minmax");
+      ctx.Check(a.csel(d, a1, a2, cc), "csel minmax");
+      ctx.CommitDst(inst.dst, d);
+      return;
+    }
+
+    case IrOp::CLZ: {
+      const asmjit::a64::GpX s = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
+      const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x16);
+      ctx.Check(a.clz(d, s), "clz");
+      ctx.CommitDst(inst.dst, d);
+      return;
+    }
+
+    case IrOp::CLZ_W: {
+      const asmjit::a64::GpX s = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
+      const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x16);
+      ctx.Check(a.clz(d.w(), s.w()), "clzw");
+      ctx.CommitDst(inst.dst, d);
+      return;
+    }
+
+    case IrOp::CTZ: {
+      const asmjit::a64::GpX s = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
+      const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x16);
+      ctx.Check(a.rbit(d, s), "rbit ctz");
+      ctx.Check(a.clz(d, d), "clz ctz");
+      ctx.CommitDst(inst.dst, d);
+      return;
+    }
+
+    case IrOp::CTZ_W: {
+      const asmjit::a64::GpX s = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
+      const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x16);
+      ctx.Check(a.rbit(d.w(), s.w()), "rbit ctzw");
+      ctx.Check(a.clz(d.w(), d.w()), "clz ctzw");
+      ctx.CommitDst(inst.dst, d);
+      return;
+    }
+
+    case IrOp::CPOP:
+    case IrOp::CPOP_W: {
+      // Baseline ARMv8-A NEON `cnt` + `addv` computes 64-bit or zero-extended
+      // 32-bit population count in 4 instructions using caller-saved `v0`.
+      const asmjit::a64::GpX s = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
+      const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x16);
+      if (inst.op == IrOp::CPOP) {
+        ctx.Check(a.fmov(asmjit::a64::d0, s), "fmov cpop");
+      } else {
+        ctx.Check(a.fmov(asmjit::a64::s0, s.w()), "fmov cpopw");
+      }
+      ctx.Check(a.cnt(asmjit::a64::v0.b8(), asmjit::a64::v0.b8()), "cnt cpop");
+      ctx.Check(a.addv(asmjit::a64::b0, asmjit::a64::v0.b8()), "addv cpop");
+      ctx.Check(a.umov(d.w(), asmjit::a64::v0.b(0)), "umov cpop");
+      ctx.CommitDst(inst.dst, d);
+      return;
+    }
+
+    case IrOp::REV8: {
+      const asmjit::a64::GpX s = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
+      const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x16);
+      ctx.Check(a.rev(d, s), "rev8");
+      ctx.CommitDst(inst.dst, d);
+      return;
+    }
+
+    case IrOp::ORC_B: {
+      // Baseline ARMv8-A NEON `cmtst v0.8b, v0.8b, v0.8b` tests `(b & b) != 0`
+      // per byte, producing exact `0xFF` / `0x00` lanes in 3 instructions.
+      const asmjit::a64::GpX s = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
+      const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x16);
+      ctx.Check(a.fmov(asmjit::a64::d0, s), "fmov orcb");
+      ctx.Check(a.cmtst(asmjit::a64::v0.b8(), asmjit::a64::v0.b8(), asmjit::a64::v0.b8()),
+                "cmtst orcb");
+      ctx.Check(a.fmov(d, asmjit::a64::d0), "fmov orcb out");
+      ctx.CommitDst(inst.dst, d);
+      return;
+    }
+
+    case IrOp::CLMUL:
+    case IrOp::CLMUL_H:
+    case IrOp::CLMUL_R:
+      EmitArm64Clmul(ctx, inst);
+      return;
 
     case IrOp::SEXT32: {
       const asmjit::a64::GpX s = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
@@ -881,13 +1152,6 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
       return;
 
     case IrOp::COUNT:
-      return;
-
-    default:
-      if (ctx.error.IsOk()) {
-        ctx.error = Status::Errorf(ErrorCode::UNIMPLEMENTED,
-                                   "Arm64Backend: unhandled IR opcode '{}'", IrOpName(inst.op));
-      }
       return;
   }
 }

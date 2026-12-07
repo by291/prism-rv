@@ -34,7 +34,8 @@ namespace prism {
 // Optional codegen toggles for `Arm64Backend`.
 struct Arm64BackendConfig {
   bool enable_inline_stats = false;  // Emit inline `tlb_hits++` / `indirect_cache_hits++`.
-  bool verify_ir = true;  // Run `VerifyIr` inside `Compile` (disabled in production JIT).
+  bool verify_ir = true;            // Run `VerifyIr` inside `Compile` (disabled in production JIT).
+  bool force_scalar_clmul = false;  // Force scalar `CLMUL*` fallback (for unit/diff test coverage).
 };
 
 // Apple Silicon / Darwin AAPCS64 JIT compilation backend.
