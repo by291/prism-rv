@@ -129,7 +129,6 @@ constexpr size_t kEdgeHotMask = kEdgeHotSize - 1U;
 // and the `edge_hot` direct-chaining heuristic table.
 class JitExecutionEngine final : public ExecutionEngine {
  public:
-
   JitExecutionEngine(const JitTrampoline& trampoline, CodeCache cache,
                      std::unique_ptr<JitBackend> backend, const IsaConfig& isa, AddressSpace& bus,
                      ExecStats* stats, ExecutionOptions opts, ExecutionCallbacks callbacks)
@@ -618,15 +617,6 @@ class SharedJitExecutionEngine final : public ExecutionEngine {
         }
 
         void* const exit_slot = reinterpret_cast<void*>(hart.cpu.exit_slot_addr);
-        CachedTb* owner_tb = nullptr;
-        uint8_t owner_slot = 0;
-
-        if (shared_store_.FlushGen() == flush_gen && local_vaddr_.VaddrFlushCount() == vflush_gen &&
-            shared_store_.PageInvalidationGen() == page_inv_gen) {
-          const auto owner = shared_store_.LookupPatchOwner(exit_slot);
-          owner_tb = owner.first;
-          owner_slot = owner.second;
-        }
 
         auto target_res = ResolveTb(hart, hart.cpu.next_pc, breakpoints);
         if (!target_res.IsOk()) {
@@ -639,30 +629,36 @@ class SharedJitExecutionEngine final : public ExecutionEngine {
 
         // Only `SAME_PAGE` direct chaining is allowed in shared SMP mode so
         // `FlushVaddr()` stays 100% lock-free per hart with zero cross-process
-        // `satp` aliasing hazards.
-        const bool can_chain_same_page =
-            (owner_tb != nullptr && shared_store_.FlushGen() == flush_gen &&
-             local_vaddr_.VaddrFlushCount() == vflush_gen &&
-             shared_store_.PageInvalidationGen() == page_inv_gen &&
-             TbCache::ClassifyChain(*owner_tb, *target_tb) == TbCache::ChainKind::SAME_PAGE);
-        if (can_chain_same_page) {
+        // `satp` aliasing hazards. Probe the hart-private `edge_hot_` table
+        // FIRST so cold edges and already-classified cross-page edges never
+        // acquire `SharedTbStore::mu_` via `LookupPatchOwner()`.
+        if (shared_store_.FlushGen() == flush_gen && local_vaddr_.VaddrFlushCount() == vflush_gen &&
+            shared_store_.PageInvalidationGen() == page_inv_gen) {
+          constexpr uint32_t kEdgeNotChainable = ~uint32_t{0};
           const uintptr_t slot_val = reinterpret_cast<uintptr_t>(exit_slot);
           const uint64_t slot_mixed =
               static_cast<uint64_t>(slot_val) ^ (static_cast<uint64_t>(slot_val) >> 16);
           const size_t hot_idx =
               static_cast<size_t>(((slot_mixed * 0x9e3779b97f4a7c15ULL) >> 52) & kEdgeHotMask);
           auto& hot = edge_hot_[hot_idx];
-          if (hot.slot_addr == slot_val && hot.flush_gen == flush_gen) {
-            ++hot.hits;
-          } else {
+          if (hot.slot_addr != slot_val || hot.flush_gen != flush_gen) {
             hot = {slot_val, flush_gen, vflush_gen, 1U};
-          }
-
-          if (hot.hits >= 2U) {
-            const Status chain_st =
-                shared_store_.ChainSamePage(*owner_tb, owner_slot, *target_tb, flush_gen);
-            if (!chain_st.IsOk()) {
-              return chain_st;
+          } else if (hot.hits != kEdgeNotChainable) {
+            ++hot.hits;
+            if (hot.hits >= 2U) {
+              const auto [owner_tb, owner_slot] = shared_store_.LookupPatchOwner(exit_slot);
+              if (owner_tb != nullptr &&
+                  TbCache::ClassifyChain(*owner_tb, *target_tb) == TbCache::ChainKind::SAME_PAGE) {
+                const Status chain_st =
+                    shared_store_.ChainSamePage(*owner_tb, owner_slot, *target_tb, flush_gen);
+                if (!chain_st.IsOk()) {
+                  return chain_st;
+                }
+              } else {
+                // Cross-page or disallowed edge: cache classification in this
+                // flush epoch so subsequent executions stay 100% lock-free.
+                hot.hits = kEdgeNotChainable;
+              }
             }
           }
         }

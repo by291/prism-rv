@@ -235,11 +235,15 @@ class SharedTbStore {
   std::unordered_map<void*, PatchedEdge> active_patches_;
   std::unordered_map<void*, std::vector<void*>> incoming_patches_;
 
-  // Atomic sequences and diagnostic counters readable without `mu_`.
-  std::atomic<uint64_t> flush_gen_{0};
+  // Read-mostly generation counters isolated onto their own cache line so
+  // concurrent `compiled_count_` / `chain_count_` updates never false-share
+  // with hot per-slice `FlushGen()` / `PageInvalidationGen()` reads.
+  alignas(64) std::atomic<uint64_t> flush_gen_{0};
   std::atomic<uint64_t> smc_write_seq_{0};
   std::atomic<uint64_t> page_inv_gen_{0};
-  std::atomic<uint64_t> compiled_count_{0};
+
+  // Write-frequent diagnostic counters separated from read-mostly sequences.
+  alignas(64) std::atomic<uint64_t> compiled_count_{0};
   std::atomic<uint64_t> chain_count_{0};
   std::atomic<uint64_t> flush_count_{0};
   std::atomic<uint64_t> page_invalidation_count_{0};
