@@ -35,6 +35,8 @@ namespace prism {
 struct X86_64BackendConfig {
   bool enable_inline_stats = false;  // Emit inline `tlb_hits++` / `indirect_cache_hits++`.
   bool verify_ir = true;  // Run `VerifyIr` inside `Compile` (disabled in production JIT).
+  bool force_baseline_bitmanip =
+      false;  // Disable optional BMI1/LZCNT/POPCNT/PCLMULQDQ (for unit/diff test coverage).
 };
 
 // System V AMD64 (Linux x86_64) JIT compilation backend.

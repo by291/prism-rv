@@ -106,15 +106,33 @@ enum class FoldSlot : uint8_t {
   SRC2 = 2,  // `inst.src2` is folded as an immediate.
 };
 
+// Descriptor for an adjacent `ADD(SHL(x, 1..3), y)` fused into a single x86_64
+// `lea d, [base + scaled * (1 << shift)]` instruction.
+struct ShiftedAddFusion {
+  IrTemp base = kInvalidTemp;
+  IrTemp scaled = kInvalidTemp;
+  uint8_t shift = 0;  // `1..3` when active; `0` when unused.
+};
+
+// Runtime-probed optional x86_64 Bitmanip host CPU capabilities.
+struct X86_64BitmanipCaps {
+  bool has_bmi1 = false;
+  bool has_lzcnt = false;
+  bool has_popcnt = false;
+  bool has_pclmulqdq = false;
+};
+
 // Backend-internal immediate-folding and branch-target plan for one `IrBlock`.
 struct X86_64FoldingPlan {
-  std::vector<uint8_t> elided_temps;       // Non-zero iff `CONST_I64` needs no reg/materialization.
-  std::vector<uint8_t> is_const;           // Non-zero iff temp is a `CONST_I64` definition.
-  std::vector<uint64_t> const_val;         // Constant value for `CONST_I64` temps.
-  std::vector<FoldSlot> fold_slot;         // Per-instruction immediate-folding choice.
-  std::vector<uint8_t> is_branch_target;   // Non-zero iff any `BRANCH_COND` targets this inst.
-  std::vector<uint32_t> use_count;         // Reusable scratch: per-temp use counts.
-  std::vector<uint32_t> folded_use_count;  // Reusable scratch: per-temp folded use counts.
+  std::vector<uint8_t> elided_temps;  // Non-zero iff `CONST_I64` needs no reg/materialization.
+  std::vector<uint8_t> is_const;      // Non-zero iff temp is a `CONST_I64` definition.
+  std::vector<uint64_t> const_val;    // Constant value for `CONST_I64` temps.
+  std::vector<FoldSlot> fold_slot;    // Per-instruction immediate-folding choice.
+  std::vector<uint8_t> elided_shl;    // Non-zero iff `SHL` is fused into the next `ADD`.
+  std::vector<ShiftedAddFusion> shifted_add;  // Per-instruction shifted-add fusion metadata.
+  std::vector<uint8_t> is_branch_target;      // Non-zero iff any `BRANCH_COND` targets this inst.
+  std::vector<uint32_t> use_count;            // Reusable scratch: per-temp use counts.
+  std::vector<uint32_t> folded_use_count;     // Reusable scratch: per-temp folded use counts.
 };
 
 // Tracks whether x86_64 EFLAGS currently reflect the comparison of a prior
@@ -145,6 +163,7 @@ struct EmitCtx {
   const RuntimeHelperTable& helpers;
   void* exit_epilogue_addr = nullptr;
   bool enable_inline_stats = false;
+  X86_64BitmanipCaps caps{};
   uint32_t total_frame_bytes = 0;  // `spill_bytes_needed + max_mem_slow_save_bytes` (16B aligned).
   Status error = Status::Ok();
   LiveFlags live_flags{};
@@ -166,8 +185,8 @@ struct EmitCtx {
   EmitCtx(asmjit::x86::Assembler& assembler, const IrBlock& ir_block,
           const X86_64FoldingPlan& fold_plan, const RegAllocResult& ra,
           const RuntimeHelperTable& helper_table, void* epilogue_addr, bool inline_stats,
-          uint32_t frame_bytes, std::vector<asmjit::Label>& labels_scratch,
-          std::vector<MemSlowStub>& stubs_scratch)
+          X86_64BitmanipCaps bitmanip_caps, uint32_t frame_bytes,
+          std::vector<asmjit::Label>& labels_scratch, std::vector<MemSlowStub>& stubs_scratch)
       : a(assembler),
         block(ir_block),
         folding(fold_plan),
@@ -175,6 +194,7 @@ struct EmitCtx {
         helpers(helper_table),
         exit_epilogue_addr(epilogue_addr),
         enable_inline_stats(inline_stats),
+        caps(bitmanip_caps),
         total_frame_bytes(frame_bytes),
         inst_labels(labels_scratch),
         exit_budget_label(assembler.newLabel()),

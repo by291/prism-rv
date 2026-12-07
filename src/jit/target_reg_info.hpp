@@ -127,17 +127,25 @@ inline TargetRegInfo MakeX86_64TargetRegInfo() {
 
   // Two-address ALU ops and `MOV` prefer `dst == src1` to eliminate pre-op `mov`.
   for (IrOp op : {IrOp::MOV, IrOp::ADD, IrOp::SUB, IrOp::MUL, IrOp::AND, IrOp::OR, IrOp::XOR,
-                  IrOp::ADD_W, IrOp::SUB_W, IrOp::MUL_W}) {
+                  IrOp::ADD_W, IrOp::SUB_W, IrOp::MUL_W, IrOp::ANDN, IrOp::ORN, IrOp::XNOR,
+                  IrOp::MIN, IrOp::MIN_U, IrOp::MAX, IrOp::MAX_U}) {
     ops[static_cast<size_t>(op)].tie_dst_to_src1 = true;
   }
 
-  // Variable shifts require shift count in `CL` (`RCX`); `RegAlloc` skips the
-  // `RCX` clobber automatically when `src2` is an elided immediate constant.
-  for (IrOp op : {IrOp::SHL, IrOp::SHR_U, IrOp::SHR_S, IrOp::SHL_W, IrOp::SHR_UW, IrOp::SHR_SW}) {
+  // Variable shifts and rotates require count in `CL` (`RCX`); `RegAlloc` skips
+  // the `RCX` clobber automatically when `src2` is an elided immediate constant.
+  for (IrOp op : {IrOp::SHL, IrOp::SHR_U, IrOp::SHR_S, IrOp::SHL_W, IrOp::SHR_UW, IrOp::SHR_SW,
+                  IrOp::ROL, IrOp::ROR, IrOp::ROL_W, IrOp::ROR_W}) {
     auto& c = ops[static_cast<size_t>(op)];
     c.tie_dst_to_src1 = true;
     c.fixed_src2 = kRcx;
     c.clobber_mask = uint64_t{1} << kRcx;
+  }
+
+  // Multi-instruction `CLMUL*` lowering (both `pclmulqdq` + `shrd` and inline
+  // scalar fallback) reads both operands before writing `dst`.
+  for (IrOp op : {IrOp::CLMUL, IrOp::CLMUL_H, IrOp::CLMUL_R}) {
+    ops[static_cast<size_t>(op)].early_clobber_dst = true;
   }
 
   // `idiv`/`div` consume dividend in `RAX` (sign/zero-extended into `RDX`) and

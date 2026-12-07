@@ -32,7 +32,9 @@ bool ContainsReg(const std::vector<prism::PhysReg>& pool, prism::PhysReg reg) {
 
 bool IsShiftOp(prism::IrOp op) {
   return op == prism::IrOp::SHL || op == prism::IrOp::SHR_U || op == prism::IrOp::SHR_S ||
-         op == prism::IrOp::SHL_W || op == prism::IrOp::SHR_UW || op == prism::IrOp::SHR_SW;
+         op == prism::IrOp::SHL_W || op == prism::IrOp::SHR_UW || op == prism::IrOp::SHR_SW ||
+         op == prism::IrOp::ROL || op == prism::IrOp::ROR || op == prism::IrOp::ROL_W ||
+         op == prism::IrOp::ROR_W;
 }
 
 uint64_t PhysRegBit(prism::PhysReg reg) {
@@ -1081,6 +1083,98 @@ TEST(RegAllocTest, SpillOrEvictSkipsForbiddenVictimsAndEarlyClobberSpillsWhenExh
     EXPECT_FALSE(res.locations[t_rhs].is_spilled);
     EXPECT_TRUE(res.locations[t_quo].is_spilled);
     EXPECT_EQ(res.spill_bytes_needed, 16U);
+  }
+}
+
+TEST(RegAllocTest, X86_64BitmanipRotateAndClmulConstraints) {
+  const prism::TargetRegInfo x64 = prism::MakeX86_64TargetRegInfo();
+  const prism::TargetRegInfo a64 = prism::MakeArm64TargetRegInfo();
+  constexpr prism::PhysReg kRax = 0;
+  constexpr prism::PhysReg kRcx = 1;
+
+  // Part 1: Variable rotates (`ROL`, `ROR`, `ROL_W`, `ROR_W`) on x86_64 clobber
+  // `RCX` (for `CL`) and hint `src2` into `RCX`; an elided immediate rotate on a
+  // 2-register `{RCX, RAX}` pool skips the `RCX` clobber so zero spills occur.
+  const prism::IrOp rotate_ops[] = {
+      prism::IrOp::ROL,
+      prism::IrOp::ROR,
+      prism::IrOp::ROL_W,
+      prism::IrOp::ROR_W,
+  };
+  for (const prism::IrOp op : rotate_ops) {
+    // Variable rotate: `t_val` takes `RAX`, `t_cross` spans the rotate so it
+    // skips `RCX` (taking `RDX`), and `t_amt` takes `RCX` via `fixed_src2`.
+    {
+      prism::IrBuilder b(0x80000000ULL);
+      const prism::IrTemp t_val = b.EmitReadGpr(10);
+      const prism::IrTemp t_cross = b.EmitReadGpr(9);
+      const prism::IrTemp t_amt = b.EmitReadGpr(11);
+      const prism::IrTemp t_res = b.EmitAlu(op, t_val, t_amt);
+      b.EmitWriteGpr(12, t_res);
+      b.EmitWriteGpr(13, t_cross);
+      b.EmitExitDirect(0, 0x80000004ULL, 1);
+
+      const prism::RegAllocResult res = prism::AllocateRegisters(b.Block(), x64);
+      VerifyAllocationInvariants(b.Block(), x64, res);
+      EXPECT_EQ(res.spill_bytes_needed, 0U);
+      EXPECT_EQ(res.locations[t_amt].reg, kRcx);
+      EXPECT_NE(res.locations[t_cross].reg, kRcx);
+    }
+
+    // Elided immediate rotate: `RCX` is not clobbered.
+    {
+      prism::TargetRegInfo two_reg_x64 = x64;
+      two_reg_x64.caller_saved = {kRcx, kRax};
+      two_reg_x64.callee_saved = {};
+
+      prism::IrBuilder b_imm(0x80000000ULL);
+      const prism::IrTemp t_cross = b_imm.EmitReadGpr(9);
+      const prism::IrTemp t_val = b_imm.EmitReadGpr(10);
+      const prism::IrTemp t_amt = b_imm.EmitConst(7);
+      const prism::IrTemp t_res = b_imm.EmitAlu(op, t_val, t_amt);
+      b_imm.EmitWriteGpr(11, t_res);
+      b_imm.EmitWriteGpr(12, t_cross);
+      b_imm.EmitExitDirect(0, 0x80000004ULL, 1);
+
+      std::vector<uint8_t> elided(b_imm.Block().temp_count, 0U);
+      elided[t_amt] = 1U;
+      const prism::RegAllocResult res =
+          prism::AllocateRegisters(b_imm.Block(), two_reg_x64, &elided);
+      VerifyAllocationInvariants(b_imm.Block(), two_reg_x64, res, &elided);
+      EXPECT_EQ(res.spill_bytes_needed, 0U);
+      EXPECT_EQ(res.locations[t_cross].reg, kRcx);
+      EXPECT_EQ(res.locations[t_val].reg, kRax);
+      EXPECT_EQ(res.locations[t_res].reg, kRax);
+    }
+  }
+
+  // Part 2: `CLMUL`, `CLMUL_H`, `CLMUL_R` mark `early_clobber_dst` on both
+  // ARM64 and x86_64 so `dst` never aliases a dying source in scalar fallback
+  // loops. With a 2-register pool holding both sources, `dst` must spill.
+  const prism::IrOp clmul_ops[] = {
+      prism::IrOp::CLMUL,
+      prism::IrOp::CLMUL_H,
+      prism::IrOp::CLMUL_R,
+  };
+  for (const prism::IrOp op : clmul_ops) {
+    for (prism::TargetRegInfo target : {x64, a64}) {
+      target.caller_saved = {0, 1};
+      target.callee_saved = {};
+
+      prism::IrBuilder b(0x80000000ULL);
+      const prism::IrTemp t_lhs = b.EmitReadGpr(10);
+      const prism::IrTemp t_rhs = b.EmitReadGpr(11);
+      const prism::IrTemp t_prod = b.EmitAlu(op, t_lhs, t_rhs);
+      b.EmitWriteGpr(12, t_prod);
+      b.EmitExitDirect(0, 0x80000004ULL, 1);
+
+      const prism::RegAllocResult res = prism::AllocateRegisters(b.Block(), target);
+      VerifyAllocationInvariants(b.Block(), target, res);
+      EXPECT_FALSE(res.locations[t_lhs].is_spilled);
+      EXPECT_FALSE(res.locations[t_rhs].is_spilled);
+      EXPECT_TRUE(res.locations[t_prod].is_spilled);
+      EXPECT_EQ(res.spill_bytes_needed, 16U);
+    }
   }
 }
 

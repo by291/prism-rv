@@ -45,6 +45,8 @@
 #include "jit/code_cache.hpp"
 #if defined(PRISM_HOST_ARM64)
 #include "jit/arm64/arm64_backend.hpp"
+#elif defined(PRISM_HOST_X86_64)
+#include "jit/x86_64/x86_64_backend.hpp"
 #endif
 #include "jit/jit_backend.hpp"
 #include "jit/jit_target.hpp"
@@ -2113,6 +2115,83 @@ TEST(IrVsJitDiffTest, Rv64BitmanipScalarFallbackParity) {
       {0ULL, 0xFFFF'FFFF'FFFF'FFFFULL},
       {0x8000'0000'0000'0000ULL, 0x8000'0000'0000'0000ULL},
       {0xFFFF'FFFF'FFFF'FFFFULL, 0xFFFF'FFFF'FFFF'FFFFULL},
+      {0xD3A7'91F5'4C2E'8B03ULL, 0x9E37'79B9'7F4A'7C15ULL},
+  }};
+
+  for (const auto& [v1, v2] : cases) {
+    CpuState ir_cpu{};
+    ir_cpu.pc = kDramBase;
+    ir_cpu.gpr[1] = v1;
+    ir_cpu.gpr[2] = v2;
+    prism::RunIrBlock(block, ir_cpu, prism::IrRuntimeHooks{});
+
+    CpuState jit_cpu{};
+    jit_cpu.pc = kDramBase;
+    jit_cpu.exec_budget = 64;
+    jit_cpu.gpr[1] = v1;
+    jit_cpu.gpr[2] = v2;
+    ASSERT_TRUE(tramp_res.Value()->Enter(jit_cpu, tb.entry).IsOk());
+
+    for (size_t r = 0; r < 32U; ++r) {
+      EXPECT_EQ(jit_cpu.gpr[r], ir_cpu.gpr[r]) << "GPR x" << r;
+    }
+  }
+#elif defined(PRISM_HOST_X86_64)
+  const IsaConfig b_isa = IsaConfig::Parse("rv64gc_zba_zbb_zbc_zbs_zicntr_sstc").Value();
+  const RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
+
+  auto tramp_res = prism::GetSharedHostTrampoline();
+  ASSERT_TRUE(tramp_res.IsOk());
+  auto cache_res = CodeCache::Create(64U * 1024U);
+  ASSERT_TRUE(cache_res.IsOk());
+
+  // Force pure baseline AMD64 fallbacks (`bsr`/`bsf`, SWAR popcount, `not+and`,
+  // scalar `clmul*`) on x86_64 CI runners that support BMI1/LZCNT/POPCNT/PCLMULQDQ.
+  prism::X86_64Backend baseline_backend(
+      *tramp_res.Value(), helpers,
+      prism::X86_64BackendConfig{
+          .enable_inline_stats = false, .verify_ir = true, .force_baseline_bitmanip = true});
+
+  auto enc_r = [](uint32_t match, uint32_t rd, uint32_t rs1, uint32_t rs2) -> uint32_t {
+    return match | (rd << 7) | (rs1 << 15) | (rs2 << 20);
+  };
+  auto enc_u = [](uint32_t match, uint32_t rd, uint32_t rs1) -> uint32_t {
+    return match | (rd << 7) | (rs1 << 15);
+  };
+
+  std::vector<uint8_t> prog;
+  PushU32(prog, enc_r(0x40007033U, 3, 1, 2));   // andn
+  PushU32(prog, enc_u(0x60001013U, 4, 1));      // clz
+  PushU32(prog, enc_u(0x6000101BU, 5, 1));      // clzw
+  PushU32(prog, enc_u(0x60101013U, 6, 1));      // ctz
+  PushU32(prog, enc_u(0x6010101BU, 7, 1));      // ctzw
+  PushU32(prog, enc_u(0x60201013U, 8, 1));      // cpop
+  PushU32(prog, enc_u(0x6020101BU, 9, 1));      // cpopw
+  PushU32(prog, enc_r(0x0A001033U, 10, 1, 2));  // clmul
+  PushU32(prog, enc_r(0x0A003033U, 11, 1, 2));  // clmulh
+  PushU32(prog, enc_r(0x0A002033U, 12, 1, 2));  // clmulr
+  // Force high register pressure (spilled destinations on SWAR `cpop` & scalar `clmul`).
+  PushU32(prog, enc_u(0x60201013U, 13, 3));  // cpop
+  PushU32(prog, enc_r(0x0A001033U, 14, 10, 11));
+  PushU32(prog, enc_r(0x0A002033U, 15, 11, 12));
+
+  ExecEnv env(b_isa);
+  for (size_t i = 0; i < prog.size(); ++i) {
+    ASSERT_TRUE(env.bus.WritePhys(kDramBase + i, 1, prog[i]));
+  }
+
+  const IrBlock block =
+      env.translator.TranslateBlock(env.cpu, env.csrs, env.mmu, kDramBase, nullptr, 0U, false);
+  auto compiled_res = baseline_backend.Compile(block, cache_res.Value());
+  ASSERT_TRUE(compiled_res.IsOk()) << compiled_res.GetStatus().Message();
+  const CompiledTb tb = compiled_res.Value();
+  ASSERT_NE(tb.entry, nullptr);
+
+  const std::array<std::pair<uint64_t, uint64_t>, 5> cases = {{
+      {0ULL, 0ULL},
+      {0xFFFF'FFFF'0000'0000ULL, 0xFFFF'FFFF'FFFF'FFFFULL},
+      {0x8000'0000'0000'0000ULL, 0x8000'0000'0000'0000ULL},
+      {0xFFFF'FFFF'FFFF'FFFFULL, 0x0000'0000'0000'0001ULL},
       {0xD3A7'91F5'4C2E'8B03ULL, 0x9E37'79B9'7F4A'7C15ULL},
   }};
 

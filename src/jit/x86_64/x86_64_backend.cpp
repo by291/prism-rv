@@ -109,8 +109,17 @@ Result<PreparedTb> X86_64Backend::CompileToBuffer(const IrBlock& block) {
   }
   asmjit::x86::Assembler a(&s.code);
 
+  x86_64_detail::X86_64BitmanipCaps caps{};
+  if (!cfg_.force_baseline_bitmanip) {
+    const auto& features = asmjit::CpuInfo::host().features();
+    caps.has_bmi1 = features.has(asmjit::CpuFeatures::X86::kBMI);
+    caps.has_lzcnt = features.has(asmjit::CpuFeatures::X86::kLZCNT);
+    caps.has_popcnt = features.has(asmjit::CpuFeatures::X86::kPOPCNT);
+    caps.has_pclmulqdq = features.has(asmjit::CpuFeatures::X86::kPCLMULQDQ);
+  }
+
   EmitCtx ctx(a, block, s.folding, s.regalloc_result, helpers_, trampoline_.ExitEpilogueAddr(),
-              cfg_.enable_inline_stats, total_frame_bytes, s.inst_labels, s.mem_slow_stubs);
+              cfg_.enable_inline_stats, caps, total_frame_bytes, s.inst_labels, s.mem_slow_stubs);
 
   // TB Entry Budget Check: if signed `exec_budget` (`r13`) is `<= 0`
   // (including negative overshoot from a chained predecessor TB), exit

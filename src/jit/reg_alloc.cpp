@@ -35,7 +35,8 @@ constexpr size_t kNoIntervalIdx = ~size_t{0};
 
 constexpr bool IsShiftOp(IrOp op) noexcept {
   return op == IrOp::SHL || op == IrOp::SHR_U || op == IrOp::SHR_S || op == IrOp::SHL_W ||
-         op == IrOp::SHR_UW || op == IrOp::SHR_SW;
+         op == IrOp::SHR_UW || op == IrOp::SHR_SW || op == IrOp::ROL || op == IrOp::ROR ||
+         op == IrOp::ROL_W || op == IrOp::ROR_W;
 }
 
 constexpr uint64_t PhysRegBit(PhysReg reg) noexcept {

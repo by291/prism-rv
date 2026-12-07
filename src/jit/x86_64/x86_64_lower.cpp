@@ -90,12 +90,179 @@ constexpr bool IrOpPreservesX86_64Flags(IrOp op) noexcept {
     case IrOp::READ_FPR:
     case IrOp::WRITE_FPR:
     case IrOp::READ_PC_PAGE_BASE:
+    case IrOp::SEXT8:
+    case IrOp::SEXT16:
+    case IrOp::ZEXT16:
     case IrOp::SEXT32:
     case IrOp::ZEXT32:
+    case IrOp::REV8:
     case IrOp::FENCE:
       return true;
     default:
       return false;
+  }
+}
+
+// Emits `CPOP` / `CPOP_W` using `popcnt` when supported, or a branchless SWAR
+// popcount fallback on baseline AMD64 hosts (safely spilling `rax` iff `dst`
+// itself is spilled to stack so `r10`/`r11` remain free as SWAR scratches).
+void EmitX86Cpop(EmitCtx& ctx, const IrInst& inst) {
+  x86::Assembler& a = ctx.a;
+  const bool is_w = (inst.op == IrOp::CPOP_W);
+  const x86::Gpq s = ctx.ReadTemp(inst.src1, x86::r10);
+  const x86::Gpq d = ctx.DstReg(inst.dst, x86::r10);
+
+  if (ctx.caps.has_popcnt) {
+    if (is_w) {
+      ctx.Check(a.popcnt(d.r32(), s.r32()), "popcnt32");
+    } else {
+      ctx.Check(a.popcnt(d, s), "popcnt64");
+    }
+    ctx.CommitDst(inst.dst, d);
+    return;
+  }
+
+  // SWAR fallback requires `work` distinct from scratch `r10` and `r11`.
+  const bool spill_rax = (d.id() == x86::r10.id());
+  const x86::Gpq work = spill_rax ? x86::rax : d;
+
+  if (spill_rax) {
+    // Load `s` into `r10` BEFORE `push rax` alters `rsp`.
+    if (s.id() != x86::r10.id()) {
+      ctx.Check(a.mov(x86::r10, s), "mov cpop src");
+    }
+    ctx.Check(a.push(x86::rax), "push rax cpop");
+    if (is_w) {
+      ctx.Check(a.mov(x86::eax, x86::r10d), "mov cpopw work");
+    } else {
+      ctx.Check(a.mov(x86::rax, x86::r10), "mov cpop work");
+    }
+  } else if (is_w) {
+    ctx.Check(a.mov(work.r32(), s.r32()), "mov cpopw zext");
+  } else if (work.id() != s.id()) {
+    ctx.Check(a.mov(work, s), "mov cpop work");
+  }
+
+  // Standard 64-bit SWAR popcount:
+  //   x = x - ((x >> 1) & 0x5555555555555555)
+  //   x = (x & 0x3333333333333333) + ((x >> 2) & 0x3333333333333333)
+  //   x = (x + (x >> 4)) & 0x0f0f0f0f0f0f0f0f
+  //   x = (x * 0x0101010101010101) >> 56
+  ctx.Check(a.mov(x86::r10, work), "swar1 copy");
+  ctx.Check(a.shr(x86::r10, 1), "swar1 shr");
+  ctx.Check(a.mov(x86::r11, 0x5555'5555'5555'5555ULL), "swar1 mask");
+  ctx.Check(a.and_(x86::r10, x86::r11), "swar1 and");
+  ctx.Check(a.sub(work, x86::r10), "swar1 sub");
+
+  ctx.Check(a.mov(x86::r11, 0x3333'3333'3333'3333ULL), "swar2 mask");
+  ctx.Check(a.mov(x86::r10, work), "swar2 copy");
+  ctx.Check(a.and_(work, x86::r11), "swar2 and lo");
+  ctx.Check(a.shr(x86::r10, 2), "swar2 shr");
+  ctx.Check(a.and_(x86::r10, x86::r11), "swar2 and hi");
+  ctx.Check(a.add(work, x86::r10), "swar2 add");
+
+  ctx.Check(a.mov(x86::r10, work), "swar3 copy");
+  ctx.Check(a.shr(x86::r10, 4), "swar3 shr");
+  ctx.Check(a.add(work, x86::r10), "swar3 add");
+  ctx.Check(a.mov(x86::r11, 0x0F0F'0F0F'0F0F'0F0FULL), "swar3 mask");
+  ctx.Check(a.and_(work, x86::r11), "swar3 and");
+
+  ctx.Check(a.mov(x86::r11, 0x0101'0101'0101'0101ULL), "swar4 mul_const");
+  ctx.Check(a.imul(work, x86::r11), "swar4 imul");
+  ctx.Check(a.shr(work, 56), "swar4 shr");
+
+  if (spill_rax) {
+    ctx.Check(a.mov(x86::r10, x86::rax), "mov cpop out");
+    ctx.Check(a.pop(x86::rax), "pop rax cpop");
+    ctx.CommitDst(inst.dst, x86::r10);
+  } else {
+    ctx.CommitDst(inst.dst, work);
+  }
+}
+
+// Emits `CLMUL` / `CLMUL_H` / `CLMUL_R` using `pclmulqdq` when supported, or
+// a counterless 3-register inline shift-xor loop on baseline AMD64 hosts.
+void EmitX86Clmul(EmitCtx& ctx, const IrInst& inst) {
+  x86::Assembler& a = ctx.a;
+  const x86::Gpq a1 = ctx.ReadTemp(inst.src1, x86::r10);
+  const x86::Gpq a2 = ctx.ReadTemp(inst.src2, x86::r11);
+  const x86::Gpq d = ctx.DstReg(inst.dst, x86::r10);
+
+  if (ctx.caps.has_pclmulqdq) {
+    ctx.Check(a.movq(x86::xmm0, a1), "movq clmul a1");
+    ctx.Check(a.movq(x86::xmm1, a2), "movq clmul a2");
+    ctx.Check(a.pclmulqdq(x86::xmm0, x86::xmm1, 0), "pclmulqdq");
+
+    if (inst.op == IrOp::CLMUL) {
+      ctx.Check(a.movq(d, x86::xmm0), "movq clmul lo");
+    } else if (inst.op == IrOp::CLMUL_H) {
+      ctx.Check(a.psrldq(x86::xmm0, 8), "psrldq clmul hi");
+      ctx.Check(a.movq(d, x86::xmm0), "movq clmul hi");
+    } else {
+      // `clmulr(a, b)` equals `(hi << 1) | (lo >> 63)` via `shrd lo, hi, 63`.
+      ctx.Check(a.movq(d, x86::xmm0), "movq clmulr lo");
+      ctx.Check(a.psrldq(x86::xmm0, 8), "psrldq clmulr hi");
+      ctx.Check(a.movq(x86::r11, x86::xmm0), "movq clmulr hi");
+      ctx.Check(a.shrd(d, x86::r11, 63), "shrd clmulr");
+    }
+    ctx.CommitDst(inst.dst, d);
+    return;
+  }
+
+  // Scalar fallback: stage operands into scratch `r10`/`r11` BEFORE any
+  // optional `push rax` (needed only when `dst` itself is spilled to stack).
+  if (a1.id() != x86::r10.id()) {
+    ctx.Check(a.mov(x86::r10, a1), "mov clmul scalar a1");
+  }
+  if (a2.id() != x86::r11.id()) {
+    ctx.Check(a.mov(x86::r11, a2), "mov clmul scalar a2");
+  }
+
+  const bool spill_rax = (d.id() == x86::r10.id());
+  const x86::Gpq acc = spill_rax ? x86::rax : d;
+  if (spill_rax) {
+    ctx.Check(a.push(x86::rax), "push rax clmul");
+  }
+
+  const asmjit::Label loop = a.newLabel();
+  const asmjit::Label skip = a.newLabel();
+  const asmjit::Label done = a.newLabel();
+
+  ctx.Check(a.xor_(acc.r32(), acc.r32()), "xor clmul acc");
+  ctx.Check(a.test(x86::r11, x86::r11), "test clmul b==0");
+  ctx.Check(a.jz(done), "jz clmul b==0");
+
+  if (inst.op == IrOp::CLMUL) {
+    ctx.Check(a.bind(loop), "bind clmul loop");
+    ctx.Check(a.test(x86::r11, 1), "test clmul bit0");
+    ctx.Check(a.jz(skip), "jz clmul skip");
+    ctx.Check(a.xor_(acc, x86::r10), "xor clmul");
+    ctx.Check(a.bind(skip), "bind clmul skip");
+    ctx.Check(a.shl(x86::r10, 1), "shl clmul a");
+    ctx.Check(a.shr(x86::r11, 1), "shr clmul b");
+    ctx.Check(a.jnz(loop), "jnz clmul loop");
+  } else {
+    if (inst.op == IrOp::CLMUL_H) {
+      ctx.Check(a.shr(x86::r10, 1), "shr clmulh pre");
+    }
+    ctx.Check(a.bind(loop), "bind clmulhr loop");
+    // `shl r11, 1` shifts MSB of `b` into CF and sets ZF when remaining bits == 0.
+    ctx.Check(a.shl(x86::r11, 1), "shl clmulhr b");
+    ctx.Check(a.jnc(skip), "jnc clmulhr skip");
+    ctx.Check(a.xor_(acc, x86::r10), "xor clmulhr");
+    ctx.Check(a.bind(skip), "bind clmulhr skip");
+    ctx.Check(a.shr(x86::r10, 1), "shr clmulhr a");
+    ctx.Check(a.test(x86::r11, x86::r11), "test clmulhr b");
+    ctx.Check(a.jnz(loop), "jnz clmulhr loop");
+  }
+
+  ctx.Check(a.bind(done), "bind clmul done");
+  if (spill_rax) {
+    ctx.Check(a.mov(x86::r10, x86::rax), "mov clmul out");
+    ctx.Check(a.pop(x86::rax), "pop rax clmul");
+    ctx.CommitDst(inst.dst, x86::r10);
+  } else {
+    ctx.CommitDst(inst.dst, acc);
   }
 }
 
@@ -278,8 +445,12 @@ void EmitVarShift(EmitCtx& ctx, const IrInst& inst, bool is_w) {
       ctx.Check(a.shl(work.r32(), x86::cl), "shlw cl");
     } else if (inst.op == IrOp::SHR_UW) {
       ctx.Check(a.shr(work.r32(), x86::cl), "shrw cl");
-    } else {
+    } else if (inst.op == IrOp::SHR_SW) {
       ctx.Check(a.sar(work.r32(), x86::cl), "sarw cl");
+    } else if (inst.op == IrOp::ROL_W) {
+      ctx.Check(a.rol(work.r32(), x86::cl), "rolw cl");
+    } else {
+      ctx.Check(a.ror(work.r32(), x86::cl), "rorw cl");
     }
     ctx.Check(a.movsxd(d, work.r32()), "movsxd shiftw");
     ctx.CommitDst(inst.dst, d);
@@ -293,8 +464,12 @@ void EmitVarShift(EmitCtx& ctx, const IrInst& inst, bool is_w) {
     ctx.Check(a.shl(work, x86::cl), "shl cl");
   } else if (inst.op == IrOp::SHR_U) {
     ctx.Check(a.shr(work, x86::cl), "shr cl");
-  } else {
+  } else if (inst.op == IrOp::SHR_S) {
     ctx.Check(a.sar(work, x86::cl), "sar cl");
+  } else if (inst.op == IrOp::ROL) {
+    ctx.Check(a.rol(work, x86::cl), "rol cl");
+  } else {
+    ctx.Check(a.ror(work, x86::cl), "ror cl");
   }
   ctx.CommitDst(inst.dst, work);
 }
@@ -396,6 +571,16 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
     case IrOp::XOR: {
       const x86::Gpq d = ctx.DstReg(inst.dst, x86::r10);
 
+      // Fused shifted-add (`Zba` `sh{1,2,3}add[.uw]` and scaled RV64I indexing).
+      if (inst.op == IrOp::ADD && ctx.folding.shifted_add[idx].shift != 0U) {
+        const ShiftedAddFusion& f = ctx.folding.shifted_add[idx];
+        const x86::Gpq base_reg = ctx.ReadTemp(f.base, x86::r10);
+        const x86::Gpq scaled_reg = ctx.ReadTemp(f.scaled, x86::r11);
+        ctx.Check(a.lea(d, x86::ptr(base_reg, scaled_reg, f.shift)), "lea shifted_add");
+        ctx.CommitDst(inst.dst, d);
+        return;
+      }
+
       if (fold != FoldSlot::NONE) {
         const IrTemp var_temp = (fold == FoldSlot::SRC2) ? inst.src1 : inst.src2;
         const IrTemp imm_temp = (fold == FoldSlot::SRC2) ? inst.src2 : inst.src1;
@@ -488,7 +673,9 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
 
     case IrOp::SHL:
     case IrOp::SHR_U:
-    case IrOp::SHR_S: {
+    case IrOp::SHR_S:
+    case IrOp::ROL:
+    case IrOp::ROR: {
       if (fold == FoldSlot::SRC2) {
         const uint32_t shamt = static_cast<uint32_t>(ctx.folding.const_val[inst.src2] & 63ULL);
         const x86::Gpq a1 = ctx.ReadTemp(inst.src1, x86::r10);
@@ -501,8 +688,12 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
             ctx.Check(a.shl(d, shamt), "shl imm");
           } else if (inst.op == IrOp::SHR_U) {
             ctx.Check(a.shr(d, shamt), "shr imm");
-          } else {
+          } else if (inst.op == IrOp::SHR_S) {
             ctx.Check(a.sar(d, shamt), "sar imm");
+          } else if (inst.op == IrOp::ROL) {
+            ctx.Check(a.rol(d, shamt), "rol imm");
+          } else {
+            ctx.Check(a.ror(d, shamt), "ror imm");
           }
         }
         ctx.CommitDst(inst.dst, d);
@@ -631,7 +822,9 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
 
     case IrOp::SHL_W:
     case IrOp::SHR_UW:
-    case IrOp::SHR_SW: {
+    case IrOp::SHR_SW:
+    case IrOp::ROL_W:
+    case IrOp::ROR_W: {
       if (fold == FoldSlot::SRC2) {
         const uint32_t shamt = static_cast<uint32_t>(ctx.folding.const_val[inst.src2] & 31ULL);
         const x86::Gpq a1 = ctx.ReadTemp(inst.src1, x86::r10);
@@ -646,8 +839,12 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
             ctx.Check(a.shl(d.r32(), shamt), "shlw imm");
           } else if (inst.op == IrOp::SHR_UW) {
             ctx.Check(a.shr(d.r32(), shamt), "shrw imm");
-          } else {
+          } else if (inst.op == IrOp::SHR_SW) {
             ctx.Check(a.sar(d.r32(), shamt), "sarw imm");
+          } else if (inst.op == IrOp::ROL_W) {
+            ctx.Check(a.rol(d.r32(), shamt), "rolw imm");
+          } else {
+            ctx.Check(a.ror(d.r32(), shamt), "rorw imm");
           }
           ctx.Check(a.movsxd(d, d.r32()), "movsxd shiftw_imm");
         }
@@ -658,6 +855,209 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
       EmitVarShift(ctx, inst, /*is_w=*/true);
       return;
     }
+
+    case IrOp::SEXT8: {
+      const x86::Gpq s = ctx.ReadTemp(inst.src1, x86::r10);
+      const x86::Gpq d = ctx.DstReg(inst.dst, x86::r10);
+      ctx.Check(a.movsx(d, s.r8Lo()), "movsx sext8");
+      ctx.CommitDst(inst.dst, d);
+      return;
+    }
+
+    case IrOp::SEXT16: {
+      const x86::Gpq s = ctx.ReadTemp(inst.src1, x86::r10);
+      const x86::Gpq d = ctx.DstReg(inst.dst, x86::r10);
+      ctx.Check(a.movsx(d, s.r16()), "movsx sext16");
+      ctx.CommitDst(inst.dst, d);
+      return;
+    }
+
+    case IrOp::ZEXT16: {
+      const x86::Gpq s = ctx.ReadTemp(inst.src1, x86::r10);
+      const x86::Gpq d = ctx.DstReg(inst.dst, x86::r10);
+      ctx.Check(a.movzx(d.r32(), s.r16()), "movzx zext16");
+      ctx.CommitDst(inst.dst, d);
+      return;
+    }
+
+    case IrOp::ANDN: {
+      const x86::Gpq a1 = ctx.ReadTemp(inst.src1, x86::r10);
+      const x86::Gpq a2 = ctx.ReadTemp(inst.src2, x86::r11);
+      const x86::Gpq d = ctx.DstReg(inst.dst, x86::r10);
+      if (ctx.caps.has_bmi1) {
+        // BMI1 `andn dst, src1, src2` computes `(~src1) & src2`.
+        ctx.Check(a.andn(d, a2, a1), "andn bmi1");
+        ctx.CommitDst(inst.dst, d);
+        return;
+      }
+      const x86::Gpq work = (d.id() == a2.id() && d.id() != a1.id()) ? x86::r10 : d;
+      if (a2.id() != x86::r11.id()) {
+        ctx.Check(a.mov(x86::r11, a2), "mov andn rhs");
+      }
+      ctx.Check(a.not_(x86::r11), "not andn rhs");
+      if (work.id() != a1.id()) {
+        ctx.Check(a.mov(work, a1), "mov andn lhs");
+      }
+      ctx.Check(a.and_(work, x86::r11), "and andn");
+      ctx.CommitDst(inst.dst, work);
+      return;
+    }
+
+    case IrOp::ORN: {
+      const x86::Gpq a1 = ctx.ReadTemp(inst.src1, x86::r10);
+      const x86::Gpq a2 = ctx.ReadTemp(inst.src2, x86::r11);
+      const x86::Gpq d = ctx.DstReg(inst.dst, x86::r10);
+      const x86::Gpq work = (d.id() == a2.id() && d.id() != a1.id()) ? x86::r10 : d;
+      if (a2.id() != x86::r11.id()) {
+        ctx.Check(a.mov(x86::r11, a2), "mov orn rhs");
+      }
+      ctx.Check(a.not_(x86::r11), "not orn rhs");
+      if (work.id() != a1.id()) {
+        ctx.Check(a.mov(work, a1), "mov orn lhs");
+      }
+      ctx.Check(a.or_(work, x86::r11), "or orn");
+      ctx.CommitDst(inst.dst, work);
+      return;
+    }
+
+    case IrOp::XNOR: {
+      const x86::Gpq a1 = ctx.ReadTemp(inst.src1, x86::r10);
+      const x86::Gpq a2 = ctx.ReadTemp(inst.src2, x86::r11);
+      const x86::Gpq d = ctx.DstReg(inst.dst, x86::r10);
+      x86::Gpq rhs = a2;
+      if (d.id() == a2.id()) {
+        rhs = a1;
+      } else if (d.id() != a1.id()) {
+        ctx.Check(a.mov(d, a1), "mov xnor lhs");
+      }
+      ctx.Check(a.xor_(d, rhs), "xor xnor");
+      ctx.Check(a.not_(d), "not xnor");
+      ctx.CommitDst(inst.dst, d);
+      return;
+    }
+
+    case IrOp::MIN:
+    case IrOp::MIN_U:
+    case IrOp::MAX:
+    case IrOp::MAX_U: {
+      const x86::Gpq a1 = ctx.ReadTemp(inst.src1, x86::r10);
+      const x86::Gpq a2 = ctx.ReadTemp(inst.src2, x86::r11);
+      const x86::Gpq d = ctx.DstReg(inst.dst, x86::r10);
+      const x86::Gpq work = (d.id() == a2.id() && d.id() != a1.id()) ? x86::r10 : d;
+      if (work.id() != a1.id()) {
+        ctx.Check(a.mov(work, a1), "mov minmax lhs");
+      }
+      ctx.Check(a.cmp(work, a2), "cmp minmax");
+      if (inst.op == IrOp::MIN) {
+        ctx.Check(a.cmovg(work, a2), "cmovg min");
+      } else if (inst.op == IrOp::MIN_U) {
+        ctx.Check(a.cmova(work, a2), "cmova minu");
+      } else if (inst.op == IrOp::MAX) {
+        ctx.Check(a.cmovl(work, a2), "cmovl max");
+      } else {
+        ctx.Check(a.cmovb(work, a2), "cmovb maxu");
+      }
+      ctx.CommitDst(inst.dst, work);
+      return;
+    }
+
+    case IrOp::CLZ: {
+      const x86::Gpq s = ctx.ReadTemp(inst.src1, x86::r10);
+      const x86::Gpq d = ctx.DstReg(inst.dst, x86::r10);
+      if (ctx.caps.has_lzcnt) {
+        ctx.Check(a.lzcnt(d, s), "lzcnt64");
+      } else {
+        // Branchless baseline AMD64: `bsr` sets ZF when `s == 0`; `127 ^ 63 == 64`.
+        ctx.Check(a.bsr(d, s), "bsr clz64");
+        ctx.Check(a.mov(x86::r11.r32(), 127), "mov clz64 zero_sentinel");
+        ctx.Check(a.cmovz(d, x86::r11), "cmovz clz64");
+        ctx.Check(a.xor_(d.r32(), 63), "xor clz64");
+      }
+      ctx.CommitDst(inst.dst, d);
+      return;
+    }
+
+    case IrOp::CLZ_W: {
+      const x86::Gpq s = ctx.ReadTemp(inst.src1, x86::r10);
+      const x86::Gpq d = ctx.DstReg(inst.dst, x86::r10);
+      if (ctx.caps.has_lzcnt) {
+        ctx.Check(a.lzcnt(d.r32(), s.r32()), "lzcnt32");
+      } else {
+        // Branchless baseline AMD64: `bsr` sets ZF when `s32 == 0`; `63 ^ 31 == 32`.
+        ctx.Check(a.bsr(d.r32(), s.r32()), "bsr clz32");
+        ctx.Check(a.mov(x86::r11.r32(), 63), "mov clz32 zero_sentinel");
+        ctx.Check(a.cmovz(d.r32(), x86::r11.r32()), "cmovz clz32");
+        ctx.Check(a.xor_(d.r32(), 31), "xor clz32");
+      }
+      ctx.CommitDst(inst.dst, d);
+      return;
+    }
+
+    case IrOp::CTZ: {
+      const x86::Gpq s = ctx.ReadTemp(inst.src1, x86::r10);
+      const x86::Gpq d = ctx.DstReg(inst.dst, x86::r10);
+      if (ctx.caps.has_bmi1) {
+        ctx.Check(a.tzcnt(d, s), "tzcnt64");
+      } else {
+        ctx.Check(a.bsf(d, s), "bsf ctz64");
+        ctx.Check(a.mov(x86::r11.r32(), 64), "mov ctz64 zero");
+        ctx.Check(a.cmovz(d, x86::r11), "cmovz ctz64");
+      }
+      ctx.CommitDst(inst.dst, d);
+      return;
+    }
+
+    case IrOp::CTZ_W: {
+      const x86::Gpq s = ctx.ReadTemp(inst.src1, x86::r10);
+      const x86::Gpq d = ctx.DstReg(inst.dst, x86::r10);
+      if (ctx.caps.has_bmi1) {
+        ctx.Check(a.tzcnt(d.r32(), s.r32()), "tzcnt32");
+      } else {
+        ctx.Check(a.bsf(d.r32(), s.r32()), "bsf ctz32");
+        ctx.Check(a.mov(x86::r11.r32(), 32), "mov ctz32 zero");
+        ctx.Check(a.cmovz(d.r32(), x86::r11.r32()), "cmovz ctz32");
+      }
+      ctx.CommitDst(inst.dst, d);
+      return;
+    }
+
+    case IrOp::CPOP:
+    case IrOp::CPOP_W:
+      EmitX86Cpop(ctx, inst);
+      return;
+
+    case IrOp::REV8: {
+      const x86::Gpq s = ctx.ReadTemp(inst.src1, x86::r10);
+      const x86::Gpq d = ctx.DstReg(inst.dst, x86::r10);
+      if (d.id() != s.id()) {
+        ctx.Check(a.mov(d, s), "mov rev8");
+      }
+      ctx.Check(a.bswap(d), "bswap rev8");
+      ctx.CommitDst(inst.dst, d);
+      return;
+    }
+
+    case IrOp::ORC_B: {
+      // Baseline SSE2 (mandatory on all x86_64): `pcmpeqb(x, 0)` maps zero bytes
+      // to `0xFF` and non-zero bytes to `0x00`; inverting via `pxor` with all-1s
+      // yields exact RV64 `orc.b` semantics in 6 instructions.
+      const x86::Gpq s = ctx.ReadTemp(inst.src1, x86::r10);
+      const x86::Gpq d = ctx.DstReg(inst.dst, x86::r10);
+      ctx.Check(a.movq(x86::xmm0, s), "movq orcb in");
+      ctx.Check(a.pxor(x86::xmm1, x86::xmm1), "pxor orcb zero");
+      ctx.Check(a.pcmpeqb(x86::xmm0, x86::xmm1), "pcmpeqb orcb");
+      ctx.Check(a.pcmpeqb(x86::xmm1, x86::xmm1), "pcmpeqb orcb ones");
+      ctx.Check(a.pxor(x86::xmm0, x86::xmm1), "pxor orcb invert");
+      ctx.Check(a.movq(d, x86::xmm0), "movq orcb out");
+      ctx.CommitDst(inst.dst, d);
+      return;
+    }
+
+    case IrOp::CLMUL:
+    case IrOp::CLMUL_H:
+    case IrOp::CLMUL_R:
+      EmitX86Clmul(ctx, inst);
+      return;
 
     case IrOp::SEXT32: {
       const x86::Gpq s = ctx.ReadTemp(inst.src1, x86::r10);
@@ -889,13 +1289,6 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
 
     case IrOp::COUNT:
       return;
-
-    default:
-      if (ctx.error.IsOk()) {
-        ctx.error = Status::Errorf(ErrorCode::UNIMPLEMENTED,
-                                   "X86_64Backend: unhandled IR opcode '{}'", IrOpName(inst.op));
-      }
-      return;
   }
 }
 
@@ -911,10 +1304,13 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
     ctx.live_flags.Clear();
   }
 
-  // Elided `CONST_I64` definitions and pure dead-destination instructions emit
-  // zero machine instructions, leaving live EFLAGS completely untouched.
+  // Elided `CONST_I64` definitions, fused `SHL(x, 1..3)`, and pure dead
+  // instructions emit zero machine instructions, leaving live EFLAGS untouched.
   if (inst.op == IrOp::CONST_I64 && inst.dst < ctx.folding.elided_temps.size() &&
       ctx.folding.elided_temps[inst.dst] != 0U) {
+    return;
+  }
+  if (ctx.folding.elided_shl[idx] != 0U) {
     return;
   }
   if (inst.dst != kInvalidTemp && inst.op != IrOp::GUEST_LOAD && inst.op != IrOp::CALL_HELPER &&

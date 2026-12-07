@@ -31,6 +31,8 @@ void AnalyzeX86_64Folding(const IrBlock& block, X86_64FoldingPlan& plan) {
   plan.is_const.assign(block.temp_count, 0U);
   plan.const_val.resize(block.temp_count);
   plan.fold_slot.assign(block.insts.size(), FoldSlot::NONE);
+  plan.elided_shl.assign(block.insts.size(), 0U);
+  plan.shifted_add.assign(block.insts.size(), ShiftedAddFusion{});
   plan.is_branch_target.assign(block.insts.size(), 0U);
 
   if (block.temp_count == 0U || block.insts.empty()) {
@@ -115,8 +117,12 @@ void AnalyzeX86_64Folding(const IrBlock& block, X86_64FoldingPlan& plan) {
       case IrOp::SHL_W:
       case IrOp::SHR_UW:
       case IrOp::SHR_SW:
-        // Immediate shifts always encode into `shl/shr/sar reg, imm8` without
-        // needing `CL` (`RCX`).
+      case IrOp::ROL:
+      case IrOp::ROR:
+      case IrOp::ROL_W:
+      case IrOp::ROR_W:
+        // Immediate shifts and rotates encode into `shl/shr/sar/rol/ror reg, imm8`
+        // without needing `CL` (`RCX`).
         if (c2) {
           chosen = FoldSlot::SRC2;
         }
@@ -147,6 +153,46 @@ void AnalyzeX86_64Folding(const IrBlock& block, X86_64FoldingPlan& plan) {
     } else if (chosen == FoldSlot::SRC2) {
       ++folded_use_count[inst.src2];
     }
+  }
+
+  // Pass 2b: fuse adjacent single-use `SHL(x, 1..3)` + `ADD(shl_dst, y)` into
+  // a single `lea d, [y + x * {2,4,8}]` instruction (`Zba` `sh{1,2,3}add` and
+  // scaled array indexing). Adjacency (`i + 1`) and non-branch-target guarantee
+  // `x`'s `RegAlloc` register stays valid across the elided `SHL`.
+  for (size_t i = 0; i + 1U < block.insts.size(); ++i) {
+    const IrInst& shl_inst = block.insts[i];
+    const IrInst& add_inst = block.insts[i + 1U];
+    if (shl_inst.op != IrOp::SHL || add_inst.op != IrOp::ADD) {
+      continue;
+    }
+    if (plan.is_branch_target[i + 1U] != 0U || plan.fold_slot[i] != FoldSlot::SRC2 ||
+        plan.fold_slot[i + 1U] != FoldSlot::NONE) {
+      continue;
+    }
+    if (shl_inst.dst == kInvalidTemp || use_count[shl_inst.dst] != 1U || is_const(shl_inst.src1)) {
+      continue;
+    }
+
+    const uint64_t shamt = plan.const_val[shl_inst.src2] & 63ULL;
+    if (shamt < 1ULL || shamt > 3ULL) {
+      continue;
+    }
+
+    IrTemp base_temp = kInvalidTemp;
+    if (add_inst.src1 == shl_inst.dst && add_inst.src2 != shl_inst.dst) {
+      base_temp = add_inst.src2;
+    } else if (add_inst.src2 == shl_inst.dst && add_inst.src1 != shl_inst.dst) {
+      base_temp = add_inst.src1;
+    } else {
+      continue;
+    }
+
+    plan.elided_shl[i] = 1U;
+    plan.shifted_add[i + 1U] = ShiftedAddFusion{
+        .base = base_temp,
+        .scaled = shl_inst.src1,
+        .shift = static_cast<uint8_t>(shamt),
+    };
   }
 
   // Pass 3: elide every `CONST_I64` whose uses are 100% folded (plus dead
