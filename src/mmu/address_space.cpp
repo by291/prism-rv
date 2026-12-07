@@ -260,4 +260,18 @@ void AddressSpace::ClearAllCodePages(uint32_t hart_id) {
   }
 }
 
+void AddressSpace::ClearDram() {
+  if (!dram_.empty()) {
+    std::fill(dram_.begin(), dram_.end(), uint8_t{0});
+  }
+
+  if (code_page_harts_) {
+    for (size_t i = 0; i < num_pages_; ++i) {
+      if (code_page_harts_[i].load(std::memory_order_relaxed) != 0U) {
+        code_page_harts_[i].store(0U, std::memory_order_release);
+      }
+    }
+  }
+}
+
 }  // namespace prism

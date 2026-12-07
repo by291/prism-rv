@@ -7,10 +7,10 @@
 // Implements the QEMU `virt` platform `sifive_test` MMIO finisher mapped at
 // `0x0010_0000` (4 KiB):
 //   - Reading any offset returns `0`.
-//   - Writing to offset `0` triggers clean emulator shutdown or reset:
-//       * `0x5555` (`kFinisherPass`)              -> exit code `0`
-//       * `0x7777` (`kFinisherReset`)             -> exit code `0`
-//       * `(code << 16) | 0x3333` (`kFinisherFail`) -> exit code `code` (or `1` if 0)
+//   - Writing to offset `0` triggers clean emulator shutdown or warm reboot:
+//       * `0x5555` (`kFinisherPass`)              -> `on_poweroff(0)`
+//       * `0x7777` (`kFinisherReset`)             -> `on_reset()` (falls back to `on_poweroff(0)`)
+//       * `(code << 16) | 0x3333` (`kFinisherFail`) -> `on_poweroff(code ? code : 1)`
 //
 // Providing `sifive_test` allows identical freestanding RISC-V kernels and
 // benchmarks (and future Linux `poweroff`) to exit cleanly under both
@@ -36,8 +36,9 @@ class SifiveTest final : public Device {
   static constexpr uint32_t kFinisherReset = virt_map::kSifiveFinisherReset;
 
   using PoweroffCallback = std::function<void(int exit_code)>;
+  using ResetCallback = std::function<void()>;
 
-  explicit SifiveTest(PoweroffCallback on_poweroff = {});
+  explicit SifiveTest(PoweroffCallback on_poweroff = {}, ResetCallback on_reset = {});
 
   uint64_t Read(uint64_t offset, uint8_t size) override;
   void Write(uint64_t offset, uint8_t size, uint64_t value) override;
@@ -45,6 +46,7 @@ class SifiveTest final : public Device {
 
  private:
   PoweroffCallback on_poweroff_;  // Notifies `Machine` to halt with the decoded exit code.
+  ResetCallback on_reset_;        // Notifies `Machine` to perform a warm reboot on `0x7777`.
 };
 
 }  // namespace prism

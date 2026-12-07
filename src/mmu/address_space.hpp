@@ -106,6 +106,10 @@ class AddressSpace {
   // flushing that hart's entire JIT translation-block cache).
   void ClearAllCodePages(uint32_t hart_id = 0U);
 
+  // Zero-fills all guest DRAM bytes and clears every hart's code-page tracking
+  // bit across DRAM (used during warm reboot before reloading boot images).
+  void ClearDram();
+
   uint64_t DramBase() const noexcept { return dram_base_; }
   size_t DramSize() const noexcept { return dram_.size(); }
 

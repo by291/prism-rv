@@ -8,7 +8,8 @@
 
 namespace prism {
 
-SifiveTest::SifiveTest(PoweroffCallback on_poweroff) : on_poweroff_(std::move(on_poweroff)) {}
+SifiveTest::SifiveTest(PoweroffCallback on_poweroff, ResetCallback on_reset)
+    : on_poweroff_(std::move(on_poweroff)), on_reset_(std::move(on_reset)) {}
 
 uint64_t SifiveTest::Read(uint64_t /*offset*/, uint8_t /*size*/) {
   return 0ULL;
@@ -22,8 +23,17 @@ void SifiveTest::Write(uint64_t offset, uint8_t /*size*/, uint64_t value) {
   const uint32_t cmd = static_cast<uint32_t>(value & 0xFFFFULL);
   const uint32_t code = static_cast<uint32_t>((value >> 16) & 0xFFFFULL);
 
-  if (cmd == kFinisherPass || cmd == kFinisherReset) {
+  if (cmd == kFinisherPass) {
     if (on_poweroff_) {
+      on_poweroff_(0);
+    }
+    return;
+  }
+
+  if (cmd == kFinisherReset) {
+    if (on_reset_) {
+      on_reset_();
+    } else if (on_poweroff_) {
       on_poweroff_(0);
     }
     return;
@@ -37,7 +47,7 @@ void SifiveTest::Write(uint64_t offset, uint8_t /*size*/, uint64_t value) {
 }
 
 void SifiveTest::Reset() {
-  // SiFive Test Finisher is stateless; poweroff callback wiring is preserved.
+  // SiFive Test Finisher is stateless; poweroff and reset callback wiring is preserved.
 }
 
 }  // namespace prism

@@ -49,6 +49,8 @@ int main(int argc, char** argv) {
                  "Console input routing: auto (UART -> VirtIO-console), uart, or virtio")
       ->default_val("auto")
       ->check(CLI::IsMember({"auto", "uart", "virtio"}));
+  app.add_flag("--no-reboot", cfg.no_reboot,
+               "Exit cleanly on guest reboot (SiFive Test reset) instead of warm rebooting");
   app.add_flag("--htif", cfg.enable_htif, "Enable HTIF tohost exit handling for riscv-tests");
   app.add_flag("--dump-ir", cfg.dump_ir, "Dump translated flat IR blocks to stderr");
   app.add_flag("--dump-asm", cfg.dump_asm, "Dump compiled ARM64 machine code to stderr");

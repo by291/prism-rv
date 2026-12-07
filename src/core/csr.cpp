@@ -208,8 +208,19 @@ bool CanAccessFpCsr(const CsrBank& bank, const CpuState&) noexcept {
 
 CsrBank::CsrBank(const IsaConfig& isa) : isa_(isa), misa_(isa.MisaValue()) {
   index_by_addr_.fill(-1);
+  Reset();
 
-  // Initialize RV64 `UXL = 2` and `SXL = 2` in `mstatus` for supported modes.
+  RegisterUnprivilegedCsrs();
+  if (isa_.HasSupervisor()) {
+    RegisterSupervisorCsrs();
+  }
+  RegisterMachineCsrs();
+}
+
+void CsrBank::Reset() noexcept {
+  // Restore RV64 `UXL = 2` and `SXL = 2` in `mstatus` for implemented modes
+  // while clearing all dynamic privilege, interrupt, trap, and PMP state.
+  mstatus_ = 0ULL;
   if (isa_.HasUser()) {
     mstatus_ |= uint64_t{2} << csr::kMstatusUxlShift;
   }
@@ -217,11 +228,32 @@ CsrBank::CsrBank(const IsaConfig& isa) : isa_(isa), misa_(isa.MisaValue()) {
     mstatus_ |= uint64_t{2} << csr::kMstatusSxlShift;
   }
 
-  RegisterUnprivilegedCsrs();
-  if (isa_.HasSupervisor()) {
-    RegisterSupervisorCsrs();
-  }
-  RegisterMachineCsrs();
+  medeleg_ = 0ULL;
+  mideleg_ = 0ULL;
+  mie_ = 0ULL;
+  mtvec_ = 0ULL;
+  mcounteren_ = 0ULL;
+  menvcfg_ = 0ULL;
+  mscratch_ = 0ULL;
+  mepc_ = 0ULL;
+  mcause_ = 0ULL;
+  mtval_ = 0ULL;
+  mip_ = 0ULL;
+  hw_irq_pending_ = 0ULL;
+  mcycle_offset_ = 0ULL;
+
+  stvec_ = 0ULL;
+  scounteren_ = 0ULL;
+  sscratch_ = 0ULL;
+  sepc_ = 0ULL;
+  scause_ = 0ULL;
+  stval_ = 0ULL;
+  stimecmp_ = 0ULL;
+  satp_ = 0ULL;
+
+  pmpcfg0_ = 0ULL;
+  pmpcfg2_ = 0ULL;
+  pmpaddr_.fill(0ULL);
 }
 
 Status CsrBank::RegisterCsr(CsrDescriptor desc) {

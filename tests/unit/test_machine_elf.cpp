@@ -1287,4 +1287,155 @@ TEST(MachineElfTest, SingleHartWfiWakesImmediatelyOnAsyncUartIrq) {
   }
 }
 
+TEST(MachineElfTest, WarmRebootReloadsGuestAndRespectsNoRebootAndMaxInsns) {
+  TempElfFile elf_file("warm_reboot");
+
+  // Bare-metal RV64 program at `0x8000_0000`:
+  //   1. Assert `mscratch == 0` and DRAM scratch word at `0x8001_0000` == 0
+  //      (verifying CSR and DRAM reset on every warm reboot); fail with code 1
+  //      on `SifiveTest` if any stale state survived.
+  //   2. Dirty both `mscratch` (`0x5A`) and DRAM scratch (`0x5A`).
+  //   3. Transmit `'B'` on UART0 (`0x1000_0000`). The host test callback counts
+  //      boots and pushes `'S'` into UART RX on the target boot.
+  //   4. Read UART LSR (`0x1000_0005`) bit 0 (`DR`):
+  //        - `DR == 0`: write `0x7777` (`kSifiveFinisherReset`) to `0x0010_0000`
+  //        - `DR == 1`: write `0x5555` (`kSifiveFinisherPass`)  to `0x0010_0000`
+  constexpr Addr kScratchAddr = kDramBase + 0x10000ULL;
+  auto patch_u32 = [](std::vector<uint8_t>& buf, size_t offset, uint32_t v) {
+    buf[offset + 0] = static_cast<uint8_t>(v & 0xFFU);
+    buf[offset + 1] = static_cast<uint8_t>((v >> 8) & 0xFFU);
+    buf[offset + 2] = static_cast<uint8_t>((v >> 16) & 0xFFU);
+    buf[offset + 3] = static_cast<uint8_t>((v >> 24) & 0xFFU);
+  };
+
+  std::vector<uint8_t> code;
+  // Check `mscratch == 0`.
+  PushU32(code, EncodeCsrrs(5, prism::csr::kMscratch, 0));
+  const size_t bne_csr_fail_pos = code.size();
+  PushU32(code, 0U);  // Placeholder: `bne x5, x0, fail`
+
+  // Check DRAM[0x8001_0000] == 0.
+  EmitLoadU32Addr(code, 6, static_cast<uint32_t>(kScratchAddr));
+  PushU32(code, EncodeLw(0, 6, 5));
+  const size_t bne_dram_fail_pos = code.size();
+  PushU32(code, 0U);  // Placeholder: `bne x5, x0, fail`
+
+  // Dirty both `mscratch` and DRAM[0x8001_0000] before rebooting.
+  PushU32(code, EncodeAddi(0x5A, 0, 5));
+  PushU32(code, EncodeCsrrw(0, prism::csr::kMscratch, 5));
+  PushU32(code, EncodeSw(0, 5, 6));
+
+  // Emit boot marker `'B'` to UART0 THR and poll LSR.DR (`0x1000_0005` bit 0).
+  PushU32(code, EncodeLui(static_cast<uint32_t>(kUartBase >> 12), 7));
+  PushU32(code, EncodeAddi('B', 0, 5));
+  PushU32(code, EncodeSb(0, 5, 7));
+  PushU32(code, EncodeLbu(5, 7, 5));           // x5 = UART LSR
+  PushU32(code, EncodeI(1, 5, 7U, 5, 0x13U));  // andi x5, x5, 1 (`LSR.DR`)
+
+  // Prepare SiFive Test base (`0x0010_0000`).
+  PushU32(code, EncodeLui(0x00100U, 8));
+  const size_t bne_pass_pos = code.size();
+  PushU32(code, 0U);  // Placeholder: `bne x5, x0, do_pass`
+
+  // Warm reboot path: write `0x7777` (`kSifiveFinisherReset`).
+  PushU32(code, EncodeLui(0x7U, 9));
+  PushU32(code, EncodeAddi(0x777, 9, 9));
+  PushU32(code, EncodeSw(0, 9, 8));
+  PushU32(code, EncodeJal(0, 0));
+
+  // Clean poweroff path (`do_pass`): write `0x5555` (`kSifiveFinisherPass`).
+  const size_t pass_label = code.size();
+  PushU32(code, EncodeLui(0x5U, 9));
+  PushU32(code, EncodeAddi(0x555, 9, 9));
+  PushU32(code, EncodeSw(0, 9, 8));
+  PushU32(code, EncodeJal(0, 0));
+
+  // Failure path (`fail`): write `(1 << 16) | 0x3333` (`kSifiveFinisherFail`).
+  const size_t fail_label = code.size();
+  PushU32(code, EncodeLui(0x13U, 9));
+  PushU32(code, EncodeAddi(0x333, 9, 9));
+  PushU32(code, EncodeSw(0, 9, 8));
+  PushU32(code, EncodeJal(0, 0));
+
+  patch_u32(code, bne_csr_fail_pos,
+            EncodeB(static_cast<int32_t>(fail_label - bne_csr_fail_pos), 0, 5, 1U, 0x63U));
+  patch_u32(code, bne_dram_fail_pos,
+            EncodeB(static_cast<int32_t>(fail_label - bne_dram_fail_pos), 0, 5, 1U, 0x63U));
+  patch_u32(code, bne_pass_pos,
+            EncodeB(static_cast<int32_t>(pass_label - bne_pass_pos), 0, 5, 1U, 0x63U));
+
+  WriteRv64Elf(elf_file.path, kDramBase, kDramBase, kDramBase, code);
+
+  for (const auto mode : SupportedExecModes()) {
+    // 1. Default warm reboot: boots twice with clean DRAM & CSRs, then powers off cleanly.
+    {
+      std::string tx_log;
+      Machine* raw_machine = nullptr;
+
+      MachineConfig cfg;
+      cfg.kernel_path = elf_file.path.string();
+      cfg.ram_mb = 4;
+      cfg.exec_mode = mode;
+      cfg.enable_stdin = false;
+      cfg.no_reboot = false;
+      cfg.uart_tx_callback = [&](uint8_t b) {
+        tx_log.push_back(static_cast<char>(b));
+        if (tx_log.size() == 2U && raw_machine != nullptr) {
+          raw_machine->Uart().PushRxByte('S');
+        }
+      };
+
+      auto machine_res = Machine::Create(cfg);
+      ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
+      raw_machine = machine_res.Value().get();
+
+      const auto rc = raw_machine->Run();
+      ASSERT_TRUE(rc.IsOk()) << rc.GetStatus().Message();
+      EXPECT_EQ(rc.Value(), 0);
+      EXPECT_EQ(tx_log, "BB");
+      EXPECT_GT(raw_machine->Stats().guest_insns, 20ULL);
+    }
+
+    // 2. `--no-reboot`: exits cleanly with code 0 on the very first `0x7777` write.
+    {
+      std::string tx_log;
+      MachineConfig cfg;
+      cfg.kernel_path = elf_file.path.string();
+      cfg.ram_mb = 4;
+      cfg.exec_mode = mode;
+      cfg.enable_stdin = false;
+      cfg.no_reboot = true;
+      cfg.uart_tx_callback = [&](uint8_t b) { tx_log.push_back(static_cast<char>(b)); };
+
+      auto machine_res = Machine::Create(cfg);
+      ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
+      const auto rc = machine_res.Value()->Run();
+      ASSERT_TRUE(rc.IsOk()) << rc.GetStatus().Message();
+      EXPECT_EQ(rc.Value(), 0);
+      EXPECT_EQ(tx_log, "B");
+    }
+
+    // 3. Infinite reboot loop terminates cleanly under `--max-insns`.
+    {
+      std::string tx_log;
+      MachineConfig cfg;
+      cfg.kernel_path = elf_file.path.string();
+      cfg.ram_mb = 4;
+      cfg.exec_mode = mode;
+      cfg.enable_stdin = false;
+      cfg.no_reboot = false;
+      cfg.max_insns = 200ULL;
+      cfg.uart_tx_callback = [&](uint8_t b) { tx_log.push_back(static_cast<char>(b)); };
+
+      auto machine_res = Machine::Create(cfg);
+      ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
+      const auto rc = machine_res.Value()->Run();
+      ASSERT_TRUE(rc.IsOk()) << rc.GetStatus().Message();
+      EXPECT_EQ(rc.Value(), 0);
+      EXPECT_GE(tx_log.size(), 2U);
+      EXPECT_GE(machine_res.Value()->Stats().guest_insns, 200ULL);
+    }
+  }
+}
+
 }  // namespace

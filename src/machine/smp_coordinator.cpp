@@ -63,9 +63,14 @@ SmpCoordinator::SmpCoordinator(VirtBoard& board, const IsaConfig& isa,
 }
 
 void SmpCoordinator::ResetRunState() {
-  stop_requested_.store(false, std::memory_order_release);
-  final_exit_code_.store(0, std::memory_order_release);
+  PrepareForReboot();
   total_guest_insns_.store(0, std::memory_order_relaxed);
+}
+
+void SmpCoordinator::PrepareForReboot() {
+  stop_requested_.store(false, std::memory_order_release);
+  reboot_requested_.store(false, std::memory_order_release);
+  final_exit_code_.store(0, std::memory_order_release);
   has_worker_error_.store(false, std::memory_order_release);
   worker_error_ = Status::Ok();
   sleeping_harts_ = 0;
@@ -80,6 +85,14 @@ void SmpCoordinator::RequestStop(int exit_code) {
 
   // Wake any hart (single-hart or SMP) parked inside `HandleWfiIdle`.
   NotifyWakeAll();
+}
+
+void SmpCoordinator::RequestReboot() {
+  // Publish `reboot_requested_` before asserting `stop_requested_` so any hart
+  // or outer orchestration check that sees `StopRequested()` immediately sees
+  // the reboot intent.
+  reboot_requested_.store(true, std::memory_order_release);
+  RequestStop(0);
 }
 
 bool SmpCoordinator::ShouldStop() const noexcept {

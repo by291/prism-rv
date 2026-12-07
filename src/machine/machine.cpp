@@ -116,6 +116,15 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
       raw->smp_->RequestStop(exit_code);
     }
   };
+  board_cfg.on_reset = [raw = machine.get()]() {
+    if (raw->smp_ != nullptr) {
+      if (raw->cfg_.no_reboot) {
+        raw->smp_->RequestStop(0);
+      } else {
+        raw->smp_->RequestReboot();
+      }
+    }
+  };
   board_cfg.on_dma_code_page_write = [raw = machine.get()](uint64_t paddr) {
     if (raw->smp_ != nullptr) {
       // VirtIO DMA broadcasts with `origin_hart_id = -1`; the initiating hart
@@ -439,13 +448,72 @@ void Machine::SyncGdbWatch(bool arm) {
   }
 }
 
-Status Machine::RunHartLoop(HartContext& hart, bool is_primary) {
+Status Machine::PerformWarmReboot() {
+  // All hart worker threads and `IoEventLoop` are guaranteed stopped here, so
+  // we can reset peripherals, reload DRAM + boot images, and reinitialize every
+  // hart cleanly without data races.
+  board_->ResetDevices();
+
+  if (const Status reload_st = board_->ReloadBootImages(); !reload_st.IsOk()) {
+    return reload_st;
+  }
+
+  const VirtBootInfo& boot = board_->BootInfo();
+  for (auto& hart : harts_) {
+    smp_->FlushAllHartJit(*hart);
+
+    {
+      std::lock_guard<std::mutex> lock(hart->smc_mu);
+      hart->pending_smc_pages.clear();
+      hart->has_pending_smc.store(false, std::memory_order_release);
+    }
+
+    hart->tlb.FlushAll();
+    hart->tlb.SetActiveBank(TlbBank::MACHINE);
+    hart->csrs.Reset();
+
+    // Preserve accumulated inline JIT counters (`tlb_hits`, `indirect_cache_hits`)
+    // and the engine-owned `jump_cache_ptr` while restoring architectural CPU
+    // state to the standard RISC-V power-on / boot ABI.
+    const uint64_t saved_tlb_hits = hart->cpu.tlb_hits;
+    const uint64_t saved_indirect_hits = hart->cpu.indirect_cache_hits;
+    void* const saved_jump_cache = hart->cpu.jump_cache_ptr;
+
+    hart->cpu = CpuState{};
+    hart->cpu.pc = boot.entry_pc;
+    hart->cpu.priv = PrivMode::MACHINE;
+    hart->cpu.mhartid = hart->hart_id;
+    hart->cpu.gpr[10] = hart->hart_id;
+    hart->cpu.gpr[11] = boot.dtb_addr;
+    hart->cpu.gpr[12] = boot.fw_dynamic_info_addr;
+    hart->cpu.tlb_ptr = hart->tlb.Data();
+    hart->cpu.jump_cache_ptr = saved_jump_cache;
+    hart->cpu.machine_ptr = &hart->env;
+    hart->cpu.tlb_hits = saved_tlb_hits;
+    hart->cpu.indirect_cache_hits = saved_indirect_hits;
+
+    hart->env.wfi_requested = false;
+    hart->last_instret = 0ULL;
+    hart->tick_remainder = 0ULL;
+
+    if (hart->engine != nullptr) {
+      hart->engine->SyncPriv(*hart, PrivMode::MACHINE);
+    }
+  }
+
+  gdb_wake_requested_.store(false, std::memory_order_release);
+  gdb_wfi_interrupted_ = false;
+  smp_->PrepareForReboot();
+  return Status::Ok();
+}
+
+Status Machine::RunHartLoop(HartContext& hart, bool is_primary, bool initial_gdb_wait) {
   int exit_code = 0;
   const uint64_t base_slice_budget =
       (cfg_.enable_htif && board_->BootInfo().tohost_addr.has_value()) ? kHtifSliceBudget
                                                                        : kDefaultSliceBudget;
 
-  bool gdb_stopped = (is_primary && gdb_stub_ != nullptr && cfg_.gdb_wait);
+  bool gdb_stopped = (is_primary && gdb_stub_ != nullptr && initial_gdb_wait);
   GdbStopReason gdb_stop_reason = GdbStopReason::TRAP;
   if (is_primary) {
     next_gdb_poll_insns_ = hart.stats.guest_insns + kGdbPollInsnInterval;
@@ -456,6 +524,15 @@ Status Machine::RunHartLoop(HartContext& hart, bool is_primary) {
 
   const auto* active_bps =
       (is_primary && gdb_adapter_ != nullptr) ? &gdb_adapter_->AllBreakpoints() : nullptr;
+
+  auto should_notify_gdb_exit = [this]() -> bool {
+    // Keep the GDB TCP session and breakpoints alive across warm reboots; only
+    // report process exit when the machine is actually terminating.
+    const bool reached_insn_limit =
+        (cfg_.max_insns > 0ULL && smp_->TotalGuestInsns() >= cfg_.max_insns);
+    return !(smp_->RebootRequested() && !cfg_.no_reboot && !console_->SigintReceived() &&
+             !reached_insn_limit);
+  };
 
   auto has_external_wake_sources = [this]() -> bool {
     // Keep GDB counted as a live external wake source even during the brief
@@ -523,7 +600,9 @@ Status Machine::RunHartLoop(HartContext& hart, bool is_primary) {
           }
           hart.env.wfi_requested = false;
           if (StepOneInstruction(hart, exit_code)) {
-            gdb_stub_->NotifyExit(exit_code);
+            if (should_notify_gdb_exit()) {
+              gdb_stub_->NotifyExit(exit_code);
+            }
             break;
           }
           gdb_stop_reason = GdbStopReason::TRAP;
@@ -535,7 +614,9 @@ Status Machine::RunHartLoop(HartContext& hart, bool is_primary) {
           if (active_bps != nullptr && active_bps->contains(hart.cpu.pc)) {
             hart.env.wfi_requested = false;
             if (StepOneInstruction(hart, exit_code)) {
-              gdb_stub_->NotifyExit(exit_code);
+              if (should_notify_gdb_exit()) {
+                gdb_stub_->NotifyExit(exit_code);
+              }
               break;
             }
           }
@@ -587,7 +668,7 @@ Status Machine::RunHartLoop(HartContext& hart, bool is_primary) {
     }
 
     if (SyncAfterSlice(hart, slice_res.Value().max_expected_insns, exit_code)) {
-      if (is_primary && gdb_stub_ != nullptr) {
+      if (is_primary && gdb_stub_ != nullptr && should_notify_gdb_exit()) {
         gdb_stub_->NotifyExit(exit_code);
       }
       break;
@@ -623,81 +704,117 @@ Result<int> Machine::Run() {
     });
   };
 
-  {
+  auto attach_io_and_start = [&]() -> Status {
     uint16_t init_cols = 0U;
     uint16_t init_rows = 0U;
     if (console_->QueryTerminalSize(init_cols, init_rows)) {
       sync_console_size(init_cols, init_rows, /*notify_guest=*/false);
     }
-  }
 
-  board_->Rtc().SetAlarmScheduler(
-      [this](uint64_t delay_ms, std::function<void()> on_fire) -> uint64_t {
-        return static_cast<uint64_t>(io_loop_->AddTimer(std::chrono::milliseconds(delay_ms),
-                                                        /*repeating=*/false, std::move(on_fire)));
-      },
-      [this](uint64_t timer_id) { io_loop_->RemoveTimer(static_cast<TimerId>(timer_id)); });
+    board_->Rtc().SetAlarmScheduler(
+        [this](uint64_t delay_ms, std::function<void()> on_fire) -> uint64_t {
+          return static_cast<uint64_t>(io_loop_->AddTimer(std::chrono::milliseconds(delay_ms),
+                                                          /*repeating=*/false, std::move(on_fire)));
+        },
+        [this](uint64_t timer_id) { io_loop_->RemoveTimer(static_cast<TimerId>(timer_id)); });
 
-  auto route_rx_byte = [this](uint8_t b) {
-    VirtioMmioDevice* vcon_dev = board_->VirtioConsoleDev();
-    VirtioConsoleBackend* vcon = board_->VirtioConsole();
-    const bool use_virtio = (vcon_dev != nullptr && vcon != nullptr) &&
-                            (cfg_.console_mode == MachineConfig::ConsoleMode::VIRTIO ||
-                             (cfg_.console_mode == MachineConfig::ConsoleMode::AUTO &&
-                              vcon_dev->IsDriverOkAndQueueReady(VirtioConsoleBackend::kQueueRx)));
-    if (use_virtio) {
-      vcon_dev->WithLockedAccess(
-          [&](VirtioTransportAccess& access) { vcon->PushRxByte(b, access); });
-    } else {
-      board_->Uart().PushRxByte(b);
+    auto route_rx_byte = [this](uint8_t b) {
+      VirtioMmioDevice* vcon_dev = board_->VirtioConsoleDev();
+      VirtioConsoleBackend* vcon = board_->VirtioConsole();
+      const bool use_virtio = (vcon_dev != nullptr && vcon != nullptr) &&
+                              (cfg_.console_mode == MachineConfig::ConsoleMode::VIRTIO ||
+                               (cfg_.console_mode == MachineConfig::ConsoleMode::AUTO &&
+                                vcon_dev->IsDriverOkAndQueueReady(VirtioConsoleBackend::kQueueRx)));
+      if (use_virtio) {
+        vcon_dev->WithLockedAccess(
+            [&](VirtioTransportAccess& access) { vcon->PushRxByte(b, access); });
+      } else {
+        board_->Uart().PushRxByte(b);
+      }
+    };
+
+    console_->AttachToEventLoop(
+        *io_loop_, std::move(route_rx_byte), [this]() { smp_->RequestStop(0); },
+        [this]() { smp_->NotifyWakeAll(); },
+        [&](uint16_t cols, uint16_t rows) {
+          sync_console_size(cols, rows, /*notify_guest=*/true);
+        });
+
+    const Status io_st = io_loop_->Start();
+    if (!io_st.IsOk()) {
+      board_->Rtc().SetAlarmScheduler({}, {});
+      console_->DetachFromEventLoop();
     }
+    return io_st;
   };
 
-  console_->AttachToEventLoop(
-      *io_loop_, std::move(route_rx_byte), [this]() { smp_->RequestStop(0); },
-      [this]() { smp_->NotifyWakeAll(); },
-      [&](uint16_t cols, uint16_t rows) { sync_console_size(cols, rows, /*notify_guest=*/true); });
-
-  if (const Status io_st = io_loop_->Start(); !io_st.IsOk()) {
+  auto detach_io_and_stop = [&]() {
+    // Tear down all host I/O watches, RTC timers, and join the I/O thread
+    // strictly BEFORE `PerformWarmReboot()`, `console_session` teardown, or
+    // `VirtBoard` destruction.
+    SyncGdbWatch(false);
     board_->Rtc().SetAlarmScheduler({}, {});
     console_->DetachFromEventLoop();
+    io_loop_->Stop();
+  };
+
+  if (const Status io_st = attach_io_and_start(); !io_st.IsOk()) {
     return io_st;
   }
 
   const auto t_start = std::chrono::steady_clock::now();
 
   Status primary_st = Status::Ok();
-  if (harts_.size() == 1U) {
-    primary_st = RunHartLoop(*harts_[0], /*is_primary=*/true);
-  } else {
-    std::vector<std::thread> workers;
-    workers.reserve(harts_.size() - 1U);
-    for (size_t h = 1; h < harts_.size(); ++h) {
-      workers.emplace_back([this, h]() {
-        const Status st = RunHartLoop(*harts_[h], /*is_primary=*/false);
-        if (!st.IsOk()) {
-          smp_->RecordWorkerError(st);
+  for (size_t boot_idx = 0;; ++boot_idx) {
+    const bool initial_gdb_wait = (boot_idx == 0U && cfg_.gdb_wait);
+
+    if (harts_.size() == 1U) {
+      primary_st = RunHartLoop(*harts_[0], /*is_primary=*/true, initial_gdb_wait);
+    } else {
+      std::vector<std::thread> workers;
+      workers.reserve(harts_.size() - 1U);
+      for (size_t h = 1; h < harts_.size(); ++h) {
+        workers.emplace_back([this, h]() {
+          const Status st =
+              RunHartLoop(*harts_[h], /*is_primary=*/false, /*initial_gdb_wait=*/false);
+          if (!st.IsOk()) {
+            smp_->RecordWorkerError(st);
+          }
+        });
+      }
+
+      primary_st = RunHartLoop(*harts_[0], /*is_primary=*/true, initial_gdb_wait);
+
+      // Ensure all worker threads observe termination and wake from WFI cleanly.
+      smp_->RequestStop(smp_->FinalExitCode());
+      for (std::thread& worker : workers) {
+        if (worker.joinable()) {
+          worker.join();
         }
-      });
-    }
-
-    primary_st = RunHartLoop(*harts_[0], /*is_primary=*/true);
-
-    // Ensure all worker threads observe termination and wake from WFI cleanly.
-    smp_->RequestStop(smp_->FinalExitCode());
-    for (std::thread& worker : workers) {
-      if (worker.joinable()) {
-        worker.join();
       }
     }
-  }
 
-  // Tear down all host I/O watches, RTC timers, and join the I/O thread strictly
-  // BEFORE `console_session` restores host termios or `VirtBoard` can be destroyed.
-  SyncGdbWatch(false);
-  board_->Rtc().SetAlarmScheduler({}, {});
-  console_->DetachFromEventLoop();
-  io_loop_->Stop();
+    detach_io_and_stop();
+
+    const bool reached_insn_limit =
+        (cfg_.max_insns > 0ULL && smp_->TotalGuestInsns() >= cfg_.max_insns);
+    const bool should_reboot = primary_st.IsOk() && !smp_->HasWorkerError() &&
+                               !console_->SigintReceived() && !reached_insn_limit &&
+                               smp_->RebootRequested() && !cfg_.no_reboot;
+    if (!should_reboot) {
+      break;
+    }
+
+    primary_st = PerformWarmReboot();
+    if (!primary_st.IsOk()) {
+      break;
+    }
+
+    if (const Status io_st = attach_io_and_start(); !io_st.IsOk()) {
+      primary_st = io_st;
+      break;
+    }
+  }
 
   const auto t_end = std::chrono::steady_clock::now();
   wall_seconds_ = std::chrono::duration<double>(t_end - t_start).count();

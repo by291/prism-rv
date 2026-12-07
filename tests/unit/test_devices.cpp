@@ -1493,4 +1493,42 @@ TEST(DevicesTest, VirtioConsoleTxRxBufferingResizeConfigIrqAndReset) {
   EXPECT_EQ(dev.Read(VirtioMmioDevice::kRegConfigBase + 2ULL, 2), 43ULL);
 }
 
+TEST(DevicesTest, SifiveTestDistinctResetCallbackAndPoweroffFallback) {
+  int poweroff_calls = 0;
+  int last_exit_code = -1;
+  int reset_calls = 0;
+
+  prism::SifiveTest dev_with_reset(
+      [&](int code) {
+        ++poweroff_calls;
+        last_exit_code = code;
+      },
+      [&]() { ++reset_calls; });
+
+  // Reset (`0x7777`) invokes `on_reset` without firing `on_poweroff`.
+  dev_with_reset.Write(0ULL, 4, prism::SifiveTest::kFinisherReset);
+  EXPECT_EQ(reset_calls, 1);
+  EXPECT_EQ(poweroff_calls, 0);
+
+  // Pass (`0x5555`) and Fail (`(7 << 16) | 0x3333`) still invoke `on_poweroff`.
+  dev_with_reset.Write(0ULL, 4, prism::SifiveTest::kFinisherPass);
+  EXPECT_EQ(poweroff_calls, 1);
+  EXPECT_EQ(last_exit_code, 0);
+
+  dev_with_reset.Write(0ULL, 4, (7ULL << 16) | prism::SifiveTest::kFinisherFail);
+  EXPECT_EQ(poweroff_calls, 2);
+  EXPECT_EQ(last_exit_code, 7);
+
+  // Without an explicit `on_reset`, `0x7777` falls back to `on_poweroff(0)`.
+  int fallback_calls = 0;
+  int fallback_code = -1;
+  prism::SifiveTest dev_fallback([&](int code) {
+    ++fallback_calls;
+    fallback_code = code;
+  });
+  dev_fallback.Write(0ULL, 4, prism::SifiveTest::kFinisherReset);
+  EXPECT_EQ(fallback_calls, 1);
+  EXPECT_EQ(fallback_code, 0);
+}
+
 }  // namespace

@@ -80,6 +80,7 @@ struct MachineConfig {
   } console_mode = ConsoleMode::AUTO;
 
   bool enable_virtio_rng = true;
+  bool no_reboot = false;  // Treat `SifiveTest` reset (`0x7777`) as clean poweroff (`exit 0`).
   bool dump_ir = false;
   bool dump_asm = false;
   bool print_stats = false;
@@ -140,7 +141,8 @@ class Machine {
 
   void ConfigureTracing();
   void SyncGdbWatch(bool arm);
-  Status RunHartLoop(HartContext& hart, bool is_primary);
+  Status PerformWarmReboot();
+  Status RunHartLoop(HartContext& hart, bool is_primary, bool initial_gdb_wait);
   bool SyncAfterSlice(HartContext& hart, uint64_t max_expected_delta, int& exit_code);
   void AdvanceClintFromRetired(HartContext& hart, uint64_t max_expected_delta);
   bool DeliverPendingIrq(HartContext& hart);

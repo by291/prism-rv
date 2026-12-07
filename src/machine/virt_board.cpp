@@ -39,10 +39,17 @@ VirtBoard::VirtBoard(AddressSpace bus, const VirtBoardConfig& cfg)
     : bus_(std::move(bus)),
       clint_(cfg.num_harts),
       plic_(cfg.num_harts, {}, virt_map::kPlicNumSources),
-      sifive_test_(cfg.on_poweroff),
+      sifive_test_(cfg.on_poweroff, cfg.on_reset),
       rtc_(plic_, virt_map::kGoldfishRtcIrq),
       uart_(plic_, virt_map::kUartIrq),
-      on_dma_code_page_write_(cfg.on_dma_code_page_write) {}
+      on_dma_code_page_write_(cfg.on_dma_code_page_write),
+      num_harts_(cfg.num_harts),
+      isa_(cfg.isa),
+      bios_path_(cfg.bios_path),
+      kernel_path_(cfg.kernel_path),
+      initrd_path_(cfg.initrd_path),
+      cmdline_(cfg.cmdline),
+      dtb_dump_path_(cfg.dtb_dump_path) {}
 
 Status VirtBoard::AttachVirtioDevice(uint32_t slot, std::unique_ptr<VirtioDeviceBackend> backend) {
   if (slot >= virt_map::kVirtioSlotCount) {
@@ -94,6 +101,58 @@ void VirtBoard::ResetDevices() {
   sifive_test_.Reset();
   plic_.Reset();
   clint_.Reset();
+}
+
+Status VirtBoard::LoadConfiguredBootImages() {
+  boot_info_ = VirtBootInfo{};
+
+  // Load guest boot images when a kernel path is provided (standalone unit tests
+  // may construct a blank board with `kernel_path_.empty()`).
+  if (kernel_path_.empty()) {
+    return Status::Ok();
+  }
+
+  if (bios_path_.empty()) {
+    auto loaded_res = LoadElf64(kernel_path_, bus_);
+    if (!loaded_res.IsOk()) {
+      return loaded_res.GetStatus();
+    }
+
+    const LoadedElf& loaded = loaded_res.Value();
+    boot_info_.entry_pc = loaded.entry_pc;
+    boot_info_.tohost_addr = loaded.tohost_addr;
+    return Status::Ok();
+  }
+
+  BootLoadRequest boot_req{};
+  boot_req.bios_path = bios_path_;
+  boot_req.kernel_path = kernel_path_;
+  boot_req.initrd_path = initrd_path_;
+  boot_req.cmdline = cmdline_.empty() ? "console=ttyS0 earlycon=sbi" : cmdline_;
+  boot_req.dtb_dump_path = dtb_dump_path_;
+  boot_req.num_harts = num_harts_;
+  boot_req.isa = isa_;
+  boot_req.virtio_mmio_slots = ActiveVirtioSlots();
+
+  auto boot_res = LoadFirmwareBootImages(boot_req, bus_);
+  if (!boot_res.IsOk()) {
+    return boot_res.GetStatus();
+  }
+
+  boot_info_.entry_pc = boot_res.Value().entry_pc;
+  boot_info_.dtb_addr = boot_res.Value().dtb_addr;
+  boot_info_.fw_dynamic_info_addr = boot_res.Value().fw_dynamic_info_addr;
+
+  // Drive CLINT `mtime` from the real host monotonic clock at 10 MHz to match
+  // DTB `timebase-frequency`, preventing timer-interrupt storms and spurious
+  // RCU stalls in Linux under fast JIT execution.
+  clint_.EnableWallClock(virt_map::kTimebaseHz);
+  return Status::Ok();
+}
+
+Status VirtBoard::ReloadBootImages() {
+  bus_.ClearDram();
+  return LoadConfiguredBootImages();
 }
 
 Result<std::unique_ptr<VirtBoard>> VirtBoard::Create(const VirtBoardConfig& cfg) {
@@ -175,41 +234,8 @@ Result<std::unique_ptr<VirtBoard>> VirtBoard::Create(const VirtBoardConfig& cfg)
                           cfg.disk_path);
   }
 
-  // Load guest boot images when a kernel path is provided (standalone unit tests
-  // may construct a blank board with `kernel_path.empty()`).
-  if (!cfg.kernel_path.empty()) {
-    if (cfg.bios_path.empty()) {
-      auto loaded_res = LoadElf64(cfg.kernel_path, board->bus_);
-      if (!loaded_res.IsOk()) {
-        return loaded_res.GetStatus();
-      }
-      const LoadedElf& loaded = loaded_res.Value();
-      board->boot_info_.entry_pc = loaded.entry_pc;
-      board->boot_info_.tohost_addr = loaded.tohost_addr;
-    } else {
-      BootLoadRequest boot_req{};
-      boot_req.bios_path = cfg.bios_path;
-      boot_req.kernel_path = cfg.kernel_path;
-      boot_req.initrd_path = cfg.initrd_path;
-      boot_req.cmdline = cfg.cmdline.empty() ? "console=ttyS0 earlycon=sbi" : cfg.cmdline;
-      boot_req.dtb_dump_path = cfg.dtb_dump_path;
-      boot_req.num_harts = cfg.num_harts;
-      boot_req.isa = cfg.isa;
-      boot_req.virtio_mmio_slots = board->ActiveVirtioSlots();
-
-      auto boot_res = LoadFirmwareBootImages(boot_req, board->bus_);
-      if (!boot_res.IsOk()) {
-        return boot_res.GetStatus();
-      }
-      board->boot_info_.entry_pc = boot_res.Value().entry_pc;
-      board->boot_info_.dtb_addr = boot_res.Value().dtb_addr;
-      board->boot_info_.fw_dynamic_info_addr = boot_res.Value().fw_dynamic_info_addr;
-
-      // Drive CLINT `mtime` from the real host monotonic clock at 10 MHz to match
-      // DTB `timebase-frequency`, preventing timer-interrupt storms and spurious
-      // RCU stalls in Linux under fast JIT execution.
-      board->clint_.EnableWallClock(virt_map::kTimebaseHz);
-    }
+  if (const Status load_st = board->LoadConfiguredBootImages(); !load_st.IsOk()) {
+    return load_st;
   }
 
   return board;

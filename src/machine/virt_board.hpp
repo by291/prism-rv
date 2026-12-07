@@ -64,6 +64,7 @@ struct VirtBoardConfig {
 
   std::function<void(uint8_t)> uart_tx_callback;
   std::function<void(int)> on_poweroff;
+  std::function<void()> on_reset;
   std::function<void(uint64_t paddr)> on_dma_code_page_write;
   std::function<void()> on_irq_wake;
 };
@@ -117,6 +118,10 @@ class VirtBoard {
   // (leaf MMIO devices first -> PLIC -> CLINT) while preserving static wiring.
   void ResetDevices();
 
+  // Zeroes guest DRAM and reloads the configured ELF64 or OpenSBI + Linux +
+  // initrd + freshly generated DTB boot images for a clean warm reboot.
+  Status ReloadBootImages();
+
   VirtioMmioDevice* VirtioSlot(uint32_t slot) noexcept {
     return (slot < virt_map::kVirtioSlotCount) ? virtio_slots_[slot].get() : nullptr;
   }
@@ -143,6 +148,7 @@ class VirtBoard {
 
  private:
   VirtBoard(AddressSpace bus, const VirtBoardConfig& cfg);
+  Status LoadConfiguredBootImages();
 
   AddressSpace bus_;
   Clint clint_;
@@ -154,6 +160,17 @@ class VirtBoard {
   std::array<std::unique_ptr<VirtioMmioDevice>, virt_map::kVirtioSlotCount> virtio_slots_{};
   VirtioBlkBackend* virtio_blk_backend_ = nullptr;
   VirtioConsoleBackend* virtio_console_backend_ = nullptr;
+
+  // Immutable boot-image configuration retained so `ReloadBootImages()` can
+  // reconstruct a clean DRAM image + fresh DTB on warm reboot (`0x7777`).
+  uint32_t num_harts_ = 1U;
+  IsaConfig isa_;
+  std::string bios_path_;
+  std::string kernel_path_;
+  std::string initrd_path_;
+  std::string cmdline_;
+  std::string dtb_dump_path_;
+
   VirtBootInfo boot_info_{};
 };
 

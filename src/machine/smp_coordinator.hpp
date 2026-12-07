@@ -56,14 +56,26 @@ class SmpCoordinator {
   SmpCoordinator(const SmpCoordinator&) = delete;
   SmpCoordinator& operator=(const SmpCoordinator&) = delete;
 
-  // Resets all per-run stop, error, counter, and WFI coordination state.
+  // Resets all per-run stop, reboot, error, counter, and WFI coordination state.
   void ResetRunState();
+
+  // Resets stop, reboot, error, and WFI state between warm-reboot passes while
+  // preserving `total_guest_insns_` so `--max-insns` and `--stats` accumulate
+  // monotonically across reboots within a single `Machine::Run()`.
+  void PrepareForReboot();
 
   // Signals global machine termination with `exit_code` (first caller wins)
   // and wakes any harts sleeping inside multi-hart `WFI`.
   void RequestStop(int exit_code);
 
+  // Requests a warm machine reboot: latches `reboot_requested_` before calling
+  // `RequestStop(0)` so all harts exit their current execution pass cleanly.
+  void RequestReboot();
+
   bool StopRequested() const noexcept { return stop_requested_.load(std::memory_order_acquire); }
+  bool RebootRequested() const noexcept {
+    return reboot_requested_.load(std::memory_order_acquire);
+  }
   const std::atomic<bool>* StopRequestedFlag() const noexcept { return &stop_requested_; }
   int FinalExitCode() const noexcept { return final_exit_code_.load(std::memory_order_acquire); }
 
@@ -118,6 +130,7 @@ class SmpCoordinator {
   std::array<uint64_t, virt_map::kMaxHarts> hart_next_timer_{};
 
   std::atomic<bool> stop_requested_{false};
+  std::atomic<bool> reboot_requested_{false};
   std::atomic<int> final_exit_code_{0};
   std::atomic<uint64_t> total_guest_insns_{0};
 

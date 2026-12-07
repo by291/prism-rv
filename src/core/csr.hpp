@@ -234,6 +234,12 @@ class CsrBank {
 
   explicit CsrBank(const IsaConfig& isa);
 
+  // Resets all architectural CSR state to power-on values (including RV64
+  // `UXL`/`SXL` in `mstatus`, zeroed trap/PMP/Satp CSRs, and cleared pending
+  // interrupts) while preserving `isa_`, `misa_`, registered descriptors, and
+  // the bound CLINT `mtime` callback.
+  void Reset() noexcept;
+
   // Registers (or replaces) a CSR descriptor for a 12-bit CSR address.
   Status RegisterCsr(CsrDescriptor desc);
 

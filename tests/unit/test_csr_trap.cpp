@@ -871,4 +871,60 @@ TEST(CsrTrapTest, DescriptorMetadataDynamicGatesWriteEffectsAndIteration) {
   }
 }
 
+TEST(CsrTrapTest, CsrBankResetRestoresArchitecturalPowerOnState) {
+  const prism::IsaConfig isa = MakePhase1Isa();
+  CsrBank csrs(isa);
+  CpuState cpu{};
+  cpu.priv = PrivMode::MACHINE;
+  bool context_changed = false;
+
+  uint64_t fake_mtime = 12345ULL;
+  csrs.SetMtimeSource([&fake_mtime]() { return fake_mtime; });
+
+  const uint64_t initial_mstatus = csrs.Mstatus();
+  const uint64_t initial_misa = csrs.Read(prism::csr::kMisa, cpu).value;
+
+  // Mutate trap, delegation, interrupt, Sv39, Sstc, counter, and locked PMP CSRs.
+  ASSERT_TRUE(
+      csrs.Write(prism::csr::kMstatus, cpu,
+                 prism::csr::kMstatusMie | prism::csr::kMstatusSie | prism::csr::kMstatusFsDirty,
+                 context_changed));
+  ASSERT_TRUE(csrs.Write(prism::csr::kMedeleg, cpu, 0xFFFFULL, context_changed));
+  ASSERT_TRUE(csrs.Write(prism::csr::kMideleg, cpu, prism::csr::kIrqStip, context_changed));
+  ASSERT_TRUE(csrs.Write(prism::csr::kMie, cpu, prism::csr::kIrqMtip | prism::csr::kIrqStip,
+                         context_changed));
+  ASSERT_TRUE(csrs.Write(prism::csr::kMtvec, cpu, 0x8000'1000ULL, context_changed));
+  ASSERT_TRUE(csrs.Write(prism::csr::kStvec, cpu, 0x8000'2000ULL, context_changed));
+  ASSERT_TRUE(csrs.Write(prism::csr::kMscratch, cpu, 0xDEAD'BEEFULL, context_changed));
+  ASSERT_TRUE(csrs.Write(prism::csr::kSscratch, cpu, 0xCAFE'BABEULL, context_changed));
+  ASSERT_TRUE(csrs.Write(prism::csr::kMenvcfg, cpu, prism::csr::kMenvcfgStce, context_changed));
+  ASSERT_TRUE(csrs.Write(prism::csr::kStimecmp, cpu, 42ULL, context_changed));
+  ASSERT_TRUE(csrs.Write(prism::csr::kSatp, cpu,
+                         (prism::csr::kSatpModeSv39 << prism::csr::kSatpModeShift) | 0x80000ULL,
+                         context_changed));
+  ASSERT_TRUE(csrs.Write(prism::csr::kPmpaddr0, cpu, 0x12345ULL, context_changed));
+  ASSERT_TRUE(csrs.Write(prism::csr::kPmpcfg0, cpu, 0x8FULL, context_changed));  // Locked PMP0.
+  csrs.SetIrqBits(prism::csr::kIrqMeip | prism::csr::kIrqMtip, true);
+
+  csrs.Reset();
+
+  // Power-on state restored (`UXL`/`SXL` intact, locked PMP cleared, `misa` & `mtime` preserved).
+  EXPECT_EQ(csrs.Mstatus(), initial_mstatus);
+  EXPECT_EQ(csrs.Read(prism::csr::kMisa, cpu).value, initial_misa);
+  EXPECT_EQ(csrs.Read(prism::csr::kTime, cpu).value, fake_mtime);
+  EXPECT_EQ(csrs.Medeleg(), 0ULL);
+  EXPECT_EQ(csrs.Mideleg(), 0ULL);
+  EXPECT_EQ(csrs.Mie(), 0ULL);
+  EXPECT_EQ(csrs.EffectiveMip(), 0ULL);
+  EXPECT_EQ(csrs.Mtvec(), 0ULL);
+  EXPECT_EQ(csrs.Stvec(), 0ULL);
+  EXPECT_EQ(csrs.Menvcfg(), 0ULL);
+  EXPECT_EQ(csrs.Stimecmp(), 0ULL);
+  EXPECT_EQ(csrs.Satp(), 0ULL);
+  EXPECT_EQ(csrs.Read(prism::csr::kMscratch, cpu).value, 0ULL);
+  EXPECT_EQ(csrs.Read(prism::csr::kSscratch, cpu).value, 0ULL);
+  EXPECT_EQ(csrs.Read(prism::csr::kPmpcfg0, cpu).value, 0ULL);
+  EXPECT_EQ(csrs.Read(prism::csr::kPmpaddr0, cpu).value, 0ULL);
+}
+
 }  // namespace
