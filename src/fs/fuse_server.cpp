@@ -291,20 +291,30 @@ int32_t FuseServer::LookupOrInsertChild(uint64_t parent_id, std::string_view nam
   const bool is_dir = S_ISDIR(st.st_mode);
 
   uint64_t nodeid = 0ULL;
-  const auto existing = host_ino_to_nodeid_.find(host_key);
+  auto existing = host_ino_to_nodeid_.find(host_key);
   if (existing != host_ino_to_nodeid_.end()) {
-    nodeid = existing->second;
-    InodeEntry& entry = inodes_.at(nodeid);
-    ++entry.nlookup;
+    InodeEntry& entry = inodes_.at(existing->second);
+    // Guard against host OS inode-number recycling (common on Linux `tmpfs` /
+    // `ext4` after an unlinked file's last fd closes before FUSE `FORGET`).
+    const bool stale_recycled = (entry.is_dir != is_dir) || (!entry.is_dir && entry.links.empty());
+    if (stale_recycled) {
+      host_ino_to_nodeid_.erase(existing);
+      existing = host_ino_to_nodeid_.end();
+    } else {
+      nodeid = existing->second;
+      ++entry.nlookup;
 
-    // Record this `(parent_id, name)` anchor if not already present (e.g. hard link).
-    if (!entry.is_dir) {
-      const ParentLink link{parent_id, name_str};
-      if (std::find(entry.links.begin(), entry.links.end(), link) == entry.links.end()) {
-        entry.links.push_back(link);
+      // Record this `(parent_id, name)` anchor if not already present (e.g. hard link).
+      if (!entry.is_dir) {
+        const ParentLink link{parent_id, name_str};
+        if (std::find(entry.links.begin(), entry.links.end(), link) == entry.links.end()) {
+          entry.links.push_back(link);
+        }
       }
     }
-  } else {
+  }
+
+  if (existing == host_ino_to_nodeid_.end()) {
     int dir_fd = -1;
     if (is_dir) {
       dir_fd = ::openat(parent->dir_fd, name_str.c_str(),
@@ -341,13 +351,23 @@ int32_t FuseServer::LookupOrInsertChild(uint64_t parent_id, std::string_view nam
 void FuseServer::DetachChildLink(uint64_t parent_id, std::string_view name) {
   const ParentLink target{parent_id, std::string(name)};
   for (auto& [nodeid, entry] : inodes_) {
-    (void)nodeid;
     if (entry.is_dir) {
       continue;
     }
 
     auto& links = entry.links;
+    const size_t before = links.size();
     links.erase(std::remove(links.begin(), links.end(), target), links.end());
+
+    // Once the last known directory link to this unlinked file is removed,
+    // detach its `(dev, ino)` lookup entry immediately so Linux `tmpfs`/`ext4`
+    // inode-number recycling cannot collide with this pending-FORGET node.
+    if (before > 0U && links.empty()) {
+      const auto map_it = host_ino_to_nodeid_.find(entry.host_key);
+      if (map_it != host_ino_to_nodeid_.end() && map_it->second == nodeid) {
+        host_ino_to_nodeid_.erase(map_it);
+      }
+    }
   }
 }
 
@@ -394,7 +414,13 @@ void FuseServer::DecrementLookup(uint64_t nodeid, uint64_t nlookup) {
       ::close(it->second.dir_fd);
       it->second.dir_fd = -1;
     }
-    host_ino_to_nodeid_.erase(it->second.host_key);
+
+    // Only erase the `(dev, ino)` mapping if it still points to `nodeid`
+    // (a newer recycled inode may already own the same host inode number).
+    const auto map_it = host_ino_to_nodeid_.find(it->second.host_key);
+    if (map_it != host_ino_to_nodeid_.end() && map_it->second == nodeid) {
+      host_ino_to_nodeid_.erase(map_it);
+    }
     inodes_.erase(it);
   }
 }
@@ -1038,13 +1064,21 @@ void FuseServer::HandleUnlink(const fuse::FuseInHeader& hdr, std::span<const uin
   }
 
   const std::string name_str(name);
+  struct stat rmdir_st{};
+  const bool have_rmdir_st = is_rmdir && (::fstatat(parent->dir_fd, name_str.c_str(), &rmdir_st,
+                                                    AT_SYMLINK_NOFOLLOW) == 0);
+
   const int flags = is_rmdir ? AT_REMOVEDIR : 0;
   if (::unlinkat(parent->dir_fd, name_str.c_str(), flags) != 0) {
     WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
     return;
   }
 
-  if (!is_rmdir) {
+  if (is_rmdir) {
+    if (have_rmdir_st) {
+      host_ino_to_nodeid_.erase(HostInoKey{rmdir_st.st_dev, rmdir_st.st_ino});
+    }
+  } else {
     DetachChildLink(hdr.nodeid, name);
   }
 
@@ -1111,12 +1145,12 @@ void FuseServer::HandleRename(const fuse::FuseInHeader& hdr, std::span<const uin
   const std::string old_str(oldname);
   const std::string new_str(newname);
 
-  if ((flags & fuse::kRenameNoReplace) != 0U) {
-    struct stat dst_st{};
-    if (::fstatat(new_parent->dir_fd, new_str.c_str(), &dst_st, AT_SYMLINK_NOFOLLOW) == 0) {
-      WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEexist);
-      return;
-    }
+  struct stat dst_st{};
+  const bool dst_exists =
+      (::fstatat(new_parent->dir_fd, new_str.c_str(), &dst_st, AT_SYMLINK_NOFOLLOW) == 0);
+  if (dst_exists && (flags & fuse::kRenameNoReplace) != 0U) {
+    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEexist);
+    return;
   }
 
   if (::renameat(old_parent->dir_fd, old_str.c_str(), new_parent->dir_fd, new_str.c_str()) != 0) {
@@ -1124,6 +1158,9 @@ void FuseServer::HandleRename(const fuse::FuseInHeader& hdr, std::span<const uin
     return;
   }
 
+  if (dst_exists && S_ISDIR(dst_st.st_mode)) {
+    host_ino_to_nodeid_.erase(HostInoKey{dst_st.st_dev, dst_st.st_ino});
+  }
   MoveChildLink(hdr.nodeid, oldname, newdir, newname);
   WriteErrorReply(out_buf, hdr.unique, 0);
 }

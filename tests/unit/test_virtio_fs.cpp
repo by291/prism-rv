@@ -396,7 +396,10 @@ TEST(VirtioFsTest, FuseServerFullLifecycleReaddirPlusAndOpenUnlink) {
     AppendCString(body, "subdir");
     srv.HandleRequest(BuildFuseReq(fuse::kOpMkdir, 15U, fuse::kRootNodeId, body), out, kMaxOut);
     EXPECT_EQ(ParseOutHeader(out).error, 0);
-    const uint64_t sub_node = ParseOutBody<fuse::FuseEntryOut>(out).nodeid;
+    const auto sub_entry = ParseOutBody<fuse::FuseEntryOut>(out);
+    const uint64_t sub_node = sub_entry.nodeid;
+    EXPECT_NE(sub_node, created_node);
+    EXPECT_TRUE(S_ISDIR(sub_entry.attr.mode));
     EXPECT_TRUE(fs::is_directory(share.Path() / "subdir"));
 
     // Symlink & Readlink.
