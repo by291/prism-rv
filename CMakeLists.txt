@@ -7,7 +7,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-# Locate all Phase 1 dependencies provisioned by vcpkg manifest mode.
+# Locate all third-party dependencies provisioned by vcpkg manifest mode.
 find_package(asmjit CONFIG REQUIRED)
 find_package(berkeley-softfloat-riscv CONFIG REQUIRED)
 find_package(capstone CONFIG REQUIRED)
@@ -15,11 +15,39 @@ find_package(CLI11 CONFIG REQUIRED)
 find_package(elfio CONFIG REQUIRED)
 find_package(fmt CONFIG REQUIRED)
 find_package(GTest CONFIG REQUIRED)
+find_package(libuv CONFIG REQUIRED)
 find_package(lwip CONFIG REQUIRED)
+find_package(PkgConfig REQUIRED)
 find_package(spdlog CONFIG REQUIRED)
 find_package(Threads REQUIRED)
+find_package(unordered_dense CONFIG REQUIRED)
 
-# Verify every imported vcpkg target name at configure time so downstream
+# Meson-based vcpkg ports (`libslirp` and `dtc`/`libfdt`) expose pkg-config metadata.
+pkg_check_modules(SLIRP REQUIRED IMPORTED_TARGET slirp)
+pkg_check_modules(FDT QUIET IMPORTED_TARGET libfdt)
+
+# Normalize static vs. shared `libuv` target names behind a single internal alias.
+add_library(prism_libuv INTERFACE)
+if(TARGET libuv::uv_a)
+  target_link_libraries(prism_libuv INTERFACE libuv::uv_a)
+elseif(TARGET libuv::uv)
+  target_link_libraries(prism_libuv INTERFACE libuv::uv)
+else()
+  message(FATAL_ERROR "Expected libuv target 'libuv::uv_a' or 'libuv::uv' was not defined.")
+endif()
+
+# Expose `libfdt` uniformly whether resolved through pkg-config or raw header/lib lookup.
+add_library(prism_libfdt INTERFACE)
+if(TARGET PkgConfig::FDT)
+  target_link_libraries(prism_libfdt INTERFACE PkgConfig::FDT)
+else()
+  find_path(PRISM_FDT_INCLUDE_DIR libfdt.h REQUIRED)
+  find_library(PRISM_FDT_LIBRARY NAMES fdt REQUIRED)
+  target_include_directories(prism_libfdt INTERFACE "${PRISM_FDT_INCLUDE_DIR}")
+  target_link_libraries(prism_libfdt INTERFACE "${PRISM_FDT_LIBRARY}")
+endif()
+
+# Verify every imported vcpkg and wrapper target name at configure time so downstream
 # subsystems can link them directly without target-name mismatches.
 foreach(_prism_dep IN ITEMS
     asmjit::asmjit
@@ -31,11 +59,18 @@ foreach(_prism_dep IN ITEMS
     GTest::gtest
     GTest::gtest_main
     lwip::lwip
-    spdlog::spdlog)
+    PkgConfig::SLIRP
+    prism_libfdt
+    prism_libuv
+    spdlog::spdlog
+    unordered_dense::unordered_dense)
   if(NOT TARGET "${_prism_dep}")
     message(FATAL_ERROR "Expected vcpkg target '${_prism_dep}' was not defined.")
   endif()
 endforeach()
+
+# Opt-in strict mode used by CI to prevent new compiler warnings from entering `main`.
+option(PRISM_WARNINGS_AS_ERRORS "Treat first-party compiler warnings as errors" OFF)
 
 # Shared warning flags applied strictly to prism-rv first-party targets.
 add_library(prism_warnings INTERFACE)
@@ -44,6 +79,9 @@ target_compile_options(prism_warnings INTERFACE
   -Wextra
   -Wpedantic
 )
+if(PRISM_WARNINGS_AS_ERRORS)
+  target_compile_options(prism_warnings INTERFACE -Werror)
+endif()
 
 # Core architectural state, ISA configuration, CSR, trap, and machine runtime.
 add_library(prism_core STATIC
@@ -79,7 +117,7 @@ target_link_libraries(prism_ir
     prism_warnings
 )
 
-# Physical address space, SoftTLB, and RISC-V Sv39 MMU.
+# Physical address space, SoftTLB, and RISC-V Sv39/Sv48/Sv57 MMU.
 add_library(prism_mmu STATIC
   src/mmu/address_space.cpp
   src/mmu/mmu.cpp
@@ -91,7 +129,7 @@ target_link_libraries(prism_mmu
   PRIVATE
     prism_warnings
 )
-# Sv39 PTE reads and atomic A/D CAS updates use `std::atomic_ref<uint64_t>` over
+# Paged PTE reads and atomic A/D CAS updates use `std::atomic_ref<uint64_t>` over
 # `uint8_t`-backed guest DRAM.
 target_compile_options(prism_mmu PRIVATE -fno-strict-aliasing)
 
@@ -157,7 +195,7 @@ target_link_libraries(prism_frontend
     prism_warnings
 )
 
-# C-ABI runtime helpers bridging core state, Sv39 MMU, SoftTLB, SoftFloat-3, and stats.
+# C-ABI runtime helpers bridging core state, MMU, SoftTLB, SoftFloat-3, and stats.
 add_library(prism_runtime STATIC
   src/core/fp_helpers.cpp
   src/core/runtime_helpers.cpp
@@ -240,7 +278,7 @@ target_link_libraries(prism_jit
 # `std::atomic_ref<uint32_t>` over `uint8_t`-backed executable JIT memory.
 target_compile_options(prism_jit PRIVATE -fno-strict-aliasing)
 
-# Capstone-backed RV64 & ARM64 disassembler and GDB Remote Serial Protocol stub.
+# Capstone-backed RV64 & host (ARM64/x86_64) disassembler and GDB Remote Serial Protocol stub.
 add_library(prism_debug STATIC
   src/debug/disassembler.cpp
   src/debug/gdb_rsp.cpp
@@ -380,18 +418,16 @@ target_link_libraries(prism_unit_tests PRIVATE
 
 gtest_discover_tests(prism_unit_tests)
 
-if(_prism_host_arch MATCHES "^(arm64|aarch64|x86_64|amd64)$")
-  add_executable(prism_diff_tests
-    tests/diff/test_ir_vs_jit.cpp
-  )
-  target_link_libraries(prism_diff_tests PRIVATE
-    prism_debug
-    prism_frontend
-    prism_jit
-    prism_runtime
-    prism_warnings
-    GTest::gtest_main
-  )
+add_executable(prism_diff_tests
+  tests/diff/test_ir_vs_jit.cpp
+)
+target_link_libraries(prism_diff_tests PRIVATE
+  prism_debug
+  prism_frontend
+  prism_jit
+  prism_runtime
+  prism_warnings
+  GTest::gtest_main
+)
 
-  gtest_discover_tests(prism_diff_tests)
-endif()
+gtest_discover_tests(prism_diff_tests)
