@@ -17,6 +17,7 @@
 //     supports clean detach (`D`), kill (`k`), and client reconnection.
 // =============================================================================
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -54,11 +55,16 @@ class GdbStub {
   uint16_t BoundPort() const noexcept { return bound_port_; }
 
   // Returns `true` when a GDB client TCP connection is currently active.
-  bool HasClient() const noexcept { return client_fd_ >= 0; }
+  bool HasClient() const noexcept { return client_fd_.load(std::memory_order_acquire) >= 0; }
 
   // Returns the socket fd to include in `poll()` during `WFI` idle waits
   // (`client_fd_` when connected, otherwise `listen_fd_`, or `-1` if unbound).
-  int PollFd() const noexcept { return (client_fd_ >= 0) ? client_fd_ : listen_fd_; }
+  int PollFd() const noexcept {
+    // Load once into a local so concurrent `CloseClient()`/`TryAcceptClient()`
+    // transitions cannot cause a torn check-then-use across two atomic reads.
+    const int fd = client_fd_.load(std::memory_order_acquire);
+    return (fd >= 0) ? fd : listen_fd_;
+  }
 
   // Returns `true` when already-parsed RSP events remain buffered in `parser_`
   // (e.g., pipelined `$c#63\x03` received in a single `recv()`).
@@ -135,7 +141,9 @@ class GdbStub {
   std::shared_ptr<spdlog::logger> logger_;
 
   int listen_fd_ = -1;
-  int client_fd_ = -1;
+  // Atomic so secondary harts polling `PollFd()`/`HasClient()` in `HandleWfiIdle()`
+  // never data-race with Hart 0 accepting or closing client connections.
+  std::atomic<int> client_fd_{-1};
   uint16_t bound_port_ = 0;
 
   bool no_ack_mode_ = false;

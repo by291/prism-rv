@@ -232,7 +232,7 @@ class JitExecutionEngine final : public ExecutionEngine {
       CachedTb* tb = next_tb;
       next_tb = nullptr;
       if (tb == nullptr) {
-        auto tb_res = ResolveTb(hart, hart.cpu.pc, breakpoints);
+        auto tb_res = ResolveTb(hart, hart.cpu.pc, breakpoints, hit_watch);
         if (!tb_res.IsOk()) {
           return tb_res.GetStatus();
         }
@@ -306,7 +306,7 @@ class JitExecutionEngine final : public ExecutionEngine {
           owner_slot = owner.second;
         }
 
-        auto target_res = ResolveTb(hart, hart.cpu.next_pc, breakpoints);
+        auto target_res = ResolveTb(hart, hart.cpu.next_pc, breakpoints, hit_watch);
         if (!target_res.IsOk()) {
           return target_res.GetStatus();
         }
@@ -378,7 +378,7 @@ class JitExecutionEngine final : public ExecutionEngine {
           continue;
         }
 
-        auto target_res = ResolveTb(hart, hart.cpu.pc, breakpoints);
+        auto target_res = ResolveTb(hart, hart.cpu.pc, breakpoints, hit_watch);
         if (!target_res.IsOk()) {
           return target_res.GetStatus();
         }
@@ -428,7 +428,9 @@ class JitExecutionEngine final : public ExecutionEngine {
 
  private:
   Result<CachedTb*> ResolveTb(HartContext& hart, Addr pc,
-                              const std::unordered_set<Addr>* breakpoints) {
+                              const std::unordered_set<Addr>* breakpoints, bool& hit_watch_out) {
+    hit_watch_out = false;
+
     if (CachedTb* hit = tb_cache_.LookupVaddr(pc)) {
       return hit;
     }
@@ -507,7 +509,9 @@ class JitExecutionEngine final : public ExecutionEngine {
          hart.csrs.CheckPmpPageUniform(*straddle_paddr2, hart.cpu.priv, csr::kPmpX));
     if (!pmp_exec_uniform) {
       hart.cpu.pc = pc;
-      RunIrInterpBlock(hart, opts_, breakpoints, /*max_insns_override=*/1U);
+      // Propagate any pre-access watchpoint hit out to `RunSlice` so sub-page
+      // PMP fallback blocks never silently drop watchpoints or livelock.
+      hit_watch_out = RunIrInterpBlock(hart, opts_, breakpoints, /*max_insns_override=*/1U);
       return static_cast<CachedTb*>(nullptr);
     }
 
@@ -677,7 +681,7 @@ class SharedJitExecutionEngine final : public ExecutionEngine {
       CachedTb* tb = next_tb;
       next_tb = nullptr;
       if (tb == nullptr) {
-        auto tb_res = ResolveTb(hart, hart.cpu.pc, breakpoints);
+        auto tb_res = ResolveTb(hart, hart.cpu.pc, breakpoints, hit_watch);
         if (!tb_res.IsOk()) {
           return tb_res.GetStatus();
         }
@@ -736,7 +740,7 @@ class SharedJitExecutionEngine final : public ExecutionEngine {
 
         void* const exit_slot = reinterpret_cast<void*>(hart.cpu.exit_slot_addr);
 
-        auto target_res = ResolveTb(hart, hart.cpu.next_pc, breakpoints);
+        auto target_res = ResolveTb(hart, hart.cpu.next_pc, breakpoints, hit_watch);
         if (!target_res.IsOk()) {
           return target_res.GetStatus();
         }
@@ -805,7 +809,7 @@ class SharedJitExecutionEngine final : public ExecutionEngine {
           continue;
         }
 
-        auto target_res = ResolveTb(hart, hart.cpu.pc, breakpoints);
+        auto target_res = ResolveTb(hart, hart.cpu.pc, breakpoints, hit_watch);
         if (!target_res.IsOk()) {
           return target_res.GetStatus();
         }
@@ -867,7 +871,9 @@ class SharedJitExecutionEngine final : public ExecutionEngine {
   }
 
   Result<CachedTb*> ResolveTb(HartContext& hart, Addr pc,
-                              const std::unordered_set<Addr>* breakpoints) {
+                              const std::unordered_set<Addr>* breakpoints, bool& hit_watch_out) {
+    hit_watch_out = false;
+
     if (hart.has_pending_smc.load(std::memory_order_acquire) && callbacks_.drain_pending_smc) {
       callbacks_.drain_pending_smc(hart);
     }
@@ -956,7 +962,9 @@ class SharedJitExecutionEngine final : public ExecutionEngine {
            hart.csrs.CheckPmpPageUniform(*straddle_paddr2, hart.cpu.priv, csr::kPmpX));
       if (!pmp_exec_uniform) {
         hart.cpu.pc = pc;
-        RunIrInterpBlock(hart, opts_, breakpoints, /*max_insns_override=*/1U);
+        // Propagate any pre-access watchpoint hit out to `RunSlice` so sub-page
+        // PMP fallback blocks never silently drop watchpoints or livelock.
+        hit_watch_out = RunIrInterpBlock(hart, opts_, breakpoints, /*max_insns_override=*/1U);
         return static_cast<CachedTb*>(nullptr);
       }
 

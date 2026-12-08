@@ -794,18 +794,28 @@ void Machine::ServeGdbSession(uint32_t initial_stop_hart, GdbStopReason initial_
         continue;
       }
 
-      if (initial_stop_hart < harts_.size() && initial_stop_hart != cur_hart &&
-          (reported_bp_harts[initial_stop_hart] || is_at_reported_watch(initial_stop_hart))) {
-        if (step_over_if_bp_or_watch(initial_stop_hart, hit_new_watch, new_watch)) {
+      // Step over any sibling hart still parked on a previously reported
+      // breakpoint or pre-access watchpoint (not just `initial_stop_hart`,
+      // since cross-hart stepping can update `cur_hart` after a sibling hit).
+      // Any remaining unstepped harts retain their `reported_*` entries if a
+      // sibling hits a new co-located watchpoint and re-enters `ServeUntilResume`.
+      for (uint32_t hid = 0U; hid < harts_.size(); ++hid) {
+        if (hid == cur_hart || (!reported_bp_harts[hid] && !is_at_reported_watch(hid))) {
+          continue;
+        }
+        if (step_over_if_bp_or_watch(hid, hit_new_watch, new_watch)) {
           return;
         }
         if (hit_new_watch) {
-          cur_hart = initial_stop_hart;
+          cur_hart = hid;
           reason = watch_reason_for(new_watch.type);
           watch_addr = new_watch.addr;
-          reported_watch_pc[cur_hart] = harts_[cur_hart]->cpu.pc;
-          continue;
+          reported_watch_pc[hid] = harts_[hid]->cpu.pc;
+          break;
         }
+      }
+      if (hit_new_watch) {
+        continue;
       }
 
       // If pipelined bytes (for example `$c#63\x03`) are already buffered in

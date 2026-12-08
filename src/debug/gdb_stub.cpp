@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <charconv>
 #include <cstdint>
@@ -204,10 +205,13 @@ GdbStub::GdbStub(int listen_fd, uint16_t bound_port, GdbTarget& target,
 }
 
 GdbStub::~GdbStub() {
-  if (client_fd_ >= 0) {
-    ::close(client_fd_);
-    client_fd_ = -1;
+  // Publish `-1` with acq_rel ordering BEFORE `::close(fd)` so concurrent
+  // `PollFd()`/`HasClient()` readers stop observing the fd prior to OS reuse.
+  const int fd = client_fd_.exchange(-1, std::memory_order_acq_rel);
+  if (fd >= 0) {
+    ::close(fd);
   }
+
   if (listen_fd_ >= 0) {
     ::close(listen_fd_);
     listen_fd_ = -1;
@@ -321,7 +325,7 @@ uint32_t GdbStub::ClampHart(uint32_t hart_id) const noexcept {
 }
 
 bool GdbStub::TryAcceptClient() {
-  if (listen_fd_ < 0 || client_fd_ >= 0) {
+  if (listen_fd_ < 0 || client_fd_.load(std::memory_order_acquire) >= 0) {
     return false;
   }
 
@@ -331,7 +335,9 @@ bool GdbStub::TryAcceptClient() {
   }
 
   ConfigureClientSocket(fd);
-  client_fd_ = fd;
+  // Release-store ensures `ConfigureClientSocket(fd)` completes before any
+  // concurrent `PollFd()`/`HasClient()` observer sees `fd >= 0`.
+  client_fd_.store(fd, std::memory_order_release);
   no_ack_mode_ = false;
   fresh_connect_ = true;
   stop_hart_ = 0U;
@@ -348,10 +354,13 @@ bool GdbStub::TryAcceptClient() {
 }
 
 void GdbStub::CloseClient(bool clear_breakpoints) {
-  if (client_fd_ >= 0) {
-    ::close(client_fd_);
-    client_fd_ = -1;
+  // Publish `-1` with acq_rel ordering BEFORE `::close(fd)` so concurrent
+  // `PollFd()`/`HasClient()` callers never observe a closed or reused fd.
+  const int fd = client_fd_.exchange(-1, std::memory_order_acq_rel);
+  if (fd >= 0) {
+    ::close(fd);
   }
+
   no_ack_mode_ = false;
   fresh_connect_ = false;
   stop_hart_ = 0U;
@@ -367,14 +376,15 @@ void GdbStub::CloseClient(bool clear_breakpoints) {
 }
 
 bool GdbStub::ReadClientNonBlocking(bool clear_breakpoints, bool* out_disconnected) {
-  if (client_fd_ < 0) {
+  const int fd = client_fd_.load(std::memory_order_acquire);
+  if (fd < 0) {
     return false;
   }
 
   uint8_t buf[1024];
   bool read_any = false;
   for (;;) {
-    const ssize_t n = ::recv(client_fd_, buf, sizeof(buf), 0);
+    const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
     if (n > 0) {
       parser_.Feed({buf, static_cast<size_t>(n)});
       read_any = true;
@@ -418,7 +428,8 @@ bool GdbStub::ReadClientNonBlocking(bool clear_breakpoints, bool* out_disconnect
 
 bool GdbStub::SendAll(std::string_view data, const std::function<bool()>& should_abort,
                       bool clear_breakpoints_on_error, bool* out_disconnected) {
-  if (client_fd_ < 0) {
+  const int fd = client_fd_.load(std::memory_order_acquire);
+  if (fd < 0) {
     return false;
   }
 
@@ -432,7 +443,7 @@ bool GdbStub::SendAll(std::string_view data, const std::function<bool()>& should
     if (should_abort && should_abort()) {
       return false;
     }
-    const ssize_t n = ::send(client_fd_, data.data() + sent, data.size() - sent, send_flags);
+    const ssize_t n = ::send(fd, data.data() + sent, data.size() - sent, send_flags);
     if (n > 0) {
       sent += static_cast<size_t>(n);
       continue;
@@ -442,7 +453,7 @@ bool GdbStub::SendAll(std::string_view data, const std::function<bool()>& should
     }
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
       struct pollfd pfd{};
-      pfd.fd = client_fd_;
+      pfd.fd = fd;
       pfd.events = POLLOUT;
       (void)::poll(&pfd, 1, kPollSliceMs);
       continue;
@@ -509,7 +520,7 @@ bool GdbStub::PollRunningImpl(bool clear_breakpoints, bool* out_disconnected) {
     *out_disconnected = false;
   }
 
-  if (client_fd_ < 0) {
+  if (client_fd_.load(std::memory_order_acquire) < 0) {
     // Accept a late-connecting client (`--gdb-nowait` or after detach) and halt
     // the guest immediately so the debugger gets control.
     return TryAcceptClient();
@@ -520,12 +531,14 @@ bool GdbStub::PollRunningImpl(bool clear_breakpoints, bool* out_disconnected) {
   if (DrainRunningEvents(clear_breakpoints, out_disconnected)) {
     return true;
   }
-  if (client_fd_ < 0) {
+
+  const int fd = client_fd_.load(std::memory_order_acquire);
+  if (fd < 0) {
     return false;
   }
 
   struct pollfd pfd{};
-  pfd.fd = client_fd_;
+  pfd.fd = fd;
   pfd.events = POLLIN;
   if (::poll(&pfd, 1, 0) <= 0) {
     return false;
@@ -547,7 +560,7 @@ bool GdbStub::PollRunningDeferredDisconnect(bool& out_disconnected) {
 }
 
 void GdbStub::NotifyExit(int exit_code) {
-  if (client_fd_ >= 0) {
+  if (client_fd_.load(std::memory_order_acquire) >= 0) {
     (void)SendPacket(FormatStopReply(GdbStopReason::EXITED, stop_hart_, exit_code));
   }
 }
@@ -561,7 +574,7 @@ GdbResumeRequest GdbStub::ServeUntilResume(GdbStopReason stop_reason, uint32_t s
   stop_watch_addr_ = watch_addr;
 
   // Block waiting for a client if none is connected yet (e.g., default entry pause).
-  while (client_fd_ < 0) {
+  while (client_fd_.load(std::memory_order_acquire) < 0) {
     if (should_abort && should_abort()) {
       return {GdbAction::KILL, stop_hart_};
     }
@@ -659,12 +672,13 @@ GdbResumeRequest GdbStub::ServeUntilResume(GdbStopReason stop_reason, uint32_t s
       }
     }
 
-    if (client_fd_ < 0) {
+    const int fd = client_fd_.load(std::memory_order_acquire);
+    if (fd < 0) {
       return {GdbAction::DETACH, stop_hart_};
     }
 
     struct pollfd pfd{};
-    pfd.fd = client_fd_;
+    pfd.fd = fd;
     pfd.events = POLLIN;
     const int ready = ::poll(&pfd, 1, kPollSliceMs);
     if (ready < 0) {

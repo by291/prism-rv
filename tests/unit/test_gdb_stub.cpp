@@ -8,7 +8,9 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -28,6 +30,7 @@
 #include "core/cpu_state.hpp"
 #include "core/csr.hpp"
 #include "core/isa_config.hpp"
+#include "core/trap.hpp"
 #include "debug/gdb_rsp.hpp"
 #include "debug/gdb_stub.hpp"
 #include "debug/gdb_target.hpp"
@@ -619,6 +622,53 @@ TEST(GdbStubTest, PipelinedContinueAndCtrlCAndAckModeBadChecksumNack) {
   //    the already-buffered `0x03` from the pipelined `$c#63\x03` read!
   EXPECT_TRUE(stub->PollRunning());
   ::close(fd);
+}
+
+TEST(GdbStubTest, ConcurrentPollFdAndHasClientWithAcceptCloseIsRaceFree) {
+  const auto isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+  MockGdbTarget target(isa);
+  auto stub_res = prism::GdbStub::Create("127.0.0.1:0", target);
+  if (!stub_res.IsOk()) {
+    GTEST_SKIP() << "Loopback socket bind unavailable in current environment: "
+                 << stub_res.GetStatus().Message();
+  }
+  auto stub = std::move(stub_res).Value();
+  const uint16_t port = stub->BoundPort();
+  ASSERT_GT(port, 0U);
+
+  std::atomic<bool> done{false};
+  std::atomic<bool> saw_invalid_fd{false};
+  std::thread reader([&]() {
+    while (!done.load(std::memory_order_acquire)) {
+      if (stub->PollFd() < 0) {
+        saw_invalid_fd.store(true, std::memory_order_relaxed);
+      }
+      (void)stub->HasClient();
+    }
+  });
+
+  for (int iter = 0; iter < 50; ++iter) {
+    const int cfd = ::socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_GE(cfd, 0);
+    struct sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ASSERT_EQ(::connect(cfd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)), 0);
+
+    ASSERT_TRUE(prism::test::WaitUntil([&]() { return stub->PollRunning(); }));
+    EXPECT_TRUE(stub->HasClient());
+
+    ::close(cfd);
+    ASSERT_TRUE(prism::test::WaitUntil([&]() {
+      (void)stub->PollRunning();
+      return !stub->HasClient();
+    }));
+  }
+
+  done.store(true, std::memory_order_release);
+  reader.join();
+  EXPECT_FALSE(saw_invalid_fd.load(std::memory_order_relaxed));
 }
 
 // -----------------------------------------------------------------------------
@@ -1884,6 +1934,319 @@ TEST(GdbStubTest, WatchpointProtocolDispatchAndStopReplies) {
   EXPECT_EQ(stub->HandlePacketForTest("z3,80002000,4", prism::GdbStopReason::TRAP, req), "OK");
   EXPECT_EQ(stub->HandlePacketForTest("z4,80003000,10", prism::GdbStopReason::TRAP, req), "OK");
   EXPECT_TRUE(target.watchpoints_.empty());
+}
+
+// Ensures GDB test runner threads are cleanly stopped/joined and temporary
+// ELF files removed even if an early `ASSERT_*` aborts the test body.
+struct ScopedGdbTestRunner {
+  TestRspClient& client;
+  std::thread& runner;
+  const std::string& elf_path;
+  bool joined = false;
+
+  void Join() {
+    if (!joined && runner.joinable()) {
+      runner.join();
+      joined = true;
+    }
+  }
+
+  ~ScopedGdbTestRunner() {
+    if (!joined) {
+      if (client.Connected()) {
+        (void)client.SendRaw("\x03");
+        std::string drain;
+        (void)client.RecvPacket(drain, 200);
+        (void)client.SendPacket("k");
+      }
+      if (runner.joinable()) {
+        runner.join();
+      }
+    }
+    std::filesystem::remove(elf_path);
+  }
+};
+
+TEST(GdbMachineReviewFixesTest, WatchpointFiresAcrossSubPagePmpExecuteBoundaryInJit) {
+  if (!prism::HostHasJitBackend()) {
+    GTEST_SKIP() << "Host JIT backend not yet implemented for this architecture";
+  }
+
+  constexpr uint64_t kEntry = 0x8000'0000ULL;
+  constexpr uint64_t kTrapHandler = 0x8000'0400ULL;
+  constexpr uint64_t kSFullCode = 0x8000'1000ULL;
+  constexpr uint64_t kSSubCode = 0x8000'2000ULL;
+  constexpr uint64_t kDataAddr = 0x8000'4000ULL;
+
+  auto emit_li32 = [](std::vector<uint32_t>& code, uint32_t rd, uint32_t val) {
+    const int32_t lo = static_cast<int32_t>(val << 20) >> 20;
+    const uint32_t hi = (val - static_cast<uint32_t>(lo)) >> 12;
+    code.push_back(EncU(hi, rd, 0x37U));
+    if (lo != 0) {
+      code.push_back(EncI(lo, rd, 0U, rd, 0x13U));
+    }
+    if ((val & 0x8000'0000U) != 0U) {
+      code.push_back(EncI(32, rd, 1U, rd, 0x13U));
+      code.push_back(EncI(32, rd, 5U, rd, 0x13U));
+    }
+  };
+  auto enc_sd = [](int32_t imm12, uint32_t rs2, uint32_t rs1) -> uint32_t {
+    return EncS(imm12, rs2, rs1, 3U, 0x23U);
+  };
+
+  std::vector<uint32_t> insns(0x2100U / 4U, 0U);
+  auto write_prog = [&](uint64_t addr, const std::vector<uint32_t>& prog) {
+    const size_t base_idx = static_cast<size_t>((addr - kEntry) / 4ULL);
+    ASSERT_LE(base_idx + prog.size(), insns.size());
+    std::copy(prog.begin(), prog.end(), insns.begin() + static_cast<std::ptrdiff_t>(base_idx));
+  };
+
+  // M-mode startup (`0x8000'0000`): park secondary harts in `WFI`, configure
+  // sub-page 32-byte NAPOT execute Entry 0 (`[0x8000'2000..0x8000'201F]`), full
+  // 4 KiB R|W data Entry 1 (`0x8000'4000`), and full 4 KiB R|X Entry 2
+  // (`0x8000'1000`), then `mret` to S-mode at `kSFullCode`.
+  {
+    std::vector<uint32_t> boot;
+    boot.push_back(0xF140'2573U);  // csrr x10, mhartid
+    const size_t bne_idx = boot.size();
+    boot.push_back(0U);
+    emit_li32(boot, 5, static_cast<uint32_t>(kTrapHandler));
+    boot.push_back(EncI(prism::csr::kMtvec, 5, 1U, 0, 0x73U));
+    emit_li32(boot, 5, static_cast<uint32_t>((kSSubCode >> 2) | 0x3ULL));
+    boot.push_back(EncI(prism::csr::kPmpaddr0, 5, 1U, 0, 0x73U));
+    emit_li32(boot, 5, static_cast<uint32_t>((kDataAddr >> 2) | 0x1FFULL));
+    boot.push_back(EncI(prism::csr::kPmpaddr0 + 1U, 5, 1U, 0, 0x73U));
+    emit_li32(boot, 5, static_cast<uint32_t>((kSFullCode >> 2) | 0x1FFULL));
+    boot.push_back(EncI(prism::csr::kPmpaddr0 + 2U, 5, 1U, 0, 0x73U));
+    const uint32_t cfg0 =
+        static_cast<uint32_t>(prism::csr::kPmpModeNapot | prism::csr::kPmpR | prism::csr::kPmpX) |
+        (static_cast<uint32_t>(prism::csr::kPmpModeNapot | prism::csr::kPmpR | prism::csr::kPmpW)
+         << 8) |
+        (static_cast<uint32_t>(prism::csr::kPmpModeNapot | prism::csr::kPmpR | prism::csr::kPmpX)
+         << 16);
+    emit_li32(boot, 5, cfg0);
+    boot.push_back(EncI(prism::csr::kPmpcfg0, 5, 1U, 0, 0x73U));
+    emit_li32(boot, 10, static_cast<uint32_t>(kDataAddr));
+    boot.push_back(EncI(0x55, 0, 0U, 11, 0x13U));
+    emit_li32(boot, 13, static_cast<uint32_t>(kSSubCode + 8ULL));
+    boot.push_back(EncU(1U, 5, 0x37U));
+    boot.push_back(EncI(1, 5, 5U, 5, 0x13U));  // 0x800 (`MPP = S`)
+    boot.push_back(EncI(prism::csr::kMstatus, 5, 1U, 0, 0x73U));
+    emit_li32(boot, 5, static_cast<uint32_t>(kSFullCode));
+    boot.push_back(EncI(prism::csr::kMepc, 5, 1U, 0, 0x73U));
+    boot.push_back(0x3020'0073U);  // mret
+    const size_t park_idx = boot.size();
+    boot[bne_idx] = EncB(static_cast<int32_t>((park_idx - bne_idx) * 4U), 0, 10, 1U, 0x63U);
+    boot.push_back(0x1050'0073U);  // wfi
+    boot.push_back(EncJ(-4, 0, 0x6FU));
+    write_prog(kEntry, boot);
+  }
+
+  // M-mode trap handler (`0x8000'0400`): record `mcause` in `x15` and power off.
+  write_prog(kTrapHandler, {
+                               EncI(prism::csr::kMcause, 0, 2U, 15, 0x73U),
+                               EncU(0x100U, 5, 0x37U),
+                               EncU(5U, 6, 0x37U),
+                               EncI(0x555, 6, 0U, 6, 0x13U),
+                               EncS(0, 6, 5, 2U, 0x23U),
+                               EncJ(0, 0, 0x6FU),
+                           });
+
+  // S-mode full-page code (`0x8000'1000`): exercises `DIRECT_UNCHAINED` and
+  // `INDIRECT_MISS` `ResolveTb` transitions into the sub-page PMP region.
+  write_prog(kSFullCode, {
+                             EncJ(0x1000, 0, 0x6FU),        // -> `0x8000'2000`
+                             EncI(0x66, 0, 0U, 12, 0x13U),  // x12 = 0x66
+                             EncI(0, 13, 0U, 0, 0x67U),     // jalr x0, 0(x13) -> `0x8000'2008`
+                         });
+
+  // S-mode sub-page PMP NAPOT code (`0x8000'2000..0x8000'201F`): forces
+  // `!pmp_exec_uniform` IR fallback in `ResolveTb` across all 3 call sites.
+  write_prog(kSSubCode, {
+                            enc_sd(0, 11, 10),        // +0:  sd x11, 0(x10) (via DIRECT_UNCHAINED)
+                            EncJ(-0x1000, 0, 0x6FU),  // +4:  jal -> `0x8000'1004`
+                            enc_sd(0, 12, 10),        // +8:  sd x12, 0(x10) (via INDIRECT_MISS)
+                            enc_sd(0, 11, 10),  // +12: sd x11, 0(x10) (via top-of-loop ResolveTb)
+                            0x0000'0073U,       // +16: ecall -> M-mode poweroff
+                        });
+
+  for (const uint32_t num_harts : {1U, 2U}) {
+    SCOPED_TRACE("num_harts=" + std::to_string(num_harts));
+    const std::string elf_path =
+        WriteTempRv64Elf("pmp_subpage_watch_" + std::to_string(num_harts), kEntry, insns);
+
+    prism::MachineConfig cfg;
+    cfg.kernel_path = elf_path;
+    cfg.ram_mb = 8;
+    cfg.num_harts = num_harts;
+    cfg.exec_mode = prism::MachineConfig::ExecMode::JIT;
+    cfg.enable_stdin = false;
+    cfg.gdb_listen = "127.0.0.1:0";
+    cfg.gdb_wait = true;
+
+    auto machine_res = prism::Machine::Create(cfg);
+    ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
+    auto machine = std::move(machine_res).Value();
+    const uint16_t port = machine->GdbBoundPort();
+    ASSERT_GT(port, 0U);
+
+    prism::Result<int> run_res = 1;
+    std::thread runner([&]() { run_res = machine->Run(); });
+
+    TestRspClient client(port);
+    ScopedGdbTestRunner runner_guard{client, runner, elf_path};
+    ASSERT_TRUE(client.Connected());
+
+    std::string reply;
+    ASSERT_TRUE(client.Exchange("QStartNoAckMode", reply));
+    EXPECT_EQ(reply, "OK");
+
+    ASSERT_TRUE(client.Exchange("Z2,80004000,8", reply));
+    EXPECT_EQ(reply, "OK");
+
+    auto expect_watch_at = [&](uint64_t expected_pc, uint64_t expected_mem) {
+      ASSERT_TRUE(client.SendPacket("c"));
+      ASSERT_TRUE(client.RecvPacket(reply, /*timeout_ms=*/2000))
+          << "Timed out waiting for watchpoint stop at pc=0x" << std::hex << expected_pc;
+      ASSERT_EQ(reply, "T05watch:80004000;thread:01;");
+      ASSERT_TRUE(client.Exchange("p20", reply));
+      EXPECT_EQ(reply, EncodeRegLe64(expected_pc));
+      ASSERT_TRUE(client.Exchange("m80004000,8", reply));
+      EXPECT_EQ(reply, EncodeRegLe64(expected_mem));
+    };
+
+    ASSERT_NO_FATAL_FAILURE(expect_watch_at(kSSubCode, 0ULL));
+    ASSERT_NO_FATAL_FAILURE(expect_watch_at(kSSubCode + 8ULL, 0x55ULL));
+    ASSERT_NO_FATAL_FAILURE(expect_watch_at(kSSubCode + 12ULL, 0x66ULL));
+
+    ASSERT_TRUE(client.Exchange("c", reply));
+    EXPECT_EQ(reply, "W00");
+
+    runner_guard.Join();
+
+    ASSERT_TRUE(run_res.IsOk()) << run_res.GetStatus().Message();
+    EXPECT_EQ(run_res.Value(), 0);
+    EXPECT_EQ(machine->Cpu(0U).gpr[15],
+              static_cast<uint64_t>(prism::ExceptionCode::ENVIRONMENT_CALL_FROM_S));
+    uint64_t final_word = 0;
+    ASSERT_TRUE(machine->Bus().ReadPhys(kDataAddr, 8, final_word));
+    EXPECT_EQ(final_word, 0x55ULL);
+  }
+}
+
+TEST(GdbMachineReviewFixesTest, MultiHartContinueStepsOverWatchpointOnNonCurrentSiblingHart) {
+  constexpr uint64_t kEntry = 0x8000'0000ULL;
+  constexpr uint64_t kDataAddr = 0x8000'1000ULL;
+  auto enc_sd = [](int32_t imm12, uint32_t rs2, uint32_t rs1) -> uint32_t {
+    return EncS(imm12, rs2, rs1, 3U, 0x23U);
+  };
+
+  // Program for `--smp 2`:
+  //   +0:  csrr x10, mhartid
+  //   +4:  bne  x10, x0, +12         (Hart 1 -> +16; Hart 0 -> +8)
+  //   +8:  addi x11, x11, 1          (Hart 0 spin loop)
+  //   +12: jal  x0, -4
+  //   +16: lui  x12, 0x80001
+  //   +20: slli x12, x12, 32
+  //   +24: srli x12, x12, 32         (x12 = 0x8000'1000)
+  //   +28: addi x13, x0, 0x42        (x13 = 0x42)
+  //   +32: sd   x13, 0(x12)          (Hart 1 watched store executed once)
+  //   +36: addi x14, x0, 99          (post-store sentinel)
+  //   +40: lui  x5, 0x100            (SifiveTest 0x100000)
+  //   +44: lui  x6, 5
+  //   +48: addi x6, x6, 0x555
+  //   +52: sw   x6, 0(x5)            (poweroff exit code 0)
+  const std::vector<uint32_t> insns{
+      0xF140'2573U,
+      EncB(12, 0, 10, 1, 0x63U),
+      EncI(1, 11, 0, 11, 0x13U),
+      EncJ(-4, 0, 0x6FU),
+      EncU(0x80001U, 12, 0x37U),
+      EncI(32, 12, 1, 12, 0x13U),
+      EncI(32, 12, 5, 12, 0x13U),
+      EncI(0x42, 0, 0, 13, 0x13U),
+      enc_sd(0, 13, 12),
+      EncI(99, 0, 0, 14, 0x13U),
+      EncU(0x100U, 5, 0x37U),
+      EncU(5U, 6, 0x37U),
+      EncI(0x555, 6, 0, 6, 0x13U),
+      EncS(0, 6, 5, 2, 0x23U),
+  };
+
+  std::vector<prism::MachineConfig::ExecMode> modes{prism::MachineConfig::ExecMode::IR_INTERP};
+  if (prism::HostHasJitBackend()) {
+    modes.push_back(prism::MachineConfig::ExecMode::JIT);
+  }
+
+  for (const auto mode : modes) {
+    const std::string elf_path = WriteTempRv64Elf("smp_sibling_watch_stepover", kEntry, insns);
+
+    prism::MachineConfig cfg;
+    cfg.kernel_path = elf_path;
+    cfg.ram_mb = 8;
+    cfg.num_harts = 2U;
+    cfg.exec_mode = mode;
+    cfg.enable_stdin = false;
+    cfg.gdb_listen = "127.0.0.1:0";
+    cfg.gdb_wait = true;
+
+    auto machine_res = prism::Machine::Create(cfg);
+    ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
+    auto machine = std::move(machine_res).Value();
+    const uint16_t port = machine->GdbBoundPort();
+
+    prism::Result<int> run_res = 1;
+    std::thread runner([&]() { run_res = machine->Run(); });
+
+    TestRspClient client(port);
+    ScopedGdbTestRunner runner_guard{client, runner, elf_path};
+    ASSERT_TRUE(client.Connected());
+
+    std::string reply;
+    ASSERT_TRUE(client.Exchange("QStartNoAckMode", reply));
+    EXPECT_EQ(reply, "OK");
+
+    // Arm `Z2` write watchpoint on `0x8000'1000`.
+    ASSERT_TRUE(client.Exchange("Z2,80001000,8", reply));
+    EXPECT_EQ(reply, "OK");
+
+    // Step Hart 1 (`vCont;s:2`) through `+0, +4, +16, +20, +24, +28` (6 instructions)
+    // until it reaches `+32` (`sd x13, 0(x12)`), then one more `vCont;s:2` hits `watch:`.
+    for (int step = 0; step < 6; ++step) {
+      ASSERT_TRUE(client.Exchange("vCont;s:2", reply));
+      EXPECT_EQ(reply, "T05thread:02;");
+    }
+    ASSERT_TRUE(client.Exchange("vCont;s:2", reply));
+    EXPECT_EQ(reply, "T05watch:80001000;thread:02;");
+
+    // Verify Hart 1 stopped pre-access at `+32`.
+    ASSERT_TRUE(client.Exchange("Hg2", reply));
+    EXPECT_EQ(reply, "OK");
+    ASSERT_TRUE(client.Exchange("p20", reply));
+    EXPECT_EQ(reply, EncodeRegLe64(kEntry + 32ULL));
+    ASSERT_TRUE(client.Exchange("m80001000,8", reply));
+    EXPECT_EQ(reply, EncodeRegLe64(0ULL));
+
+    // Switch focus by stepping Hart 0 (`vCont;s:1`), changing `cur_hart` to `0`
+    // while Hart 1 remains parked on its reported pre-access watchpoint at `+32`.
+    ASSERT_TRUE(client.Exchange("vCont;s:1", reply));
+    EXPECT_EQ(reply, "T05thread:01;");
+
+    // Issue `c` WITHOUT removing `Z2`: Hart 1 MUST step over its reported
+    // watchpoint, commit `0x42`, and power off cleanly (`W00`) rather than
+    // re-triggering `T05watch:80001000;thread:02;`.
+    ASSERT_TRUE(client.Exchange("c", reply));
+    ASSERT_EQ(reply, "W00");
+
+    runner_guard.Join();
+
+    ASSERT_TRUE(run_res.IsOk()) << run_res.GetStatus().Message();
+    EXPECT_EQ(run_res.Value(), 0);
+    uint64_t stored_val = 0;
+    ASSERT_TRUE(machine->Bus().ReadPhys(kDataAddr, 8, stored_val));
+    EXPECT_EQ(stored_val, 0x42ULL);
+    EXPECT_EQ(machine->Cpu(1U).gpr[14], 99ULL);
+  }
 }
 
 }  // namespace
