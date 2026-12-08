@@ -1,0 +1,484 @@
+#!/usr/bin/env python3
+"""Unit tests for `scripts/gen_decoder.py` and `src/frontend/rv64_isa.def`.
+
+Covers:
+1. Full parsing and validation of the live `src/frontend/rv64_isa.def` (209 ops).
+2. Exact bit-for-bit parity against `src/frontend/decode_table.hpp` (209 entries)
+   and `src/frontend/decoded_inst.hpp` (210 `RvOpcodeName` entries).
+3. O(N^2) pairwise overlap detection with mnemonic, line number, and concrete
+   witness-word verification.
+4. Rejection of malformed syntax, bit-pattern errors, major-opcode violations,
+   duplicate identifiers, unknown enums, and format-vs-mask mismatches across
+   all 15 `InstFormat` variants.
+5. Conditional atomic write idempotency (`write_if_changed`) preserving file
+   timestamps across unchanged re-runs.
+6. Rendered C++20 output verification across opcodes, decode table, and typed
+   test assembler headers.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+ISA_DEF_PATH = REPO_ROOT / "src" / "frontend" / "rv64_isa.def"
+DECODE_TABLE_HPP = REPO_ROOT / "src" / "frontend" / "decode_table.hpp"
+DECODED_INST_HPP = REPO_ROOT / "src" / "frontend" / "decoded_inst.hpp"
+GEN_SCRIPT_PATH = SCRIPTS_DIR / "gen_decoder.py"
+
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import gen_decoder  # noqa: E402
+
+
+def _write_temp_def(tmpdir: Path, content: str, name: str = "test.def") -> Path:
+    path = tmpdir / name
+    path.write_text(content, encoding="utf-8")
+    return path
+
+
+class TestLiveIsaDef(unittest.TestCase):
+    """Validate `src/frontend/rv64_isa.def` end-to-end."""
+
+    def test_live_def_parses_and_validates_209_entries(self) -> None:
+        entries = gen_decoder.parse_isa_def(ISA_DEF_PATH)
+        self.assertEqual(len(entries), 209)
+        gen_decoder.validate_entries(entries)
+
+    def test_cli_validate_only_succeeds(self) -> None:
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(GEN_SCRIPT_PATH),
+                "--input",
+                str(ISA_DEF_PATH),
+                "--validate-only",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+
+    def test_bit_for_bit_parity_with_decode_table_and_decoded_inst(self) -> None:
+        """Verify 100% parity with existing `decode_table.hpp` & `decoded_inst.hpp`."""
+        entries = gen_decoder.parse_isa_def(ISA_DEF_PATH)
+        gen_decoder.validate_entries(entries)
+
+        # Parse all `{0xMASKU, 0xMATCHU, RvOpcode::OP, InstGroup::G, IsaExt::E, InstFormat::F}`
+        # tuples from `src/frontend/decode_table.hpp`.
+        table_src = DECODE_TABLE_HPP.read_text(encoding="utf-8")
+        entry_re = re.compile(
+            r"\{\s*(0x[0-9A-Fa-f]+)U\s*,\s*(0x[0-9A-Fa-f]+)U\s*,\s*"
+            r"RvOpcode::([A-Z0-9_]+)\s*,\s*InstGroup::([A-Z0-9_]+)\s*,\s*"
+            r"IsaExt::([A-Z0-9_]+)\s*,\s*InstFormat::([A-Z0-9_]+)\s*\}",
+            re.MULTILINE,
+        )
+        cpp_entries = {}
+        for match in entry_re.finditer(table_src):
+            mask = int(match.group(1), 16)
+            val = int(match.group(2), 16)
+            opcode = match.group(3)
+            group = match.group(4)
+            ext = match.group(5)
+            fmt = match.group(6)
+            self.assertNotIn(opcode, cpp_entries, f"Duplicate C++ opcode {opcode}")
+            cpp_entries[opcode] = (mask, val, group, ext, fmt)
+
+        self.assertEqual(len(cpp_entries), 209)
+
+        def_entries = {
+            e.opcode_name: (e.mask, e.match, e.group, e.ext, e.inst_format)
+            for e in entries
+        }
+        self.assertEqual(set(def_entries.keys()), set(cpp_entries.keys()))
+
+        for opcode, expected in cpp_entries.items():
+            actual = def_entries[opcode]
+            self.assertEqual(
+                actual,
+                expected,
+                msg=(
+                    f"Mismatch for RvOpcode::{opcode}: "
+                    f"def=(0x{actual[0]:08X}, 0x{actual[1]:08X}, {actual[2]}, {actual[3]}, {actual[4]}) "
+                    f"vs cpp=(0x{expected[0]:08X}, 0x{expected[1]:08X}, {expected[2]}, {expected[3]}, {expected[4]})"
+                ),
+            )
+
+        # Verify all 210 `RvOpcodeName` switch cases in `src/frontend/decoded_inst.hpp`.
+        inst_src = DECODED_INST_HPP.read_text(encoding="utf-8")
+        name_re = re.compile(
+            r'case\s+RvOpcode::([A-Z0-9_]+):\s*\n\s*return\s+"([^"]+)";'
+        )
+        cpp_names = {m.group(1): m.group(2) for m in name_re.finditer(inst_src)}
+        self.assertEqual(len(cpp_names), 210)
+
+        def_names = {"ILLEGAL": "illegal"}
+        for entry in entries:
+            def_names[entry.opcode_name] = entry.mnemonic
+
+        self.assertEqual(def_names, cpp_names)
+
+
+class TestOverlapDetection(unittest.TestCase):
+    """Verify O(N^2) pairwise overlap detection and witness reporting."""
+
+    def test_overlapping_patterns_rejected_with_witness_word(self) -> None:
+        content = """\
+# Line 1
+foo  0000000_....._....._000_....._0110011  RVI  I  R
+bar  000000._....._....._000_....._0110011  RVI  I  R
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            def_path = _write_temp_def(Path(tmp), content)
+            entries = gen_decoder.parse_isa_def(def_path)
+            with self.assertRaises(gen_decoder.ValidationError) as ctx:
+                gen_decoder.validate_entries(entries)
+
+            msg = str(ctx.exception)
+            self.assertIn("foo", msg)
+            self.assertIn("bar", msg)
+            self.assertIn("line 2", msg)
+            self.assertIn("line 3", msg)
+
+            witness_match = re.search(r"0x([0-9A-Fa-f]{8})", msg)
+            self.assertIsNotNone(witness_match, f"Expected 32-bit hex witness in: {msg}")
+            witness = int(witness_match.group(1), 16)
+            self.assertEqual(witness & entries[0].mask, entries[0].match)
+            self.assertEqual(witness & entries[1].mask, entries[1].match)
+
+            # CLI must also exit non-zero and print diagnostics to stderr.
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(GEN_SCRIPT_PATH),
+                    "--input",
+                    str(def_path),
+                    "--validate-only",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("foo", proc.stderr)
+            self.assertIn("bar", proc.stderr)
+
+
+class TestMalformedInputs(unittest.TestCase):
+    """Verify every validation rule rejects malformed `.def` inputs."""
+
+    def _assert_invalid(self, content: str, expected_substring: str) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            def_path = _write_temp_def(Path(tmp), content)
+            with self.assertRaises(gen_decoder.ValidationError) as ctx:
+                entries = gen_decoder.parse_isa_def(def_path)
+                gen_decoder.validate_entries(entries)
+            self.assertIn(
+                expected_substring.lower(),
+                str(ctx.exception).lower(),
+                msg=f"Error message did not mention '{expected_substring}': {ctx.exception}",
+            )
+
+    def test_wrong_token_count_too_few(self) -> None:
+        self._assert_invalid(
+            "add 0000000_....._....._000_....._0110011 RVI I\n",
+            "5 fields",
+        )
+
+    def test_wrong_token_count_too_many(self) -> None:
+        self._assert_invalid(
+            "add 0000000_....._....._000_....._0110011 RVI I R EXTRA\n",
+            "5 fields",
+        )
+
+    def test_invalid_mnemonic_characters(self) -> None:
+        self._assert_invalid(
+            "ADD 0000000_....._....._000_....._0110011 RVI I R\n",
+            "mnemonic",
+        )
+        self._assert_invalid(
+            "add_w 0000000_....._....._000_....._0110011 RVI I R\n",
+            "mnemonic",
+        )
+
+    def test_pattern_length_31_and_33(self) -> None:
+        self._assert_invalid(
+            "add 000000_....._....._000_....._0110011 RVI I R\n",
+            "32 bits",
+        )
+        self._assert_invalid(
+            "add 00000000_....._....._000_....._0110011 RVI I R\n",
+            "32 bits",
+        )
+
+    def test_invalid_pattern_char(self) -> None:
+        self._assert_invalid(
+            "add 000000x_....._....._000_....._0110011 RVI I R\n",
+            "invalid character",
+        )
+
+    def test_unfixed_major_opcode(self) -> None:
+        self._assert_invalid(
+            "add 0000000_....._....._000_....._.110011 RVI I R\n",
+            "opcode",
+        )
+
+    def test_low_bits_not_11(self) -> None:
+        self._assert_invalid(
+            "add 0000000_....._....._000_....._0110010 RVI I R\n",
+            "0b11",
+        )
+
+    def test_duplicate_mnemonic(self) -> None:
+        self._assert_invalid(
+            "add 0000000_....._....._000_....._0110011 RVI I R\n"
+            "add 0100000_....._....._000_....._0110011 RVI I R\n",
+            "duplicate",
+        )
+
+    def test_duplicate_pascal_case_asm_name(self) -> None:
+        self._assert_invalid(
+            "foo.0 0000000_....._....._000_....._0110011 RVI I R\n"
+            "foo0  0100000_....._....._000_....._0110011 RVI I R\n",
+            "Foo0",
+        )
+
+    def test_reserved_illegal_mnemonic_and_duplicate_opcode(self) -> None:
+        self._assert_invalid(
+            "illegal 0000000_....._....._000_....._0110011 RVI I R\n",
+            "ILLEGAL",
+        )
+
+        # Directly verify duplicate derived `RvOpcode` detection in `validate_entries`.
+        e1 = gen_decoder.IsaEntry(
+            line_no=1,
+            source_path="synthetic.def",
+            mnemonic="foo.bar",
+            pattern="0000000_....._....._000_....._0110011",
+            mask=0xFE00707F,
+            match=0x00000033,
+            group="RVI",
+            ext="I",
+            inst_format="R",
+            opcode_name="FOO_BAR",
+            asm_name="FooBar",
+        )
+        e2 = gen_decoder.IsaEntry(
+            line_no=2,
+            source_path="synthetic.def",
+            mnemonic="foo.baz",
+            pattern="0100000_....._....._000_....._0110011",
+            mask=0xFE00707F,
+            match=0x40000033,
+            group="RVI",
+            ext="I",
+            inst_format="R",
+            opcode_name="FOO_BAR",
+            asm_name="FooBaz",
+        )
+        with self.assertRaises(gen_decoder.ValidationError) as ctx:
+            gen_decoder.validate_entries([e1, e2])
+        self.assertIn("FOO_BAR", str(ctx.exception))
+
+    def test_unknown_group_ext_format(self) -> None:
+        self._assert_invalid(
+            "add 0000000_....._....._000_....._0110011 BOGUS I R\n",
+            "group",
+        )
+        self._assert_invalid(
+            "add 0000000_....._....._000_....._0110011 RVI BOGUS R\n",
+            "ext",
+        )
+        self._assert_invalid(
+            "add 0000000_....._....._000_....._0110011 RVI I BOGUS\n",
+            "format",
+        )
+
+    def test_format_vs_mask_violations(self) -> None:
+        # R with fixed rd
+        self._assert_invalid(
+            "bad 0000000_....._....._000_00000_0110011 RVI I R\n",
+            "rd",
+        )
+        # R with partially fixed rs2
+        self._assert_invalid(
+            "bad 0000000_0...._....._000_....._0110011 RVI I R\n",
+            "rs2",
+        )
+        # I with fixed rd but unfixed imm12
+        self._assert_invalid(
+            "bad ............_....._000_00000_0010011 RVI I I\n",
+            "I",
+        )
+        # I_SHAMT6 with unfixed bit 26
+        self._assert_invalid(
+            "bad 00000._......_....._001_....._0010011 RVI I I_SHAMT6\n",
+            "I_SHAMT6",
+        )
+        # I_SHAMT5 with unfixed bit 25
+        self._assert_invalid(
+            "bad 000000._....._....._001_....._0011011 RVI I I_SHAMT5\n",
+            "I_SHAMT5",
+        )
+        # S with fixed imm bit
+        self._assert_invalid(
+            "bad 0......_....._....._000_....._0100011 RVI I S\n",
+            "S",
+        )
+        # B with fixed rs2
+        self._assert_invalid(
+            "bad ......._00000_....._000_....._1100011 RVI I B\n",
+            "B",
+        )
+        # U with fixed rd
+        self._assert_invalid(
+            "bad ...................._00000_0110111 RVI I U\n",
+            "U",
+        )
+        # J with fixed imm bit
+        self._assert_invalid(
+            "bad 0..................._....._1101111 RVI I J\n",
+            "J",
+        )
+        # AMO with fixed aq bit
+        self._assert_invalid(
+            "bad 00000_0._....._....._010_....._0101111 RVA A AMO\n",
+            "AMO",
+        )
+        # AMO with partially fixed rs2
+        self._assert_invalid(
+            "bad 00010_.._0000._....._010_....._0101111 RVA A AMO\n",
+            "AMO",
+        )
+        # CSR with fixed csr bit
+        self._assert_invalid(
+            "bad 0..........._....._001_....._1110011 ZICSR ZICSR CSR\n",
+            "CSR",
+        )
+        # FENCE with fixed pred bit
+        self._assert_invalid(
+            "bad ....0000...._....._000_....._0001111 RVI I FENCE\n",
+            "FENCE",
+        )
+        # RS1_RS2 with unfixed rd
+        self._assert_invalid(
+            "bad 0001001_....._....._000_....._1110011 PRIV I RS1_RS2\n",
+            "RS1_RS2",
+        )
+        # R_RM with fixed rm
+        self._assert_invalid(
+            "bad 0000000_....._....._000_....._1010011 RVF F R_RM\n",
+            "R_RM",
+        )
+        # R4 with unfixed fmt
+        self._assert_invalid(
+            "bad ....._.._....._....._..._....._1000011 RVF F R4\n",
+            "R4",
+        )
+
+
+class TestConditionalWriteAndCodegen(unittest.TestCase):
+    """Verify atomic conditional writes and rendered C++20 header content."""
+
+    def test_write_if_changed_preserves_mtime_when_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "nested" / "generated"
+            opcodes_hpp = out_dir / "frontend" / "rv64_opcodes_gen.hpp"
+            table_hpp = out_dir / "frontend" / "rv64_decode_table_gen.hpp"
+            asm_hpp = out_dir / "tests" / "rv64_asm_gen.hpp"
+
+            cmd = [
+                sys.executable,
+                str(GEN_SCRIPT_PATH),
+                "--input",
+                str(ISA_DEF_PATH),
+                "--out-opcodes",
+                str(opcodes_hpp),
+                "--out-table",
+                str(table_hpp),
+                "--out-asm",
+                str(asm_hpp),
+            ]
+            res1 = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            self.assertEqual(res1.returncode, 0, msg=res1.stderr)
+            self.assertTrue(opcodes_hpp.is_file())
+            self.assertTrue(table_hpp.is_file())
+            self.assertTrue(asm_hpp.is_file())
+
+            # Backdate mtime to make any accidental rewrite immediately visible.
+            old_mtime = time.time() - 120.0
+            for path in (opcodes_hpp, table_hpp, asm_hpp):
+                os.utime(path, (old_mtime, old_mtime))
+
+            before = {p: p.stat().st_mtime_ns for p in (opcodes_hpp, table_hpp, asm_hpp)}
+
+            res2 = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            self.assertEqual(res2.returncode, 0, msg=res2.stderr)
+
+            after = {p: p.stat().st_mtime_ns for p in (opcodes_hpp, table_hpp, asm_hpp)}
+            self.assertEqual(before, after, "Unchanged outputs must not be rewritten")
+
+    def test_rendered_headers_contain_expected_symbols_and_signatures(self) -> None:
+        entries = gen_decoder.parse_isa_def(ISA_DEF_PATH)
+        gen_decoder.validate_entries(entries)
+
+        opcodes_hpp = gen_decoder.render_opcodes_header(entries)
+        self.assertIn("enum class RvOpcode : uint16_t", opcodes_hpp)
+        self.assertIn("ILLEGAL = 0,", opcodes_hpp)
+        self.assertIn("kRvOpcodeCount = 210;", opcodes_hpp)
+        self.assertIn('RvOpcodeName(RvOpcode op) noexcept', opcodes_hpp)
+        self.assertIn('"unknown"', opcodes_hpp)
+        self.assertIn('"czero.eqz"', opcodes_hpp)
+        self.assertIn('"cbo.zero"', opcodes_hpp)
+
+        table_hpp = gen_decoder.render_decode_table_header(entries)
+        self.assertIn("std::array<DecodeEntry, 209> kAllDecodeEntries", table_hpp)
+        self.assertIn(
+            "{0xF9F0707FU, 0x1000302FU, RvOpcode::LR_D, InstGroup::RVA, IsaExt::A, InstFormat::AMO}",
+            table_hpp,
+        )
+
+        asm_hpp = gen_decoder.render_asm_header(entries)
+        self.assertIn("namespace prism::test_asm {", asm_hpp)
+        # Spot-check all 15 format families & subcases.
+        expected_signatures = [
+            "constexpr uint32_t Add(RegIdx rd, RegIdx rs1, RegIdx rs2) noexcept",
+            "constexpr uint32_t Clz(RegIdx rd, RegIdx rs1) noexcept",
+            "constexpr uint32_t Addi(RegIdx rd, RegIdx rs1, int32_t imm12) noexcept",
+            "constexpr uint32_t CboZero(RegIdx rs1) noexcept",
+            "constexpr uint32_t Slli(RegIdx rd, RegIdx rs1, uint32_t shamt) noexcept",
+            "constexpr uint32_t Slliw(RegIdx rd, RegIdx rs1, uint32_t shamt) noexcept",
+            "constexpr uint32_t Sd(RegIdx rs2, RegIdx rs1, int32_t imm12) noexcept",
+            "constexpr uint32_t Beq(RegIdx rs1, RegIdx rs2, int32_t offset) noexcept",
+            "constexpr uint32_t Lui(RegIdx rd, uint32_t imm20) noexcept",
+            "constexpr uint32_t Jal(RegIdx rd, int32_t offset) noexcept",
+            "constexpr uint32_t LrD(RegIdx rd, RegIdx rs1, bool aq = false, bool rl = false) noexcept",
+            "constexpr uint32_t AmoaddD(RegIdx rd, RegIdx rs1, RegIdx rs2, bool aq = false, bool rl = false) noexcept",
+            "constexpr uint32_t Csrrw(RegIdx rd, uint16_t csr, RegIdx rs1_or_zimm) noexcept",
+            "constexpr uint32_t Fence(uint32_t pred = 0xFU, uint32_t succ = 0xFU, uint32_t fm = 0U) noexcept",
+            "constexpr uint32_t SfenceVma(RegIdx rs1 = 0, RegIdx rs2 = 0) noexcept",
+            "constexpr uint32_t FaddS(RegIdx rd, RegIdx rs1, RegIdx rs2, uint32_t rm = 7U) noexcept",
+            "constexpr uint32_t FsqrtS(RegIdx rd, RegIdx rs1, uint32_t rm = 7U) noexcept",
+            "constexpr uint32_t FmaddS(RegIdx rd, RegIdx rs1, RegIdx rs2, RegIdx rs3, uint32_t rm = 7U) noexcept",
+            "constexpr uint32_t Ecall() noexcept",
+        ]
+        for sig in expected_signatures:
+            self.assertIn(sig, asm_hpp)
+
+        # Ensure signed immediates are cast to uint32_t before shifting/masking.
+        self.assertIn("static_cast<uint32_t>(imm12)", asm_hpp)
+        self.assertIn("static_cast<uint32_t>(offset)", asm_hpp)
+
+
+if __name__ == "__main__":
+    unittest.main()

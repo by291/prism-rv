@@ -17,6 +17,7 @@ find_package(fmt CONFIG REQUIRED)
 find_package(GTest CONFIG REQUIRED)
 find_package(libuv CONFIG REQUIRED)
 find_package(PkgConfig REQUIRED)
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
 find_package(spdlog CONFIG REQUIRED)
 find_package(Threads REQUIRED)
 find_package(unordered_dense CONFIG REQUIRED)
@@ -168,6 +169,45 @@ target_link_libraries(prism_devices
 # VirtIO ring indices use `std::atomic_ref<uint16_t>` over `uint8_t`-backed DRAM.
 target_compile_options(prism_devices PRIVATE -fno-strict-aliasing)
 
+# Build-time RV64 ISA code generation from `src/frontend/rv64_isa.def`.
+set(PRISM_ISA_DEF ${CMAKE_CURRENT_SOURCE_DIR}/src/frontend/rv64_isa.def)
+set(PRISM_GEN_DECODER ${CMAKE_CURRENT_SOURCE_DIR}/scripts/gen_decoder.py)
+set(PRISM_GENERATED_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated)
+set(PRISM_GEN_OPCODES_HPP ${PRISM_GENERATED_DIR}/frontend/rv64_opcodes_gen.hpp)
+set(PRISM_GEN_DECODE_TABLE_HPP ${PRISM_GENERATED_DIR}/frontend/rv64_decode_table_gen.hpp)
+set(PRISM_GEN_ASM_HPP ${PRISM_GENERATED_DIR}/tests/rv64_asm_gen.hpp)
+
+add_custom_command(
+  OUTPUT
+    ${PRISM_GEN_OPCODES_HPP}
+    ${PRISM_GEN_DECODE_TABLE_HPP}
+    ${PRISM_GEN_ASM_HPP}
+  COMMAND ${Python3_EXECUTABLE} ${PRISM_GEN_DECODER}
+    --input ${PRISM_ISA_DEF}
+    --out-opcodes ${PRISM_GEN_OPCODES_HPP}
+    --out-table ${PRISM_GEN_DECODE_TABLE_HPP}
+    --out-asm ${PRISM_GEN_ASM_HPP}
+  DEPENDS
+    ${PRISM_ISA_DEF}
+    ${PRISM_GEN_DECODER}
+  COMMENT "Generating RV64 ISA opcode, decode table, and test assembler headers"
+  VERBATIM
+)
+
+add_custom_target(prism_generate_isa
+  DEPENDS
+    ${PRISM_GEN_OPCODES_HPP}
+    ${PRISM_GEN_DECODE_TABLE_HPP}
+    ${PRISM_GEN_ASM_HPP}
+)
+
+# Header-only INTERFACE target propagating both the generated include root and
+# build-order dependency to `prism_frontend` and test binaries without linking
+# `prism_frontend` into unrelated test layers (e.g., `prism_machine_gdb_tests`).
+add_library(prism_isa_codegen INTERFACE)
+add_dependencies(prism_isa_codegen prism_generate_isa)
+target_include_directories(prism_isa_codegen INTERFACE ${PRISM_GENERATED_DIR})
+
 # Modular RISC-V frontend (RVC expander, declarative 32-bit decode tables,
 # per-extension IR translators, and TB translation driver).
 add_library(prism_frontend STATIC
@@ -187,6 +227,7 @@ target_link_libraries(prism_frontend
   PUBLIC
     prism_core
     prism_ir
+    prism_isa_codegen
     prism_mmu
   PRIVATE
     prism_warnings
@@ -480,6 +521,7 @@ prism_add_unit_test_target(prism_machine_gdb_tests
     prism_machine
     prism_debug
     prism_devices
+    prism_isa_codegen
     prism_jit
     prism_loader
     prism_mmu
@@ -489,6 +531,9 @@ prism_add_unit_test_target(prism_machine_gdb_tests
 
 add_executable(prism_diff_tests
   tests/diff/test_ir_vs_jit.cpp
+)
+target_include_directories(prism_diff_tests PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/tests
 )
 target_link_libraries(prism_diff_tests PRIVATE
   prism_debug

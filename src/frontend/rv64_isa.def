@@ -1,0 +1,368 @@
+# =============================================================================
+# frontend/rv64_isa.def — Declarative 32-Bit RV64 ISA Definition Table
+# =============================================================================
+#
+# Single source of truth for all 209 supported 32-bit uncompressed RV64
+# instructions across RV64IMAFD, Zicsr, Zifencei, Privileged/System, Zicond,
+# Zicbom/Zicboz, and RV64 Bitmanip (Zba/Zbb/Zbc/Zbs).
+#
+# Processed at build time by `scripts/gen_decoder.py` to generate:
+#   - `frontend/rv64_opcodes_gen.hpp`       (`RvOpcode`, `RvOpcodeName`)
+#   - `frontend/rv64_decode_table_gen.hpp`  (`kAllDecodeEntries`)
+#   - `tests/rv64_asm_gen.hpp`              (`prism::test_asm::*` encoders)
+#
+# Syntax (5 whitespace-separated fields per instruction; `#` starts a comment):
+#   <mnemonic>  <32-bit MSB..LSB pattern>  <InstGroup>  <IsaExt>  <InstFormat>
+#
+# Pattern bits:
+#   `0` / `1` : fixed bit (set in `mask`; `1` also sets the bit in `match`)
+#   `.`       : variable operand / wildcard bit (cleared in `mask` and `match`)
+#   `_`       : visual field separator (stripped before bit parsing)
+#
+# All 209 entries are validated at build and CI time for:
+#   - 32-bit pattern integrity and fixed major opcode `[6:0]` with low bits `11`
+#   - format-vs-mask operand field consistency
+#   - unique mnemonics, `RvOpcode` enumerators, and `test_asm` identifiers
+#   - O(N^2) pairwise encoding disjointness across every extension
+# =============================================================================
+
+# =============================================================================
+# RV64I Base Integer Instructions (50 instructions) & Zicond (2 instructions)
+# =============================================================================
+
+# Upper immediates & unconditional jumps (U / J / I)
+# mnemonic      pattern                                    group   ext       format
+lui             ...................._....._0110111         RVI     I         U
+auipc           ...................._....._0010111         RVI     I         U
+jal             ...................._....._1101111         RVI     I         J
+jalr            ............_....._000_....._1100111       RVI     I         I
+
+# Conditional branches (B-type: opcode 0x63)
+beq             ......._....._....._000_....._1100011      RVI     I         B
+bne             ......._....._....._001_....._1100011      RVI     I         B
+blt             ......._....._....._100_....._1100011      RVI     I         B
+bge             ......._....._....._101_....._1100011      RVI     I         B
+bltu            ......._....._....._110_....._1100011      RVI     I         B
+bgeu            ......._....._....._111_....._1100011      RVI     I         B
+
+# Integer loads (I-type: opcode 0x03)
+lb              ............_....._000_....._0000011       RVI     I         I
+lh              ............_....._001_....._0000011       RVI     I         I
+lw              ............_....._010_....._0000011       RVI     I         I
+ld              ............_....._011_....._0000011       RVI     I         I
+lbu             ............_....._100_....._0000011       RVI     I         I
+lhu             ............_....._101_....._0000011       RVI     I         I
+lwu             ............_....._110_....._0000011       RVI     I         I
+
+# Integer stores (S-type: opcode 0x23)
+sb              ......._....._....._000_....._0100011      RVI     I         S
+sh              ......._....._....._001_....._0100011      RVI     I         S
+sw              ......._....._....._010_....._0100011      RVI     I         S
+sd              ......._....._....._011_....._0100011      RVI     I         S
+
+# 64-bit integer ALU immediate (OP-IMM 0x13: 6-bit shamt in [25:20], funct6 in [31:26])
+addi            ............_....._000_....._0010011       RVI     I         I
+slti            ............_....._010_....._0010011       RVI     I         I
+sltiu           ............_....._011_....._0010011       RVI     I         I
+xori            ............_....._100_....._0010011       RVI     I         I
+ori             ............_....._110_....._0010011       RVI     I         I
+andi            ............_....._111_....._0010011       RVI     I         I
+slli            000000_......_....._001_....._0010011      RVI     I         I_SHAMT6
+srli            000000_......_....._101_....._0010011      RVI     I         I_SHAMT6
+srai            010000_......_....._101_....._0010011      RVI     I         I_SHAMT6
+
+# 64-bit integer ALU register (OP 0x33)
+add             0000000_....._....._000_....._0110011      RVI     I         R
+sub             0100000_....._....._000_....._0110011      RVI     I         R
+sll             0000000_....._....._001_....._0110011      RVI     I         R
+slt             0000000_....._....._010_....._0110011      RVI     I         R
+sltu            0000000_....._....._011_....._0110011      RVI     I         R
+xor             0000000_....._....._100_....._0110011      RVI     I         R
+srl             0000000_....._....._101_....._0110011      RVI     I         R
+sra             0100000_....._....._101_....._0110011      RVI     I         R
+or              0000000_....._....._110_....._0110011      RVI     I         R
+and             0000000_....._....._111_....._0110011      RVI     I         R
+
+# 32-bit `W` ALU immediate (OP-IMM-32 0x1B: bit 25 must be 0 on shifts -> full funct7 fixed)
+addiw           ............_....._000_....._0011011       RVI     I         I
+slliw           0000000_....._....._001_....._0011011      RVI     I         I_SHAMT5
+srliw           0000000_....._....._101_....._0011011      RVI     I         I_SHAMT5
+sraiw           0100000_....._....._101_....._0011011      RVI     I         I_SHAMT5
+
+# 32-bit `W` ALU register (OP-32 0x3B)
+addw            0000000_....._....._000_....._0111011      RVI     I         R
+subw            0100000_....._....._000_....._0111011      RVI     I         R
+sllw            0000000_....._....._001_....._0111011      RVI     I         R
+srlw            0000000_....._....._101_....._0111011      RVI     I         R
+sraw            0100000_....._....._101_....._0111011      RVI     I         R
+
+# Memory ordering (MISC-MEM 0x0F: accepts FENCE, FENCE.TSO, PAUSE, and forward-compatible hints)
+fence           ............_....._000_....._0001111       RVI     I         FENCE
+
+# Zicond conditional-zero integer ops (OP 0x33, funct7 = 0x07, funct3 = 5/7)
+czero.eqz       0000111_....._....._101_....._0110011      RVI     ZICOND    R
+czero.nez       0000111_....._....._111_....._0110011      RVI     ZICOND    R
+
+# =============================================================================
+# RV64M Integer Multiplication and Division Extension (13 instructions)
+# =============================================================================
+
+# 64-bit multiply/divide (OP 0x33, funct7 = 0x01)
+mul             0000001_....._....._000_....._0110011      RVM     M         R
+mulh            0000001_....._....._001_....._0110011      RVM     M         R
+mulhsu          0000001_....._....._010_....._0110011      RVM     M         R
+mulhu           0000001_....._....._011_....._0110011      RVM     M         R
+div             0000001_....._....._100_....._0110011      RVM     M         R
+divu            0000001_....._....._101_....._0110011      RVM     M         R
+rem             0000001_....._....._110_....._0110011      RVM     M         R
+remu            0000001_....._....._111_....._0110011      RVM     M         R
+
+# 32-bit `W` multiply/divide (OP-32 0x3B, funct7 = 0x01)
+mulw            0000001_....._....._000_....._0111011      RVM     M         R
+divw            0000001_....._....._100_....._0111011      RVM     M         R
+divuw           0000001_....._....._101_....._0111011      RVM     M         R
+remw            0000001_....._....._110_....._0111011      RVM     M         R
+remuw           0000001_....._....._111_....._0111011      RVM     M         R
+
+# =============================================================================
+# RV64A Atomic Memory Operations Extension (22 instructions)
+# =============================================================================
+# Ordering bits `aq`/`rl` ([26:25]) are wildcards decoded dynamically.
+
+# Load-Reserved: LR.W / LR.D MUST enforce `rs2 == 0` (bits [24:20] fixed to 00000).
+lr.w            00010_.._00000_....._010_....._0101111     RVA     A         AMO
+lr.d            00010_.._00000_....._011_....._0101111     RVA     A         AMO
+
+# Store-Conditional and 32-bit `.W` AMO operations (funct3 = 010)
+sc.w            00011_.._....._....._010_....._0101111     RVA     A         AMO
+amoswap.w       00001_.._....._....._010_....._0101111     RVA     A         AMO
+amoadd.w        00000_.._....._....._010_....._0101111     RVA     A         AMO
+amoxor.w        00100_.._....._....._010_....._0101111     RVA     A         AMO
+amoand.w        01100_.._....._....._010_....._0101111     RVA     A         AMO
+amoor.w         01000_.._....._....._010_....._0101111     RVA     A         AMO
+amomin.w        10000_.._....._....._010_....._0101111     RVA     A         AMO
+amomax.w        10100_.._....._....._010_....._0101111     RVA     A         AMO
+amominu.w       11000_.._....._....._010_....._0101111     RVA     A         AMO
+amomaxu.w       11100_.._....._....._010_....._0101111     RVA     A         AMO
+
+# Store-Conditional and 64-bit `.D` AMO operations (funct3 = 011)
+sc.d            00011_.._....._....._011_....._0101111     RVA     A         AMO
+amoswap.d       00001_.._....._....._011_....._0101111     RVA     A         AMO
+amoadd.d        00000_.._....._....._011_....._0101111     RVA     A         AMO
+amoxor.d        00100_.._....._....._011_....._0101111     RVA     A         AMO
+amoand.d        01100_.._....._....._011_....._0101111     RVA     A         AMO
+amoor.d         01000_.._....._....._011_....._0101111     RVA     A         AMO
+amomin.d        10000_.._....._....._011_....._0101111     RVA     A         AMO
+amomax.d        10100_.._....._....._011_....._0101111     RVA     A         AMO
+amominu.d       11000_.._....._....._011_....._0101111     RVA     A         AMO
+amomaxu.d       11100_.._....._....._011_....._0101111     RVA     A         AMO
+
+# =============================================================================
+# RV64F Single-Precision Floating-Point Extension (30 instructions)
+# =============================================================================
+# Fixed `rs2` fields (`fsqrt.s`, `fcvt.*`, `fmv.*`, `fclass.s`) and fixed
+# `funct3` selectors (`fsgnj*`, `fmin`/`fmax`, `feq`/`flt`/`fle`) are encoded
+# directly here so reserved encodings decode cleanly as `RvOpcode::ILLEGAL`.
+
+# Single-precision loads & stores (LOAD-FP 0x07, STORE-FP 0x27, funct3 = 010)
+flw             ............_....._010_....._0000111       RVF     F         I
+fsw             ......._....._....._010_....._0100111      RVF     F         S
+
+# R4-type single-precision fused multiply-add (fmt = 00 in [26:25])
+fmadd.s         ....._00_....._....._..._....._1000011     RVF     F         R4
+fmsub.s         ....._00_....._....._..._....._1000111     RVF     F         R4
+fnmsub.s        ....._00_....._....._..._....._1001011     RVF     F         R4
+fnmadd.s        ....._00_....._....._..._....._1001111     RVF     F         R4
+
+# Arithmetic & square root (OP-FP 0x53; rounding mode `rm` in [14:12])
+fadd.s          0000000_....._....._..._....._1010011      RVF     F         R_RM
+fsub.s          0000100_....._....._..._....._1010011      RVF     F         R_RM
+fmul.s          0001000_....._....._..._....._1010011      RVF     F         R_RM
+fdiv.s          0001100_....._....._..._....._1010011      RVF     F         R_RM
+fsqrt.s         0101100_00000_....._..._....._1010011      RVF     F         R_RM
+
+# Sign injection (funct7 = 0x10) & min/max (funct7 = 0x14)
+fsgnj.s         0010000_....._....._000_....._1010011      RVF     F         R
+fsgnjn.s        0010000_....._....._001_....._1010011      RVF     F         R
+fsgnjx.s        0010000_....._....._010_....._1010011      RVF     F         R
+fmin.s          0010100_....._....._000_....._1010011      RVF     F         R
+fmax.s          0010100_....._....._001_....._1010011      RVF     F         R
+
+# Float -> integer conversions (funct7 = 0x60, fixed rs2 = 0..3)
+fcvt.w.s        1100000_00000_....._..._....._1010011      RVF     F         R_RM
+fcvt.wu.s       1100000_00001_....._..._....._1010011      RVF     F         R_RM
+fcvt.l.s        1100000_00010_....._..._....._1010011      RVF     F         R_RM
+fcvt.lu.s       1100000_00011_....._..._....._1010011      RVF     F         R_RM
+
+# Bit-move to integer (`fmv.x.w`) & classify (`fclass.s`, funct7 = 0x70, rs2 = 0)
+fmv.x.w         1110000_00000_....._000_....._1010011      RVF     F         R
+fclass.s        1110000_00000_....._001_....._1010011      RVF     F         R
+
+# Comparisons (funct7 = 0x50, funct3 = 2/1/0)
+feq.s           1010000_....._....._010_....._1010011      RVF     F         R
+flt.s           1010000_....._....._001_....._1010011      RVF     F         R
+fle.s           1010000_....._....._000_....._1010011      RVF     F         R
+
+# Integer -> float conversions (funct7 = 0x68, fixed rs2 = 0..3)
+fcvt.s.w        1101000_00000_....._..._....._1010011      RVF     F         R_RM
+fcvt.s.wu       1101000_00001_....._..._....._1010011      RVF     F         R_RM
+fcvt.s.l        1101000_00010_....._..._....._1010011      RVF     F         R_RM
+fcvt.s.lu       1101000_00011_....._..._....._1010011      RVF     F         R_RM
+
+# Bit-move from integer (`fmv.w.x`, funct7 = 0x78, rs2 = 0, funct3 = 0)
+fmv.w.x         1111000_00000_....._000_....._1010011      RVF     F         R
+
+# =============================================================================
+# RV64D Double-Precision Floating-Point Extension (32 instructions)
+# =============================================================================
+
+# Double-precision loads & stores (LOAD-FP 0x07, STORE-FP 0x27, funct3 = 011)
+fld             ............_....._011_....._0000111       RVD     D         I
+fsd             ......._....._....._011_....._0100111      RVD     D         S
+
+# R4-type double-precision fused multiply-add (fmt = 01 in [26:25])
+fmadd.d         ....._01_....._....._..._....._1000011     RVD     D         R4
+fmsub.d         ....._01_....._....._..._....._1000111     RVD     D         R4
+fnmsub.d        ....._01_....._....._..._....._1001011     RVD     D         R4
+fnmadd.d        ....._01_....._....._..._....._1001111     RVD     D         R4
+
+# Arithmetic & square root (OP-FP 0x53; fmt = 01)
+fadd.d          0000001_....._....._..._....._1010011      RVD     D         R_RM
+fsub.d          0000101_....._....._..._....._1010011      RVD     D         R_RM
+fmul.d          0001001_....._....._..._....._1010011      RVD     D         R_RM
+fdiv.d          0001101_....._....._..._....._1010011      RVD     D         R_RM
+fsqrt.d         0101101_00000_....._..._....._1010011      RVD     D         R_RM
+
+# Sign injection (funct7 = 0x11) & min/max (funct7 = 0x15)
+fsgnj.d         0010001_....._....._000_....._1010011      RVD     D         R
+fsgnjn.d        0010001_....._....._001_....._1010011      RVD     D         R
+fsgnjx.d        0010001_....._....._010_....._1010011      RVD     D         R
+fmin.d          0010101_....._....._000_....._1010011      RVD     D         R
+fmax.d          0010101_....._....._001_....._1010011      RVD     D         R
+
+# Single <-> Double conversions (`fcvt.s.d` rs2 = 1, `fcvt.d.s` rs2 = 0)
+fcvt.s.d        0100000_00001_....._..._....._1010011      RVD     D         R_RM
+fcvt.d.s        0100001_00000_....._..._....._1010011      RVD     D         R_RM
+
+# Double -> integer conversions (funct7 = 0x61, fixed rs2 = 0..3)
+fcvt.w.d        1100001_00000_....._..._....._1010011      RVD     D         R_RM
+fcvt.wu.d       1100001_00001_....._..._....._1010011      RVD     D         R_RM
+fcvt.l.d        1100001_00010_....._..._....._1010011      RVD     D         R_RM
+fcvt.lu.d       1100001_00011_....._..._....._1010011      RVD     D         R_RM
+
+# Bit-move to integer (`fmv.x.d`) & classify (`fclass.d`, funct7 = 0x71, rs2 = 0)
+fmv.x.d         1110001_00000_....._000_....._1010011      RVD     D         R
+fclass.d        1110001_00000_....._001_....._1010011      RVD     D         R
+
+# Comparisons (funct7 = 0x51, funct3 = 2/1/0)
+feq.d           1010001_....._....._010_....._1010011      RVD     D         R
+flt.d           1010001_....._....._001_....._1010011      RVD     D         R
+fle.d           1010001_....._....._000_....._1010011      RVD     D         R
+
+# Integer -> double conversions (funct7 = 0x69, fixed rs2 = 0..3)
+fcvt.d.w        1101001_00000_....._..._....._1010011      RVD     D         R_RM
+fcvt.d.wu       1101001_00001_....._..._....._1010011      RVD     D         R_RM
+fcvt.d.l        1101001_00010_....._..._....._1010011      RVD     D         R_RM
+fcvt.d.lu       1101001_00011_....._..._....._1010011      RVD     D         R_RM
+
+# Bit-move from integer (`fmv.d.x`, funct7 = 0x79, rs2 = 0, funct3 = 0)
+fmv.d.x         1111001_00000_....._000_....._1010011      RVD     D         R
+
+# =============================================================================
+# Zicsr Control and Status Register Instructions (6 instructions)
+# =============================================================================
+
+csrrw           ............_....._001_....._1110011       ZICSR   ZICSR     CSR
+csrrs           ............_....._010_....._1110011       ZICSR   ZICSR     CSR
+csrrc           ............_....._011_....._1110011       ZICSR   ZICSR     CSR
+csrrwi          ............_....._101_....._1110011       ZICSR   ZICSR     CSR
+csrrsi          ............_....._110_....._1110011       ZICSR   ZICSR     CSR
+csrrci          ............_....._111_....._1110011       ZICSR   ZICSR     CSR
+
+# =============================================================================
+# Zifencei, Zicbom/Zicboz, and Privileged / System Instructions (11 instructions)
+# =============================================================================
+
+# Instruction-fetch fence (MISC-MEM 0x0F, funct3 = 001; imm/rs1/rd ignored per RV spec)
+fence.i         ............_....._001_....._0001111       PRIV    ZIFENCEI  NONE
+
+# Zicbom / Zicboz cache-block ops (MISC-MEM 0x0F, funct3 = 010, rd == 0 fixed)
+cbo.inval       000000000000_....._010_00000_0001111       PRIV    ZICBOM    I
+cbo.clean       000000000001_....._010_00000_0001111       PRIV    ZICBOM    I
+cbo.flush       000000000010_....._010_00000_0001111       PRIV    ZICBOM    I
+cbo.zero        000000000100_....._010_00000_0001111       PRIV    ZICBOZ    I
+
+# Environment, trap-return, wait-for-interrupt, and TLB invalidation (SYSTEM 0x73)
+ecall           000000000000_00000_000_00000_1110011       PRIV    I         NONE
+ebreak          000000000001_00000_000_00000_1110011       PRIV    I         NONE
+sret            000100000010_00000_000_00000_1110011       PRIV    I         NONE
+mret            001100000010_00000_000_00000_1110011       PRIV    I         NONE
+wfi             000100000101_00000_000_00000_1110011       PRIV    I         NONE
+sfence.vma      0001001_....._....._000_00000_1110011      PRIV    I         RS1_RS2
+
+# =============================================================================
+# RV64 Bitmanip Extension (`Zba` / `Zbb` / `Zbc` / `Zbs` — 43 instructions)
+# =============================================================================
+# RV32-only encodings (`zext.h` under opcode 0x33 and `rev8` with imm12 = 0x698)
+# are intentionally excluded so they trap as `IllegalInstruction` on RV64.
+
+# Zba: address generation (8 instructions)
+add.uw          0000100_....._....._000_....._0111011      RVB     ZBA       R
+sh1add          0010000_....._....._010_....._0110011      RVB     ZBA       R
+sh1add.uw       0010000_....._....._010_....._0111011      RVB     ZBA       R
+sh2add          0010000_....._....._100_....._0110011      RVB     ZBA       R
+sh2add.uw       0010000_....._....._100_....._0111011      RVB     ZBA       R
+sh3add          0010000_....._....._110_....._0110011      RVB     ZBA       R
+sh3add.uw       0010000_....._....._110_....._0111011      RVB     ZBA       R
+slli.uw         000010_......_....._001_....._0011011      RVB     ZBA       I_SHAMT6
+
+# Zbb: logical with negate (3 instructions)
+andn            0100000_....._....._111_....._0110011      RVB     ZBB       R
+orn             0100000_....._....._110_....._0110011      RVB     ZBB       R
+xnor            0100000_....._....._100_....._0110011      RVB     ZBB       R
+
+# Zbb: count leading/trailing zeros and popcount (6 instructions)
+clz             0110000_00000_....._001_....._0010011      RVB     ZBB       R
+ctz             0110000_00001_....._001_....._0010011      RVB     ZBB       R
+cpop            0110000_00010_....._001_....._0010011      RVB     ZBB       R
+clzw            0110000_00000_....._001_....._0011011      RVB     ZBB       R
+ctzw            0110000_00001_....._001_....._0011011      RVB     ZBB       R
+cpopw           0110000_00010_....._001_....._0011011      RVB     ZBB       R
+
+# Zbb: signed/unsigned min and max (4 instructions)
+min             0000101_....._....._100_....._0110011      RVB     ZBB       R
+minu            0000101_....._....._101_....._0110011      RVB     ZBB       R
+max             0000101_....._....._110_....._0110011      RVB     ZBB       R
+maxu            0000101_....._....._111_....._0110011      RVB     ZBB       R
+
+# Zbb: sign- and zero-extension (3 instructions; RV64 `zext.h` uses OP-32 0x3B)
+sext.b          0110000_00100_....._001_....._0010011      RVB     ZBB       R
+sext.h          0110000_00101_....._001_....._0010011      RVB     ZBB       R
+zext.h          0000100_00000_....._100_....._0111011      RVB     ZBB       R
+
+# Zbb: 64-bit and 32-bit bitwise rotations (6 instructions)
+rol             0110000_....._....._001_....._0110011      RVB     ZBB       R
+ror             0110000_....._....._101_....._0110011      RVB     ZBB       R
+rori            011000_......_....._101_....._0010011      RVB     ZBB       I_SHAMT6
+rolw            0110000_....._....._001_....._0111011      RVB     ZBB       R
+rorw            0110000_....._....._101_....._0111011      RVB     ZBB       R
+roriw           0110000_....._....._101_....._0011011      RVB     ZBB       I_SHAMT5
+
+# Zbb: byte-level ops (2 instructions; RV64 `rev8` uses imm12 = 0x6B8)
+orc.b           0010100_00111_....._101_....._0010011      RVB     ZBB       R
+rev8            0110101_11000_....._101_....._0010011      RVB     ZBB       R
+
+# Zbc: carry-less multiplication (3 instructions)
+clmul           0000101_....._....._001_....._0110011      RVB     ZBC       R
+clmulr          0000101_....._....._010_....._0110011      RVB     ZBC       R
+clmulh          0000101_....._....._011_....._0110011      RVB     ZBC       R
+
+# Zbs: single-bit set/clear/invert/extract (8 instructions)
+bset            0010100_....._....._001_....._0110011      RVB     ZBS       R
+bseti           001010_......_....._001_....._0010011      RVB     ZBS       I_SHAMT6
+bclr            0100100_....._....._001_....._0110011      RVB     ZBS       R
+bclri           010010_......_....._001_....._0010011      RVB     ZBS       I_SHAMT6
+binv            0110100_....._....._001_....._0110011      RVB     ZBS       R
+binvi           011010_......_....._001_....._0010011      RVB     ZBS       I_SHAMT6
+bext            0100100_....._....._101_....._0110011      RVB     ZBS       R
+bexti           010010_......_....._101_....._0010011      RVB     ZBS       I_SHAMT6
