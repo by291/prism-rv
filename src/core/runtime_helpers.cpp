@@ -510,7 +510,8 @@ uint64_t HelperAmo(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
     ret_val = raw_old;
   }
 
-  if (!env->mmu->StoreTranslatedPhys(*cpu, *env->csrs, vaddr, tr.paddr, size, new_val)) {
+  if (!env->mmu->StoreTranslatedPhys(*cpu, *env->csrs, vaddr, tr.paddr, size, new_val,
+                                     tr.is_napot)) {
     return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::STORE_AMO_ACCESS_FAULT, vaddr), pc,
                      insns);
   }
@@ -670,7 +671,8 @@ uint64_t HelperSc(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t
     }
   }
 
-  if (!env->mmu->StoreTranslatedPhys(*cpu, *env->csrs, vaddr, tr.paddr, size, src_val)) {
+  if (!env->mmu->StoreTranslatedPhys(*cpu, *env->csrs, vaddr, tr.paddr, size, src_val,
+                                     tr.is_napot)) {
     return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::STORE_AMO_ACCESS_FAULT, vaddr), pc,
                      insns);
   }

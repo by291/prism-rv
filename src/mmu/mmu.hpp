@@ -64,6 +64,7 @@ struct TranslateResult {
   bool ok = false;
   uint64_t paddr = 0;
   TrapCause fault{};
+  bool is_napot = false;
 };
 
 // Output of a side-effect-free instruction fetch (`Mmu::FetchNoTrap`).
@@ -125,7 +126,7 @@ class Mmu {
   // `cpu.trap_pending`; `StoreTranslatedPhys` maintains SoftTLB/SMC coherence.
   bool ReadTranslatedPhys(uint64_t paddr, uint8_t size, uint64_t& out);
   bool StoreTranslatedPhys(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint64_t paddr,
-                           uint8_t size, uint64_t val);
+                           uint8_t size, uint64_t val, bool is_napot = false);
 
   // Side-effect-free instruction fetch for frontend translation.
   // Returns `FetchResult{ok, value, fault}` without mutating `CpuState`
@@ -196,7 +197,6 @@ class Mmu {
     uint64_t original_pte = 0;
     uint64_t required_ad = 0;
     bool needs_ad_write = false;
-    bool is_napot = false;
   };
 
   // Shared 3/4/5-level Sv39/Sv48/Sv57 page-table walker backing both
@@ -206,8 +206,6 @@ class Mmu {
                            AccessType type, bool debug_mode) const;
   WalkResult WalkPaged(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr,
                        AccessType type) const;
-  TranslateResult TranslateInternal(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr,
-                                    AccessType type, size_t access_len, bool* is_napot_out);
   bool CommitAdUpdate(const CsrBank& csrs, const WalkResult& walk, bool& retry_walk);
 
   // Selects the `TlbBank` matching `(cpu.priv, satp, mstatus.MPRV/MPP,

@@ -1894,4 +1894,150 @@ TEST(MmuTlbTest, DramBufferIsPageAlignedAndSharedCodePageBitIsIsolated) {
   EXPECT_EQ(final2, kIters - 1ULL);
 }
 
+TEST(MmuTlbTest, CrossPageStorePrechecksSecondPtePmpAndDeduplicatesSuperpageSmc) {
+  // Part (a): Cross-page store where page 2's PTE is PMP read-only must fault
+  // with `STORE_AMO_ACCESS_FAULT` and `tval == vaddr2` without mutating page 1's
+  // PTE `A|D` bits.
+  {
+    AddressSpace bus(kDramBase, kDramSize);
+    SoftTlb tlb;
+    Mmu mmu(bus, tlb, {});
+    CsrBank csrs(MakePhase1Isa());
+    CpuState cpu{};
+    cpu.priv = PrivMode::MACHINE;
+    bool ctx_changed = false;
+
+    const uint64_t l2_pt = kDramBase + 0x1000ULL;
+    const uint64_t l1_pt = kDramBase + 0x2000ULL;
+    const uint64_t l0_pt_1 = kDramBase + 0x3000ULL;
+    const uint64_t l0_pt_2 = kDramBase + 0x4000ULL;
+    const uint64_t data_p1 = kDramBase + 0x5000ULL;
+    const uint64_t data_p2 = kDramBase + 0x6000ULL;
+
+    const uint64_t va1 = 0x001F'F000ULL;  // vpn2=0, vpn1=0, vpn0=511
+    const uint64_t va2 = 0x0020'0000ULL;  // vpn2=0, vpn1=1, vpn0=0
+    MapSv394k(bus, l2_pt, l1_pt, l0_pt_1, va1, data_p1, kPteV | kPteR | kPteW);
+    MapSv394k(bus, l2_pt, l1_pt, l0_pt_2, va2, data_p2, kPteV | kPteR | kPteW);
+    WriteU64Dram(bus, data_p1 + 0xFF8ULL, 0xDEAD'BEEF'CAFE'BABEULL);
+    WriteU64Dram(bus, data_p2, 0x0102'0304'0506'0708ULL);
+
+    ASSERT_TRUE(csrs.Write(prism::csr::kSatp, cpu, MakeSv39Satp(l2_pt), ctx_changed));
+
+    // PMP Entry 0: 4 KiB NAPOT `l0_pt_2` read-only (`R`).
+    // PMP Entry 1: 128 KiB NAPOT covering `[kDramBase, kDramBase + 128 KiB)` (`R|W|X`).
+    constexpr uint16_t kPmpaddr1 = static_cast<uint16_t>(prism::csr::kPmpaddr0 + 1U);
+    ASSERT_TRUE(csrs.WriteWithEffects(prism::csr::kPmpaddr0, cpu, (l0_pt_2 >> 2) | 0x1FFULL).ok);
+    ASSERT_TRUE(csrs.WriteWithEffects(kPmpaddr1, cpu, (kDramBase >> 2) | 0x3FFFULL).ok);
+    const uint64_t pmpcfg0 =
+        (static_cast<uint64_t>(prism::csr::kPmpModeNapot | prism::csr::kPmpR) << 0) |
+        (static_cast<uint64_t>(prism::csr::kPmpModeNapot | prism::csr::kPmpR | prism::csr::kPmpW |
+                               prism::csr::kPmpX)
+         << 8);
+    ASSERT_TRUE(csrs.WriteWithEffects(prism::csr::kPmpcfg0, cpu, pmpcfg0).ok);
+
+    cpu.priv = PrivMode::SUPERVISOR;
+    cpu.trap_pending = false;
+    EXPECT_FALSE(mmu.Store(cpu, csrs, va1 + 0xFFCULL, 8U, 0x1122'3344'5566'7788ULL));
+    EXPECT_TRUE(cpu.trap_pending);
+    EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::STORE_AMO_ACCESS_FAULT));
+    EXPECT_EQ(cpu.pending_trap.tval, va2);
+
+    const uint64_t pte1_addr = l0_pt_1 + (((va1 >> 12) & 0x1FFULL) * 8ULL);
+    EXPECT_EQ(ReadU64Dram(bus, pte1_addr) & (kPteA | kPteD), 0ULL);
+    EXPECT_EQ(ReadU64Dram(bus, data_p1 + 0xFF8ULL), 0xDEAD'BEEF'CAFE'BABEULL);
+    EXPECT_EQ(ReadU64Dram(bus, data_p2), 0x0102'0304'0506'0708ULL);
+  }
+
+  // Part (b): Cross-4KiB store inside a single 2 MiB superpage whose PTE sits on
+  // a marked code page must trigger `on_code_page_write_` exactly once.
+  {
+    AddressSpace bus(kDramBase, kDramSize);
+    SoftTlb tlb;
+    std::vector<uint64_t> smc_pages;
+    Mmu mmu(bus, tlb, [&](uint64_t page) { smc_pages.push_back(page); }, /*smp_mode=*/true);
+    CsrBank csrs(MakePhase1Isa());
+    CpuState cpu{};
+    cpu.priv = PrivMode::SUPERVISOR;
+    bool ctx_changed = false;
+
+    const uint64_t l2_pt = kDramBase + 0x1000ULL;
+    const uint64_t l1_pt = kDramBase + 0x2000ULL;
+    const uint64_t va_mega = 1ULL << 30;  // vpn2 = 1, vpn1 = 0
+    WriteU64Dram(bus, l2_pt + 1ULL * 8ULL, MakePte(l1_pt, kPteV));
+    WriteU64Dram(bus, l1_pt + 0ULL * 8ULL, MakePte(kDramBase, kPteV | kPteR | kPteW));
+    ASSERT_TRUE(csrs.Write(prism::csr::kSatp, cpu, MakeSv39Satp(l2_pt), ctx_changed));
+
+    bus.MarkCodePage(l1_pt);
+    ASSERT_TRUE(mmu.Store(cpu, csrs, va_mega + 0xFFCULL, 8U, 0xCAFE'BABE'1234'5678ULL));
+    ASSERT_EQ(smc_pages.size(), 1U);
+    EXPECT_EQ(smc_pages[0], l1_pt);
+    EXPECT_EQ(ReadU64Dram(bus, l1_pt) & (kPteA | kPteD), kPteA | kPteD);
+    EXPECT_EQ(ReadU64Dram(bus, kDramBase + 0xFFCULL), 0xCAFE'BABE'1234'5678ULL);
+  }
+}
+
+TEST(MmuTlbTest, StoreTranslatedPhysPropagatesSvnapotFlagForVaddrFlush) {
+  constexpr size_t kLargeDramSize = 256ULL * 1024ULL;
+  AddressSpace bus(kDramBase, kLargeDramSize);
+  SoftTlb tlb;
+  Mmu mmu(bus, tlb);
+
+  const IsaConfig isa = IsaConfig::Parse("rv64gc_svnapot").Value();
+  CsrBank csrs(isa);
+  CpuState cpu{};
+  cpu.priv = PrivMode::SUPERVISOR;
+
+  const uint64_t l2_pt = kDramBase + 0x0000ULL;
+  const uint64_t l1_pt = kDramBase + 0x1000ULL;
+  const uint64_t l0_pt = kDramBase + 0x2000ULL;
+  const uint64_t napot_pa_base = kDramBase + 0x10000ULL;
+  const uint64_t other_pa = kDramBase + 0x5000ULL;
+  const uint64_t va_napot_base = 0x0001'0000ULL;
+  const uint64_t va_other = 0x0000'4000ULL;
+
+  constexpr uint64_t kPteNapot = uint64_t{1} << 63;
+  const uint64_t rw_ad = kPteV | kPteR | kPteW | kPteA | kPteD;
+  const uint64_t napot_pte = (((napot_pa_base >> 12) | 0x8ULL) << 10) | rw_ad | kPteNapot;
+  for (uint64_t pg = 0; pg < 16ULL; ++pg) {
+    const uint64_t va = va_napot_base + (pg * prism::kPageSize);
+    MapSv394k(bus, l2_pt, l1_pt, l0_pt, va, napot_pa_base, rw_ad);
+    const uint64_t vpn0 = (va >> 12) & 0x1FFULL;
+    WriteU64Dram(bus, l0_pt + (vpn0 * 8ULL), napot_pte);
+  }
+  MapSv394k(bus, l2_pt, l1_pt, l0_pt, va_other, other_pa, rw_ad);
+
+  bool ctx_changed = false;
+  ASSERT_TRUE(csrs.Write(prism::csr::kSatp, cpu, MakeSv39Satp(l2_pt), ctx_changed));
+
+  const uint64_t target_va = va_napot_base + 0x1000ULL;
+  const prism::TranslateResult tr = mmu.Translate(cpu, csrs, target_va, AccessType::STORE, 4U);
+  ASSERT_TRUE(tr.ok);
+  EXPECT_EQ(tr.paddr, napot_pa_base + 0x1000ULL);
+  EXPECT_TRUE(tr.is_napot);
+
+  ASSERT_TRUE(
+      mmu.StoreTranslatedPhys(cpu, csrs, target_va, tr.paddr, 4U, 0xABCD'1234ULL, tr.is_napot));
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, target_va).write_tag, target_va);
+
+  // Install a second 4 KiB slot in the same 64 KiB `Svnapot` region (plus an
+  // unrelated slot outside the region) directly in `SoftTlb` so only
+  // `StoreTranslatedPhys` could have flagged `Svnapot` tracking on `Mmu`.
+  const uint64_t second_va = va_napot_base + 0x2000ULL;
+  tlb.InstallWrite(second_va, bus.DramHostPtr(napot_pa_base + 0x2000ULL, prism::kPageSize));
+  tlb.InstallRead(va_other, bus.DramHostPtr(other_pa, prism::kPageSize));
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, second_va).write_tag, second_va);
+
+  mmu.FlushTlbVaddr(va_napot_base + 0x9000ULL);
+  for (uint64_t pg = 0; pg < 16ULL; ++pg) {
+    const uint64_t sub_va = va_napot_base + (pg * prism::kPageSize);
+    EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, sub_va).read_tag, prism::kInvalidTlbTag)
+        << "sub-page " << pg;
+    EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, sub_va).write_tag, prism::kInvalidTlbTag)
+        << "sub-page " << pg;
+    EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, sub_va).exec_tag, prism::kInvalidTlbTag)
+        << "sub-page " << pg;
+  }
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_other).read_tag, va_other);
+}
+
 }  // namespace

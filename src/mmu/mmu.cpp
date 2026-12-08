@@ -212,12 +212,12 @@ Mmu::WalkResult Mmu::WalkPagedCore(const CpuState& cpu, const CsrBank& csrs, uin
   const uint64_t mode = satp >> csr::kSatpModeShift;
 
   if (eff_priv == PrivMode::MACHINE || mode == csr::kSatpModeBare) {
-    return WalkResult{TranslateResult{true, vaddr, {}}, 0, 0, 0, false, false};
+    return WalkResult{TranslateResult{true, vaddr, {}, false}, 0, 0, 0, false};
   }
 
   const std::optional<PagedModeGeometry> geom = ResolvePagedMode(mode);
   if (!geom.has_value() || !IsCanonicalPagedVaddr(vaddr, geom->va_bits)) {
-    return WalkResult{TranslateResult{false, 0, PageFaultFor(type, vaddr)}, 0, 0, 0, false, false};
+    return WalkResult{TranslateResult{false, 0, PageFaultFor(type, vaddr), false}, 0, 0, 0, false};
   }
 
   const uint64_t sstatus = csrs.Sstatus();
@@ -233,20 +233,20 @@ Mmu::WalkResult Mmu::WalkPagedCore(const CpuState& cpu, const CsrBank& csrs, uin
     // Per RISC-V Privileged Spec §3.7.1, implicit page-table reads are checked
     // against PMP using S-mode privilege; failure raises an Access Fault.
     if (!debug_mode && !csrs.CheckPmpRange(pte_addr, 8ULL, PrivMode::SUPERVISOR, csr::kPmpR)) {
-      return WalkResult{
-          TranslateResult{false, 0, AccessFaultFor(type, vaddr)}, 0, 0, 0, false, false};
+      return WalkResult{TranslateResult{false, 0, AccessFaultFor(type, vaddr), false}, 0, 0, 0,
+                        false};
     }
 
     uint64_t pte = 0;
     if (!ReadPteAtomic(bus_, pte_addr, pte)) {
-      return WalkResult{
-          TranslateResult{false, 0, AccessFaultFor(type, vaddr)}, 0, 0, 0, false, false};
+      return WalkResult{TranslateResult{false, 0, AccessFaultFor(type, vaddr), false}, 0, 0, 0,
+                        false};
     }
 
     // Invalid PTE (`V == 0`) or reserved `R == 0 && W == 1` immediately fault.
     if ((pte & kPteV) == 0ULL || ((pte & kPteR) == 0ULL && (pte & kPteW) != 0ULL)) {
-      return WalkResult{
-          TranslateResult{false, 0, PageFaultFor(type, vaddr)}, 0, 0, 0, false, false};
+      return WalkResult{TranslateResult{false, 0, PageFaultFor(type, vaddr), false}, 0, 0, 0,
+                        false};
     }
 
     const uint64_t ppn = (pte >> kPtePpnShift) & kPtePpnMask;
@@ -255,8 +255,8 @@ Mmu::WalkResult Mmu::WalkPagedCore(const CpuState& cpu, const CsrBank& csrs, uin
       // Non-leaf PTEs must have all upper bits `[63:54]` (`N`, `PBMT`, reserved)
       // equal to 0 and cannot appear at level 0.
       if (level == 0 || (pte & kPteNonLeafReservedMask) != 0ULL) {
-        return WalkResult{
-            TranslateResult{false, 0, PageFaultFor(type, vaddr)}, 0, 0, 0, false, false};
+        return WalkResult{TranslateResult{false, 0, PageFaultFor(type, vaddr), false}, 0, 0, 0,
+                          false};
       }
       table_paddr = ppn << kPageShift;
       continue;
@@ -266,8 +266,8 @@ Mmu::WalkResult Mmu::WalkPagedCore(const CpuState& cpu, const CsrBank& csrs, uin
     // resolve the translated physical address.
     const LeafPteDecode decoded = DecodeLeafPte(csrs, pte, ppn, level, vaddr);
     if (!decoded.ok) {
-      return WalkResult{
-          TranslateResult{false, 0, PageFaultFor(type, vaddr)}, 0, 0, 0, false, false};
+      return WalkResult{TranslateResult{false, 0, PageFaultFor(type, vaddr), false}, 0, 0, 0,
+                        false};
     }
 
     // Architectural walks enforce `PTE.U` / `sstatus.SUM` / `sstatus.MXR` and
@@ -275,12 +275,12 @@ Mmu::WalkResult Mmu::WalkPagedCore(const CpuState& cpu, const CsrBank& csrs, uin
     if (!debug_mode) {
       const bool user_page = (pte & kPteU) != 0ULL;
       if (eff_priv == PrivMode::USER && !user_page) {
-        return WalkResult{
-            TranslateResult{false, 0, PageFaultFor(type, vaddr)}, 0, 0, 0, false, false};
+        return WalkResult{TranslateResult{false, 0, PageFaultFor(type, vaddr), false}, 0, 0, 0,
+                          false};
       }
       if (eff_priv == PrivMode::SUPERVISOR && user_page && (type == AccessType::FETCH || !sum)) {
-        return WalkResult{
-            TranslateResult{false, 0, PageFaultFor(type, vaddr)}, 0, 0, 0, false, false};
+        return WalkResult{TranslateResult{false, 0, PageFaultFor(type, vaddr), false}, 0, 0, 0,
+                          false};
       }
 
       bool perm_ok = false;
@@ -296,29 +296,25 @@ Mmu::WalkResult Mmu::WalkPagedCore(const CpuState& cpu, const CsrBank& csrs, uin
           break;
       }
       if (!perm_ok) {
-        return WalkResult{
-            TranslateResult{false, 0, PageFaultFor(type, vaddr)}, 0, 0, 0, false, false};
+        return WalkResult{TranslateResult{false, 0, PageFaultFor(type, vaddr), false}, 0, 0, 0,
+                          false};
       }
     }
 
     // Hardware A/D update plan (disabled in `debug_mode` so debuggers never
     // mutate guest page tables).
     if (debug_mode) {
-      return WalkResult{
-          TranslateResult{true, decoded.paddr, {}}, pte_addr, pte, 0ULL, false, decoded.is_napot};
+      return WalkResult{TranslateResult{true, decoded.paddr, {}, decoded.is_napot}, pte_addr, pte,
+                        0ULL, false};
     }
 
     const uint64_t required_ad = kPteA | ((type == AccessType::STORE) ? kPteD : 0ULL);
     const bool needs_ad_write = (pte & required_ad) != required_ad;
-    return WalkResult{TranslateResult{true, decoded.paddr, {}},
-                      pte_addr,
-                      pte,
-                      required_ad,
-                      needs_ad_write,
-                      decoded.is_napot};
+    return WalkResult{TranslateResult{true, decoded.paddr, {}, decoded.is_napot}, pte_addr, pte,
+                      required_ad, needs_ad_write};
   }
 
-  return WalkResult{TranslateResult{false, 0, PageFaultFor(type, vaddr)}, 0, 0, 0, false, false};
+  return WalkResult{TranslateResult{false, 0, PageFaultFor(type, vaddr), false}, 0, 0, 0, false};
 }
 
 Mmu::WalkResult Mmu::WalkPaged(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr,
@@ -337,8 +333,11 @@ bool Mmu::CommitAdUpdate(const CsrBank& csrs, const WalkResult& walk, bool& retr
     return false;
   }
 
+  bool did_write = false;
+  bool used_atomic_cas = false;
   if (uint8_t* ptr = bus_.DramHostPtr(walk.pte_addr, 8)) {
     if ((reinterpret_cast<uintptr_t>(ptr) & 7ULL) == 0ULL) {
+      used_atomic_cas = true;
       // Atomic CAS preserves concurrent A/D updates from other harts while
       // forcing a full page-table re-walk if the OS concurrently mutated V/PPN
       // or permission bits on the same PTE.
@@ -357,28 +356,38 @@ bool Mmu::CommitAdUpdate(const CsrBank& csrs, const WalkResult& walk, bool& retr
         const uint64_t desired = expected | walk.required_ad;
         if (pte_atom.compare_exchange_weak(expected, desired, std::memory_order_acq_rel,
                                            std::memory_order_acquire)) {
+          did_write = true;
           break;
         }
       }
-
-      if (bus_.IsCodePage(walk.pte_addr) && on_code_page_write_) {
-        on_code_page_write_(walk.pte_addr & ~kPageMask);
-      }
-      return true;
     }
   }
 
-  if (!bus_.WritePhys(walk.pte_addr, 8, walk.original_pte | walk.required_ad)) {
-    return false;
+  if (!used_atomic_cas) {
+    if (!bus_.WritePhys(walk.pte_addr, 8, walk.original_pte | walk.required_ad)) {
+      return false;
+    }
+    did_write = true;
   }
-  if (bus_.IsCodePage(walk.pte_addr) && on_code_page_write_) {
-    on_code_page_write_(walk.pte_addr & ~kPageMask);
+
+  if (did_write) {
+    if (smp_mode_) {
+      // Dekker SMP ordering partner to `SmpCoordinator::MarkHartCodePage`:
+      // publish the hardware A/D PTE write BEFORE inspecting `code_page_harts_`
+      // across a `seq_cst` fence so a peer hart compiling code on the PTE page
+      // either observes the updated PTE or has its code-page marker observed
+      // here and receives an SMC invalidation.
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
+    if (bus_.IsCodePage(walk.pte_addr) && on_code_page_write_) {
+      on_code_page_write_(walk.pte_addr & ~kPageMask);
+    }
   }
   return true;
 }
 
-TranslateResult Mmu::TranslateInternal(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr,
-                                       AccessType type, size_t access_len, bool* is_napot_out) {
+TranslateResult Mmu::Translate(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr,
+                               AccessType type, size_t access_len) {
   const PrivMode eff_priv = ResolveEffectivePriv(cpu, csrs, type);
   const uint8_t req_perm = PmpPermFor(type);
 
@@ -391,25 +400,17 @@ TranslateResult Mmu::TranslateInternal(const CpuState& cpu, const CsrBank& csrs,
     // Check final physical PMP permissions BEFORE committing hardware A/D
     // updates so a PMP-denied access never mutates guest page tables.
     if (!csrs.CheckPmpRange(walk.translate.paddr, access_len, eff_priv, req_perm)) {
-      return TranslateResult{false, 0, AccessFaultFor(type, vaddr)};
+      return TranslateResult{false, 0, AccessFaultFor(type, vaddr), false};
     }
 
     bool retry_walk = false;
     if (CommitAdUpdate(csrs, walk, retry_walk)) {
-      if (is_napot_out != nullptr) {
-        *is_napot_out = walk.is_napot;
-      }
       return walk.translate;
     }
     if (!retry_walk) {
-      return TranslateResult{false, 0, AccessFaultFor(type, vaddr)};
+      return TranslateResult{false, 0, AccessFaultFor(type, vaddr), false};
     }
   }
-}
-
-TranslateResult Mmu::Translate(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr,
-                               AccessType type, size_t access_len) {
-  return TranslateInternal(cpu, csrs, vaddr, type, access_len, /*is_napot_out=*/nullptr);
 }
 
 TlbBank Mmu::PrepareTlbBank(const CpuState& cpu, const CsrBank& csrs) noexcept {
@@ -610,8 +611,7 @@ bool Mmu::ReadSinglePageSliceCore(const CpuState& cpu, const CsrBank& csrs, uint
     }
   }
 
-  bool is_napot = false;
-  const TranslateResult res = TranslateInternal(cpu, csrs, vaddr, type, len, &is_napot);
+  const TranslateResult res = Translate(cpu, csrs, vaddr, type, len);
   if (!res.ok) {
     fault_out = res.fault;
     return false;
@@ -635,7 +635,7 @@ bool Mmu::ReadSinglePageSliceCore(const CpuState& cpu, const CsrBank& csrs, uint
       } else {
         tlb_.InstallRead(vaddr, page_host);
       }
-      if (is_napot) {
+      if (res.is_napot) {
         has_napot_tlb_entry_ = true;
       }
     }
@@ -853,7 +853,7 @@ bool Mmu::ReadTranslatedPhys(uint64_t paddr, uint8_t size, uint64_t& out) {
 }
 
 bool Mmu::StoreTranslatedPhys(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint64_t paddr,
-                              uint8_t size, uint64_t val) {
+                              uint8_t size, uint64_t val, bool is_napot) {
   if (!IsValidAccessSize(size)) {
     return false;
   }
@@ -868,7 +868,7 @@ bool Mmu::StoreTranslatedPhys(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr
   const PrivMode eff_priv = ResolveEffectivePriv(cpu, csrs, AccessType::STORE);
   const bool can_install_tlb = !IsPageWatchedForData(csrs, vaddr, eff_priv, /*is_write=*/true) &&
                                csrs.CheckPmpPageUniform(paddr, eff_priv, csr::kPmpW);
-  HandleStoreTlbAndSmc(vaddr, paddr, use_tlb, can_install_tlb, /*is_napot=*/false);
+  HandleStoreTlbAndSmc(vaddr, paddr, use_tlb, can_install_tlb, is_napot);
   return true;
 }
 
@@ -906,9 +906,7 @@ bool Mmu::Store(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size
       }
     }
 
-    bool is_napot = false;
-    const TranslateResult res =
-        TranslateInternal(cpu, csrs, vaddr, AccessType::STORE, size, &is_napot);
+    const TranslateResult res = Translate(cpu, csrs, vaddr, AccessType::STORE, size);
     if (!res.ok) {
       SetTrap(cpu, res.fault);
       return false;
@@ -923,7 +921,7 @@ bool Mmu::Store(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size
 
     const bool can_install_tlb = !IsPageWatchedForData(csrs, vaddr, eff_priv, /*is_write=*/true) &&
                                  csrs.CheckPmpPageUniform(res.paddr, eff_priv, csr::kPmpW);
-    HandleStoreTlbAndSmc(vaddr, res.paddr, use_tlb, can_install_tlb, is_napot);
+    HandleStoreTlbAndSmc(vaddr, res.paddr, use_tlb, can_install_tlb, res.is_napot);
     if (phys_out != nullptr) {
       phys_out->paddr1 = res.paddr;
       phys_out->len1 = size;
@@ -966,6 +964,24 @@ bool Mmu::Store(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size
       return false;
     }
 
+    // Precheck S-mode PMP write permission and physical reachability for BOTH
+    // PTEs BEFORE committing either A/D update so a fault on page 2's PTE
+    // never leaves page 1's PTE A/D bits prematurely mutated.
+    if (walk1.needs_ad_write &&
+        (!csrs.CheckPmpRange(walk1.pte_addr, 8ULL, PrivMode::SUPERVISOR, csr::kPmpW) ||
+         !bus_.IsPhysMapped(walk1.pte_addr, 8U))) {
+      SetTrap(cpu, AccessFaultFor(AccessType::STORE, vaddr));
+      return false;
+    }
+    if (walk2.needs_ad_write &&
+        (!csrs.CheckPmpRange(walk2.pte_addr, 8ULL, PrivMode::SUPERVISOR, csr::kPmpW) ||
+         !bus_.IsPhysMapped(walk2.pte_addr, 8U))) {
+      SetTrap(cpu, AccessFaultFor(AccessType::STORE, vaddr2));
+      return false;
+    }
+
+    const bool same_pte =
+        walk1.needs_ad_write && walk2.needs_ad_write && (walk1.pte_addr == walk2.pte_addr);
     bool retry_walk = false;
     if (!CommitAdUpdate(csrs, walk1, retry_walk)) {
       if (retry_walk) {
@@ -974,7 +990,7 @@ bool Mmu::Store(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size
       SetTrap(cpu, AccessFaultFor(AccessType::STORE, vaddr));
       return false;
     }
-    if (!CommitAdUpdate(csrs, walk2, retry_walk)) {
+    if (!same_pte && !CommitAdUpdate(csrs, walk2, retry_walk)) {
       if (retry_walk) {
         continue;
       }
@@ -999,8 +1015,10 @@ bool Mmu::Store(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size
                              csrs.CheckPmpPageUniform(walk1.translate.paddr, eff_priv, csr::kPmpW);
   const bool can_install_2 = !IsPageWatchedForData(csrs, vaddr2, eff_priv, /*is_write=*/true) &&
                              csrs.CheckPmpPageUniform(walk2.translate.paddr, eff_priv, csr::kPmpW);
-  HandleStoreTlbAndSmc(vaddr, walk1.translate.paddr, use_tlb, can_install_1, walk1.is_napot);
-  HandleStoreTlbAndSmc(vaddr2, walk2.translate.paddr, use_tlb, can_install_2, walk2.is_napot);
+  HandleStoreTlbAndSmc(vaddr, walk1.translate.paddr, use_tlb, can_install_1,
+                       walk1.translate.is_napot);
+  HandleStoreTlbAndSmc(vaddr2, walk2.translate.paddr, use_tlb, can_install_2,
+                       walk2.translate.is_napot);
   if (phys_out != nullptr) {
     phys_out->paddr1 = walk1.translate.paddr;
     phys_out->len1 = static_cast<uint8_t>(first_len);
@@ -1034,9 +1052,8 @@ bool Mmu::CboZero(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint64_t* 
 
   // Slow path: full paged translation + 64-byte PMP write check (`AccessType::STORE`
   // enforces `W` and updates `A`/`D`), preserving the exact `rs1` operand as `tval`.
-  bool is_napot = false;
   const TranslateResult res =
-      TranslateInternal(cpu, csrs, vaddr_base, AccessType::STORE, csr::kCacheBlockSize, &is_napot);
+      Translate(cpu, csrs, vaddr_base, AccessType::STORE, csr::kCacheBlockSize);
   if (!res.ok) {
     TrapCause fault = res.fault;
     fault.tval = vaddr;
@@ -1056,7 +1073,7 @@ bool Mmu::CboZero(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint64_t* 
   const bool can_install_tlb =
       !IsPageWatchedForData(csrs, vaddr_base, eff_priv, /*is_write=*/true) &&
       csrs.CheckPmpPageUniform(res.paddr, eff_priv, csr::kPmpW);
-  HandleStoreTlbAndSmc(vaddr_base, res.paddr, use_tlb, can_install_tlb, is_napot);
+  HandleStoreTlbAndSmc(vaddr_base, res.paddr, use_tlb, can_install_tlb, res.is_napot);
 
   if (paddr_out != nullptr) {
     *paddr_out = res.paddr;
