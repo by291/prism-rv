@@ -26,7 +26,7 @@
 #include <memory>
 #include <span>
 
-#include "machine/io_event_loop.hpp"
+#include "io/io_event_loop.hpp"
 
 namespace prism {
 

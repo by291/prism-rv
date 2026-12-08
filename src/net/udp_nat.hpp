@@ -28,7 +28,7 @@
 #include <span>
 #include <vector>
 
-#include "machine/io_event_loop.hpp"
+#include "io/io_event_loop.hpp"
 #include "net/net_config.hpp"
 
 namespace prism {

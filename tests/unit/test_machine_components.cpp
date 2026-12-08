@@ -9,6 +9,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -28,13 +29,13 @@
 #include "devices/virt_map.hpp"
 #include "fs/fuse_protocol.hpp"
 #include "fs/fuse_server.hpp"
+#include "io/io_event_loop.hpp"
 #include "ir/ir_op.hpp"
 #include "jit/jit_target.hpp"
 #include "machine/execution_engine.hpp"
 #include "machine/gdb_adapter.hpp"
 #include "machine/hart_context.hpp"
 #include "machine/host_console.hpp"
-#include "machine/io_event_loop.hpp"
 #include "machine/smp_coordinator.hpp"
 #include "machine/virt_board.hpp"
 #include "mmu/mmu.hpp"
@@ -592,6 +593,298 @@ TEST(MachineComponentsTest, IoEventLoopPostRunsTasksOnLoopThreadAndWakesPoll) {
   EXPECT_FALSE(loop.IsRunning());
 }
 
+TEST(IoEventLoopTest, RunOnLoopSyncExecutesOnIoThreadAndSupportsReentrancy) {
+  auto loop_res = prism::IoEventLoop::Create();
+  ASSERT_TRUE(loop_res.IsOk()) << loop_res.GetStatus().Message();
+  prism::IoEventLoop& loop = *loop_res.Value();
+
+  const std::thread::id caller_tid = std::this_thread::get_id();
+
+  // 1. When stopped, `RunOnLoopSync` executes inline on the caller thread.
+  std::thread::id stopped_tid{};
+  loop.RunOnLoopSync([&]() { stopped_tid = std::this_thread::get_id(); });
+  EXPECT_EQ(stopped_tid, caller_tid);
+
+  // 2. When running, `RunOnLoopSync` marshals onto the background I/O thread
+  //    and supports nested re-entrant `RunOnLoopSync` without deadlocking.
+  ASSERT_TRUE(loop.Start().IsOk());
+
+  std::thread::id outer_tid{};
+  std::thread::id inner_tid{};
+  bool inner_ran = false;
+  loop.RunOnLoopSync([&]() {
+    outer_tid = std::this_thread::get_id();
+    loop.RunOnLoopSync([&]() {
+      inner_tid = std::this_thread::get_id();
+      inner_ran = true;
+    });
+  });
+
+  EXPECT_TRUE(inner_ran);
+  EXPECT_NE(outer_tid, std::thread::id{});
+  EXPECT_NE(outer_tid, caller_tid);
+  EXPECT_EQ(inner_tid, outer_tid);
+
+  // 3. After `Stop()`, `RunOnLoopSync` again executes inline on the caller thread.
+  loop.Stop();
+  std::thread::id post_stop_tid{};
+  loop.RunOnLoopSync([&]() { post_stop_tid = std::this_thread::get_id(); });
+  EXPECT_EQ(post_stop_tid, caller_tid);
+}
+
+TEST(IoEventLoopTest, SignalWatchDeliversAndRemovesCleanly) {
+  auto loop_res = prism::IoEventLoop::Create();
+  ASSERT_TRUE(loop_res.IsOk()) << loop_res.GetStatus().Message();
+  prism::IoEventLoop& loop = *loop_res.Value();
+
+  EXPECT_EQ(loop.AddSignal(0, [](int) {}), prism::kInvalidSignalId);
+  EXPECT_EQ(loop.AddSignal(SIGUSR1, nullptr), prism::kInvalidSignalId);
+  EXPECT_FALSE(loop.RemoveSignal(prism::kInvalidSignalId));
+
+  ASSERT_TRUE(loop.Start().IsOk());
+
+  std::atomic<int> observed_signum{0};
+  std::atomic<int> hits{0};
+  const prism::SignalId sig_id = loop.AddSignal(SIGUSR1, [&](int signum) {
+    observed_signum.store(signum, std::memory_order_release);
+    hits.fetch_add(1, std::memory_order_acq_rel);
+  });
+  ASSERT_NE(sig_id, prism::kInvalidSignalId);
+
+  ASSERT_EQ(::raise(SIGUSR1), 0);
+  EXPECT_TRUE(prism::test::WaitUntil([&]() { return hits.load(std::memory_order_acquire) >= 1; }));
+  EXPECT_EQ(observed_signum.load(std::memory_order_acquire), SIGUSR1);
+
+  EXPECT_TRUE(loop.RemoveSignal(sig_id));
+  EXPECT_FALSE(loop.RemoveSignal(sig_id));
+
+  loop.Stop();
+}
+
+TEST(IoEventLoopTest, ConcurrentStopCallsAreSafe) {
+  auto loop_res = prism::IoEventLoop::Create();
+  ASSERT_TRUE(loop_res.IsOk()) << loop_res.GetStatus().Message();
+  prism::IoEventLoop& loop = *loop_res.Value();
+
+  for (int iter = 0; iter < 5; ++iter) {
+    ASSERT_TRUE(loop.Start().IsOk());
+
+    std::atomic<int> ticks{0};
+    const prism::TimerId tid =
+        loop.AddTimer(std::chrono::milliseconds(5), /*repeating=*/true,
+                      [&]() { ticks.fetch_add(1, std::memory_order_relaxed); });
+    ASSERT_NE(tid, prism::kInvalidTimerId);
+
+    std::atomic<bool> go{false};
+    std::thread t1([&]() {
+      while (!go.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      loop.Stop();
+    });
+    std::thread t2([&]() {
+      while (!go.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      loop.Stop();
+    });
+
+    go.store(true, std::memory_order_release);
+    t1.join();
+    t2.join();
+
+    EXPECT_FALSE(loop.IsRunning());
+    loop.RemoveTimer(tid);
+  }
+}
+
+TEST(IoEventLoopTest, PollOnceRespectsDisconnectAndNonZeroTimeout) {
+  auto loop_res = prism::IoEventLoop::Create();
+  ASSERT_TRUE(loop_res.IsOk()) << loop_res.GetStatus().Message();
+  prism::IoEventLoop& loop = *loop_res.Value();
+
+  // 1. Empty loop returns immediately with `0` without sleeping for `timeout_ms`.
+  EXPECT_EQ(loop.PollOnce(/*timeout_ms=*/50), 0U);
+
+  int pipe_fds[2] = {-1, -1};
+  ASSERT_EQ(::pipe(pipe_fds), 0);
+  struct PipeGuard {
+    int fds[2];
+    ~PipeGuard() {
+      for (int fd : fds) {
+        if (fd >= 0) {
+          ::close(fd);
+        }
+      }
+    }
+  } guard{{pipe_fds[0], pipe_fds[1]}};
+
+  // 2. Idle watch with non-zero timeout returns `0` cleanly after timeout without hanging.
+  prism::PollEvents observed = prism::PollEvents::kNone;
+  bool active_during_oneshot_cb = false;
+  const prism::WatchId wid = loop.AddFd(
+      pipe_fds[0], prism::PollEvents::kRead,
+      [&](int /*fd*/, prism::PollEvents revents) {
+        observed = revents;
+        active_during_oneshot_cb = loop.HasActiveFdWatches();
+      },
+      /*oneshot=*/true);
+  ASSERT_NE(wid, prism::kInvalidWatchId);
+  EXPECT_EQ(loop.PollOnce(/*timeout_ms=*/20), 0U);
+  EXPECT_EQ(observed, prism::PollEvents::kNone);
+
+  // 3. Closing the write end delivers `kHangUp` (`UV_DISCONNECT`) and keeps
+  //    `HasActiveFdWatches()` true while the oneshot callback is executing.
+  ::close(pipe_fds[1]);
+  guard.fds[1] = -1;
+  EXPECT_EQ(loop.PollOnce(/*timeout_ms=*/50), 1U);
+  EXPECT_TRUE(prism::HasEvent(observed, prism::PollEvents::kHangUp));
+  EXPECT_TRUE(active_during_oneshot_cb);
+  EXPECT_FALSE(loop.HasActiveFdWatches());
+  loop.RemoveFd(wid);
+
+  // 4. `PollEvents::kHangUp`-only watch (like `libslirp`'s `ERR|HUP` backpressure
+  //    state) maps to non-zero `UV_DISCONNECT`, registers cleanly without
+  //    failing or spinning, and transitions to `kRead` (`UV_READABLE | UV_DISCONNECT`)
+  //    via `UpdateFd` to deliver `kHangUp` portably on both macOS `kqueue` and
+  //    Linux `epoll`.
+  prism::PollEvents hup_only_events = prism::PollEvents::kNone;
+  const prism::WatchId hup_wid = loop.AddFd(
+      pipe_fds[0], prism::PollEvents::kHangUp,
+      [&](int /*fd*/, prism::PollEvents revents) { hup_only_events = revents; },
+      /*oneshot=*/true);
+  ASSERT_NE(hup_wid, prism::kInvalidWatchId);
+  EXPECT_TRUE(loop.HasActiveFdWatches());
+  EXPECT_TRUE(loop.UpdateFd(hup_wid, prism::PollEvents::kRead));
+  EXPECT_EQ(loop.PollOnce(/*timeout_ms=*/50), 1U);
+  EXPECT_TRUE(prism::HasEvent(hup_only_events, prism::PollEvents::kHangUp));
+  loop.RemoveFd(hup_wid);
+  EXPECT_FALSE(loop.HasActiveFdWatches());
+}
+
+TEST(IoEventLoopTest, PollOnceDrainsPostFromLastOneshotWatch) {
+  auto loop_res = prism::IoEventLoop::Create();
+  ASSERT_TRUE(loop_res.IsOk()) << loop_res.GetStatus().Message();
+  prism::IoEventLoop& loop = *loop_res.Value();
+
+  int pipe_fds[2] = {-1, -1};
+  ASSERT_EQ(::pipe(pipe_fds), 0);
+  struct PipeGuard {
+    int fds[2];
+    ~PipeGuard() {
+      for (int fd : fds) {
+        if (fd >= 0) {
+          ::close(fd);
+        }
+      }
+    }
+  } guard{{pipe_fds[0], pipe_fds[1]}};
+
+  // Register a single `oneshot` watch (the only handle on the loop). Once it
+  // fires, `uv_loop_alive()` drops to 0, yet a `Post()` queued from inside the
+  // callback must still execute during this same `PollOnce()` call.
+  bool fd_ran = false;
+  bool posted_ran = false;
+  const prism::WatchId wid = loop.AddFd(
+      pipe_fds[0], prism::PollEvents::kRead,
+      [&](int fd, prism::PollEvents) {
+        char ch = 0;
+        const ssize_t n = ::read(fd, &ch, 1);
+        (void)n;
+        fd_ran = true;
+        loop.Post([&]() { posted_ran = true; });
+      },
+      /*oneshot=*/true);
+  ASSERT_NE(wid, prism::kInvalidWatchId);
+
+  const char byte = 'P';
+  ASSERT_EQ(::write(pipe_fds[1], &byte, 1), 1);
+
+  EXPECT_EQ(loop.PollOnce(/*timeout_ms=*/50), 2U);
+  EXPECT_TRUE(fd_ran);
+  EXPECT_TRUE(posted_ran);
+  EXPECT_FALSE(loop.HasActiveFdWatches());
+  loop.RemoveFd(wid);
+}
+
+TEST(IoEventLoopTest, ConcurrentRunOnLoopSyncWithStopAndReentrantStop) {
+  // 1. Concurrent `RunOnLoopSync()` racing with `Stop()` must never strand a
+  //    waiter or race under TSan across repeated start/stop cycles.
+  {
+    auto loop_res = prism::IoEventLoop::Create();
+    ASSERT_TRUE(loop_res.IsOk()) << loop_res.GetStatus().Message();
+    prism::IoEventLoop& loop = *loop_res.Value();
+
+    for (int iter = 0; iter < 10; ++iter) {
+      ASSERT_TRUE(loop.Start().IsOk());
+
+      std::atomic<bool> go{false};
+      std::atomic<int> sync_runs{0};
+      constexpr int kCalls = 8;
+
+      std::thread sync_thread([&]() {
+        while (!go.load(std::memory_order_acquire)) {
+          std::this_thread::yield();
+        }
+        for (int i = 0; i < kCalls; ++i) {
+          loop.RunOnLoopSync([&]() { sync_runs.fetch_add(1, std::memory_order_relaxed); });
+        }
+      });
+
+      std::thread stop_thread([&]() {
+        while (!go.load(std::memory_order_acquire)) {
+          std::this_thread::yield();
+        }
+        loop.Stop();
+      });
+
+      go.store(true, std::memory_order_release);
+      sync_thread.join();
+      stop_thread.join();
+
+      EXPECT_EQ(sync_runs.load(std::memory_order_acquire), kCalls);
+      EXPECT_FALSE(loop.IsRunning());
+    }
+  }
+
+  // 2. Re-entrant `Stop()` from inside a posted task (both queued before
+  //    `Start()` to leave a residual `loop_.stop_flag`, and queued while
+  //    running) must allow subsequent `RunOnLoopSync()` and clean loop
+  //    destruction without stranding or failing `uv_loop_close()`.
+  for (bool post_before_start : {true, false}) {
+    auto loop_res = prism::IoEventLoop::Create();
+    ASSERT_TRUE(loop_res.IsOk()) << loop_res.GetStatus().Message();
+    std::unique_ptr<prism::IoEventLoop> loop = std::move(loop_res).Value();
+
+    std::atomic<bool> self_stop_ran{false};
+    auto enqueue_self_stop = [&]() {
+      loop->Post([&]() {
+        loop->Stop();
+        self_stop_ran.store(true, std::memory_order_release);
+      });
+    };
+
+    if (post_before_start) {
+      enqueue_self_stop();
+      ASSERT_TRUE(loop->Start().IsOk());
+    } else {
+      ASSERT_TRUE(loop->Start().IsOk());
+      enqueue_self_stop();
+    }
+
+    ASSERT_TRUE(
+        prism::test::WaitUntil([&]() { return self_stop_ran.load(std::memory_order_acquire); }));
+
+    // `RunOnLoopSync` waits cleanly for `ThreadMain()` to exit and runs inline.
+    bool post_self_stop_ran = false;
+    loop->RunOnLoopSync([&]() { post_self_stop_ran = true; });
+    EXPECT_TRUE(post_self_stop_ran);
+
+    // Destructor calls `Stop()` and drains all close callbacks cleanly.
+    loop.reset();
+  }
+}
+
 TEST(MachineComponentsTest, VirtBoardMountsVirtioNetInSlot3WhenBackendProvided) {
   class StubNetBackend final : public prism::NetBackend {
    public:
@@ -925,7 +1218,8 @@ TEST(VirtBoardAsyncIoTest, SharedPoolAttachedAndDrainsCleanlyOnResetAndShutdown)
   prism::fuse::FuseOutHeader out_hdr{};
   std::memcpy(&out_hdr, bus.DramHostPtr(kFsOut, sizeof(out_hdr)), sizeof(out_hdr));
   EXPECT_EQ(out_hdr.error, 0);
-  EXPECT_GE(wake_count.load(std::memory_order_acquire), 1);
+  EXPECT_TRUE(
+      prism::test::WaitUntil([&]() { return wake_count.load(std::memory_order_acquire) >= 1; }));
 
   // Verify the written sector persisted cleanly on disk.
   {

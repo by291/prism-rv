@@ -307,14 +307,15 @@ target_link_libraries(prism_loader
     prism_warnings
 )
 
-# Portable POSIX `poll()` host async I/O event loop shared by `prism_machine` and `prism_net`.
+# Cross-platform `libuv`-backed host async I/O event loop shared by `prism_machine` and `prism_net`.
 add_library(prism_io STATIC
-  src/machine/io_event_loop.cpp
+  src/io/io_event_loop.cpp
 )
 target_link_libraries(prism_io
   PUBLIC
     prism_core
   PRIVATE
+    prism_libuv
     prism_warnings
 )
 
