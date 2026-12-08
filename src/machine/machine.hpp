@@ -48,6 +48,7 @@ namespace prism {
 class AddressSpace;
 struct CpuState;
 class CsrBank;
+enum class GdbStopReason : uint8_t;
 class GdbStub;
 struct HartContext;
 class HostConsole;
@@ -103,8 +104,8 @@ struct MachineConfig {
 
   // Optional GDB Remote Serial Protocol (RSP) TCP server configuration:
   // non-empty `gdb_listen` (`<port>` or `<host>:<port>`) enables the stub, and
-  // `gdb_wait` pauses execution at the entry PC until a debugger attaches.
-  // Currently supported only with `num_harts == 1`.
+  // `gdb_wait` pauses all harts at the entry PC until a debugger attaches.
+  // Supported across both single-hart and multi-hart (`--smp 1..kMaxHarts`).
   std::string gdb_listen;
   bool gdb_wait = true;
 
@@ -157,8 +158,12 @@ class Machine {
 
   void ConfigureTracing();
   void SyncGdbWatch(bool arm);
+  bool ShouldNotifyGdbExit() const noexcept;
+  void ServeGdbSession(uint32_t initial_stop_hart, GdbStopReason initial_reason);
+  void EnterGdbStop(uint32_t hart_id, GdbStopReason reason);
+  void ClearGdbBreakpointsAtSafepoint();
   Status PerformWarmReboot();
-  Status RunHartLoop(HartContext& hart, bool is_primary, bool initial_gdb_wait);
+  Status RunHartLoop(HartContext& hart, bool is_primary);
   bool SyncAfterSlice(HartContext& hart, uint64_t max_expected_delta, int& exit_code);
   void AdvanceClintFromRetired(HartContext& hart, uint64_t max_expected_delta);
   bool DeliverPendingIrq(HartContext& hart);
@@ -185,14 +190,15 @@ class Machine {
   std::unique_ptr<GdbStub> gdb_stub_;
 
   ExecStats stats_{};
-  uint64_t next_gdb_poll_insns_ = 0;
   uint64_t insns_per_tick_ = 1;
   double wall_seconds_ = 0.0;
 
   std::atomic<bool> gdb_wake_requested_{false};
+  std::atomic<bool> gdb_wfi_interrupted_{false};
+  std::atomic<uint64_t> gdb_stop_epoch_{0ULL};
+  std::atomic<bool> gdb_exit_notified_{false};
   uint64_t gdb_watch_id_ = 0ULL;
   int watched_gdb_fd_ = -1;
-  bool gdb_wfi_interrupted_ = false;
   bool trace_tb_ = false;
   bool trace_trap_ = false;
   bool trace_irq_ = false;

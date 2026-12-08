@@ -161,7 +161,8 @@ class JitExecutionEngine final : public ExecutionEngine {
     CachedTb* next_tb = nullptr;
 
     for (uint32_t hop = 0; hop < kMaxJitHopsPerSlice; ++hop) {
-      if (callbacks_.should_stop && callbacks_.should_stop()) {
+      if ((callbacks_.should_stop && callbacks_.should_stop()) ||
+          (callbacks_.safepoint_requested && callbacks_.safepoint_requested())) {
         break;
       }
 

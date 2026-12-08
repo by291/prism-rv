@@ -934,6 +934,207 @@ TEST_P(GdbMachineTest, CtrlCInterruptsWfiAndSpinLoopAndKillExits) {
   EXPECT_EQ(run_res.Value(), 0);
 }
 
+TEST_P(GdbMachineTest, SmpEntryFreezeSecondaryBreakpointCrossHartStepAndContinue) {
+  constexpr uint64_t kEntry = 0x8000'0000ULL;
+  // Program for `--smp 2`:
+  //   +0:  csrr x10, mhartid         (0xF1402573: x10 = hart_id)
+  //   +4:  bne  x10, x0, +12         (Hart 1 -> +16; Hart 0 -> +8)
+  //   +8:  addi x11, x11, 1          (Hart 0 spin loop)
+  //   +12: jal  x0, -4               (Hart 0 -> +8)
+  //   +16: addi x12, x0, 42          (Hart 1 unique path; BP set here)
+  //   +20: addi x12, x12, 1          (x12 = 43)
+  //   +24: lui  x5, 0x100            (SifiveTest 0x100000)
+  //   +28: lui  x6, 5                (0x5000)
+  //   +32: addi x6, x6, 0x555        (0x5555 PASS)
+  //   +36: sw   x6, 0(x5)            (poweroff exit code 0)
+  const std::vector<uint32_t> insns{
+      0xF140'2573U,
+      EncB(12, 0, 10, 1, 0x63U),
+      EncI(1, 11, 0, 11, 0x13U),
+      EncJ(-4, 0, 0x6FU),
+      EncI(42, 0, 0, 12, 0x13U),
+      EncI(1, 12, 0, 12, 0x13U),
+      EncU(0x100U, 5, 0x37U),
+      EncU(5U, 6, 0x37U),
+      EncI(0x555, 6, 0, 6, 0x13U),
+      EncS(0, 6, 5, 2, 0x23U),
+  };
+  const std::string elf_path = WriteTempRv64Elf("smp_bp_step", kEntry, insns);
+
+  prism::MachineConfig cfg;
+  cfg.kernel_path = elf_path;
+  cfg.ram_mb = 8;
+  cfg.num_harts = 2U;
+  cfg.exec_mode = GetParam();
+  cfg.enable_stdin = false;
+  cfg.gdb_listen = "127.0.0.1:0";
+  cfg.gdb_wait = true;
+
+  auto machine_res = prism::Machine::Create(cfg);
+  ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
+  auto machine = std::move(machine_res).Value();
+  const uint16_t port = machine->GdbBoundPort();
+  ASSERT_GT(port, 0U);
+
+  prism::Result<int> run_res = 1;
+  std::thread runner([&]() { run_res = machine->Run(); });
+
+  TestRspClient client(port);
+  ASSERT_TRUE(client.Connected());
+
+  std::string reply;
+  ASSERT_TRUE(client.Exchange("QStartNoAckMode", reply));
+  EXPECT_EQ(reply, "OK");
+
+  // 1. Entry pause freezes BOTH harts at `kEntry` before secondary threads spawn.
+  ASSERT_TRUE(client.Exchange("?", reply));
+  EXPECT_EQ(reply, "T05thread:01;");
+  ASSERT_TRUE(client.Exchange("qfThreadInfo", reply));
+  EXPECT_EQ(reply, "m01,02");
+
+  ASSERT_TRUE(client.Exchange("Hg1", reply));
+  EXPECT_EQ(reply, "OK");
+  ASSERT_TRUE(client.Exchange("p20", reply));
+  EXPECT_EQ(reply, EncodeRegLe64(kEntry));
+
+  ASSERT_TRUE(client.Exchange("Hg2", reply));
+  EXPECT_EQ(reply, "OK");
+  ASSERT_TRUE(client.Exchange("p20", reply));
+  EXPECT_EQ(reply, EncodeRegLe64(kEntry));
+
+  // 2. `vCont;s:2;c` steps ONLY Hart 1 (`mhartid` -> `x10 == 1`, `pc == kEntry + 4`)
+  //    while Hart 0 remains frozen at `kEntry`.
+  ASSERT_TRUE(client.Exchange("vCont;s:2;c", reply));
+  EXPECT_EQ(reply, "T05thread:02;");
+  ASSERT_TRUE(client.Exchange("p20", reply));
+  EXPECT_EQ(reply, EncodeRegLe64(kEntry + 4ULL));
+  ASSERT_TRUE(client.Exchange("pa", reply));
+  EXPECT_EQ(reply, EncodeRegLe64(1ULL));
+
+  ASSERT_TRUE(client.Exchange("Hg1", reply));
+  EXPECT_EQ(reply, "OK");
+  ASSERT_TRUE(client.Exchange("p20", reply));
+  EXPECT_EQ(reply, EncodeRegLe64(kEntry));
+
+  // 3. Set software breakpoint at `+16` (Hart 1's path) and continue -> Hart 1 stops.
+  ASSERT_TRUE(client.Exchange("Z0,80000010,4", reply));
+  EXPECT_EQ(reply, "OK");
+  ASSERT_TRUE(client.Exchange("c", reply));
+  EXPECT_EQ(reply, "T05swbreak:;thread:02;");
+  ASSERT_TRUE(client.Exchange("p20", reply));
+  EXPECT_EQ(reply, EncodeRegLe64(kEntry + 16ULL));
+
+  // 4. Cross-hart step then continue WITHOUT removing the breakpoint:
+  //    Step Hart 0 once (`vCont;s:1;c`), then send `c` -> Hart 1 must still step
+  //    over its reported breakpoint at `+16` and power off the machine (`W00`).
+  ASSERT_TRUE(client.Exchange("vCont;s:1;c", reply));
+  EXPECT_EQ(reply, "T05thread:01;");
+  ASSERT_TRUE(client.Exchange("Hg2", reply));
+  EXPECT_EQ(reply, "OK");
+  ASSERT_TRUE(client.Exchange("p20", reply));
+  EXPECT_EQ(reply, EncodeRegLe64(kEntry + 16ULL));
+
+  ASSERT_TRUE(client.Exchange("c", reply));
+  EXPECT_EQ(reply, "W00");
+
+  runner.join();
+  std::filesystem::remove(elf_path);
+
+  ASSERT_TRUE(run_res.IsOk()) << run_res.GetStatus().Message();
+  EXPECT_EQ(run_res.Value(), 0);
+  EXPECT_EQ(machine->Cpu(1U).gpr[12], 43ULL);
+}
+
+TEST_P(GdbMachineTest, SmpCtrlCInterruptsWfiAndSpinningHartsAndAbruptDisconnectCleansUp) {
+  constexpr uint64_t kEntry = 0x8000'0000ULL;
+  // Program for `--smp 2`:
+  //   +0:  csrr x10, mhartid         (0xF1402573)
+  //   +4:  bne  x10, x0, +12         (Hart 1 -> +16; Hart 0 -> +8)
+  //   +8:  wfi                       (0x10500073: Hart 0 parks in WFI)
+  //   +12: jal  x0, -4               (Hart 0 -> +8)
+  //   +16: addi x11, x11, 1          (Hart 1 spins)
+  //   +20: jal  x0, -4               (Hart 1 -> +16)
+  const std::vector<uint32_t> insns{
+      0xF140'2573U,       EncB(12, 0, 10, 1, 0x63U), 0x1050'0073U,
+      EncJ(-4, 0, 0x6FU), EncI(1, 11, 0, 11, 0x13U), EncJ(-4, 0, 0x6FU),
+  };
+  const std::string elf_path = WriteTempRv64Elf("smp_wfi_ctrlc", kEntry, insns);
+
+  prism::MachineConfig cfg;
+  cfg.kernel_path = elf_path;
+  cfg.ram_mb = 8;
+  cfg.num_harts = 2U;
+  cfg.exec_mode = GetParam();
+  cfg.enable_stdin = false;
+  cfg.gdb_listen = "127.0.0.1:0";
+  cfg.gdb_wait = false;  // Exercise `--gdb-nowait` late attach on SMP!
+
+  auto machine_res = prism::Machine::Create(cfg);
+  ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
+  auto machine = std::move(machine_res).Value();
+  const uint16_t port = machine->GdbBoundPort();
+  ASSERT_GT(port, 0U);
+
+  prism::Result<int> run_res = 1;
+  std::thread runner([&]() { run_res = machine->Run(); });
+
+  // Wait briefly so Hart 0 enters WFI and Hart 1 spins before late-attaching.
+  ::usleep(15000);
+
+  {
+    TestRspClient client1(port);
+    ASSERT_TRUE(client1.Connected());
+
+    std::string reply;
+    ASSERT_TRUE(client1.Exchange("QStartNoAckMode", reply));
+    EXPECT_EQ(reply, "OK");
+    ASSERT_TRUE(client1.Exchange("?", reply));
+    EXPECT_EQ(reply, "T02thread:01;");
+
+    // Resume, let both harts run, then send async Ctrl-C (`0x03`).
+    ASSERT_TRUE(client1.SendRaw(EncodePacket("c")));
+    ::usleep(15000);
+    ASSERT_TRUE(client1.SendRaw(std::string("\x03", 1)));
+    ASSERT_TRUE(client1.RecvPacket(reply));
+    EXPECT_EQ(reply, "T02thread:01;");
+
+    // Insert a breakpoint on Hart 1's loop, resume, then drop the TCP socket
+    // abruptly while harts are running to verify safepoint disconnect cleanup.
+    ASSERT_TRUE(client1.Exchange("Z0,80000010,4", reply));
+    EXPECT_EQ(reply, "OK");
+    ASSERT_TRUE(client1.SendRaw(EncodePacket("c")));
+    // Let client1's destructor close the socket abruptly mid-run.
+  }
+
+  ::usleep(20000);
+
+  // Reconnect a second client, verify `client1`'s stale breakpoint on Hart 1
+  // was cleared (continuing does not hit `0x80000010`), and terminate via `k`.
+  {
+    TestRspClient client2(port);
+    ASSERT_TRUE(client2.Connected());
+    std::string reply;
+    ASSERT_TRUE(client2.Exchange("QStartNoAckMode", reply));
+    EXPECT_EQ(reply, "OK");
+    ASSERT_TRUE(client2.Exchange("?", reply));
+    EXPECT_EQ(reply, "T02thread:01;");
+
+    ASSERT_TRUE(client2.SendRaw(EncodePacket("c")));
+    ::usleep(15000);
+    ASSERT_TRUE(client2.SendRaw(std::string("\x03", 1)));
+    ASSERT_TRUE(client2.RecvPacket(reply));
+    EXPECT_EQ(reply, "T02thread:01;");
+
+    ASSERT_TRUE(client2.SendRaw(EncodePacket("k")));
+  }
+
+  runner.join();
+  std::filesystem::remove(elf_path);
+
+  ASSERT_TRUE(run_res.IsOk()) << run_res.GetStatus().Message();
+  EXPECT_EQ(run_res.Value(), 0);
+}
+
 INSTANTIATE_TEST_SUITE_P(BothBackends, GdbMachineTest,
                          ::testing::Values(prism::MachineConfig::ExecMode::JIT,
                                            prism::MachineConfig::ExecMode::IR_INTERP));

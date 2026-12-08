@@ -221,7 +221,7 @@ class TempElfFile {
   std::string path_;
 };
 
-TEST(SmpTest, ConfigValidationRejectsOutOfRangeHartsAndSmpGdb) {
+TEST(SmpTest, ConfigValidationRejectsOutOfRangeHarts) {
   std::vector<uint32_t> minimal_code;
   EmitSifivePoweroffPass(minimal_code, 5, 6);
   TempElfFile elf("validate", kCodeBase, {{kCodeBase, minimal_code}});
@@ -244,19 +244,6 @@ TEST(SmpTest, ConfigValidationRejectsOutOfRangeHartsAndSmpGdb) {
     cfg.kernel_path = elf.Path();
     cfg.ram_mb = 4;
     cfg.num_harts = 9;
-    cfg.enable_stdin = false;
-    auto res = Machine::Create(cfg);
-    ASSERT_FALSE(res.IsOk());
-    EXPECT_EQ(res.GetStatus().Code(), ErrorCode::INVALID_ARGUMENT);
-  }
-
-  // `--smp 2 --gdb 127.0.0.1:0` must fail with `INVALID_ARGUMENT`.
-  {
-    MachineConfig cfg{};
-    cfg.kernel_path = elf.Path();
-    cfg.ram_mb = 4;
-    cfg.num_harts = 2;
-    cfg.gdb_listen = "127.0.0.1:0";
     cfg.enable_stdin = false;
     auto res = Machine::Create(cfg);
     ASSERT_FALSE(res.IsOk());

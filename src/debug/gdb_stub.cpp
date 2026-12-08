@@ -370,13 +370,23 @@ bool GdbStub::ReadClientNonBlocking(bool clear_breakpoints, bool* out_disconnect
   }
 
   uint8_t buf[1024];
+  bool read_any = false;
   for (;;) {
     const ssize_t n = ::recv(client_fd_, buf, sizeof(buf), 0);
     if (n > 0) {
       parser_.Feed({buf, static_cast<size_t>(n)});
+      read_any = true;
       continue;
     }
     if (n == 0) {
+      // If this read batch already queued complete RSP events (for example a
+      // final `$k#6b` or `$c#63` sent right before the client closed its socket),
+      // let the caller drain those events first; the subsequent read will see
+      // EOF again and close the client cleanly.
+      if (read_any && parser_.HasPendingEvents()) {
+        return true;
+      }
+
       // Peer performed orderly shutdown.
       CloseClient(clear_breakpoints);
       if (out_disconnected != nullptr) {
@@ -390,6 +400,11 @@ bool GdbStub::ReadClientNonBlocking(bool clear_breakpoints, bool* out_disconnect
     if (errno == EAGAIN || errno == EWOULDBLOCK) {
       return true;
     }
+
+    if (read_any && parser_.HasPendingEvents()) {
+      return true;
+    }
+
     // Fatal socket error: tear down client cleanly without terminating guest.
     CloseClient(clear_breakpoints);
     if (out_disconnected != nullptr) {
