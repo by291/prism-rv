@@ -256,6 +256,7 @@ add_library(prism_jit STATIC
   src/jit/jit_target.cpp
   src/jit/jit_trampoline.cpp
   ${PRISM_JIT_MEMORY_SRC}
+  src/jit/phys_tb_index.cpp
   src/jit/reg_alloc.cpp
   src/jit/shared_tb_store.cpp
   src/jit/tb_cache.cpp
@@ -267,6 +268,7 @@ target_link_libraries(prism_jit
     asmjit::asmjit
     prism_core
     prism_ir
+    unordered_dense::unordered_dense
   PRIVATE
     prism_mmu
     prism_warnings

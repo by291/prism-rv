@@ -30,11 +30,9 @@
 // =============================================================================
 
 #include <array>
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
-#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -43,98 +41,19 @@
 #include "core/types.hpp"
 #include "jit/code_cache.hpp"
 #include "jit/jit_backend.hpp"
+#include "jit/tb_types.hpp"
 
 namespace prism {
 
 struct ExecStats;
 
-// Sentinel `vaddr` with low bit set; even RISC-V instruction PCs (`bit 0 == 0`)
-// can never match it (including valid address `0`).
-inline constexpr uint64_t kInvalidJumpVaddr = ~uint64_t{0};
-
-// Fixed capacity of each direct-mapped inline `JumpCache` (must be power of 2
-// matching `(vaddr >> 1) & 0x7FF` inline JIT probing).
-inline constexpr size_t kJumpCacheSize = 2048;
-inline constexpr size_t kJumpCacheIndexMask = kJumpCacheSize - 1U;
-
-// Direct-mapped indirect-branch cache entry read inline by JIT `ExitIndirect`.
-struct alignas(16) JumpCacheEntry {
-  uint64_t vaddr = kInvalidJumpVaddr;
-  void* tb_entry = nullptr;
-};
-
-static_assert(std::is_standard_layout_v<JumpCacheEntry>,
-              "JumpCacheEntry must remain standard-layout for JIT offsetof");
-static_assert(std::is_trivially_copyable_v<JumpCacheEntry>,
-              "JumpCacheEntry must remain trivially copyable");
-static_assert(sizeof(JumpCacheEntry) == 16,
-              "JumpCacheEntry must be 16 bytes for JIT lsl #4 indexing");
-static_assert(alignof(JumpCacheEntry) == 16, "JumpCacheEntry must be 16-byte aligned");
-static_assert(offsetof(JumpCacheEntry, vaddr) == 0);
-static_assert(offsetof(JumpCacheEntry, tb_entry) == 8);
-
-// Physical Translation Block cache key identifying code independent of VA alias.
-struct TbKey {
-  uint64_t phys_pc = 0;
-  PrivMode priv = PrivMode::MACHINE;
-  uint32_t flags = 0;
-
-  bool operator==(const TbKey&) const noexcept = default;
-};
-
-// Hash functor for `TbKey` used by `TbCache::phys_table_`.
-struct TbKeyHash {
-  size_t operator()(const TbKey& key) const noexcept {
-    uint64_t h = key.phys_pc;
-    h ^= (static_cast<uint64_t>(key.priv) << 56) | static_cast<uint64_t>(key.flags);
-    h ^= h >> 30;
-    h *= 0xbf58476d1ce4e5b9ULL;
-    h ^= h >> 27;
-    h *= 0x94d049bb133111ebULL;
-    h ^= h >> 31;
-    return static_cast<size_t>(h);
-  }
-};
-
-// Cache-resident Translation Block descriptor owned by `TbCache` or
-// `SharedTbStore` inside pointer-stable `std::deque<CachedTb>` storage.
-// Separates pure backend output (`code`) from physical-page residency, atomic
-// invalidation state, and private O(1) reverse-index bookkeeping.
-struct CachedTb {
-  CompiledTb code{};
-  uint64_t phys_page0 = kInvalidPhysPage;
-  uint64_t phys_page1 = kInvalidPhysPage;
-  // Atomic so lock-free per-hart readers (`LocalVaddrCache`, `RunSlice`) never
-  // data-race with concurrent `SharedTbStore::InvalidatePhysPage` writers.
-  std::atomic<bool> invalidated{false};
-
-  bool IsInvalidated() const noexcept { return invalidated.load(std::memory_order_acquire); }
-  void MarkInvalidated() noexcept { invalidated.store(true, std::memory_order_release); }
-
- private:
-  friend class TbCache;
-  friend class SharedTbStore;
-
-  static constexpr uint32_t kInvalidListIdx = ~uint32_t{0};
-
-  TbKey key_{};
-  uint32_t page0_idx_ = kInvalidListIdx;
-  uint32_t page1_idx_ = kInvalidListIdx;
-  uint32_t straddle_idx_ = kInvalidListIdx;
-};
-
 // Manages cached Translation Blocks, direct branch chaining, and 3-bank `JumpCache`.
 class TbCache {
  public:
-  static constexpr size_t kNumPrivBanks = 3;
+  static constexpr size_t kNumPrivBanks = prism::kNumPrivBanks;
 
-  // Classification of a direct-chaining edge between two `CachedTb`s, shared
-  // between `TbCache::Chain` and `JitExecutionEngine`'s `edge_hot` heuristic.
-  enum class ChainKind : uint8_t {
-    DISALLOWED = 0,  // Cannot direct-chain (invalidated, pcrel mismatch, or cross-page pcrel).
-    SAME_PAGE = 1,   // Safe to preserve across `FlushVaddrCache()`.
-    CROSS_PAGE = 2,  // Must be unchained on `FlushVaddrCache()` (cross-page or `0xFFE` straddle).
-  };
+  // Forwarding alias to shared `TbChainKind` for source compatibility.
+  using ChainKind = TbChainKind;
 
   explicit TbCache(CodeCache& code_cache, JitBackend& backend, ExecStats* stats = nullptr);
 
@@ -219,17 +138,11 @@ class TbCache {
   uint64_t PageInvalidationCount() const noexcept { return page_invalidation_count_; }
 
   static constexpr size_t JumpCacheIndex(uint64_t vaddr) noexcept {
-    return static_cast<size_t>((vaddr >> 1) & kJumpCacheIndexMask);
+    return prism::JumpCacheIndex(vaddr);
   }
 
   static constexpr size_t PrivBankIndex(PrivMode priv) noexcept {
-    if (priv == PrivMode::USER) {
-      return 0U;
-    }
-    if (priv == PrivMode::SUPERVISOR) {
-      return 1U;
-    }
-    return 2U;
+    return prism::PrivBankIndex(priv);
   }
 
  private:

@@ -51,38 +51,7 @@ TbCache::TbCache(CodeCache& code_cache, JitBackend& backend, ExecStats* stats)
 }
 
 TbCache::ChainKind TbCache::ClassifyChain(const CachedTb& from_tb, const CachedTb& to_tb) noexcept {
-  if (from_tb.IsInvalidated() || to_tb.IsInvalidated() || from_tb.code.entry == nullptr ||
-      to_tb.code.entry == nullptr) {
-    return ChainKind::DISALLOWED;
-  }
-
-  // Never direct-chain between a PC-relative TB and a non-PC-relative TB (e.g.
-  // a `0x...FFE` straddle TB) or across distinct physical pages for PC-relative
-  // TBs: direct jump bypasses `pc_page_base` updates and would feed a stale
-  // virtual page base into `to_tb`.
-  if (from_tb.code.pcrel != to_tb.code.pcrel) {
-    return ChainKind::DISALLOWED;
-  }
-
-  const bool from_straddle = ((from_tb.code.start_pc & kPageMask) == kStraddlePageOffset);
-  const bool to_straddle = ((to_tb.code.start_pc & kPageMask) == kStraddlePageOffset);
-
-  if (from_tb.code.pcrel) {
-    if (from_tb.phys_page0 == kInvalidPhysPage || from_tb.phys_page0 != to_tb.phys_page0) {
-      return ChainKind::DISALLOWED;
-    }
-
-    // Same-page PC-relative edges depend only on the shared 4 KiB physical page
-    // (`phys_page0`) and survive `FlushVaddrCache()` across ASLR mappings.
-    return (from_straddle || to_straddle) ? ChainKind::CROSS_PAGE : ChainKind::SAME_PAGE;
-  }
-
-  // Non-`pcrel` edges crossing a 4 KiB VA page or touching a `0x...FFE` straddle
-  // TB must be unchained on `satp` / `sfence.vma` flushes.
-  const bool cross_page =
-      ((from_tb.code.start_pc & ~kPageMask) != (to_tb.code.start_pc & ~kPageMask)) ||
-      from_straddle || to_straddle;
-  return cross_page ? ChainKind::CROSS_PAGE : ChainKind::SAME_PAGE;
+  return ClassifyTbChain(from_tb, to_tb);
 }
 
 PrivMode TbCache::ActivePriv() const noexcept {

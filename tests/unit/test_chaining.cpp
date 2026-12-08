@@ -26,6 +26,8 @@
 #include "jit/jit_backend.hpp"
 #include "jit/jit_target.hpp"
 #include "jit/jit_trampoline.hpp"
+#include "jit/local_vaddr_cache.hpp"
+#include "jit/phys_tb_index.hpp"
 #include "jit/reg_alloc.hpp"
 #include "jit/target_reg_info.hpp"
 #include "jit/tb_cache.hpp"
@@ -1880,6 +1882,434 @@ TEST(ChainingTest, PatchU32AtomicAndCompileToBufferMaterialize) {
   ASSERT_TRUE(backend.PatchDirectJump(cache, tb1.exit_patch_addrs[0], tb1.entry, &backup).IsOk());
   EXPECT_FALSE(backup.Empty());
   ASSERT_TRUE(backend.UnpatchDirectJump(cache, tb1.exit_patch_addrs[0], backup).IsOk());
+}
+
+TEST(PhysTbIndexTest, InsertIdempotencyAndCowStraddleIsolation) {
+  class MockPatchBackend final : public prism::JitBackend {
+   public:
+    prism::HostArch Arch() const noexcept override { return prism::HostArch::ARM64; }
+
+    prism::Status PatchDirectJump(CodeCache& cache, void* patch_addr, void* target_entry,
+                                  prism::PatchBackup* out_backup = nullptr) override {
+      if (out_backup != nullptr && out_backup->Empty()) {
+        const prism::Status read_st = cache.ReadBytes(patch_addr, out_backup->bytes.data(), 4U);
+        if (!read_st.IsOk()) {
+          return read_st;
+        }
+        out_backup->size = 4U;
+      }
+
+      const uint32_t tag =
+          static_cast<uint32_t>(reinterpret_cast<uintptr_t>(target_entry) & 0xFFFF'FFFFULL) ^
+          0xA5A5'5A5AU;
+      return cache.PatchBytes(patch_addr, &tag, sizeof(tag));
+    }
+  };
+
+  auto cache_res = CodeCache::Create(64ULL * 1024ULL);
+  ASSERT_TRUE(cache_res.IsOk());
+  CodeCache cache = std::move(cache_res).Value();
+  MockPatchBackend backend;
+  prism::PhysTbIndex index;
+
+  constexpr uint64_t kP0 = kDramBase + 0x10000ULL;
+  constexpr uint64_t kP1 = kDramBase + 0x11000ULL;
+  constexpr uint64_t kP2 = kDramBase + 0x12000ULL;
+
+  // Reject null entry cleanly.
+  CompiledTb null_tb{};
+  EXPECT_EQ(index.Insert(TbKey{kP0, PrivMode::MACHINE, 0U}, null_tb), nullptr);
+  EXPECT_EQ(index.LiveTbCount(), 0U);
+  EXPECT_EQ(index.PatchOwnerCount(), 0U);
+
+  // Emit two distinct synthetic TBs in `CodeCache`.
+  const std::array<uint32_t, 4> orig_words{0x1111'1111U, 0x2222'2222U, 0x3333'3333U, 0x4444'4444U};
+  uint8_t* const code1 =
+      cache.Emit(reinterpret_cast<const uint8_t*>(orig_words.data()), sizeof(orig_words), 16U);
+  uint8_t* const code2 =
+      cache.Emit(reinterpret_cast<const uint8_t*>(orig_words.data()), sizeof(orig_words), 16U);
+  ASSERT_NE(code1, nullptr);
+  ASSERT_NE(code2, nullptr);
+
+  CompiledTb tb1{};
+  tb1.entry = code1;
+  tb1.code_size = sizeof(orig_words);
+  tb1.start_pc = 0x10FFEULL;
+  tb1.exit_patch_addrs[0] = code1 + 4U;
+
+  CompiledTb tb2{};
+  tb2.entry = code2;
+  tb2.code_size = sizeof(orig_words);
+  tb2.start_pc = 0x20FFEULL;
+  tb2.exit_patch_addrs[0] = code2 + 4U;
+  tb2.exit_patch_addrs[1] = code2 + 8U;
+
+  // Two `0x...FFE` straddles share `phys_page0 = kP0` with distinct second physical
+  // pages (`kP1` vs `kP2`), simulating COW or separate address spaces. Pass an
+  // unaligned `kP1 + 0x345` to verify `NormalizeTbKey` canonicalization.
+  const TbKey key1_unaligned{kP0 + 0xFFEULL, PrivMode::USER, 3U, kP1 + 0x345ULL};
+  const TbKey key1_norm{kP0 + 0xFFEULL, PrivMode::USER, 3U, kP1};
+  const TbKey key2{kP0 + 0xFFEULL, PrivMode::USER, 3U, kP2};
+
+  CachedTb* const s1 = index.Insert(key1_unaligned, tb1);
+  ASSERT_NE(s1, nullptr);
+  EXPECT_EQ(s1->phys_page0, kP0);
+  EXPECT_EQ(s1->phys_page1, kP1);
+  EXPECT_EQ(index.LiveTbCount(), 1U);
+  EXPECT_EQ(index.PatchOwnerCount(), 1U);
+  EXPECT_EQ(index.TrackedPageCount(), 2U);
+
+  // Re-inserting exact same `(key, entry)` must be idempotent.
+  EXPECT_EQ(index.Insert(key1_norm, tb1), s1);
+  EXPECT_EQ(index.LiveTbCount(), 1U);
+  EXPECT_EQ(index.PatchOwnerCount(), 1U);
+  EXPECT_EQ(index.TrackedPageCount(), 2U);
+
+  // Insert second COW straddle with distinct `phys_page1 = kP2`; both coexist cleanly.
+  CachedTb* const s2 = index.Insert(key2, tb2);
+  ASSERT_NE(s2, nullptr);
+  ASSERT_NE(s2, s1);
+  EXPECT_EQ(s2->phys_page0, kP0);
+  EXPECT_EQ(s2->phys_page1, kP2);
+  EXPECT_EQ(index.LiveTbCount(), 2U);
+  EXPECT_EQ(index.PatchOwnerCount(), 3U);
+  EXPECT_EQ(index.TrackedPageCount(), 3U);
+  EXPECT_EQ(index.LookupPhys(key1_norm), s1);
+  EXPECT_EQ(index.LookupPhys(key2), s2);
+  EXPECT_EQ(index.LookupPatchOwner(code1 + 4U).first, s1);
+  EXPECT_EQ(index.LookupPatchOwner(code2 + 4U).first, s2);
+  EXPECT_EQ(index.LookupPatchOwner(code2 + 8U).first, s2);
+  EXPECT_EQ(index.LookupPatchOwner(code2 + 8U).second, 1U);
+
+  // `NormalizeTbKey` collapses redundant `phys_page1 == phys_page0` to `kInvalidPhysPage`.
+  const TbKey redundant_same_page{kP0 + 0x10ULL, PrivMode::MACHINE, 0U, kP0 + 0x20ULL};
+  EXPECT_EQ(prism::NormalizeTbKey(redundant_same_page).phys_page1, prism::kInvalidPhysPage);
+
+  // Evicting `kP2` invalidates ONLY `s2`, leaves `s1` intact on `(kP0, kP1)`, and
+  // reports only `kP2` as emptied (since `kP0` still hosts `s1`).
+  std::vector<uint64_t> emptied;
+  EXPECT_EQ(index.InvalidatePhysPage(kP2 + 0x88ULL, backend, cache, &emptied), 1U);
+  ASSERT_EQ(emptied.size(), 1U);
+  EXPECT_EQ(emptied[0], kP2);
+  EXPECT_TRUE(s2->IsInvalidated());
+  EXPECT_FALSE(s1->IsInvalidated());
+  EXPECT_EQ(index.LiveTbCount(), 1U);
+  EXPECT_EQ(index.PatchOwnerCount(), 1U);
+  EXPECT_EQ(index.TrackedPageCount(), 2U);
+  EXPECT_EQ(index.LookupPhys(key2), nullptr);
+  EXPECT_EQ(index.LookupPhys(key1_norm), s1);
+  EXPECT_EQ(index.LookupPatchOwner(code2 + 4U).first, nullptr);
+  EXPECT_EQ(index.LookupPatchOwner(code2 + 8U).first, nullptr);
+  EXPECT_EQ(index.LookupPatchOwner(code1 + 4U).first, s1);
+
+  // Evicting `kP1` invalidates `s1` and empties BOTH `kP1` (primary) and `kP0` (sibling).
+  emptied.clear();
+  EXPECT_EQ(index.InvalidatePhysPage(kP1 + 0x44ULL, backend, cache, &emptied), 1U);
+  ASSERT_EQ(emptied.size(), 2U);
+  EXPECT_EQ(emptied[0], kP1);
+  EXPECT_EQ(emptied[1], kP0);
+  EXPECT_TRUE(s1->IsInvalidated());
+  EXPECT_EQ(index.LiveTbCount(), 0U);
+  EXPECT_EQ(index.PatchOwnerCount(), 0U);
+  EXPECT_EQ(index.TrackedPageCount(), 0U);
+  EXPECT_EQ(index.LookupPhys(key1_norm), nullptr);
+  EXPECT_EQ(index.LookupPatchOwner(code1 + 4U).first, nullptr);
+
+  // Verify `LocalVaddrCache::ClearEntries()` wipes vaddr + JumpCache without
+  // incrementing `VaddrFlushCount()`, whereas `FlushAll()` increments it.
+  prism::LocalVaddrCache local_vaddr;
+  local_vaddr.SetActivePriv(PrivMode::USER);
+  CachedTb* const s3 = index.Insert(TbKey{kP0, PrivMode::USER, 0U}, tb1);
+  ASSERT_NE(s3, nullptr);
+  local_vaddr.BindVaddr(0x10000ULL, *s3);
+  EXPECT_EQ(local_vaddr.LookupVaddr(0x10000ULL), s3);
+  EXPECT_EQ(local_vaddr.JumpCacheData()[prism::JumpCacheIndex(0x10000ULL)].tb_entry,
+            s3->code.entry);
+  EXPECT_EQ(local_vaddr.VaddrFlushCount(), 0U);
+
+  local_vaddr.ClearEntries();
+  EXPECT_EQ(local_vaddr.LookupVaddr(0x10000ULL), nullptr);
+  EXPECT_EQ(local_vaddr.JumpCacheData()[prism::JumpCacheIndex(0x10000ULL)].vaddr,
+            prism::kInvalidJumpVaddr);
+  EXPECT_EQ(local_vaddr.VaddrFlushCount(), 0U);
+
+  local_vaddr.BindVaddr(0x10000ULL, *s3);
+  local_vaddr.FlushAll();
+  EXPECT_EQ(local_vaddr.LookupVaddr(0x10000ULL), nullptr);
+  EXPECT_EQ(local_vaddr.VaddrFlushCount(), 1U);
+}
+
+TEST(PhysTbIndexTest, VaAliasCoexistenceAndPatchGraphChurn) {
+  class MockPatchBackend final : public prism::JitBackend {
+   public:
+    prism::HostArch Arch() const noexcept override { return prism::HostArch::ARM64; }
+
+    prism::Status PatchDirectJump(CodeCache& cache, void* patch_addr, void* target_entry,
+                                  prism::PatchBackup* out_backup = nullptr) override {
+      if (out_backup != nullptr && out_backup->Empty()) {
+        const prism::Status read_st = cache.ReadBytes(patch_addr, out_backup->bytes.data(), 4U);
+        if (!read_st.IsOk()) {
+          return read_st;
+        }
+        out_backup->size = 4U;
+      }
+
+      const uint32_t encoded =
+          static_cast<uint32_t>((reinterpret_cast<uintptr_t>(target_entry) >> 2) ^ 0x5A5A'A5A5U);
+      return cache.PatchBytes(patch_addr, &encoded, sizeof(encoded));
+    }
+  };
+
+  auto cache_res = CodeCache::Create(2ULL * 1024ULL * 1024ULL);
+  ASSERT_TRUE(cache_res.IsOk());
+  CodeCache cache = std::move(cache_res).Value();
+  MockPatchBackend backend;
+  prism::PhysTbIndex index;
+
+  const auto emit_tb = [&](uint64_t start_pc, uint32_t magic, bool two_slots) {
+    const std::array<uint32_t, 4> words{magic, magic ^ 0x1111'1111U, magic ^ 0x2222'2222U,
+                                        magic ^ 0x3333'3333U};
+    uint8_t* const entry =
+        cache.Emit(reinterpret_cast<const uint8_t*>(words.data()), sizeof(words), 16U);
+    CompiledTb tb{};
+    tb.entry = entry;
+    tb.code_size = sizeof(words);
+    tb.start_pc = start_pc;
+    tb.guest_insns = 1U;
+    tb.exit_patch_addrs[0] = entry + 4U;
+    if (two_slots) {
+      tb.exit_patch_addrs[1] = entry + 8U;
+    }
+    return std::pair{tb, words};
+  };
+
+  // 1. Two non-`pcrel` TBs sharing an IDENTICAL `TbKey` coexist cleanly in `tbs_`,
+  //    `page_tbs_`, and `patch_owner_table_`. Chaining and invalidating `kP0`
+  //    reclaims both aliases without leaking patch owners or active edges.
+  {
+    constexpr uint64_t kP0 = kDramBase + 0x10000ULL;
+    constexpr uint64_t kTargetPage = kDramBase + 0x20000ULL;
+    const TbKey shared_key{kP0, PrivMode::USER, 0U};
+
+    const auto [tb_a1, words_a1] = emit_tb(0x10000ULL, 0x1000'0001U, /*two_slots=*/false);
+    const auto [tb_a2, words_a2] = emit_tb(0x20000ULL, 0x2000'0002U, /*two_slots=*/true);
+    const auto [tb_tgt, words_tgt] = emit_tb(0x30000ULL, 0x3000'0003U, /*two_slots=*/false);
+    ASSERT_NE(tb_a1.entry, nullptr);
+    ASSERT_NE(tb_a2.entry, nullptr);
+    ASSERT_NE(tb_tgt.entry, nullptr);
+
+    CachedTb* const a1 = index.Insert(shared_key, tb_a1);
+    CachedTb* const a2 = index.Insert(shared_key, tb_a2);
+    CachedTb* const tgt = index.Insert(TbKey{kTargetPage, PrivMode::USER, 0U}, tb_tgt);
+    ASSERT_NE(a1, nullptr);
+    ASSERT_NE(a2, nullptr);
+    ASSERT_NE(tgt, nullptr);
+    EXPECT_NE(a1, a2);
+    EXPECT_EQ(index.LiveTbCount(), 3U);
+    EXPECT_EQ(index.PatchOwnerCount(), 4U);
+    EXPECT_EQ(index.LookupPhys(shared_key), a2);
+    EXPECT_EQ(index.LookupPatchOwner(tb_a1.exit_patch_addrs[0]).first, a1);
+    EXPECT_EQ(index.LookupPatchOwner(tb_a2.exit_patch_addrs[0]).first, a2);
+    EXPECT_EQ(index.LookupPatchOwner(tb_a2.exit_patch_addrs[1]).first, a2);
+
+    // Cross-page edge is rejected when `allow_cross_page == false`, accepted when `true`.
+    bool newly_chained = true;
+    ASSERT_TRUE(
+        index.Chain(*a1, 0U, *tgt, /*allow_cross_page=*/false, backend, cache, &newly_chained)
+            .IsOk());
+    EXPECT_FALSE(newly_chained);
+    EXPECT_EQ(index.ActivePatchCount(), 0U);
+
+    ASSERT_TRUE(
+        index.Chain(*a1, 0U, *tgt, /*allow_cross_page=*/true, backend, cache, &newly_chained)
+            .IsOk());
+    EXPECT_TRUE(newly_chained);
+    ASSERT_TRUE(
+        index.Chain(*a2, 0U, *tgt, /*allow_cross_page=*/true, backend, cache, &newly_chained)
+            .IsOk());
+    EXPECT_TRUE(newly_chained);
+    // Re-chaining an already-chained target is a no-op (`newly_chained == false`).
+    ASSERT_TRUE(
+        index.Chain(*a2, 0U, *tgt, /*allow_cross_page=*/true, backend, cache, &newly_chained)
+            .IsOk());
+    EXPECT_FALSE(newly_chained);
+    EXPECT_EQ(index.ActivePatchCount(), 2U);
+    EXPECT_EQ(index.IncomingTargetCount(), 1U);
+
+    // Invalidate `kP0`: both VA aliases are evicted and their outgoing edges restored.
+    EXPECT_EQ(index.InvalidatePhysPage(kP0, backend, cache), 2U);
+    EXPECT_EQ(index.LiveTbCount(), 1U);
+    EXPECT_EQ(index.PatchOwnerCount(), 1U);
+    EXPECT_EQ(index.ActivePatchCount(), 0U);
+    EXPECT_EQ(index.IncomingTargetCount(), 0U);
+    EXPECT_EQ(index.LookupPhys(shared_key), nullptr);
+
+    uint32_t restored_a1 = 0U;
+    uint32_t restored_a2 = 0U;
+    ASSERT_TRUE(
+        cache.ReadBytes(tb_a1.exit_patch_addrs[0], &restored_a1, sizeof(restored_a1)).IsOk());
+    ASSERT_TRUE(
+        cache.ReadBytes(tb_a2.exit_patch_addrs[0], &restored_a2, sizeof(restored_a2)).IsOk());
+    EXPECT_EQ(restored_a1, words_a1[1]);
+    EXPECT_EQ(restored_a2, words_a2[1]);
+    (void)words_tgt;
+
+    // Clean up target page before churn test.
+    EXPECT_EQ(index.InvalidatePhysPage(kTargetPage, backend, cache), 1U);
+    EXPECT_EQ(index.LiveTbCount(), 0U);
+    EXPECT_EQ(index.PatchOwnerCount(), 0U);
+    EXPECT_EQ(index.TrackedPageCount(), 0U);
+  }
+
+  // 2. Evicting a newer alias on a distinct secondary page preserves the older alias's
+  //    `LiveTbCount()` and `PatchOwnerCount()`.
+  {
+    constexpr uint64_t kP0 = kDramBase + 0x30000ULL;
+    constexpr uint64_t kP1 = kDramBase + 0x31000ULL;
+    constexpr uint64_t kP2 = kDramBase + 0x32000ULL;
+    const auto [tb_old, words_old] = emit_tb(0x40FFEULL, 0x4000'0001U, /*two_slots=*/false);
+    const auto [tb_new, words_new] = emit_tb(0x50FFEULL, 0x5000'0002U, /*two_slots=*/true);
+    (void)words_old;
+    (void)words_new;
+
+    CachedTb* const older = index.Insert(TbKey{kP0 + 0xFFEULL, PrivMode::USER, 3U, kP1}, tb_old);
+    CachedTb* const newer = index.Insert(TbKey{kP0 + 0xFFEULL, PrivMode::USER, 3U, kP2}, tb_new);
+    ASSERT_NE(older, nullptr);
+    ASSERT_NE(newer, nullptr);
+    EXPECT_EQ(index.LiveTbCount(), 2U);
+    EXPECT_EQ(index.PatchOwnerCount(), 3U);
+
+    EXPECT_EQ(index.InvalidatePhysPage(kP2, backend, cache), 1U);
+    EXPECT_EQ(index.LiveTbCount(), 1U);
+    EXPECT_EQ(index.PatchOwnerCount(), 1U);
+    EXPECT_EQ(index.LookupPatchOwner(tb_old.exit_patch_addrs[0]).first, older);
+    EXPECT_EQ(index.LookupPatchOwner(tb_new.exit_patch_addrs[0]).first, nullptr);
+    EXPECT_EQ(index.LookupPatchOwner(tb_new.exit_patch_addrs[1]).first, nullptr);
+
+    EXPECT_EQ(index.InvalidatePhysPage(kP1, backend, cache), 1U);
+    EXPECT_EQ(index.LiveTbCount(), 0U);
+    EXPECT_EQ(index.PatchOwnerCount(), 0U);
+  }
+
+  // 3. Heavy 600-cycle insert / chain / re-target / cross-page-unchain / SMC-invalidate
+  //    churn exercising `unordered_dense` growth, swap-and-pop detaches, backup
+  //    preservation, and lazy `cross_page_addrs_` pruning cleanly under ASan/UBSan.
+  {
+    constexpr size_t kChurnCycles = 600U;
+    constexpr uint64_t kBasePhys = kDramBase + 0x40000ULL;
+
+    struct PatchExpectation {
+      void* addr = nullptr;
+      uint32_t orig_word = 0U;
+    };
+    std::vector<PatchExpectation> patch_checks;
+    patch_checks.reserve(kChurnCycles * 6U);
+
+    for (size_t cycle = 0; cycle < kChurnCycles; ++cycle) {
+      const uint64_t page_a =
+          kBasePhys + static_cast<uint64_t>((cycle * 4U) % 64U) * prism::kPageSize;
+      const uint64_t page_b =
+          kBasePhys + static_cast<uint64_t>((cycle * 4U + 1U) % 64U) * prism::kPageSize;
+      const uint64_t page_c =
+          kBasePhys + static_cast<uint64_t>((cycle * 4U + 2U) % 64U) * prism::kPageSize;
+      const uint64_t page_d =
+          kBasePhys + static_cast<uint64_t>((cycle * 4U + 3U) % 64U) * prism::kPageSize;
+
+      const uint32_t magic = static_cast<uint32_t>(0x7000'0000U + cycle * 16U);
+      const auto [c_a0, w_a0] = emit_tb(page_a + 0x00ULL, magic + 1U, /*two_slots=*/true);
+      const auto [c_a1, w_a1] = emit_tb(page_a + 0x40ULL, magic + 2U, /*two_slots=*/true);
+      const auto [c_b0, w_b0] = emit_tb(page_b + 0x00ULL, magic + 3U, /*two_slots=*/true);
+      const auto [c_str, w_str] = emit_tb(page_c + 0xFFEULL, magic + 4U, /*two_slots=*/false);
+      ASSERT_NE(c_a0.entry, nullptr);
+      ASSERT_NE(c_a1.entry, nullptr);
+      ASSERT_NE(c_b0.entry, nullptr);
+      ASSERT_NE(c_str.entry, nullptr);
+
+      patch_checks.push_back({c_a0.exit_patch_addrs[0], w_a0[1]});
+      patch_checks.push_back({c_a0.exit_patch_addrs[1], w_a0[2]});
+      patch_checks.push_back({c_a1.exit_patch_addrs[0], w_a1[1]});
+      patch_checks.push_back({c_b0.exit_patch_addrs[0], w_b0[1]});
+      patch_checks.push_back({c_str.exit_patch_addrs[0], w_str[1]});
+
+      CachedTb* const a0 = index.Insert(TbKey{page_a + 0x00ULL, PrivMode::MACHINE, 0U}, c_a0);
+      CachedTb* const a1 = index.Insert(TbKey{page_a + 0x40ULL, PrivMode::MACHINE, 0U}, c_a1);
+      CachedTb* const b0 = index.Insert(TbKey{page_b + 0x00ULL, PrivMode::MACHINE, 0U}, c_b0);
+      CachedTb* const str =
+          index.Insert(TbKey{page_c + 0xFFEULL, PrivMode::MACHINE, 2U, page_d}, c_str);
+      ASSERT_NE(a0, nullptr);
+      ASSERT_NE(a1, nullptr);
+      ASSERT_NE(b0, nullptr);
+      ASSERT_NE(str, nullptr);
+
+      // Same-page chain (`a0[0] -> a1`), cross-page chain (`a0[1] -> b0`),
+      // self-loop (`b0[0] -> b0`), and straddle chain (`str[0] -> b0`).
+      bool newly = false;
+      ASSERT_TRUE(index.Chain(*a0, 0U, *a1, true, backend, cache, &newly).IsOk());
+      EXPECT_TRUE(newly);
+      ASSERT_TRUE(index.Chain(*a0, 1U, *b0, true, backend, cache, &newly).IsOk());
+      EXPECT_TRUE(newly);
+      ASSERT_TRUE(index.Chain(*b0, 0U, *b0, true, backend, cache, &newly).IsOk());
+      EXPECT_TRUE(newly);
+      ASSERT_TRUE(index.Chain(*str, 0U, *b0, true, backend, cache, &newly).IsOk());
+      EXPECT_TRUE(newly);
+
+      // Re-target `a0[1]` from cross-page (`b0`) to same-page (`a1`) and back to
+      // cross-page (`str`), exercising incoming swap-and-pop + backup preservation.
+      ASSERT_TRUE(index.Chain(*a0, 1U, *a1, true, backend, cache, &newly).IsOk());
+      EXPECT_TRUE(newly);
+      ASSERT_TRUE(index.Chain(*a0, 1U, *str, true, backend, cache, &newly).IsOk());
+      EXPECT_TRUE(newly);
+      ASSERT_TRUE(index.Chain(*a1, 0U, *b0, true, backend, cache, &newly).IsOk());
+      EXPECT_TRUE(newly);
+
+      // Every 5th cycle, unchain cross-page edges while preserving same-page edges.
+      if ((cycle % 5U) == 0U) {
+        index.UnchainCrossPage(backend, cache);
+        uint32_t a0_slot0_word = 0U;
+        uint32_t a0_slot1_word = 0U;
+        ASSERT_TRUE(cache.ReadBytes(c_a0.exit_patch_addrs[0], &a0_slot0_word, sizeof(a0_slot0_word))
+                        .IsOk());
+        ASSERT_TRUE(cache.ReadBytes(c_a0.exit_patch_addrs[1], &a0_slot1_word, sizeof(a0_slot1_word))
+                        .IsOk());
+        EXPECT_NE(a0_slot0_word, w_a0[1]);  // Same-page edge `a0[0] -> a1` preserved!
+        EXPECT_EQ(a0_slot1_word, w_a0[2]);  // Cross-page edge `a0[1] -> str` restored!
+      }
+
+      // Rotate invalidation order across cycles (target first, source first, sibling first).
+      if ((cycle % 3U) == 0U) {
+        index.InvalidatePhysPage(page_b, backend, cache);
+        index.InvalidatePhysPage(page_d, backend, cache);
+        index.InvalidatePhysPage(page_a, backend, cache);
+      } else if ((cycle % 3U) == 1U) {
+        index.InvalidatePhysPage(page_a, backend, cache);
+        index.InvalidatePhysPage(page_c, backend, cache);
+        index.InvalidatePhysPage(page_b, backend, cache);
+      } else {
+        index.InvalidatePhysPage(page_d, backend, cache);
+        index.InvalidatePhysPage(page_a, backend, cache);
+        index.InvalidatePhysPage(page_b, backend, cache);
+      }
+    }
+
+    // Drain any remaining pages in the 64-page ring and verify zero residual state.
+    for (uint64_t p = 0U; p < 64U; ++p) {
+      index.InvalidatePhysPage(kBasePhys + p * prism::kPageSize, backend, cache);
+    }
+
+    EXPECT_EQ(index.LiveTbCount(), 0U);
+    EXPECT_EQ(index.PatchOwnerCount(), 0U);
+    EXPECT_EQ(index.ActivePatchCount(), 0U);
+    EXPECT_EQ(index.IncomingTargetCount(), 0U);
+    EXPECT_EQ(index.TrackedPageCount(), 0U);
+
+    // Every single patched exit slot across all 600 cycles must be restored to its
+    // exact original unpatched word.
+    for (const PatchExpectation& check : patch_checks) {
+      uint32_t cur_word = 0U;
+      ASSERT_TRUE(cache.ReadBytes(check.addr, &cur_word, sizeof(cur_word)).IsOk());
+      EXPECT_EQ(cur_word, check.orig_word);
+    }
+  }
 }
 
 }  // namespace

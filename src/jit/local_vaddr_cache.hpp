@@ -29,14 +29,14 @@
 #include <vector>
 
 #include "core/types.hpp"
-#include "jit/tb_cache.hpp"
+#include "jit/tb_types.hpp"
 
 namespace prism {
 
 // Per-hart lock-free 3-bank virtual-address table and inline `JumpCache`.
 class LocalVaddrCache {
  public:
-  static constexpr size_t kNumPrivBanks = TbCache::kNumPrivBanks;
+  static constexpr size_t kNumPrivBanks = prism::kNumPrivBanks;
   static constexpr size_t kInitialVaddrSlots = 4096;
 
   LocalVaddrCache() {
@@ -54,7 +54,7 @@ class LocalVaddrCache {
 
   // Selects the active privilege bank (`USER`, `SUPERVISOR`, `MACHINE`) without
   // flushing any bank.
-  void SetActivePriv(PrivMode priv) noexcept { active_priv_idx_ = TbCache::PrivBankIndex(priv); }
+  void SetActivePriv(PrivMode priv) noexcept { active_priv_idx_ = prism::PrivBankIndex(priv); }
 
   PrivMode ActivePriv() const noexcept {
     if (active_priv_idx_ == 0U) {
@@ -118,7 +118,7 @@ class LocalVaddrCache {
       idx = (idx + 1U) & mask;
     }
 
-    bank.jump_cache[TbCache::JumpCacheIndex(vaddr)] = JumpCacheEntry{vaddr, tb.code.entry};
+    bank.jump_cache[prism::JumpCacheIndex(vaddr)] = JumpCacheEntry{vaddr, tb.code.entry};
     bank.jump_cache_dirty = true;
   }
 
@@ -129,16 +129,24 @@ class LocalVaddrCache {
     }
 
     PrivVaddrBank& bank = priv_banks_[active_priv_idx_];
-    bank.jump_cache[TbCache::JumpCacheIndex(vaddr)] = JumpCacheEntry{vaddr, tb.code.entry};
+    bank.jump_cache[prism::JumpCacheIndex(vaddr)] = JumpCacheEntry{vaddr, tb.code.entry};
     bank.jump_cache_dirty = true;
   }
 
-  // Invalidates all 3 virtual-address tables in O(1) and wipes dirty `JumpCache`s.
-  void FlushAll() noexcept {
+  // Invalidates all 3 virtual-address tables in O(1) and wipes dirty
+  // `JumpCache`s WITHOUT incrementing `vaddr_flush_count_` (used by `TbCache`
+  // on page-granular SMC invalidation and full code-cache flushes).
+  void ClearEntries() noexcept {
     for (PrivVaddrBank& bank : priv_banks_) {
       InvalidateVaddrSlots(bank);
       ClearJumpCache(bank);
     }
+  }
+
+  // Invalidates all 3 virtual-address tables in O(1), wipes dirty `JumpCache`s,
+  // and increments `vaddr_flush_count_`.
+  void FlushAll() noexcept {
+    ClearEntries();
     ++vaddr_flush_count_;
   }
 
@@ -150,10 +158,10 @@ class LocalVaddrCache {
   }
 
   JumpCacheEntry* JumpCacheData(PrivMode priv) noexcept {
-    return priv_banks_[TbCache::PrivBankIndex(priv)].jump_cache.data();
+    return priv_banks_[prism::PrivBankIndex(priv)].jump_cache.data();
   }
   const JumpCacheEntry* JumpCacheData(PrivMode priv) const noexcept {
-    return priv_banks_[TbCache::PrivBankIndex(priv)].jump_cache.data();
+    return priv_banks_[prism::PrivBankIndex(priv)].jump_cache.data();
   }
 
   uint64_t VaddrFlushCount() const noexcept { return vaddr_flush_count_; }
