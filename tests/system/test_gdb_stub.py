@@ -294,3 +294,92 @@ def test_gdb_stub_xv6_smp3_threads_breakpoints_stepi_and_detach(
             )
 
     assert exit_code == 0, f"prism-rv exited with {exit_code}\nstderr:\n{console.stderr_text}"
+
+
+def test_gdb_stub_xv6_smp3_watchpoints_rwatch_and_detach(
+    prism_rv_bin: Path,
+    xv6_dir: Path,
+    xv6_disk_copy: Path,
+) -> None:
+    """Verify real riscv64-elf-gdb hardware `rwatch` (Z3) and `watch` (Z2) on 3-hart xv6."""
+    gdb_bin = _find_riscv_gdb()
+    if gdb_bin is None:
+        pytest.skip("riscv64-elf-gdb / gdb-multiarch not installed")
+
+    kernel = xv6_dir / "kernel" / "kernel"
+    port = _pick_free_port()
+
+    cmd = [
+        str(prism_rv_bin),
+        "--kernel",
+        str(kernel),
+        "--drive",
+        str(xv6_disk_copy),
+        "--smp",
+        "3",
+        "--gdb",
+        f"127.0.0.1:{port}",
+        "--exec",
+        "jit",
+    ]
+
+    with PtyConsole(cmd) as console:
+        _wait_for_gdb_banner(console, port)
+
+        gdb_commands = [
+            "set pagination off",
+            "set confirm off",
+            f"target remote 127.0.0.1:{port}",
+            # Stop at `main` so file-static `started` is in lexical scope.
+            "b main",
+            "c",
+            "delete",
+            # 1. Hardware read watchpoint (`Z3`) on `started`: secondary hart(s) spin
+            #    reading `while (started == 0);` while Hart 0 initializes the kernel.
+            "rwatch started",
+            "c",
+            'printf "RWATCH_TID=%d RWATCH_VAL=%d\\n", $_thread, started',
+            "delete",
+            # 2. Hardware write watchpoint (`Z2`) on `started`: Hart 0 sets `started = 1`,
+            #    exercising GNU GDB's RISC-V `have_nonsteppable_watchpoint` remove-step-reinsert.
+            "watch started",
+            "c",
+            'printf "WATCH_TID=%d WATCH_VAL=%d\\n", $_thread, started',
+            "delete",
+            "detach",
+            "quit",
+        ]
+
+        gdb_argv = [gdb_bin, "-nx", "-batch", str(kernel)]
+        for ex in gdb_commands:
+            gdb_argv.extend(["-ex", ex])
+
+        proc = subprocess.run(
+            gdb_argv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=45.0,
+            check=False,
+        )
+
+        # After deleting watchpoints and detaching, all 3 harts boot xv6 cleanly.
+        pos = console.wait_for("xv6 kernel is booting", timeout=20.0)
+        console.wait_for("hart 1 starting", timeout=20.0, start_pos=pos)
+        console.wait_for("hart 2 starting", timeout=20.0, start_pos=pos)
+        console.wait_for("$ ", timeout=30.0, start_pos=pos)
+        exit_code = console.shutdown_ctrl_a_x(timeout=10.0)
+
+    assert proc.returncode == 0, (
+        f"riscv64-elf-gdb exited with {proc.returncode}\n"
+        f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    )
+    assert "warning: Target-supplied registers" not in proc.stderr, (
+        f"Unexpected GDB XML warning:\n{proc.stderr}"
+    )
+    assert "Hardware read watchpoint" in proc.stdout, proc.stdout
+    assert "RWATCH_VAL=0" in proc.stdout, proc.stdout
+    assert "Hardware watchpoint" in proc.stdout, proc.stdout
+    assert "Old value = 0" in proc.stdout and "New value = 1" in proc.stdout, proc.stdout
+    assert "WATCH_VAL=1" in proc.stdout, proc.stdout
+    assert exit_code == 0, f"prism-rv exited with {exit_code}\nstderr:\n{console.stderr_text}"
