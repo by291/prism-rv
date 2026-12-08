@@ -43,6 +43,15 @@
 
 namespace prism {
 
+// Configurable resource caps protecting the host against guest FUSE inode,
+// descriptor, and directory-snapshot exhaustion.
+struct FuseServerLimits {
+  size_t max_open_handles = 1024U;
+  size_t max_open_dir_inodes = 1024U;
+  size_t max_live_inodes = 65536U;
+  size_t max_total_dir_snapshot_bytes = 16U * 1024U * 1024U;
+};
+
 // Stateful FUSE v7.31 request processor confined to one host directory.
 class FuseServer {
  public:
@@ -50,7 +59,7 @@ class FuseServer {
   static constexpr size_t kMaxOpenHandles = 1024U;
 
   // Opens `cfg.host_path` as the immutable sandbox root and constructs a server.
-  static Result<std::unique_ptr<FuseServer>> Create(ShareConfig cfg);
+  static Result<std::unique_ptr<FuseServer>> Create(ShareConfig cfg, FuseServerLimits limits = {});
 
   ~FuseServer();
 
@@ -70,6 +79,7 @@ class FuseServer {
   void Reset();
 
   const ShareConfig& Config() const noexcept { return cfg_; }
+  const FuseServerLimits& Limits() const noexcept { return limits_; }
   bool IsInitialized() const noexcept;
 
   // Inspection helpers for deterministic unit testing (thread-safe).
@@ -138,15 +148,20 @@ class FuseServer {
     std::shared_ptr<OwnedFd> dir_fd;  // Duplicated dir fd used for `FUSE_FSYNCDIR`.
     uint64_t nodeid = 0ULL;
     std::vector<DirSnapEntry> entries;
+    size_t snapshot_bytes = 0U;
 
     int RawFd() const noexcept { return (dir_fd != nullptr) ? dir_fd->fd : -1; }
   };
 
-  FuseServer(ShareConfig cfg, int root_fd, HostInoKey root_key);
+  FuseServer(ShareConfig cfg, FuseServerLimits limits, int root_fd, HostInoKey root_key);
   void ResetLocked();
 
-  // Path & lookup helpers.
+  // Path, capacity & lookup helpers.
   static bool IsValidSingleComponent(std::string_view name) noexcept;
+  int32_t CheckNewInodeCapacity(bool is_dir) const noexcept;
+  bool IsReusableCachedInode(const struct stat& st) const noexcept;
+  static int RenameNoReplaceAt(int old_dirfd, const char* old_name, int new_dirfd,
+                               const char* new_name) noexcept;
   InodeEntry* FindInode(uint64_t nodeid) noexcept;
   InodeEntry* FindDirInode(uint64_t nodeid, int32_t& out_err) noexcept;
   bool ResolveNonDirAnchor(const InodeEntry& inode, int& out_parent_fd,
@@ -216,6 +231,7 @@ class FuseServer {
                     std::vector<uint8_t>& out_buf);
 
   ShareConfig cfg_;
+  FuseServerLimits limits_{};
   int root_fd_ = -1;
   HostInoKey root_key_{};
 
@@ -232,6 +248,8 @@ class FuseServer {
   std::unordered_map<HostInoKey, uint64_t, HostInoKeyHash> host_ino_to_nodeid_;
   std::unordered_map<uint64_t, FileHandle> file_handles_;
   std::unordered_map<uint64_t, DirHandle> dir_handles_;
+  size_t open_dir_inodes_ = 0U;
+  size_t total_dir_snapshot_bytes_ = 0U;
 };
 
 }  // namespace prism
