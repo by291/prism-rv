@@ -520,7 +520,7 @@ class JitExecutionEngine final : public ExecutionEngine {
                              ((hart.csrs.Satp() >> csr::kSatpModeShift) != 0ULL);
     const TbSpecFlags spec = TbSpecFlags::Capture(hart.csrs, hart.cpu, pc, allow_pcrel);
 
-    const TbKey key{tr.paddr, hart.cpu.priv, spec.ToRaw()};
+    TbKey key{tr.paddr, hart.cpu.priv, spec.ToRaw(), straddle_paddr2.value_or(kInvalidPhysPage)};
     if (CachedTb* phys_hit = tb_cache_.LookupPhys(key)) {
       if (spec.pcrel || phys_hit->code.start_pc == pc) {
         tb_cache_.BindVaddr(pc, *phys_hit);
@@ -556,6 +556,7 @@ class JitExecutionEngine final : public ExecutionEngine {
       if (!mark_and_check_straddle()) {
         return static_cast<CachedTb*>(nullptr);
       }
+      key.phys_page1 = straddle_paddr2.value_or(kInvalidPhysPage);
       block = hart.translator.TranslateBlock(hart.cpu, hart.csrs, hart.mmu, pc, bps, 0U, spec);
       compiled_res = backend_->Compile(block, code_cache_);
       if (!compiled_res.IsOk()) {
@@ -579,7 +580,7 @@ class JitExecutionEngine final : public ExecutionEngine {
       opts_.logger->info("[asm] hart={} pc=0x{:x}\n{}", hart.hart_id, pc, asm_res.Value());
     }
 
-    return tb_cache_.Insert(key, pc, compiled, straddle_paddr2.value_or(kInvalidPhysPage));
+    return tb_cache_.Insert(key, pc, compiled);
   }
 
   const IsaConfig& isa_;

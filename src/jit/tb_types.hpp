@@ -159,7 +159,6 @@ struct CachedTb {
 
  private:
   friend class PhysTbIndex;
-  friend class TbCache;
   friend class SharedTbStore;
 
   static constexpr uint32_t kInvalidListIdx = ~uint32_t{0};
@@ -167,7 +166,6 @@ struct CachedTb {
   TbKey key_{};
   uint32_t page0_idx_ = kInvalidListIdx;
   uint32_t page1_idx_ = kInvalidListIdx;
-  uint32_t straddle_idx_ = kInvalidListIdx;
 };
 
 // Single source of truth determining whether `from_tb -> to_tb` may be

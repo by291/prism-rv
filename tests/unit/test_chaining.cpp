@@ -230,10 +230,20 @@ struct JitHarness {
 
     const auto tr = mmu.Translate(cpu, csrs, pc, AccessType::FETCH);
     const uint64_t phys_pc = tr.ok ? tr.paddr : pc;
+    uint64_t phys_page1 = prism::kInvalidPhysPage;
+    if ((pc & prism::kPageMask) == prism::kStraddlePageOffset) {
+      uint64_t lo16 = 0;
+      if (bus.ReadPhys(phys_pc, 2, lo16) && (lo16 & 0x3ULL) == 0x3ULL) {
+        const auto tr2 = mmu.Translate(cpu, csrs, pc + 2ULL, AccessType::FETCH, 2U);
+        const uint64_t phys_pc2 = tr2.ok ? tr2.paddr : (pc + 2ULL);
+        phys_page1 = phys_pc2 & ~prism::kPageMask;
+      }
+    }
+
     const bool allow_pcrel = enable_pcrel && (cpu.priv == PrivMode::USER) &&
                              ((csrs.Satp() >> prism::csr::kSatpModeShift) != 0ULL);
     const prism::TbSpecFlags spec = prism::TbSpecFlags::Capture(csrs, cpu, pc, allow_pcrel);
-    const TbKey key{phys_pc, cpu.priv, spec.ToRaw()};
+    const TbKey key{phys_pc, cpu.priv, spec.ToRaw(), phys_page1};
     if (CachedTb* phys_hit = tb_cache.LookupPhys(key)) {
       if (spec.pcrel || phys_hit->code.start_pc == pc) {
         tb_cache.BindVaddr(pc, *phys_hit);
@@ -244,6 +254,9 @@ struct JitHarness {
     IrBlock block = translator.TranslateBlock(cpu, csrs, mmu, pc, nullptr, 0U, spec);
     if (tr.ok) {
       bus.MarkCodePage(phys_pc);
+      if (phys_page1 != prism::kInvalidPhysPage) {
+        bus.MarkCodePage(phys_page1);
+      }
       tlb.InvalidateAllWriteTags();
     }
 
@@ -258,6 +271,9 @@ struct JitHarness {
       bus.ClearAllCodePages();
       if (tr.ok) {
         bus.MarkCodePage(phys_pc);
+        if (phys_page1 != prism::kInvalidPhysPage) {
+          bus.MarkCodePage(phys_page1);
+        }
       }
       compiled_res = backend.Compile(block, code_cache);
       EXPECT_TRUE(compiled_res.IsOk()) << compiled_res.GetStatus().Message();
@@ -1138,10 +1154,11 @@ TEST(ChainingTest, PageGranularInvalidationHandlesStraddleTbReviewFocus2) {
   const auto compiled_res = h.backend.Compile(ir, h.code_cache);
   ASSERT_TRUE(compiled_res.IsOk());
 
-  const TbKey straddle_key{straddle_pc, PrivMode::MACHINE, 0};
-  CachedTb* const stored = h.tb_cache.Insert(straddle_key, straddle_pc, compiled_res.Value(), p1);
+  const TbKey straddle_key{straddle_pc, PrivMode::MACHINE, 0, p1};
+  CachedTb* const stored = h.tb_cache.Insert(straddle_key, straddle_pc, compiled_res.Value());
   ASSERT_NE(stored, nullptr);
   EXPECT_EQ(h.tb_cache.LookupPhys(straddle_key), stored);
+  EXPECT_EQ(h.tb_cache.LookupPhys(TbKey{straddle_pc, PrivMode::MACHINE, 0}), nullptr);
 
   // Invalidating the SECOND physical page (`p1`) MUST invalidate the straddling TB
   // and cleanly detach it from `p0` so a subsequent `InvalidatePhysPage(p0)` returns 0.
@@ -1318,7 +1335,8 @@ TEST(ChainingTest, StraddleMultiVaAliasesInvalidateIndependentlyAcrossPageAndVad
   constexpr uint64_t kP2 = kDramBase + 0x12000ULL;
   constexpr uint64_t kVa1 = 0x10FFEULL;
   constexpr uint64_t kVa2 = 0x20FFEULL;
-  const TbKey shared_key{kP0 + 0xFFEULL, PrivMode::USER, 3U};
+  const TbKey key1{kP0 + 0xFFEULL, PrivMode::USER, 3U, kP1};
+  const TbKey key2{kP0 + 0xFFEULL, PrivMode::USER, 3U, kP2};
 
   uint8_t code1[16]{};
   uint8_t code2[16]{};
@@ -1335,35 +1353,58 @@ TEST(ChainingTest, StraddleMultiVaAliasesInvalidateIndependentlyAcrossPageAndVad
   tb2.start_pc = kVa2;
   tb2.exit_patch_addrs[0] = code2 + 4;
 
-  // Insert two distinct `0x...FFE` straddling TBs sharing `shared_key` (`P0+0xFFE`),
-  // spanning different second physical pages (`P1` vs `P2`).
+  // Insert two distinct `0x...FFE` straddling TBs sharing `phys_page0 = kP0`
+  // with distinct second physical pages (`kP1` vs `kP2`). Unified `TbKey`
+  // keeps both resident without overwriting each other.
   h.tb_cache.SetActivePriv(PrivMode::USER);
-  CachedTb* stored1 = h.tb_cache.Insert(shared_key, kVa1, tb1, kP1);
-  CachedTb* stored2 = h.tb_cache.Insert(shared_key, kVa2, tb2, kP2);
+  CachedTb* stored1 = h.tb_cache.Insert(key1, kVa1, tb1);
+  CachedTb* stored2 = h.tb_cache.Insert(key2, kVa2, tb2);
   ASSERT_NE(stored1, nullptr);
   ASSERT_NE(stored2, nullptr);
-  EXPECT_EQ(h.tb_cache.LookupPhys(shared_key), stored2);
+  EXPECT_EQ(h.tb_cache.LookupPhys(key1), stored1);
+  EXPECT_EQ(h.tb_cache.LookupPhys(key2), stored2);
+  EXPECT_EQ(h.tb_cache.LookupVaddr(kVa1), stored1);
+  EXPECT_EQ(h.tb_cache.LookupVaddr(kVa2), stored2);
   EXPECT_EQ(h.tb_cache.TbCount(), 2U);
   EXPECT_EQ(h.tb_cache.PatchOwnerCount(), 2U);
 
-  // Evicting `P1` (the OLDER alias) invalidates `stored1` ONLY and must NOT
-  // remove `stored2` from `straddle_tbs_`, `phys_table_`, or `patch_owner_table_`.
+  // Evicting `kP1` invalidates `stored1` ONLY, clears vaddr mappings without
+  // bumping `VaddrFlushCount()`, and preserves `stored2` in `phys_table_`.
+  const uint64_t vflush_before_inv = h.tb_cache.VaddrFlushCount();
   EXPECT_EQ(h.tb_cache.InvalidatePhysPage(kP1), 1U);
-  EXPECT_TRUE(stored1->invalidated);
-  EXPECT_FALSE(stored2->invalidated);
-  EXPECT_EQ(h.tb_cache.LookupPhys(shared_key), stored2);
+  EXPECT_EQ(h.tb_cache.VaddrFlushCount(), vflush_before_inv);
+  EXPECT_TRUE(stored1->IsInvalidated());
+  EXPECT_FALSE(stored2->IsInvalidated());
+  EXPECT_EQ(h.tb_cache.LookupPhys(key1), nullptr);
+  EXPECT_EQ(h.tb_cache.LookupPhys(key2), stored2);
   EXPECT_EQ(h.tb_cache.TbCount(), 1U);
   EXPECT_EQ(h.tb_cache.PatchOwnerCount(), 1U);
   EXPECT_EQ(h.tb_cache.LookupPatchOwner(code1 + 4).first, nullptr);
   EXPECT_EQ(h.tb_cache.LookupPatchOwner(code2 + 4).first, stored2);
 
-  // A subsequent `FlushVaddrCache` MUST still invalidate `stored2` and clear `shared_key`.
+  // Re-bind `kVa2` and run `FlushVaddrCache()`: vaddr lookup MUST miss, while
+  // the valid physical straddle TB `stored2` remains cached under `key2`.
+  h.tb_cache.BindVaddr(kVa2, *stored2);
+  EXPECT_EQ(h.tb_cache.LookupVaddr(kVa2), stored2);
+
   h.tb_cache.FlushVaddrCache();
-  EXPECT_TRUE(stored2->invalidated);
-  EXPECT_EQ(h.tb_cache.LookupPhys(shared_key), nullptr);
+  EXPECT_EQ(h.tb_cache.VaddrFlushCount(), vflush_before_inv + 1U);
+  EXPECT_EQ(h.tb_cache.LookupVaddr(kVa2), nullptr);
+  EXPECT_FALSE(stored2->IsInvalidated());
+  EXPECT_EQ(h.tb_cache.LookupPhys(key2), stored2);
+  EXPECT_EQ(h.tb_cache.TbCount(), 1U);
+  EXPECT_EQ(h.tb_cache.PatchOwnerCount(), 1U);
+  EXPECT_EQ(h.tb_cache.LookupPatchOwner(code2 + 4).first, stored2);
+
+  // Evicting `kP2` invalidates `stored2`, detaches it from `kP0`, and drops
+  // both `TbCount()` and `PatchOwnerCount()` cleanly to `0`.
+  EXPECT_EQ(h.tb_cache.InvalidatePhysPage(kP2), 1U);
+  EXPECT_TRUE(stored2->IsInvalidated());
+  EXPECT_EQ(h.tb_cache.LookupPhys(key2), nullptr);
   EXPECT_EQ(h.tb_cache.TbCount(), 0U);
   EXPECT_EQ(h.tb_cache.PatchOwnerCount(), 0U);
   EXPECT_EQ(h.tb_cache.LookupPatchOwner(code2 + 4).first, nullptr);
+  EXPECT_EQ(h.tb_cache.InvalidatePhysPage(kP0), 0U);
 }
 
 TEST(ChainingTest, PcRelUserTbsReuseCodeAndSamePageChainsAcrossAslrVirtualAddresses) {
@@ -1604,15 +1645,18 @@ TEST(ChainingTest, PatchOwnerTombstonesLiveTbCountMultiVaAndClassifyChain) {
     EXPECT_EQ(prism::TbCache::ClassifyChain(a, b), prism::TbCache::ChainKind::DISALLOWED);
   }
 
-  // 2. Multi-VA non-`pcrel` alias coexistence + exact `TbCount()` and `PatchOwnerCount()`
-  //    regardless of eviction order (evicting the newer alias first must keep `TbCount() == 1`).
+  // 2a. Distinct `phys_page1` COW straddles coexist without overwriting each
+  //     other (including via the 4-arg legacy `Insert(..., phys_page1)` overload),
+  //     survive `FlushVaddrCache()` in `phys_table_`, and reclaim cleanly on SMC.
   {
     constexpr uint64_t kP0 = kDramBase + 0x10000ULL;
     constexpr uint64_t kP1 = kDramBase + 0x11000ULL;
     constexpr uint64_t kP2 = kDramBase + 0x12000ULL;
     constexpr uint64_t kVa1 = 0x10FFEULL;
     constexpr uint64_t kVa2 = 0x20FFEULL;
-    const TbKey shared_key{kP0 + 0xFFEULL, PrivMode::USER, 3U};
+    const TbKey base_key{kP0 + 0xFFEULL, PrivMode::USER, 3U};
+    const TbKey key1{kP0 + 0xFFEULL, PrivMode::USER, 3U, kP1};
+    const TbKey key2{kP0 + 0xFFEULL, PrivMode::USER, 3U, kP2};
 
     alignas(4) uint8_t code1[16]{};
     alignas(4) uint8_t code2[16]{};
@@ -1631,29 +1675,99 @@ TEST(ChainingTest, PatchOwnerTombstonesLiveTbCountMultiVaAndClassifyChain) {
     tb2.exit_patch_addrs[1] = code2 + 8;
 
     h.tb_cache.SetActivePriv(PrivMode::USER);
-    CachedTb* s1 = h.tb_cache.Insert(shared_key, kVa1, tb1, kP1);
-    CachedTb* s2 = h.tb_cache.Insert(shared_key, kVa2, tb2, kP2);
+    CachedTb* s1 = h.tb_cache.Insert(base_key, kVa1, tb1, kP1);
+    CachedTb* s2 = h.tb_cache.Insert(base_key, kVa2, tb2, kP2);
     ASSERT_NE(s1, nullptr);
     ASSERT_NE(s2, nullptr);
+    EXPECT_EQ(h.tb_cache.LookupPhys(key1), s1);
+    EXPECT_EQ(h.tb_cache.LookupPhys(key2), s2);
     EXPECT_EQ(h.tb_cache.TbCount(), 2U);
     EXPECT_EQ(h.tb_cache.PatchOwnerCount(), 3U);
     EXPECT_EQ(h.tb_cache.LookupPatchOwner(code1 + 4).first, s1);
     EXPECT_EQ(h.tb_cache.LookupPatchOwner(code2 + 8).first, s2);
 
-    // Evict `kP2` (the NEWER alias `s2`, which owns `shared_key` in `phys_table_`) FIRST:
-    // `TbCount()` must drop to `1` (not `0`!) and `s2`'s 2 patch owners must be reclaimed.
+    // Evict `kP2` FIRST: `TbCount()` drops to `1`, `s2`'s 2 patch owners are
+    // reclaimed, and `s1` remains live under `key1`.
     EXPECT_EQ(h.tb_cache.InvalidatePhysPage(kP2), 1U);
     EXPECT_EQ(h.tb_cache.TbCount(), 1U);
     EXPECT_EQ(h.tb_cache.PatchOwnerCount(), 1U);
+    EXPECT_EQ(h.tb_cache.LookupPhys(key2), nullptr);
+    EXPECT_EQ(h.tb_cache.LookupPhys(key1), s1);
     EXPECT_EQ(h.tb_cache.LookupPatchOwner(code2 + 4).first, nullptr);
     EXPECT_EQ(h.tb_cache.LookupPatchOwner(code2 + 8).first, nullptr);
     EXPECT_EQ(h.tb_cache.LookupPatchOwner(code1 + 4).first, s1);
 
-    // `FlushVaddrCache` invalidates remaining straddle `s1` and reclaims its patch owner.
+    // `FlushVaddrCache()` clears vaddr mappings while preserving valid physical
+    // straddle `s1`; `InvalidatePhysPage(kP1)` evicts it cleanly to `0`.
+    h.tb_cache.BindVaddr(kVa1, *s1);
     h.tb_cache.FlushVaddrCache();
+    EXPECT_EQ(h.tb_cache.LookupVaddr(kVa1), nullptr);
+    EXPECT_EQ(h.tb_cache.LookupPhys(key1), s1);
+    EXPECT_EQ(h.tb_cache.TbCount(), 1U);
+    EXPECT_EQ(h.tb_cache.PatchOwnerCount(), 1U);
+
+    EXPECT_EQ(h.tb_cache.InvalidatePhysPage(kP1), 1U);
+    EXPECT_EQ(h.tb_cache.LookupPhys(key1), nullptr);
     EXPECT_EQ(h.tb_cache.TbCount(), 0U);
     EXPECT_EQ(h.tb_cache.PatchOwnerCount(), 0U);
     EXPECT_EQ(h.tb_cache.LookupPatchOwner(code1 + 4).first, nullptr);
+    EXPECT_EQ(h.tb_cache.InvalidatePhysPage(kP0), 0U);
+  }
+
+  // 2b. Same-`TbKey` non-`pcrel` VA-alias coexistence + `PhysEraseIfMatches`
+  //     correctness: two distinct VAs mapped to the exact same non-straddling
+  //     `TbKey{kP0, USER, 0U}` coexist in `tbs_`/`page_tbs_`/`patch_owner_table_`.
+  {
+    constexpr uint64_t kP0 = kDramBase + 0x14000ULL;
+    constexpr uint64_t kVaA = 0x30000ULL;
+    constexpr uint64_t kVaB = 0x40000ULL;
+    const TbKey alias_key{kP0, PrivMode::USER, 0U};
+
+    alignas(4) uint8_t code_a[16]{};
+    alignas(4) uint8_t code_b[16]{};
+
+    CompiledTb tb_a{};
+    tb_a.entry = code_a;
+    tb_a.code_size = 16U;
+    tb_a.start_pc = kVaA;
+    tb_a.exit_patch_addrs[0] = code_a + 4;
+
+    CompiledTb tb_b{};
+    tb_b.entry = code_b;
+    tb_b.code_size = 16U;
+    tb_b.start_pc = kVaB;
+    tb_b.exit_patch_addrs[0] = code_b + 4;
+    tb_b.exit_patch_addrs[1] = code_b + 8;
+
+    h.tb_cache.SetActivePriv(PrivMode::USER);
+    CachedTb* const s_a = h.tb_cache.Insert(alias_key, kVaA, tb_a);
+    CachedTb* const s_b = h.tb_cache.Insert(alias_key, kVaB, tb_b);
+    ASSERT_NE(s_a, nullptr);
+    ASSERT_NE(s_b, nullptr);
+    EXPECT_NE(s_a, s_b);
+    EXPECT_EQ(h.tb_cache.LookupPhys(alias_key), s_b);
+    EXPECT_EQ(h.tb_cache.LookupVaddr(kVaA), s_a);
+    EXPECT_EQ(h.tb_cache.LookupVaddr(kVaB), s_b);
+    EXPECT_EQ(h.tb_cache.TbCount(), 2U);
+    EXPECT_EQ(h.tb_cache.PatchOwnerCount(), 3U);
+    EXPECT_EQ(h.tb_cache.LookupPatchOwner(code_a + 4).first, s_a);
+    EXPECT_EQ(h.tb_cache.LookupPatchOwner(code_b + 4).first, s_b);
+    EXPECT_EQ(h.tb_cache.LookupPatchOwner(code_b + 8).first, s_b);
+
+    // Invalidating `kP0` visits `s_a` first (`PhysEraseIfMatches` leaves `s_b`'s
+    // slot intact), then visits `s_b` (`PhysEraseIfMatches` erases `alias_key`),
+    // reclaiming both TBs and all 3 patch-owner entries cleanly.
+    EXPECT_EQ(h.tb_cache.InvalidatePhysPage(kP0), 2U);
+    EXPECT_TRUE(s_a->IsInvalidated());
+    EXPECT_TRUE(s_b->IsInvalidated());
+    EXPECT_EQ(h.tb_cache.LookupPhys(alias_key), nullptr);
+    EXPECT_EQ(h.tb_cache.LookupVaddr(kVaA), nullptr);
+    EXPECT_EQ(h.tb_cache.LookupVaddr(kVaB), nullptr);
+    EXPECT_EQ(h.tb_cache.TbCount(), 0U);
+    EXPECT_EQ(h.tb_cache.PatchOwnerCount(), 0U);
+    EXPECT_EQ(h.tb_cache.LookupPatchOwner(code_a + 4).first, nullptr);
+    EXPECT_EQ(h.tb_cache.LookupPatchOwner(code_b + 4).first, nullptr);
+    EXPECT_EQ(h.tb_cache.LookupPatchOwner(code_b + 8).first, nullptr);
   }
 
   // 3. Repeated SMC insert + invalidate cycles reclaim `patch_owner_table_` tombstones
