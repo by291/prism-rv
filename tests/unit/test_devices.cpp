@@ -1824,4 +1824,281 @@ TEST(VirtioMmioTest, TwoPhaseResetGateBlocksGuestReinitUntilDrainCompletes) {
   EXPECT_EQ(backend->reset_gen.load(std::memory_order_acquire), 1ULL);
 }
 
+TEST(VirtioBlkAsyncTest, ConcurrentReadWriteFlushBarrierSmcAndPersistence) {
+  constexpr uint64_t kDramBase = 0x8000'0000ULL;
+  AddressSpace bus(kDramBase, 256ULL * 1024ULL);
+  Plic plic;
+  plic.Write(1ULL * 4ULL, 4, 1ULL);
+  plic.Write(kPlicSEnableBase, 4, 1ULL << 1);
+  plic.Write(kPlicSThreshold, 4, 0ULL);
+
+  std::mutex smc_mu;
+  std::vector<uint64_t> smc_pages;
+  auto backend_ptr = std::make_unique<VirtioBlkBackend>();
+  VirtioBlkBackend* backend = backend_ptr.get();
+  VirtioMmioDevice blk(bus, plic, 1U, std::move(backend_ptr), [&](uint64_t page) {
+    std::lock_guard<std::mutex> lock(smc_mu);
+    smc_pages.push_back(page);
+  });
+
+  // Prepare a 32-sector (16 KiB) backing disk image file on disk.
+  const auto tmp_path =
+      std::filesystem::temp_directory_path() / "prism_rv_async_blk_concurrent_test.img";
+  {
+    std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+    std::vector<uint8_t> zeros(32U * 512U, 0U);
+    out.write(reinterpret_cast<const char*>(zeros.data()),
+              static_cast<std::streamsize>(zeros.size()));
+  }
+  ASSERT_TRUE(backend->AttachImage(tmp_path.string()));
+
+  AsyncIoPool pool(/*num_workers=*/4U);
+  backend->AttachAsyncIo(&pool, &blk);
+
+  constexpr uint64_t kDescPaddr = kDramBase + 0x0000ULL;
+  constexpr uint64_t kAvailPaddr = kDramBase + 0x1000ULL;
+  constexpr uint64_t kUsedPaddr = kDramBase + 0x2000ULL;
+  constexpr uint64_t kReqBase = kDramBase + 0x4000ULL;
+  constexpr uint64_t kDataBase = kDramBase + 0x8000ULL;
+  constexpr uint64_t kStatusBase = kDramBase + 0x18000ULL;
+
+  SetupVirtioV2Queue(blk, 64U, kDescPaddr, kAvailPaddr, kUsedPaddr);
+
+  auto wait_used_idx = [&](uint16_t expected) -> bool {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < deadline) {
+      const uint16_t cur = ReadDramU16(bus, kUsedPaddr + 2ULL);
+      if (cur == expected) {
+        return true;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return false;
+  };
+
+  // 1. Submit 16 concurrent sector writes followed immediately by a `FLUSH`
+  //    barrier in a single `QueueNotify`.
+  constexpr uint16_t kNumWrites = 16U;
+  for (uint16_t i = 0U; i < kNumWrites; ++i) {
+    const uint64_t req_paddr = kReqBase + static_cast<uint64_t>(i) * 32ULL;
+    const uint64_t data_paddr = kDataBase + static_cast<uint64_t>(i) * 512ULL;
+    const uint64_t status_paddr = kStatusBase + static_cast<uint64_t>(i) * 16ULL;
+
+    WriteVirtioBlkReq(bus, req_paddr, kVirtioBlkTOut, static_cast<uint64_t>(i));
+    std::memset(bus.DramHostPtr(data_paddr, 512U), static_cast<int>(0x30U + i), 512U);
+    ASSERT_TRUE(bus.WritePhys(status_paddr, 1, 0xFFULL));
+
+    const uint16_t d0 = static_cast<uint16_t>(i * 3U);
+    WriteVirtqDesc(bus, kDescPaddr, d0 + 0U, req_paddr, 16U, kVirtqDescFlagNext, d0 + 1U);
+    WriteVirtqDesc(bus, kDescPaddr, d0 + 1U, data_paddr, 512U, kVirtqDescFlagNext, d0 + 2U);
+    WriteVirtqDesc(bus, kDescPaddr, d0 + 2U, status_paddr, 1U, kVirtqDescFlagWrite, 0U);
+    WriteDramU16(bus, kAvailPaddr + 4ULL + static_cast<uint64_t>(i) * 2ULL, d0);
+  }
+
+  // Chain #16: `VIRTIO_BLK_T_FLUSH` barrier.
+  const uint64_t flush_req_paddr = kReqBase + static_cast<uint64_t>(kNumWrites) * 32ULL;
+  const uint64_t flush_status_paddr = kStatusBase + static_cast<uint64_t>(kNumWrites) * 16ULL;
+  WriteVirtioBlkReq(bus, flush_req_paddr, VirtioBlkBackend::kReqFlush, 0ULL);
+  ASSERT_TRUE(bus.WritePhys(flush_status_paddr, 1, 0xFFULL));
+  const uint16_t flush_d0 = static_cast<uint16_t>(kNumWrites * 3U);
+  WriteVirtqDesc(bus, kDescPaddr, flush_d0 + 0U, flush_req_paddr, 16U, kVirtqDescFlagNext,
+                 flush_d0 + 1U);
+  WriteVirtqDesc(bus, kDescPaddr, flush_d0 + 1U, flush_status_paddr, 1U, kVirtqDescFlagWrite, 0U);
+  WriteDramU16(bus, kAvailPaddr + 4ULL + static_cast<uint64_t>(kNumWrites) * 2ULL, flush_d0);
+
+  WriteDramU16(bus, kAvailPaddr + 2ULL, static_cast<uint16_t>(kNumWrites + 1U));
+  blk.Write(VirtioMmioDevice::kRegQueueNotify, 4, 0ULL);
+
+  ASSERT_TRUE(wait_used_idx(static_cast<uint16_t>(kNumWrites + 1U)));
+  EXPECT_TRUE(plic.SeipPending());
+  for (uint16_t i = 0U; i <= kNumWrites; ++i) {
+    EXPECT_EQ(ReadDramU8(bus, kStatusBase + static_cast<uint64_t>(i) * 16ULL), kVirtioBlkSOk);
+  }
+
+  // Verify persistence directly from the host file immediately after FLUSH completes.
+  {
+    std::ifstream in(tmp_path, std::ios::binary);
+    std::vector<uint8_t> persisted(kNumWrites * 512U, 0U);
+    in.read(reinterpret_cast<char*>(persisted.data()),
+            static_cast<std::streamsize>(persisted.size()));
+    for (uint16_t i = 0U; i < kNumWrites; ++i) {
+      EXPECT_EQ(persisted[static_cast<size_t>(i) * 512U], static_cast<uint8_t>(0x30U + i));
+      EXPECT_EQ(persisted[static_cast<size_t>(i) * 512U + 511U], static_cast<uint8_t>(0x30U + i));
+    }
+  }
+
+  // 2. Async read into a code-marked guest page must trigger SMC invalidation.
+  constexpr uint64_t kReadBuf = kDramBase + 0x20000ULL;
+  constexpr uint64_t kReadReq = kDramBase + 0x22000ULL;
+  constexpr uint64_t kReadStatus = kDramBase + 0x22100ULL;
+  bus.MarkCodePage(kReadBuf);
+  WriteVirtioBlkReq(bus, kReadReq, kVirtioBlkTIn, 7ULL);
+  ASSERT_TRUE(bus.WritePhys(kReadStatus, 1, 0xFFULL));
+  WriteVirtqDesc(bus, kDescPaddr, 0U, kReadReq, 16U, kVirtqDescFlagNext, 1U);
+  WriteVirtqDesc(bus, kDescPaddr, 1U, kReadBuf, 512U, kVirtqDescFlagNext | kVirtqDescFlagWrite, 2U);
+  WriteVirtqDesc(bus, kDescPaddr, 2U, kReadStatus, 1U, kVirtqDescFlagWrite, 0U);
+  WriteDramU16(bus, kAvailPaddr + 4ULL + static_cast<uint64_t>(kNumWrites + 1U) * 2ULL, 0U);
+  WriteDramU16(bus, kAvailPaddr + 2ULL, static_cast<uint16_t>(kNumWrites + 2U));
+  blk.Write(VirtioMmioDevice::kRegQueueNotify, 4, 0ULL);
+
+  ASSERT_TRUE(wait_used_idx(static_cast<uint16_t>(kNumWrites + 2U)));
+  EXPECT_EQ(ReadDramU8(bus, kReadStatus), kVirtioBlkSOk);
+  EXPECT_EQ(ReadDramU8(bus, kReadBuf + 0ULL), 0x37U);
+  EXPECT_EQ(ReadDramU8(bus, kReadBuf + 511ULL), 0x37U);
+
+  {
+    std::lock_guard<std::mutex> lock(smc_mu);
+    ASSERT_FALSE(smc_pages.empty());
+    EXPECT_EQ(smc_pages.front(), kReadBuf);
+  }
+
+  backend->AttachAsyncIo(nullptr, nullptr);
+  pool.Shutdown();
+  std::filesystem::remove(tmp_path);
+}
+
+TEST(VirtioBlkAsyncTest, BackpressureRedrainWithTinyQueueDepth) {
+  constexpr uint64_t kDramBase = 0x8000'0000ULL;
+  AddressSpace bus(kDramBase, 128ULL * 1024ULL);
+  Plic plic;
+
+  auto backend_ptr = std::make_unique<VirtioBlkBackend>();
+  VirtioBlkBackend* backend = backend_ptr.get();
+  std::vector<uint8_t> image(16U * 512U, 0U);
+  for (size_t s = 0U; s < 16U; ++s) {
+    std::memset(image.data() + s * 512U, static_cast<int>(0xA0U + s), 512U);
+  }
+  backend->AttachMemoryImage(std::move(image));
+
+  VirtioMmioDevice blk(bus, plic, 1U, std::move(backend_ptr));
+  AsyncIoPool pool(/*num_workers=*/1U, /*max_queue_depth=*/1U);
+  backend->AttachAsyncIo(&pool, &blk);
+
+  constexpr uint64_t kDescPaddr = kDramBase + 0x0000ULL;
+  constexpr uint64_t kAvailPaddr = kDramBase + 0x1000ULL;
+  constexpr uint64_t kUsedPaddr = kDramBase + 0x2000ULL;
+  constexpr uint64_t kReqBase = kDramBase + 0x3000ULL;
+  constexpr uint64_t kDataBase = kDramBase + 0x4000ULL;
+  constexpr uint64_t kStatusBase = kDramBase + 0x8000ULL;
+
+  SetupVirtioV2Queue(blk, 32U, kDescPaddr, kAvailPaddr, kUsedPaddr);
+
+  // Push 8 read chains at once onto a 1-slot bounded pool; `TryReserve()`
+  // backpressure must keep remaining chains in `avail` and re-drain them cleanly.
+  constexpr uint16_t kCount = 8U;
+  for (uint16_t i = 0U; i < kCount; ++i) {
+    const uint64_t req_paddr = kReqBase + static_cast<uint64_t>(i) * 32ULL;
+    const uint64_t data_paddr = kDataBase + static_cast<uint64_t>(i) * 512ULL;
+    const uint64_t status_paddr = kStatusBase + static_cast<uint64_t>(i) * 16ULL;
+
+    WriteVirtioBlkReq(bus, req_paddr, kVirtioBlkTIn, static_cast<uint64_t>(i));
+    ASSERT_TRUE(bus.WritePhys(status_paddr, 1, 0xFFULL));
+
+    const uint16_t d0 = static_cast<uint16_t>(i * 3U);
+    WriteVirtqDesc(bus, kDescPaddr, d0 + 0U, req_paddr, 16U, kVirtqDescFlagNext, d0 + 1U);
+    WriteVirtqDesc(bus, kDescPaddr, d0 + 1U, data_paddr, 512U,
+                   kVirtqDescFlagNext | kVirtqDescFlagWrite, d0 + 2U);
+    WriteVirtqDesc(bus, kDescPaddr, d0 + 2U, status_paddr, 1U, kVirtqDescFlagWrite, 0U);
+    WriteDramU16(bus, kAvailPaddr + 4ULL + static_cast<uint64_t>(i) * 2ULL, d0);
+  }
+
+  WriteDramU16(bus, kAvailPaddr + 2ULL, kCount);
+  blk.Write(VirtioMmioDevice::kRegQueueNotify, 4, 0ULL);
+
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (ReadDramU16(bus, kUsedPaddr + 2ULL) < kCount &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+
+  ASSERT_EQ(ReadDramU16(bus, kUsedPaddr + 2ULL), kCount);
+  for (uint16_t i = 0U; i < kCount; ++i) {
+    EXPECT_EQ(ReadDramU8(bus, kStatusBase + static_cast<uint64_t>(i) * 16ULL), kVirtioBlkSOk);
+    EXPECT_EQ(ReadDramU8(bus, kDataBase + static_cast<uint64_t>(i) * 512ULL),
+              static_cast<uint8_t>(0xA0U + i));
+  }
+
+  backend->AttachAsyncIo(nullptr, nullptr);
+  pool.Shutdown();
+}
+
+TEST(VirtioBlkAsyncTest, ResetUnderLoadDropsStaleCompletionsWithoutDeadlock) {
+  constexpr uint64_t kDramBase = 0x8000'0000ULL;
+  AddressSpace bus(kDramBase, 128ULL * 1024ULL);
+  Plic plic;
+
+  auto backend_ptr = std::make_unique<VirtioBlkBackend>();
+  VirtioBlkBackend* backend = backend_ptr.get();
+  backend->AttachMemoryImage(std::vector<uint8_t>(32U * 512U, 0x5BU));
+
+  VirtioMmioDevice blk(bus, plic, 1U, std::move(backend_ptr));
+  AsyncIoPool pool(/*num_workers=*/4U);
+  backend->AttachAsyncIo(&pool, &blk);
+
+  constexpr uint64_t kDescPaddr = kDramBase + 0x0000ULL;
+  constexpr uint64_t kAvailPaddr = kDramBase + 0x1000ULL;
+  constexpr uint64_t kUsedPaddr = kDramBase + 0x2000ULL;
+  constexpr uint64_t kReqBase = kDramBase + 0x3000ULL;
+  constexpr uint64_t kDataBase = kDramBase + 0x4000ULL;
+  constexpr uint64_t kStatusBase = kDramBase + 0xC000ULL;
+
+  SetupVirtioV2Queue(blk, 64U, kDescPaddr, kAvailPaddr, kUsedPaddr);
+
+  // Blast 16 reads + a flush barrier and immediately issue guest `Status = 0`
+  // reset mid-flight; reset must drain cleanly with zero deadlock.
+  for (uint16_t i = 0U; i < 16U; ++i) {
+    const uint64_t req_paddr = kReqBase + static_cast<uint64_t>(i) * 32ULL;
+    const uint64_t data_paddr = kDataBase + static_cast<uint64_t>(i) * 512ULL;
+    const uint64_t status_paddr = kStatusBase + static_cast<uint64_t>(i) * 16ULL;
+
+    WriteVirtioBlkReq(bus, req_paddr, kVirtioBlkTIn, static_cast<uint64_t>(i));
+    const uint16_t d0 = static_cast<uint16_t>(i * 3U);
+    WriteVirtqDesc(bus, kDescPaddr, d0 + 0U, req_paddr, 16U, kVirtqDescFlagNext, d0 + 1U);
+    WriteVirtqDesc(bus, kDescPaddr, d0 + 1U, data_paddr, 512U,
+                   kVirtqDescFlagNext | kVirtqDescFlagWrite, d0 + 2U);
+    WriteVirtqDesc(bus, kDescPaddr, d0 + 2U, status_paddr, 1U, kVirtqDescFlagWrite, 0U);
+    WriteDramU16(bus, kAvailPaddr + 4ULL + static_cast<uint64_t>(i) * 2ULL, d0);
+  }
+  WriteDramU16(bus, kAvailPaddr + 2ULL, 16U);
+  blk.Write(VirtioMmioDevice::kRegQueueNotify, 4, 0ULL);
+
+  // Immediately reset while workers are active.
+  blk.Write(VirtioMmioDevice::kRegStatus, 4, 0ULL);
+  EXPECT_EQ(blk.Read(VirtioMmioDevice::kRegStatus, 4), 0ULL);
+
+  // Poison guest read buffers after reset returns and verify no stale worker
+  // touches guest DRAM afterward.
+  std::memset(bus.DramHostPtr(kDataBase, 16U * 512U), 0xCC, 16U * 512U);
+  std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  for (size_t off = 0U; off < 16U * 512U; off += 512U) {
+    EXPECT_EQ(ReadDramU8(bus, kDataBase + off), 0xCCU);
+  }
+
+  // Re-initialize the queue and verify fresh post-reset async I/O succeeds cleanly.
+  WriteDramU16(bus, kAvailPaddr + 2ULL, 0U);
+  WriteDramU16(bus, kUsedPaddr + 2ULL, 0U);
+  SetupVirtioV2Queue(blk, 16U, kDescPaddr, kAvailPaddr, kUsedPaddr);
+  WriteVirtioBlkReq(bus, kReqBase, kVirtioBlkTIn, 0ULL);
+  ASSERT_TRUE(bus.WritePhys(kStatusBase, 1, 0xFFULL));
+  WriteVirtqDesc(bus, kDescPaddr, 0U, kReqBase, 16U, kVirtqDescFlagNext, 1U);
+  WriteVirtqDesc(bus, kDescPaddr, 1U, kDataBase, 512U, kVirtqDescFlagNext | kVirtqDescFlagWrite,
+                 2U);
+  WriteVirtqDesc(bus, kDescPaddr, 2U, kStatusBase, 1U, kVirtqDescFlagWrite, 0U);
+  WriteDramU16(bus, kAvailPaddr + 4ULL, 0U);
+  WriteDramU16(bus, kAvailPaddr + 2ULL, 1U);
+  blk.Write(VirtioMmioDevice::kRegQueueNotify, 4, 0ULL);
+
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (ReadDramU16(bus, kUsedPaddr + 2ULL) < 1U && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+
+  ASSERT_EQ(ReadDramU16(bus, kUsedPaddr + 2ULL), 1U);
+  EXPECT_EQ(ReadDramU8(bus, kStatusBase), kVirtioBlkSOk);
+  EXPECT_EQ(ReadDramU8(bus, kDataBase), 0x5BU);
+
+  backend->AttachAsyncIo(nullptr, nullptr);
+  pool.Shutdown();
+}
+
 }  // namespace
