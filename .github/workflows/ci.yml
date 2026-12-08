@@ -5,7 +5,8 @@
 # Validates `prism-rv` across all supported host platforms using the unified
 # `CMakePresets.json` (`default` / `debug` / `asan-ubsan` / `tsan`) and pinned
 # `vcpkg` manifest with `-DPRISM_WARNINGS_AS_ERRORS=ON`:
-#   - `format`       : Enforces `.clang-format` across `src/` and `tests/`.
+#   - `format`       : Enforces `.clang-format` across `src/` and `tests/`, and
+#                      verifies the `src/` include DAG & header hygiene.
 #   - `macos-arm64`  : Apple Silicon Release + Debug + ASan/UBSan + TSan CTest.
 #   - `linux-arm64`  : Ubuntu ARM64 GCC Release + Debug & Clang ASan/UBSan CTest
 #                      (dual-mapped `memfd_create` ARM64 JIT + `prism_diff_tests`).
@@ -26,7 +27,7 @@ concurrency:
 
 jobs:
   format:
-    name: Format (clang-format)
+    name: Format & Lint (clang-format + include DAG)
     runs-on: ubuntu-26.04
     steps:
       - name: Checkout repository
@@ -41,6 +42,9 @@ jobs:
         run: |
           find src tests -type f \( -name '*.hpp' -o -name '*.cpp' \) -print0 \
             | xargs -0 clang-format --dry-run --Werror
+
+      - name: Verify src/ include DAG and header hygiene
+        run: python3 scripts/check_include_dag.py --verbose
 
   macos-arm64:
     name: macOS ARM64 (Release + Debug + ASan/UBSan + TSan)
