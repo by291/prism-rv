@@ -27,6 +27,7 @@
 #include <gtest/gtest.h>
 #include <elfio/elfio.hpp>
 
+#include "common/rv64_asm.hpp"
 #include "common/wait_helpers.hpp"
 #include "core/cpu_state.hpp"
 #include "core/csr.hpp"
@@ -40,6 +41,8 @@
 #include "mmu/address_space.hpp"
 
 namespace {
+
+using namespace prism::test_asm;
 
 using prism::gdb::BytesToHex;
 using prism::gdb::ComputeChecksum;
@@ -725,37 +728,6 @@ TEST(GdbStubTest, ConcurrentPollFdAndHasClientWithAcceptCloseIsRaceFree) {
 
 namespace {
 
-constexpr uint32_t EncI(int32_t imm12, uint32_t rs1, uint32_t funct3, uint32_t rd,
-                        uint32_t opcode) {
-  return ((static_cast<uint32_t>(imm12) & 0xFFFU) << 20) | ((rs1 & 0x1FU) << 15) |
-         ((funct3 & 0x7U) << 12) | ((rd & 0x1FU) << 7) | (opcode & 0x7FU);
-}
-
-constexpr uint32_t EncS(int32_t imm12, uint32_t rs2, uint32_t rs1, uint32_t funct3,
-                        uint32_t opcode) {
-  const uint32_t u = static_cast<uint32_t>(imm12);
-  return (((u >> 5) & 0x7FU) << 25) | ((rs2 & 0x1FU) << 20) | ((rs1 & 0x1FU) << 15) |
-         ((funct3 & 0x7U) << 12) | ((u & 0x1FU) << 7) | (opcode & 0x7FU);
-}
-
-constexpr uint32_t EncB(int32_t imm13, uint32_t rs2, uint32_t rs1, uint32_t funct3,
-                        uint32_t opcode) {
-  const uint32_t u = static_cast<uint32_t>(imm13);
-  return (((u >> 12) & 1U) << 31) | (((u >> 5) & 0x3FU) << 25) | ((rs2 & 0x1FU) << 20) |
-         ((rs1 & 0x1FU) << 15) | ((funct3 & 0x7U) << 12) | (((u >> 1) & 0xFU) << 8) |
-         (((u >> 11) & 1U) << 7) | (opcode & 0x7FU);
-}
-
-constexpr uint32_t EncU(uint32_t imm20, uint32_t rd, uint32_t opcode) {
-  return ((imm20 & 0xFFFFFU) << 12) | ((rd & 0x1FU) << 7) | (opcode & 0x7FU);
-}
-
-constexpr uint32_t EncJ(int32_t imm21, uint32_t rd, uint32_t opcode) {
-  const uint32_t u = static_cast<uint32_t>(imm21);
-  return (((u >> 20) & 1U) << 31) | (((u >> 1) & 0x3FFU) << 21) | (((u >> 11) & 1U) << 20) |
-         (((u >> 12) & 0xFFU) << 12) | ((rd & 0x1FU) << 7) | (opcode & 0x7FU);
-}
-
 std::string WriteTempRv64Elf(const std::string& name, uint64_t entry_pc,
                              const std::vector<uint32_t>& insns) {
   ELFIO::elfio writer;
@@ -898,11 +870,9 @@ TEST_P(GdbMachineTest, EntryPauseInspectStepBreakpointStepOverAndDetach) {
   //   +48: addi x6, x6, 0x555        (0x5555 = SifiveTest PASS)
   //   +52: sw   x6, 0(x5)            (clean poweroff exit code 0)
   const std::vector<uint32_t> insns{
-      EncI(0, 0, 0, 10, 0x13U),    EncI(3, 0, 0, 11, 0x13U),  EncU(0, 12, 0x17U),
-      EncI(24, 12, 0, 12, 0x13U),  EncI(1, 10, 0, 10, 0x13U), EncI(0, 12, 0, 1, 0x67U),
-      EncB(-8, 11, 10, 4, 0x63U),  EncJ(12, 0, 0x6FU),        EncI(10, 13, 0, 13, 0x13U),
-      EncI(0, 1, 0, 0, 0x67U),     EncU(0x100U, 5, 0x37U),    EncU(5U, 6, 0x37U),
-      EncI(0x555, 6, 0, 6, 0x13U), EncS(0, 6, 5, 2, 0x23U),
+      Addi(10, 0, 0), Addi(11, 0, 3),  Auipc(12, 0U),     Addi(12, 12, 24), Addi(10, 10, 1),
+      Jalr(1, 12, 0), Blt(10, 11, -8), Jal(0, 12),        Addi(13, 13, 10), Jalr(0, 1, 0),
+      Lui(5, 0x100U), Lui(6, 5U),      Addi(6, 6, 0x555), Sw(6, 5, 0),
   };
   const std::string elf_path = WriteTempRv64Elf("bp_loop", kEntry, insns);
 
@@ -990,10 +960,10 @@ TEST_P(GdbMachineTest, CtrlCInterruptsWfiAndSpinLoopAndKillExits) {
   //   +8:  addi x10, x10, 1    (tight spin loop)
   //   +12: jal x0, -4
   const std::vector<uint32_t> insns{
-      0x10500073U,
-      EncJ(-4, 0, 0x6FU),
-      EncI(1, 10, 0, 10, 0x13U),
-      EncJ(-4, 0, 0x6FU),
+      Wfi(),
+      Jal(0, -4),
+      Addi(10, 10, 1),
+      Jal(0, -4),
   };
   const std::string elf_path = WriteTempRv64Elf("ctrlc_wfi", kEntry, insns);
 
@@ -1064,16 +1034,16 @@ TEST_P(GdbMachineTest, SmpEntryFreezeSecondaryBreakpointCrossHartStepAndContinue
   //   +32: addi x6, x6, 0x555        (0x5555 PASS)
   //   +36: sw   x6, 0(x5)            (poweroff exit code 0)
   const std::vector<uint32_t> insns{
-      0xF140'2573U,
-      EncB(12, 0, 10, 1, 0x63U),
-      EncI(1, 11, 0, 11, 0x13U),
-      EncJ(-4, 0, 0x6FU),
-      EncI(42, 0, 0, 12, 0x13U),
-      EncI(1, 12, 0, 12, 0x13U),
-      EncU(0x100U, 5, 0x37U),
-      EncU(5U, 6, 0x37U),
-      EncI(0x555, 6, 0, 6, 0x13U),
-      EncS(0, 6, 5, 2, 0x23U),
+      Csrrs(10, prism::csr::kMhartid, 0),
+      Bne(10, 0, 12),
+      Addi(11, 11, 1),
+      Jal(0, -4),
+      Addi(12, 0, 42),
+      Addi(12, 12, 1),
+      Lui(5, 0x100U),
+      Lui(6, 5U),
+      Addi(6, 6, 0x555),
+      Sw(6, 5, 0),
   };
   const std::string elf_path = WriteTempRv64Elf("smp_bp_step", kEntry, insns);
 
@@ -1171,8 +1141,12 @@ TEST_P(GdbMachineTest, SmpCtrlCInterruptsWfiAndSpinningHartsAndAbruptDisconnectC
   //   +16: addi x11, x11, 1          (Hart 1 spins)
   //   +20: jal  x0, -4               (Hart 1 -> +16)
   const std::vector<uint32_t> insns{
-      0xF140'2573U,       EncB(12, 0, 10, 1, 0x63U), 0x1050'0073U,
-      EncJ(-4, 0, 0x6FU), EncI(1, 11, 0, 11, 0x13U), EncJ(-4, 0, 0x6FU),
+      Csrrs(10, prism::csr::kMhartid, 0),
+      Bne(10, 0, 12),
+      Wfi(),
+      Jal(0, -4),
+      Addi(11, 11, 1),
+      Jal(0, -4),
   };
   const std::string elf_path = WriteTempRv64Elf("smp_wfi_ctrlc", kEntry, insns);
 
@@ -1256,20 +1230,6 @@ TEST_P(GdbMachineTest, WatchpointsWriteReadAccessAmoCboZeroAndColocatedBreakpoin
   constexpr uint64_t kEntry = 0x8000'0000ULL;
   constexpr uint64_t kDataAddr = 0x8000'1000ULL;
 
-  auto enc_ld = [](int32_t imm12, uint8_t rs1, uint8_t rd) -> uint32_t {
-    return EncI(imm12, rs1, 3U, rd, 0x03U);
-  };
-  auto enc_sd = [](int32_t imm12, uint8_t rs2, uint8_t rs1) -> uint32_t {
-    return EncS(imm12, rs2, rs1, 3U, 0x23U);
-  };
-  auto enc_amoadd_d = [](uint8_t rs2, uint8_t rs1, uint8_t rd) -> uint32_t {
-    return (uint32_t{rs2 & 0x1FU} << 20) | (uint32_t{rs1 & 0x1FU} << 15) | (3U << 12) |
-           (uint32_t{rd & 0x1FU} << 7) | 0x2FU;
-  };
-  auto enc_cbo_zero = [](uint8_t rs1) -> uint32_t {
-    return (0x004U << 20) | (uint32_t{rs1 & 0x1FU} << 15) | (2U << 12) | 0x0FU;
-  };
-
   // Program at `kEntry` (`0x8000'0000`):
   //   +0:  lui  x10, 0x80001         (sign-extended in RV64; clear upper 32 bits next)
   //   +4:  slli x10, x10, 32
@@ -1287,21 +1247,10 @@ TEST_P(GdbMachineTest, WatchpointsWriteReadAccessAmoCboZeroAndColocatedBreakpoin
   //   +52: addi x6, x6, 0x555
   //   +56: sw   x6, 0(x5)            (poweroff exit code 0)
   const std::vector<uint32_t> insns{
-      EncU(0x80001U, 10, 0x37U),
-      EncI(32, 10, 1, 10, 0x13U),
-      EncI(32, 10, 5, 10, 0x13U),
-      EncI(0x11, 0, 0, 11, 0x13U),
-      enc_sd(0, 11, 10),
-      enc_ld(0, 10, 12),
-      EncI(0x22, 0, 0, 11, 0x13U),
-      enc_sd(0, 11, 10),
-      enc_ld(0, 10, 13),
-      enc_amoadd_d(11, 10, 14),
-      enc_cbo_zero(10),
-      EncU(0x100U, 5, 0x37U),
-      EncU(5U, 6, 0x37U),
-      EncI(0x555, 6, 0, 6, 0x13U),
-      EncS(0, 6, 5, 2, 0x23U),
+      Lui(10, 0x80001U), Slli(10, 10, 32U),   Srli(10, 10, 32U), Addi(11, 0, 0x11),
+      Sd(11, 10, 0),     Ld(12, 10, 0),       Addi(11, 0, 0x22), Sd(11, 10, 0),
+      Ld(13, 10, 0),     AmoaddD(14, 10, 11), CboZero(10),       Lui(5, 0x100U),
+      Lui(6, 5U),        Addi(6, 6, 0x555),   Sw(6, 5, 0),
   };
   const std::string elf_path = WriteTempRv64Elf("gdb_watchpoints_all", kEntry, insns);
 
@@ -1423,15 +1372,6 @@ TEST_P(GdbMachineTest, SmpSecondaryHartWatchpointLrScReservationAndAbruptDisconn
   constexpr uint64_t kEntry = 0x8000'0000ULL;
   constexpr uint64_t kSharedWord = 0x8000'1000ULL;
 
-  auto enc_lr_d = [](uint8_t rs1, uint8_t rd) -> uint32_t {
-    return (0x02U << 27) | (uint32_t{rs1 & 0x1FU} << 15) | (3U << 12) |
-           (uint32_t{rd & 0x1FU} << 7) | 0x2FU;
-  };
-  auto enc_sc_d = [](uint8_t rs2, uint8_t rs1, uint8_t rd) -> uint32_t {
-    return (0x03U << 27) | (uint32_t{rs2 & 0x1FU} << 20) | (uint32_t{rs1 & 0x1FU} << 15) |
-           (3U << 12) | (uint32_t{rd & 0x1FU} << 7) | 0x2FU;
-  };
-
   // Program for `--smp 2`:
   //   +0:  csrr x10, mhartid
   //   +4:  bne  x10, x0, +12         (Hart 1 -> +16; Hart 0 -> +8)
@@ -1447,19 +1387,19 @@ TEST_P(GdbMachineTest, SmpSecondaryHartWatchpointLrScReservationAndAbruptDisconn
   //   +44: sd   x15, 8(x11)          (watched during abrupt-disconnect phase)
   //   +48: jal  x0, -8               (Hart 1 -> +40)
   const std::vector<uint32_t> insns{
-      0xF140'2573U,
-      EncB(12, 0, 10, 1, 0x63U),
-      0x1050'0073U,
-      EncJ(-4, 0, 0x6FU),
-      EncU(0x80001U, 11, 0x37U),
-      EncI(32, 11, 1, 11, 0x13U),
-      EncI(32, 11, 5, 11, 0x13U),
-      EncI(0x77, 0, 0, 12, 0x13U),
-      enc_lr_d(11, 13),
-      enc_sc_d(12, 11, 14),
-      EncI(1, 15, 0, 15, 0x13U),
-      EncS(8, 15, 11, 3, 0x23U),
-      EncJ(-8, 0, 0x6FU),
+      Csrrs(10, prism::csr::kMhartid, 0),
+      Bne(10, 0, 12),
+      Wfi(),
+      Jal(0, -4),
+      Lui(11, 0x80001U),
+      Slli(11, 11, 32U),
+      Srli(11, 11, 32U),
+      Addi(12, 0, 0x77),
+      LrD(13, 11),
+      ScD(14, 11, 12),
+      Addi(15, 15, 1),
+      Sd(15, 11, 8),
+      Jal(0, -8),
   };
   const std::string elf_path = WriteTempRv64Elf("smp_gdb_watchpoint", kEntry, insns);
 
@@ -1569,9 +1509,8 @@ TEST(GdbMachineReviewFixesTest, WarmedJumpCacheEvictedOnIndirectTargetBreakpoint
   //   +24: addi  x13, x13, 1         (indirect callee: BP will be inserted HERE after warmup!)
   //   +28: jalr  x0, 0(x1)           (return -> +16)
   const std::vector<uint32_t> insns{
-      EncU(0, 12, 0x17U),        EncI(24, 12, 0, 12, 0x13U), EncI(1, 10, 0, 10, 0x13U),
-      EncI(0, 12, 0, 1, 0x67U),  EncJ(-8, 0, 0x6FU),         EncI(0, 0, 0, 0, 0x13U),
-      EncI(1, 13, 0, 13, 0x13U), EncI(0, 1, 0, 0, 0x67U),
+      Auipc(12, 0U), Addi(12, 12, 24), Addi(10, 10, 1), Jalr(1, 12, 0), Jal(0, -8),
+      Nop(),         Addi(13, 13, 1),  Jalr(0, 1, 0),
   };
   const std::string elf_path = WriteTempRv64Elf("warm_jumpcache_bp", kEntry, insns);
 
@@ -1617,8 +1556,8 @@ TEST(GdbMachineReviewFixesTest, WarmedJumpCacheEvictedOnIndirectTargetBreakpoint
 TEST(GdbMachineReviewFixesTest, NowaitLateAttachWakesWfiWithoutUnsolicitedStop) {
   constexpr uint64_t kEntry = 0x8000'0000ULL;
   const std::vector<uint32_t> insns{
-      0x10500073U,         // wfi
-      EncJ(-4, 0, 0x6FU),  // j -4
+      Wfi(),       // wfi
+      Jal(0, -4),  // j -4
   };
   const std::string elf_path = WriteTempRv64Elf("nowait_wfi", kEntry, insns);
 
@@ -1681,21 +1620,21 @@ TEST(GdbMachineReviewFixesTest, GdbWriteFrmInvalidFlushesVaddrCacheAndTrapsDynam
   //   +52: addi  x6, x6, 0x555
   //   +56: sw    x6, 0(x5)            (clean poweroff exit code 0)
   const std::vector<uint32_t> insns{
-      EncU(0, 5, 0x17U),
-      EncI(40, 5, 0, 5, 0x13U),
-      EncI(0x305, 5, 1, 0, 0x73U),
-      EncU(6U, 6, 0x37U),
-      EncI(0x300, 6, 2, 0, 0x73U),
-      0x02007053U,  // fadd.d f0, f0, f0, dyn (rm=7)
-      EncI(1, 10, 0, 10, 0x13U),
-      EncJ(-8, 0, 0x6FU),
-      EncI(0, 0, 0, 0, 0x13U),
-      EncI(0, 0, 0, 0, 0x13U),
-      EncI(99, 0, 0, 11, 0x13U),
-      EncU(0x100U, 5, 0x37U),
-      EncU(5U, 6, 0x37U),
-      EncI(0x555, 6, 0, 6, 0x13U),
-      EncS(0, 6, 5, 2, 0x23U),
+      Auipc(5, 0U),
+      Addi(5, 5, 40),
+      Csrrw(0, prism::csr::kMtvec, 5),
+      Lui(6, 6U),
+      Csrrs(0, prism::csr::kMstatus, 6),
+      FaddD(0, 0, 0, 7U),  // fadd.d f0, f0, f0, dyn (rm=7)
+      Addi(10, 10, 1),
+      Jal(0, -8),
+      Nop(),
+      Nop(),
+      Addi(11, 0, 99),
+      Lui(5, 0x100U),
+      Lui(6, 5U),
+      Addi(6, 6, 0x555),
+      Sw(6, 5, 0),
   };
   const std::string elf_path = WriteTempRv64Elf("gdb_frm_flush", kEntry, insns);
 
@@ -2026,20 +1965,17 @@ TEST(GdbMachineReviewFixesTest, WatchpointFiresAcrossSubPagePmpExecuteBoundaryIn
   constexpr uint64_t kSSubCode = 0x8000'2000ULL;
   constexpr uint64_t kDataAddr = 0x8000'4000ULL;
 
-  auto emit_li32 = [](std::vector<uint32_t>& code, uint32_t rd, uint32_t val) {
+  auto emit_li32 = [](std::vector<uint32_t>& code, prism::RegIdx rd, uint32_t val) {
     const int32_t lo = static_cast<int32_t>(val << 20) >> 20;
     const uint32_t hi = (val - static_cast<uint32_t>(lo)) >> 12;
-    code.push_back(EncU(hi, rd, 0x37U));
+    code.push_back(Lui(rd, hi));
     if (lo != 0) {
-      code.push_back(EncI(lo, rd, 0U, rd, 0x13U));
+      code.push_back(Addi(rd, rd, lo));
     }
     if ((val & 0x8000'0000U) != 0U) {
-      code.push_back(EncI(32, rd, 1U, rd, 0x13U));
-      code.push_back(EncI(32, rd, 5U, rd, 0x13U));
+      code.push_back(Slli(rd, rd, 32U));
+      code.push_back(Srli(rd, rd, 32U));
     }
-  };
-  auto enc_sd = [](int32_t imm12, uint32_t rs2, uint32_t rs1) -> uint32_t {
-    return EncS(imm12, rs2, rs1, 3U, 0x23U);
   };
 
   std::vector<uint32_t> insns(0x2100U / 4U, 0U);
@@ -2055,17 +1991,17 @@ TEST(GdbMachineReviewFixesTest, WatchpointFiresAcrossSubPagePmpExecuteBoundaryIn
   // (`0x8000'1000`), then `mret` to S-mode at `kSFullCode`.
   {
     std::vector<uint32_t> boot;
-    boot.push_back(0xF140'2573U);  // csrr x10, mhartid
+    boot.push_back(Csrrs(10, prism::csr::kMhartid, 0));  // csrr x10, mhartid
     const size_t bne_idx = boot.size();
     boot.push_back(0U);
     emit_li32(boot, 5, static_cast<uint32_t>(kTrapHandler));
-    boot.push_back(EncI(prism::csr::kMtvec, 5, 1U, 0, 0x73U));
+    boot.push_back(Csrrw(0, prism::csr::kMtvec, 5));
     emit_li32(boot, 5, static_cast<uint32_t>((kSSubCode >> 2) | 0x3ULL));
-    boot.push_back(EncI(prism::csr::kPmpaddr0, 5, 1U, 0, 0x73U));
+    boot.push_back(Csrrw(0, prism::csr::kPmpaddr0, 5));
     emit_li32(boot, 5, static_cast<uint32_t>((kDataAddr >> 2) | 0x1FFULL));
-    boot.push_back(EncI(prism::csr::kPmpaddr0 + 1U, 5, 1U, 0, 0x73U));
+    boot.push_back(Csrrw(0, static_cast<uint16_t>(prism::csr::kPmpaddr0 + 1U), 5));
     emit_li32(boot, 5, static_cast<uint32_t>((kSFullCode >> 2) | 0x1FFULL));
-    boot.push_back(EncI(prism::csr::kPmpaddr0 + 2U, 5, 1U, 0, 0x73U));
+    boot.push_back(Csrrw(0, static_cast<uint16_t>(prism::csr::kPmpaddr0 + 2U), 5));
     const uint32_t cfg0 =
         static_cast<uint32_t>(prism::csr::kPmpModeNapot | prism::csr::kPmpR | prism::csr::kPmpX) |
         (static_cast<uint32_t>(prism::csr::kPmpModeNapot | prism::csr::kPmpR | prism::csr::kPmpW)
@@ -2073,49 +2009,49 @@ TEST(GdbMachineReviewFixesTest, WatchpointFiresAcrossSubPagePmpExecuteBoundaryIn
         (static_cast<uint32_t>(prism::csr::kPmpModeNapot | prism::csr::kPmpR | prism::csr::kPmpX)
          << 16);
     emit_li32(boot, 5, cfg0);
-    boot.push_back(EncI(prism::csr::kPmpcfg0, 5, 1U, 0, 0x73U));
+    boot.push_back(Csrrw(0, prism::csr::kPmpcfg0, 5));
     emit_li32(boot, 10, static_cast<uint32_t>(kDataAddr));
-    boot.push_back(EncI(0x55, 0, 0U, 11, 0x13U));
+    boot.push_back(Addi(11, 0, 0x55));
     emit_li32(boot, 13, static_cast<uint32_t>(kSSubCode + 8ULL));
-    boot.push_back(EncU(1U, 5, 0x37U));
-    boot.push_back(EncI(1, 5, 5U, 5, 0x13U));  // 0x800 (`MPP = S`)
-    boot.push_back(EncI(prism::csr::kMstatus, 5, 1U, 0, 0x73U));
+    boot.push_back(Lui(5, 1U));
+    boot.push_back(Srli(5, 5, 1U));  // 0x800 (`MPP = S`)
+    boot.push_back(Csrrw(0, prism::csr::kMstatus, 5));
     emit_li32(boot, 5, static_cast<uint32_t>(kSFullCode));
-    boot.push_back(EncI(prism::csr::kMepc, 5, 1U, 0, 0x73U));
-    boot.push_back(0x3020'0073U);  // mret
+    boot.push_back(Csrrw(0, prism::csr::kMepc, 5));
+    boot.push_back(Mret());
     const size_t park_idx = boot.size();
-    boot[bne_idx] = EncB(static_cast<int32_t>((park_idx - bne_idx) * 4U), 0, 10, 1U, 0x63U);
-    boot.push_back(0x1050'0073U);  // wfi
-    boot.push_back(EncJ(-4, 0, 0x6FU));
+    boot[bne_idx] = Bne(10, 0, static_cast<int32_t>((park_idx - bne_idx) * 4U));
+    boot.push_back(Wfi());
+    boot.push_back(Jal(0, -4));
     write_prog(kEntry, boot);
   }
 
   // M-mode trap handler (`0x8000'0400`): record `mcause` in `x15` and power off.
   write_prog(kTrapHandler, {
-                               EncI(prism::csr::kMcause, 0, 2U, 15, 0x73U),
-                               EncU(0x100U, 5, 0x37U),
-                               EncU(5U, 6, 0x37U),
-                               EncI(0x555, 6, 0U, 6, 0x13U),
-                               EncS(0, 6, 5, 2U, 0x23U),
-                               EncJ(0, 0, 0x6FU),
+                               Csrrs(15, prism::csr::kMcause, 0),
+                               Lui(5, 0x100U),
+                               Lui(6, 5U),
+                               Addi(6, 6, 0x555),
+                               Sw(6, 5, 0),
+                               Jal(0, 0),
                            });
 
   // S-mode full-page code (`0x8000'1000`): exercises `DIRECT_UNCHAINED` and
   // `INDIRECT_MISS` `ResolveTb` transitions into the sub-page PMP region.
   write_prog(kSFullCode, {
-                             EncJ(0x1000, 0, 0x6FU),        // -> `0x8000'2000`
-                             EncI(0x66, 0, 0U, 12, 0x13U),  // x12 = 0x66
-                             EncI(0, 13, 0U, 0, 0x67U),     // jalr x0, 0(x13) -> `0x8000'2008`
+                             Jal(0, 0x1000),     // -> `0x8000'2000`
+                             Addi(12, 0, 0x66),  // x12 = 0x66
+                             Jalr(0, 13, 0),     // jalr x0, 0(x13) -> `0x8000'2008`
                          });
 
   // S-mode sub-page PMP NAPOT code (`0x8000'2000..0x8000'201F`): forces
   // `!pmp_exec_uniform` IR fallback in `ResolveTb` across all 3 call sites.
   write_prog(kSSubCode, {
-                            enc_sd(0, 11, 10),        // +0:  sd x11, 0(x10) (via DIRECT_UNCHAINED)
-                            EncJ(-0x1000, 0, 0x6FU),  // +4:  jal -> `0x8000'1004`
-                            enc_sd(0, 12, 10),        // +8:  sd x12, 0(x10) (via INDIRECT_MISS)
-                            enc_sd(0, 11, 10),  // +12: sd x11, 0(x10) (via top-of-loop ResolveTb)
-                            0x0000'0073U,       // +16: ecall -> M-mode poweroff
+                            Sd(11, 10, 0),    // +0:  sd x11, 0(x10) (via DIRECT_UNCHAINED)
+                            Jal(0, -0x1000),  // +4:  jal -> `0x8000'1004`
+                            Sd(12, 10, 0),    // +8:  sd x12, 0(x10) (via INDIRECT_MISS)
+                            Sd(11, 10, 0),    // +12: sd x11, 0(x10) (via top-of-loop ResolveTb)
+                            Ecall(),          // +16: ecall -> M-mode poweroff
                         });
 
   for (const uint32_t num_harts : {1U, 2U}) {
@@ -2185,10 +2121,6 @@ TEST(GdbMachineReviewFixesTest, WatchpointFiresAcrossSubPagePmpExecuteBoundaryIn
 TEST(GdbMachineReviewFixesTest, MultiHartContinueStepsOverWatchpointOnNonCurrentSiblingHart) {
   constexpr uint64_t kEntry = 0x8000'0000ULL;
   constexpr uint64_t kDataAddr = 0x8000'1000ULL;
-  auto enc_sd = [](int32_t imm12, uint32_t rs2, uint32_t rs1) -> uint32_t {
-    return EncS(imm12, rs2, rs1, 3U, 0x23U);
-  };
-
   // Program for `--smp 2`:
   //   +0:  csrr x10, mhartid
   //   +4:  bne  x10, x0, +12         (Hart 1 -> +16; Hart 0 -> +8)
@@ -2205,20 +2137,20 @@ TEST(GdbMachineReviewFixesTest, MultiHartContinueStepsOverWatchpointOnNonCurrent
   //   +48: addi x6, x6, 0x555
   //   +52: sw   x6, 0(x5)            (poweroff exit code 0)
   const std::vector<uint32_t> insns{
-      0xF140'2573U,
-      EncB(12, 0, 10, 1, 0x63U),
-      EncI(1, 11, 0, 11, 0x13U),
-      EncJ(-4, 0, 0x6FU),
-      EncU(0x80001U, 12, 0x37U),
-      EncI(32, 12, 1, 12, 0x13U),
-      EncI(32, 12, 5, 12, 0x13U),
-      EncI(0x42, 0, 0, 13, 0x13U),
-      enc_sd(0, 13, 12),
-      EncI(99, 0, 0, 14, 0x13U),
-      EncU(0x100U, 5, 0x37U),
-      EncU(5U, 6, 0x37U),
-      EncI(0x555, 6, 0, 6, 0x13U),
-      EncS(0, 6, 5, 2, 0x23U),
+      Csrrs(10, prism::csr::kMhartid, 0),
+      Bne(10, 0, 12),
+      Addi(11, 11, 1),
+      Jal(0, -4),
+      Lui(12, 0x80001U),
+      Slli(12, 12, 32U),
+      Srli(12, 12, 32U),
+      Addi(13, 0, 0x42),
+      Sd(13, 12, 0),
+      Addi(14, 0, 99),
+      Lui(5, 0x100U),
+      Lui(6, 5U),
+      Addi(6, 6, 0x555),
+      Sw(6, 5, 0),
   };
 
   std::vector<prism::MachineConfig::ExecMode> modes{prism::MachineConfig::ExecMode::IR_INTERP};
