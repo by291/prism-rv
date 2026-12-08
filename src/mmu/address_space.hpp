@@ -6,39 +6,112 @@
 //
 // Models the guest physical address space (`AddressSpace`) shared by the Sv39
 // MMU, ELF/firmware loaders, VirtIO DMA, and JIT self-modifying-code tracking:
-//   - Contiguous host-allocated DRAM region `[dram_base, dram_base + dram_size)`
-//     zero-initialized at construction and exposed via overflow-safe
-//     `dram_host_ptr(paddr, len)` for SoftTLB fast-path host translation.
-//   - Disjoint MMIO regions registered via `register_mmio(base, size, dev)` and
-//     dispatched cleanly by `read_phys` / `write_phys` without caching in SoftTLB.
+//   - Contiguous 4 KiB host-page-aligned DRAM region (`AlignedDramBuffer`)
+//     covering `[dram_base, dram_base + dram_size)`, zero-initialized at
+//     construction and exposed via overflow-safe `DramHostPtr(paddr, len)`
+//     for SoftTLB fast-path host translation.
+//   - Disjoint MMIO regions registered via `RegisterMmio(base, size, dev)` and
+//     dispatched cleanly by `ReadPhys` / `WritePhys` without caching in SoftTLB.
 //   - Per-4-KiB-page atomic hart bitmask (`MarkCodePage`, `UnmarkCodePage`,
 //     `CodePageHartMask`, `IsCodePage`, `ClearAllCodePages`) providing O(1)
 //     lock-free detection of DRAM pages currently backed by translated blocks
-//     (`TB`s) across up to 32 harts so guest stores/DMA invalidate stale JIT
-//     code on every affected hart without silently executing old translations.
+//     (`TB`s) across up to 31 harts (`0..30`), plus dedicated `SharedTbStore`
+//     methods (`MarkSharedCodePage`, `UnmarkSharedCodePage`,
+//     `ClearAllSharedCodePages`) using reserved bit 31 (`kSharedCodePageBit`).
 //
 // ARCHITECTURAL INVARIANTS:
 // 1. Every physical address check (`DramHostPtr`, MMIO bounds) uses
 //    overflow-safe `offset <= size - len` arithmetic so high 64-bit physical
 //    addresses near `UINT64_MAX` can never wrap past bounds.
 // 2. Only `1`, `2`, `4`, and `8`-byte widths are valid for `ReadPhys` and
-//    `WritePhys`; little-endian byte order is preserved via `std::memcpy`.
+//    `WritePhys`; DRAM accesses route through relaxed-atomic little-endian
+//    helpers (`DramLoadRelaxed` / `DramStoreRelaxed`) so concurrent `atomic_ref`
+//    PTE/AMO/HTIF accesses remain race-free under C++20 / TSan.
 // 3. Code-page tracking operates at 4 KiB (`kPageSize`) physical granularity:
-//    bit `h` of `code_page_harts_[page_idx]` is 1 iff Hart `h` currently holds
-//    at least one compiled TB touching that physical DRAM page. All updates
-//    use lock-free `std::atomic<uint32_t>` operations (`acq_rel`/`acquire`).
+//    bit `h` (`h < kMaxHartBits`) of `code_page_harts_[page_idx]` is 1 iff Hart
+//    `h` currently holds at least one compiled TB touching that physical DRAM
+//    page, and bit 31 (`kSharedCodePageBit`) tracks `SharedTbStore` residency.
+//    All updates use lock-free `std::atomic<uint32_t>` operations
+//    (`acq_rel`/`acquire`).
 // =============================================================================
 
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
+#include <new>
+#include <utility>
 #include <vector>
 
 #include "core/status.hpp"
+#include "core/types.hpp"
 #include "devices/device.hpp"
 
 namespace prism {
+
+// Move-only RAII buffer owning 4 KiB-aligned guest DRAM storage.
+//
+// Uses `::operator new(size, std::align_val_t{kPageSize})` rather than
+// `std::aligned_alloc` (whose macOS libc++ implementation rejects sizes not
+// divisible by `kPageSize`, breaking arbitrary-sized unit test buffers) or
+// `mmap` (which loses ASan sub-page redzones at exact `dram_size` boundaries).
+class AlignedDramBuffer {
+ public:
+  AlignedDramBuffer() noexcept = default;
+
+  explicit AlignedDramBuffer(size_t size)
+      : ptr_(size > 0U ? static_cast<uint8_t*>(::operator new(size, std::align_val_t{kPageSize}))
+                       : nullptr),
+        size_(size) {
+    if (ptr_ != nullptr) {
+      std::memset(ptr_, 0, size_);
+    }
+  }
+
+  ~AlignedDramBuffer() noexcept { Reset(); }
+
+  AlignedDramBuffer(const AlignedDramBuffer&) = delete;
+  AlignedDramBuffer& operator=(const AlignedDramBuffer&) = delete;
+
+  // Move transfers ownership while zeroing `other.ptr_` and `other.size_` so a
+  // moved-from `AddressSpace` reports `DramSize() == 0`, returns `nullptr` from
+  // `DramHostPtr`, and destroys cleanly without double-free.
+  AlignedDramBuffer(AlignedDramBuffer&& other) noexcept
+      : ptr_(std::exchange(other.ptr_, nullptr)), size_(std::exchange(other.size_, 0U)) {}
+
+  AlignedDramBuffer& operator=(AlignedDramBuffer&& other) noexcept {
+    if (this != &other) {
+      Reset();
+      ptr_ = std::exchange(other.ptr_, nullptr);
+      size_ = std::exchange(other.size_, 0U);
+    }
+    return *this;
+  }
+
+  void Reset() noexcept {
+    if (ptr_ != nullptr) {
+      ::operator delete(ptr_, std::align_val_t{kPageSize});
+      ptr_ = nullptr;
+    }
+    size_ = 0U;
+  }
+
+  void ZeroFill() noexcept {
+    if (ptr_ != nullptr && size_ > 0U) {
+      std::memset(ptr_, 0, size_);
+    }
+  }
+
+  uint8_t* data() noexcept { return ptr_; }
+  const uint8_t* data() const noexcept { return ptr_; }
+  size_t size() const noexcept { return size_; }
+  bool empty() const noexcept { return size_ == 0U; }
+
+ private:
+  uint8_t* ptr_ = nullptr;
+  size_t size_ = 0U;
+};
 
 // Registered memory-mapped I/O window forwarding physical accesses to `dev`.
 struct MmioRegion {
@@ -84,32 +157,43 @@ class AddressSpace {
   // unsupported.
   bool WritePhys(uint64_t paddr, uint8_t size, uint64_t val);
 
-  // Dedicated bit in `code_page_harts_` reserved for `SharedTbStore` residency
-  // (bits `0..7` track per-hart local vaddr/JumpCache residency). Keeping bit 31
-  // set while any live shared TB spans a page ensures `IsCodePage()` never drops
-  // to `false` when individual harts unmark their own bit during `DrainPendingSmc`.
+  // Dedicated bit in `code_page_harts_` reserved exclusively for `SharedTbStore`
+  // residency (per-hart bits `0..30` stay strictly isolated from bit 31).
+  // Keeping bit 31 set while any live shared TB spans a page ensures
+  // `IsCodePage()` never drops to `false` when individual harts unmark their
+  // own bit during `DrainPendingSmc`.
   static constexpr uint32_t kSharedCodePageBit = 31U;
+  static constexpr uint32_t kMaxHartBits = kSharedCodePageBit;
 
   // Marks the 4 KiB physical DRAM page containing `paddr` as holding compiled
-  // guest code for `hart_id` (or `kSharedCodePageBit`). Returns `true` iff the
-  // page's bitmask transitioned from `0 -> nonzero` (indicating remote harts may
-  // hold cached `SoftTlbEntry::write_tag` entries that must be shot down under SMP).
+  // guest code for `hart_id` (`hart_id < kMaxHartBits`). Returns `true` iff
+  // the page's bitmask transitioned from `0 -> nonzero` (indicating remote
+  // harts may hold cached `SoftTlbEntry::write_tag` entries that must be shot
+  // down under SMP). Rejects `hart_id >= kMaxHartBits` with `false`.
   bool MarkCodePage(uint64_t paddr, uint32_t hart_id = 0U);
 
-  // Clears `hart_id`'s code-page marker for the single 4 KiB physical DRAM page
-  // containing `paddr` after all of that hart's TBs on the page are invalidated.
+  // Clears `hart_id`'s code-page marker (`hart_id < kMaxHartBits`) for the
+  // single 4 KiB physical DRAM page containing `paddr` after all of that hart's
+  // TBs on the page are invalidated.
   void UnmarkCodePage(uint64_t paddr, uint32_t hart_id = 0U) noexcept;
+
+  // Dedicated `SharedTbStore` residency helpers operating exclusively on
+  // `kSharedCodePageBit` (bit 31) so per-hart callers can never alias it.
+  bool MarkSharedCodePage(uint64_t paddr);
+  void UnmarkSharedCodePage(uint64_t paddr) noexcept;
+  void ClearAllSharedCodePages();
 
   // Returns the atomic bitmask of harts that currently hold compiled TBs on the
   // 4 KiB physical DRAM page containing `paddr` (0 if unmapped or unmarked).
   uint32_t CodePageHartMask(uint64_t paddr) const noexcept;
 
-  // Returns `true` if any hart currently marks the 4 KiB physical DRAM page
-  // containing `paddr` as a compiled code page.
+  // Returns `true` if any hart or `SharedTbStore` currently marks the 4 KiB
+  // physical DRAM page containing `paddr` as a compiled code page.
   bool IsCodePage(uint64_t paddr) const;
 
-  // Clears `hart_id`'s code-page bit across all DRAM pages (typically after
-  // flushing that hart's entire JIT translation-block cache).
+  // Clears `hart_id`'s code-page bit (`hart_id < kMaxHartBits`) across all DRAM
+  // pages (typically after flushing that hart's entire JIT translation-block
+  // cache).
   void ClearAllCodePages(uint32_t hart_id = 0U);
 
   // Zero-fills all guest DRAM bytes and clears every hart's code-page tracking
@@ -123,11 +207,14 @@ class AddressSpace {
   bool ReadPhysCore(uint64_t paddr, uint8_t size, uint64_t& out, bool peek);
   const MmioRegion* FindMmioRegion(uint64_t paddr, size_t len) const noexcept;
   bool CodePageIndex(uint64_t paddr, size_t& page_idx) const noexcept;
+  bool SetCodePageBit(uint64_t paddr, uint32_t bit_index) noexcept;
+  void ClearCodePageBit(uint64_t paddr, uint32_t bit_index) noexcept;
+  void ClearAllCodePageBits(uint32_t bit_index) noexcept;
 
   uint64_t dram_base_ = 0;
   // `mutable` allows `DramHostPtr(...) const` to hand out writable guest RAM
   // pointers for SoftTLB fast paths and DMA without mutating bus topology.
-  mutable std::vector<uint8_t> dram_;
+  mutable AlignedDramBuffer dram_;
 
   std::vector<MmioRegion> mmio_regions_;
 

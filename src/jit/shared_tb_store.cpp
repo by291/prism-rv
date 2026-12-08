@@ -313,7 +313,7 @@ void SharedTbStore::DetachTbFromPageLocked(uint64_t page_base, CachedTb& rec) {
   // so subsequent normal data writes to that page restore full SoftTLB speed.
   if (list.empty()) {
     page_tbs_.erase(it);
-    bus_.UnmarkCodePage(page_base, AddressSpace::kSharedCodePageBit);
+    bus_.UnmarkSharedCodePage(page_base);
   }
 }
 
@@ -400,13 +400,13 @@ EmitResult SharedTbStore::EmitAndInsert(const SharedTbKey& key, const PreparedTb
   auto& list0 = page_tbs_[rec.phys_page0];
   rec.page0_idx_ = static_cast<uint32_t>(list0.size());
   list0.push_back(&rec);
-  bus_.MarkCodePage(rec.phys_page0, AddressSpace::kSharedCodePageBit);
+  bus_.MarkSharedCodePage(rec.phys_page0);
 
   if (rec.phys_page1 != kInvalidPhysPage && rec.phys_page1 != rec.phys_page0) {
     auto& list1 = page_tbs_[rec.phys_page1];
     rec.page1_idx_ = static_cast<uint32_t>(list1.size());
     list1.push_back(&rec);
-    bus_.MarkCodePage(rec.phys_page1, AddressSpace::kSharedCodePageBit);
+    bus_.MarkSharedCodePage(rec.phys_page1);
   }
 
   for (uint8_t slot = 0U; slot < 2U; ++slot) {
@@ -499,7 +499,7 @@ size_t SharedTbStore::InvalidatePhysPage(uint64_t paddr) {
 
   const auto page_it = page_tbs_.find(page);
   if (page_it == page_tbs_.end()) {
-    bus_.UnmarkCodePage(page, AddressSpace::kSharedCodePageBit);
+    bus_.UnmarkSharedCodePage(page);
     return 0U;
   }
 
@@ -584,7 +584,7 @@ size_t SharedTbStore::InvalidatePhysPage(uint64_t paddr) {
   }
 
   // Zero live TBs remain on `page` inside `SharedTbStore`.
-  bus_.UnmarkCodePage(page, AddressSpace::kSharedCodePageBit);
+  bus_.UnmarkSharedCodePage(page);
 
   if (invalidated_count > 0U) {
     page_inv_gen_.fetch_add(1U, std::memory_order_release);
@@ -615,7 +615,7 @@ void SharedTbStore::FlushAll() {
   active_patches_.clear();
   incoming_patches_.clear();
 
-  bus_.ClearAllCodePages(AddressSpace::kSharedCodePageBit);
+  bus_.ClearAllSharedCodePages();
 
   flush_gen_.fetch_add(1U, std::memory_order_release);
   smc_write_seq_.fetch_add(1U, std::memory_order_release);

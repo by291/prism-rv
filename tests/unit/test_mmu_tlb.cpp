@@ -779,14 +779,16 @@ TEST(MmuTlbTest, PerHartCodePageBitmaskTracksAndClearsHartsIndependently) {
   EXPECT_EQ(bus.CodePageHartMask(page_b), 0U);
   EXPECT_FALSE(bus.IsCodePage(page_a));
 
-  // Dedicated `kSharedCodePageBit` (bit 31) keeps `IsCodePage()` true even after
-  // individual per-hart bits (`0..7`) are unmarked.
+  // Dedicated `kSharedCodePageBit` (bit 31) is isolated from `MarkCodePage`
+  // (`hart_id < kMaxHartBits`) and keeps `IsCodePage()` true via
+  // `MarkSharedCodePage` even after per-hart bits (`0..30`) are unmarked.
   EXPECT_TRUE(bus.MarkCodePage(page_a, 0U));
   EXPECT_FALSE(bus.MarkCodePage(page_a, AddressSpace::kSharedCodePageBit));
+  EXPECT_FALSE(bus.MarkSharedCodePage(page_a));
   bus.UnmarkCodePage(page_a, 0U);
   EXPECT_TRUE(bus.IsCodePage(page_a));
   EXPECT_EQ(bus.CodePageHartMask(page_a), uint32_t{1} << AddressSpace::kSharedCodePageBit);
-  bus.ClearAllCodePages(AddressSpace::kSharedCodePageBit);
+  bus.ClearAllSharedCodePages();
   EXPECT_FALSE(bus.IsCodePage(page_a));
   EXPECT_FALSE(bus.IsCodePage(page_b));
 
@@ -1791,6 +1793,105 @@ TEST(MmuTlbTest, SvpbmtAndSvnapotTranslationValidationAndSfence) {
   cpu.trap_pending = false;
   EXPECT_FALSE(mmu.Load(cpu, no_napot_csrs, va_napot_base, 8, val));
   EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::LOAD_PAGE_FAULT));
+}
+
+TEST(MmuTlbTest, DramBufferIsPageAlignedAndSharedCodePageBitIsIsolated) {
+  AddressSpace bus(kDramBase, kDramSize);
+  const uint8_t* base_ptr = bus.DramHostPtr(kDramBase, 1U);
+  ASSERT_NE(base_ptr, nullptr);
+  EXPECT_EQ(reinterpret_cast<uintptr_t>(base_ptr) % prism::kPageSize, 0U);
+
+  // Non-page-multiple DRAM size must still be 4 KiB page-aligned and keep
+  // exact end-of-DRAM bounds across move construction/assignment.
+  constexpr size_t kOddDramSize = prism::kPageSize + 17U;
+  AddressSpace odd_bus(kDramBase, kOddDramSize);
+  const uint8_t* odd_ptr = odd_bus.DramHostPtr(kDramBase, 1U);
+  ASSERT_NE(odd_ptr, nullptr);
+  EXPECT_EQ(reinterpret_cast<uintptr_t>(odd_ptr) % prism::kPageSize, 0U);
+  EXPECT_NE(odd_bus.DramHostPtr(kDramBase + kOddDramSize - 1U, 1U), nullptr);
+  EXPECT_EQ(odd_bus.DramHostPtr(kDramBase + kOddDramSize, 1U), nullptr);
+
+  AddressSpace moved_bus = std::move(odd_bus);
+  EXPECT_EQ(moved_bus.DramHostPtr(kDramBase, 1U), odd_ptr);
+  EXPECT_EQ(moved_bus.DramSize(), kOddDramSize);
+  EXPECT_EQ(odd_bus.DramSize(), 0U);
+  EXPECT_EQ(odd_bus.DramHostPtr(kDramBase, 1U), nullptr);
+
+  // Shared bit 31 is isolated from per-hart code-page helpers (`hart_id < 31`).
+  const uint64_t page_a = kDramBase;
+  const uint64_t page_b = kDramBase + prism::kPageSize;
+  EXPECT_FALSE(bus.MarkCodePage(page_a, 31U));
+  EXPECT_EQ(bus.CodePageHartMask(page_a), 0U);
+  EXPECT_FALSE(bus.IsCodePage(page_a));
+
+  EXPECT_TRUE(bus.MarkCodePage(page_a, 0U));
+  EXPECT_FALSE(bus.MarkSharedCodePage(page_a));
+  EXPECT_TRUE(bus.MarkSharedCodePage(page_b));
+  EXPECT_EQ(bus.CodePageHartMask(page_a),
+            uint32_t{1} | (uint32_t{1} << AddressSpace::kSharedCodePageBit));
+  EXPECT_EQ(bus.CodePageHartMask(page_b), uint32_t{1} << AddressSpace::kSharedCodePageBit);
+
+  bus.ClearAllSharedCodePages();
+  EXPECT_EQ(bus.CodePageHartMask(page_a), uint32_t{1});
+  EXPECT_EQ(bus.CodePageHartMask(page_b), 0U);
+  EXPECT_TRUE(bus.IsCodePage(page_a));
+  EXPECT_FALSE(bus.IsCodePage(page_b));
+
+  // Unaligned DRAM accesses exercise byte-wise relaxed-atomic fallback cleanly.
+  const uint64_t unaligned_pa = kDramBase + 131ULL;
+  ASSERT_TRUE(bus.WritePhys(unaligned_pa, 4U, 0xA1B2'C3D4ULL));
+  uint64_t unaligned_val = 0ULL;
+  ASSERT_TRUE(bus.ReadPhys(unaligned_pa, 4U, unaligned_val));
+  EXPECT_EQ(unaligned_val, 0xA1B2'C3D4ULL);
+
+  // Concurrent `WritePhys`/`ReadPhys` paired against `std::atomic_ref<uint64_t>`
+  // must remain TSan race-free.
+  const uint64_t addr1 = kDramBase + 64ULL;
+  const uint64_t addr2 = kDramBase + 72ULL;
+  uint8_t* const ptr1 = bus.DramHostPtr(addr1, 8U);
+  uint8_t* const ptr2 = bus.DramHostPtr(addr2, 8U);
+  ASSERT_NE(ptr1, nullptr);
+  ASSERT_NE(ptr2, nullptr);
+  ASSERT_EQ(reinterpret_cast<uintptr_t>(ptr1) % 8U, 0U);
+  ASSERT_EQ(reinterpret_cast<uintptr_t>(ptr2) % 8U, 0U);
+
+  constexpr uint64_t kIters = 5000ULL;
+  std::atomic<bool> start{false};
+  std::atomic<bool> io_ok{true};
+
+  std::thread bus_thread([&]() {
+    while (!start.load(std::memory_order_acquire)) {
+    }
+    for (uint64_t i = 0; i < kIters; ++i) {
+      uint64_t tmp = 0;
+      if (!bus.WritePhys(addr1, 8U, i) || !bus.ReadPhys(addr2, 8U, tmp)) {
+        io_ok.store(false, std::memory_order_relaxed);
+      }
+    }
+  });
+
+  std::thread atomic_thread([&]() {
+    while (!start.load(std::memory_order_acquire)) {
+    }
+    std::atomic_ref<uint64_t> ref1(*reinterpret_cast<uint64_t*>(ptr1));
+    std::atomic_ref<uint64_t> ref2(*reinterpret_cast<uint64_t*>(ptr2));
+    for (uint64_t i = 0; i < kIters; ++i) {
+      (void)ref1.load(std::memory_order_relaxed);
+      ref2.store(i, std::memory_order_relaxed);
+    }
+  });
+
+  start.store(true, std::memory_order_release);
+  bus_thread.join();
+  atomic_thread.join();
+
+  EXPECT_TRUE(io_ok.load());
+  uint64_t final1 = 0;
+  uint64_t final2 = 0;
+  ASSERT_TRUE(bus.ReadPhys(addr1, 8U, final1));
+  ASSERT_TRUE(bus.ReadPhys(addr2, 8U, final2));
+  EXPECT_EQ(final1, kIters - 1ULL);
+  EXPECT_EQ(final2, kIters - 1ULL);
 }
 
 }  // namespace

@@ -7,11 +7,11 @@
 #include <algorithm>
 #include <cassert>
 #include <cstdlib>
-#include <cstring>
 #include <iterator>
 #include <limits>
 
 #include "core/types.hpp"
+#include "mmu/dram_atomic.hpp"
 
 namespace prism {
 namespace {
@@ -40,7 +40,7 @@ AddressSpace::AddressSpace(uint64_t dram_base, size_t dram_size) : dram_base_(dr
     std::abort();
   }
   if (dram_size > 0) {
-    dram_.assign(dram_size, 0);
+    dram_ = AlignedDramBuffer(dram_size);
     const uint64_t span_minus_one = static_cast<uint64_t>(dram_size) - 1ULL;
     base_page_ = dram_base_ >> kPageShift;
     const uint64_t last_page = (dram_base_ + span_minus_one) >> kPageShift;
@@ -148,11 +148,7 @@ bool AddressSpace::ReadPhysCore(uint64_t paddr, uint8_t size, uint64_t& out, boo
   }
 
   if (const uint8_t* dram_ptr = DramHostPtr(paddr, size)) {
-    uint64_t value = 0;
-    // Little-endian host (ARM64) matches RISC-V little-endian memory layout;
-    // `std::memcpy` handles unaligned physical reads without UB.
-    std::memcpy(&value, dram_ptr, size);
-    out = value;
+    out = DramLoadRelaxed(dram_ptr, size);
     return true;
   }
 
@@ -180,7 +176,7 @@ bool AddressSpace::WritePhys(uint64_t paddr, uint8_t size, uint64_t val) {
   }
 
   if (uint8_t* dram_ptr = DramHostPtr(paddr, size)) {
-    std::memcpy(dram_ptr, &val, size);
+    DramStoreRelaxed(dram_ptr, size, val);
     return true;
   }
 
@@ -212,25 +208,67 @@ bool AddressSpace::CodePageIndex(uint64_t paddr, size_t& page_idx) const noexcep
   return true;
 }
 
-bool AddressSpace::MarkCodePage(uint64_t paddr, uint32_t hart_id) {
+bool AddressSpace::SetCodePageBit(uint64_t paddr, uint32_t bit_index) noexcept {
   size_t page_idx = 0;
-  if (hart_id >= 32U || !CodePageIndex(paddr, page_idx)) {
+  if (!CodePageIndex(paddr, page_idx)) {
     return false;
   }
 
-  const uint32_t bit = uint32_t{1} << hart_id;
+  const uint32_t bit = uint32_t{1} << bit_index;
   const uint32_t prev = code_page_harts_[page_idx].fetch_or(bit, std::memory_order_acq_rel);
   return prev == 0U;
 }
 
-void AddressSpace::UnmarkCodePage(uint64_t paddr, uint32_t hart_id) noexcept {
+void AddressSpace::ClearCodePageBit(uint64_t paddr, uint32_t bit_index) noexcept {
   size_t page_idx = 0;
-  if (hart_id >= 32U || !CodePageIndex(paddr, page_idx)) {
+  if (!CodePageIndex(paddr, page_idx)) {
     return;
   }
 
-  const uint32_t bit = uint32_t{1} << hart_id;
+  const uint32_t bit = uint32_t{1} << bit_index;
   code_page_harts_[page_idx].fetch_and(~bit, std::memory_order_acq_rel);
+}
+
+void AddressSpace::ClearAllCodePageBits(uint32_t bit_index) noexcept {
+  if (!code_page_harts_) {
+    return;
+  }
+
+  const uint32_t bit = uint32_t{1} << bit_index;
+  for (size_t i = 0; i < num_pages_; ++i) {
+    // Avoid dirtying clean cache lines on unmarked DRAM pages.
+    if ((code_page_harts_[i].load(std::memory_order_relaxed) & bit) != 0U) {
+      code_page_harts_[i].fetch_and(~bit, std::memory_order_acq_rel);
+    }
+  }
+}
+
+bool AddressSpace::MarkCodePage(uint64_t paddr, uint32_t hart_id) {
+  if (hart_id >= kMaxHartBits) {
+    return false;
+  }
+
+  return SetCodePageBit(paddr, hart_id);
+}
+
+void AddressSpace::UnmarkCodePage(uint64_t paddr, uint32_t hart_id) noexcept {
+  if (hart_id >= kMaxHartBits) {
+    return;
+  }
+
+  ClearCodePageBit(paddr, hart_id);
+}
+
+bool AddressSpace::MarkSharedCodePage(uint64_t paddr) {
+  return SetCodePageBit(paddr, kSharedCodePageBit);
+}
+
+void AddressSpace::UnmarkSharedCodePage(uint64_t paddr) noexcept {
+  ClearCodePageBit(paddr, kSharedCodePageBit);
+}
+
+void AddressSpace::ClearAllSharedCodePages() {
+  ClearAllCodePageBits(kSharedCodePageBit);
 }
 
 uint32_t AddressSpace::CodePageHartMask(uint64_t paddr) const noexcept {
@@ -247,23 +285,15 @@ bool AddressSpace::IsCodePage(uint64_t paddr) const {
 }
 
 void AddressSpace::ClearAllCodePages(uint32_t hart_id) {
-  if (hart_id >= 32U || !code_page_harts_) {
+  if (hart_id >= kMaxHartBits) {
     return;
   }
 
-  const uint32_t bit = uint32_t{1} << hart_id;
-  for (size_t i = 0; i < num_pages_; ++i) {
-    // Avoid dirtying clean cache lines on unmarked DRAM pages.
-    if ((code_page_harts_[i].load(std::memory_order_relaxed) & bit) != 0U) {
-      code_page_harts_[i].fetch_and(~bit, std::memory_order_acq_rel);
-    }
-  }
+  ClearAllCodePageBits(hart_id);
 }
 
 void AddressSpace::ClearDram() {
-  if (!dram_.empty()) {
-    std::fill(dram_.begin(), dram_.end(), uint8_t{0});
-  }
+  dram_.ZeroFill();
 
   if (code_page_harts_) {
     for (size_t i = 0; i < num_pages_; ++i) {

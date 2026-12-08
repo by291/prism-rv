@@ -11,6 +11,8 @@
 #include <utility>
 #include <vector>
 
+#include "mmu/dram_atomic.hpp"
+
 namespace prism {
 namespace {
 
@@ -130,10 +132,14 @@ constexpr bool IsCanonicalPagedVaddr(uint64_t vaddr, uint32_t va_bits) noexcept 
   return sign_bits == 0ULL || sign_bits == sign_mask;
 }
 
-// Selects the largest valid bus transaction width (`8`, `4`, `2`, `1`) that
-// fits within `rem` bytes so 64-bit MMIO reads/writes remain atomic.
-constexpr uint8_t MaxBusChunk(size_t rem) noexcept {
-  return (rem >= 8U) ? 8U : ((rem >= 4U) ? 4U : ((rem >= 2U) ? 2U : 1U));
+// Zeroes a 64-byte DRAM cache block via 8-byte relaxed-atomic stores so `cbo.zero`
+// never mixes non-atomic `memset` with concurrent `std::atomic_ref` accesses.
+void ZeroDramCacheBlockRelaxed(uint8_t* dram_ptr) noexcept {
+  static_assert((csr::kCacheBlockSize % 8U) == 0U,
+                "Cache block size must be a multiple of 8 bytes");
+  for (size_t off = 0U; off < csr::kCacheBlockSize; off += 8U) {
+    DramStoreRelaxed(dram_ptr + off, 8U, 0ULL);
+  }
 }
 
 constexpr TrapCause PageFaultFor(AccessType type, uint64_t vaddr) noexcept {
@@ -504,7 +510,7 @@ bool Mmu::SyncTlbContext(CpuState& cpu, const CsrBank& csrs, AccessType type) no
 
 bool Mmu::ReadPhysBytes(uint64_t paddr, size_t len, uint8_t* dst, bool peek) const {
   if (const uint8_t* dram_ptr = bus_.DramHostPtr(paddr, len)) {
-    std::memcpy(dst, dram_ptr, len);
+    DramCopyFromRelaxed(dram_ptr, len, dst);
     return true;
   }
 
@@ -514,7 +520,7 @@ bool Mmu::ReadPhysBytes(uint64_t paddr, size_t len, uint8_t* dst, bool peek) con
 
   size_t done = 0;
   while (done < len) {
-    const uint8_t chunk = MaxBusChunk(len - done);
+    const uint8_t chunk = MaxDramBusChunk(len - done);
     uint64_t val = 0;
     const bool ok =
         peek ? bus_.PeekPhys(paddr + done, chunk, val) : bus_.ReadPhys(paddr + done, chunk, val);
@@ -530,7 +536,7 @@ bool Mmu::ReadPhysBytes(uint64_t paddr, size_t len, uint8_t* dst, bool peek) con
 
 bool Mmu::WritePhysBytes(uint64_t paddr, size_t len, const uint8_t* src) {
   if (uint8_t* dram_ptr = bus_.DramHostPtr(paddr, len)) {
-    std::memcpy(dram_ptr, src, len);
+    DramCopyToRelaxed(dram_ptr, len, src);
     return true;
   }
 
@@ -540,7 +546,7 @@ bool Mmu::WritePhysBytes(uint64_t paddr, size_t len, const uint8_t* src) {
 
   size_t done = 0;
   while (done < len) {
-    const uint8_t chunk = MaxBusChunk(len - done);
+    const uint8_t chunk = MaxDramBusChunk(len - done);
     uint64_t val = 0;
     std::memcpy(&val, src + done, chunk);
     if (!bus_.WritePhys(paddr + done, chunk, val)) {
@@ -599,7 +605,7 @@ bool Mmu::ReadSinglePageSliceCore(const CpuState& cpu, const CsrBank& csrs, uint
     const uint64_t tag = (type == AccessType::FETCH) ? slot.exec_tag : slot.read_tag;
     if (tag == page_vaddr) {
       const uintptr_t host_addr = static_cast<uintptr_t>(vaddr) + slot.host_addend;
-      std::memcpy(dst, reinterpret_cast<const void*>(host_addr), len);
+      DramCopyFromRelaxed(reinterpret_cast<const uint8_t*>(host_addr), len, dst);
       return true;
     }
   }
@@ -883,7 +889,7 @@ bool Mmu::Store(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size
       const SoftTlbEntry& slot = tlb_.EntryFor(vaddr);
       if (tlb_.LoadWriteTagAtomic(vaddr) == page_vaddr) {
         const uintptr_t host_addr = static_cast<uintptr_t>(vaddr) + slot.host_addend;
-        std::memcpy(reinterpret_cast<void*>(host_addr), &val, size);
+        DramStoreRelaxed(reinterpret_cast<uint8_t*>(host_addr), size, val);
 
         if (phys_out != nullptr) {
           // Every writable SoftTLB entry points into contiguous guest DRAM, so
@@ -1015,7 +1021,7 @@ bool Mmu::CboZero(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint64_t* 
     const SoftTlbEntry& entry = tlb_.EntryFor(vaddr_base);
     if (tlb_.LoadWriteTagAtomic(vaddr_base) == (vaddr_base & ~kPageMask)) {
       const uintptr_t host_addr = static_cast<uintptr_t>(vaddr_base) + entry.host_addend;
-      std::memset(reinterpret_cast<void*>(host_addr), 0, csr::kCacheBlockSize);
+      ZeroDramCacheBlockRelaxed(reinterpret_cast<uint8_t*>(host_addr));
 
       if (paddr_out != nullptr) {
         const uintptr_t dram_base_host =
@@ -1046,7 +1052,7 @@ bool Mmu::CboZero(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint64_t* 
     return false;
   }
 
-  std::memset(dram_ptr, 0, csr::kCacheBlockSize);
+  ZeroDramCacheBlockRelaxed(dram_ptr);
   const bool can_install_tlb =
       !IsPageWatchedForData(csrs, vaddr_base, eff_priv, /*is_write=*/true) &&
       csrs.CheckPmpPageUniform(res.paddr, eff_priv, csr::kPmpW);

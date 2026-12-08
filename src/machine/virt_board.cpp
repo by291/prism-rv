@@ -17,6 +17,10 @@
 #include "machine/host_console.hpp"
 
 namespace prism {
+
+static_assert(virt_map::kMaxHarts <= AddressSpace::kMaxHartBits,
+              "virt_map::kMaxHarts exceeds AddressSpace per-hart code-page bit capacity");
+
 namespace {
 
 Result<size_t> ComputeDramBytes(size_t ram_mb) {
