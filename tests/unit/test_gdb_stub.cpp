@@ -16,6 +16,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -32,11 +33,16 @@
 #include "core/cpu_state.hpp"
 #include "core/csr.hpp"
 #include "core/isa_config.hpp"
+#include "core/runtime_helpers.hpp"
 #include "core/trap.hpp"
 #include "debug/gdb_rsp.hpp"
 #include "debug/gdb_stub.hpp"
 #include "debug/gdb_target.hpp"
+#include "debug/gdb_target_xml.hpp"
 #include "jit/jit_target.hpp"
+#include "machine/execution_engine.hpp"
+#include "machine/gdb_adapter.hpp"
+#include "machine/hart_context.hpp"
 #include "machine/machine.hpp"
 #include "mmu/address_space.hpp"
 
@@ -2227,6 +2233,140 @@ TEST(GdbMachineReviewFixesTest, MultiHartContinueStepsOverWatchpointOnNonCurrent
     EXPECT_EQ(stored_val, 0x42ULL);
     EXPECT_EQ(machine->Cpu(1U).gpr[14], 99ULL);
   }
+}
+
+TEST(GdbTargetXmlTest, DefaultCsrListFiltersByIsaExtensionsAndSupervisorMode) {
+  auto contains_name = [](std::span<const prism::GdbCsrEntry> list, std::string_view name) -> bool {
+    return std::any_of(list.begin(), list.end(), [&](const prism::GdbCsrEntry& entry) {
+      return entry.name != nullptr && std::string_view(entry.name) == name;
+    });
+  };
+
+  // 1. Full RV64GC + Zicntr + Sstc configuration publishes all 62 built-in CSRs.
+  const auto full_isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+  const std::vector<prism::GdbCsrEntry> full_csrs = prism::BuildDefaultGdbCsrList(full_isa);
+  EXPECT_EQ(full_csrs.size(), 62U);
+  EXPECT_TRUE(contains_name(full_csrs, "fflags"));
+  EXPECT_TRUE(contains_name(full_csrs, "satp"));
+  EXPECT_TRUE(contains_name(full_csrs, "stimecmp"));
+  EXPECT_TRUE(contains_name(full_csrs, "cycle"));
+  EXPECT_TRUE(contains_name(full_csrs, "mstatus"));
+  EXPECT_TRUE(contains_name(full_csrs, "pmpaddr15"));
+
+  // 2. RV64IMAC (S-mode enabled, without F/Zicntr/Sstc) omits the 7 gated CSRs (55 total).
+  const auto imac_isa = prism::IsaConfig::Parse("rv64imac").Value();
+  const std::vector<prism::GdbCsrEntry> imac_csrs = prism::BuildDefaultGdbCsrList(imac_isa);
+  EXPECT_EQ(imac_csrs.size(), 55U);
+  EXPECT_TRUE(contains_name(imac_csrs, "satp"));
+  EXPECT_TRUE(contains_name(imac_csrs, "mstatus"));
+  EXPECT_FALSE(contains_name(imac_csrs, "fflags"));
+  EXPECT_FALSE(contains_name(imac_csrs, "cycle"));
+  EXPECT_FALSE(contains_name(imac_csrs, "stimecmp"));
+
+  // 3. M/U-only RV64I with S-mode disabled omits all 12 S-mode CSRs plus FP/Zicntr (44 total).
+  auto m_only_isa = prism::IsaConfig::Parse("rv64i").Value();
+  m_only_isa.SetSupervisor(false);
+  const std::vector<prism::GdbCsrEntry> m_only_csrs = prism::BuildDefaultGdbCsrList(m_only_isa);
+  EXPECT_EQ(m_only_csrs.size(), 44U);
+  EXPECT_TRUE(contains_name(m_only_csrs, "mstatus"));
+  EXPECT_FALSE(contains_name(m_only_csrs, "satp"));
+  EXPECT_FALSE(contains_name(m_only_csrs, "sstatus"));
+  EXPECT_FALSE(contains_name(m_only_csrs, "stimecmp"));
+  EXPECT_FALSE(contains_name(m_only_csrs, "fflags"));
+  EXPECT_FALSE(contains_name(m_only_csrs, "cycle"));
+}
+
+TEST(GdbTargetXmlTest, BuildGdbTargetXmlMapCoversFpuVariantsAndCsrRegnums) {
+  // 1. F+D configuration emits all 5 annexes, 64-bit `riscv_double` FPRs, and
+  //    canonical `65 + csr_addr` CSR regnums (`satp`: 449, `mstatus`: 833).
+  const auto fd_isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+  const std::vector<prism::GdbCsrEntry> fd_csrs = prism::BuildDefaultGdbCsrList(fd_isa);
+  const auto fd_docs = prism::BuildGdbTargetXmlMap(fd_isa, fd_csrs);
+
+  ASSERT_EQ(fd_docs.size(), 5U);
+  ASSERT_TRUE(fd_docs.contains("target.xml"));
+  ASSERT_TRUE(fd_docs.contains("riscv-64bit-cpu.xml"));
+  ASSERT_TRUE(fd_docs.contains("riscv-64bit-fpu.xml"));
+  ASSERT_TRUE(fd_docs.contains("riscv-64bit-virtual.xml"));
+  ASSERT_TRUE(fd_docs.contains("riscv-64bit-csr.xml"));
+
+  EXPECT_NE(fd_docs.at("target.xml").find("<xi:include href=\"riscv-64bit-fpu.xml\"/>"),
+            std::string::npos);
+  EXPECT_NE(fd_docs.at("riscv-64bit-fpu.xml").find("<union id=\"riscv_double\">"),
+            std::string::npos);
+  EXPECT_NE(fd_docs.at("riscv-64bit-fpu.xml")
+                .find("<reg name=\"ft0\" bitsize=\"64\" type=\"riscv_double\" regnum=\"33\"/>"),
+            std::string::npos);
+  EXPECT_NE(fd_docs.at("riscv-64bit-virtual.xml")
+                .find("<reg name=\"priv\" bitsize=\"64\" regnum=\"65\"/>"),
+            std::string::npos);
+  EXPECT_NE(
+      fd_docs.at("riscv-64bit-csr.xml").find("<reg name=\"satp\" bitsize=\"64\" regnum=\"449\"/>"),
+      std::string::npos);
+  EXPECT_NE(fd_docs.at("riscv-64bit-csr.xml")
+                .find("<reg name=\"mstatus\" bitsize=\"64\" regnum=\"833\"/>"),
+            std::string::npos);
+
+  // 2. F-only configuration emits 32-bit `ieee_single` FPRs without `riscv_double`.
+  const auto f_only_isa = prism::IsaConfig::Parse("rv64imafc_zicsr").Value();
+  const auto f_only_docs =
+      prism::BuildGdbTargetXmlMap(f_only_isa, prism::BuildDefaultGdbCsrList(f_only_isa));
+
+  ASSERT_EQ(f_only_docs.size(), 5U);
+  ASSERT_TRUE(f_only_docs.contains("riscv-64bit-fpu.xml"));
+  EXPECT_NE(f_only_docs.at("riscv-64bit-fpu.xml")
+                .find("<reg name=\"ft0\" bitsize=\"32\" type=\"ieee_single\" regnum=\"33\"/>"),
+            std::string::npos);
+  EXPECT_EQ(f_only_docs.at("riscv-64bit-fpu.xml").find("riscv_double"), std::string::npos);
+
+  // 3. No-F configuration omits `riscv-64bit-fpu.xml` and its `<xi:include>`.
+  const auto no_f_isa = prism::IsaConfig::Parse("rv64imac").Value();
+  const auto no_f_docs =
+      prism::BuildGdbTargetXmlMap(no_f_isa, prism::BuildDefaultGdbCsrList(no_f_isa));
+
+  ASSERT_EQ(no_f_docs.size(), 4U);
+  EXPECT_FALSE(no_f_docs.contains("riscv-64bit-fpu.xml"));
+  EXPECT_EQ(no_f_docs.at("target.xml").find("<xi:include href=\"riscv-64bit-fpu.xml\"/>"),
+            std::string::npos);
+}
+
+TEST(GdbTargetXmlTest, MachineGdbAdapterInitCsrListAvoidsLiveDebugReadCallbacks) {
+  const auto isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+  prism::AddressSpace bus(0x8000'0000ULL, 4096U);
+  prism::RuntimeHelperTable helpers{};
+
+  std::vector<std::unique_ptr<prism::HartContext>> harts;
+  harts.push_back(std::make_unique<prism::HartContext>(0U, isa, helpers, bus, nullptr,
+                                                       /*smp_mode=*/false));
+
+  uint64_t mtime_calls = 0ULL;
+  harts[0]->csrs.SetMtimeSource([&]() -> uint64_t {
+    ++mtime_calls;
+    return 0x1234'5678ULL;
+  });
+
+  // Constructing `MachineGdbAdapter` runs `InitCsrList()` purely from static
+  // CSR metadata and must not trigger any live `mtime` / `DebugRead` callbacks.
+  prism::MachineGdbAdapter adapter(harts, isa, nullptr);
+  EXPECT_EQ(mtime_calls, 0ULL);
+
+  const std::span<const prism::GdbCsrEntry> csrs = adapter.CsrList();
+  EXPECT_EQ(csrs.size(), 62U);
+
+  auto contains_name = [&](std::string_view name) -> bool {
+    return std::any_of(csrs.begin(), csrs.end(), [&](const prism::GdbCsrEntry& entry) {
+      return entry.name != nullptr && std::string_view(entry.name) == name;
+    });
+  };
+  EXPECT_TRUE(contains_name("time"));
+  EXPECT_TRUE(contains_name("stimecmp"));
+  EXPECT_TRUE(contains_name("satp"));
+  EXPECT_TRUE(contains_name("mstatus"));
+
+  // Sanity check: an explicit debugger read of `time` DOES invoke `mtime_source`.
+  std::vector<uint8_t> time_bytes;
+  ASSERT_TRUE(adapter.ReadReg(0U, prism::kGdbRegCsrBase + prism::csr::kTime, time_bytes));
+  EXPECT_EQ(mtime_calls, 1ULL);
 }
 
 }  // namespace

@@ -71,16 +71,21 @@ const HartContext* MachineGdbAdapter::HartAt(uint32_t hart_id) const noexcept {
 }
 
 void MachineGdbAdapter::InitCsrList() {
-  // Derive the published GDB CSR XML table directly from Hart 0's `CsrBank`
-  // metadata (homogeneous across all harts) with zero live `DebugRead` calls
-  // so adding or gating a CSR never requires updating a second name table.
+  // Enumerate Hart 0's active CSR metadata directly from
+  // `CsrBank::ImplementedCsrs()` (homogeneous across all harts). Because this
+  // reads purely static CSR metadata plus any custom descriptors without
+  // invoking live `DebugRead` callbacks, initialization has zero runtime side
+  // effects (such as CLINT `mtime` or interrupt callbacks) and stays
+  // automatically synchronized with `CsrBank`.
   gdb_csr_list_.clear();
   const HartContext* const hart0 = HartAt(0U);
   if (hart0 == nullptr) {
     return;
   }
 
-  for (const CsrMeta& meta : hart0->csrs.ImplementedCsrs()) {
+  const std::vector<CsrMeta> implemented = hart0->csrs.ImplementedCsrs();
+  gdb_csr_list_.reserve(implemented.size());
+  for (const CsrMeta& meta : implemented) {
     if (meta.name == nullptr || meta.name[0] == '\0') {
       continue;
     }

@@ -324,6 +324,7 @@ add_library(prism_debug STATIC
   src/debug/disassembler.cpp
   src/debug/gdb_rsp.cpp
   src/debug/gdb_stub.cpp
+  src/debug/gdb_target_xml.cpp
 )
 target_link_libraries(prism_debug
   PUBLIC
