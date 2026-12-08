@@ -54,7 +54,7 @@ Living gap tracker comparing `prism-rv` against `qemu-system-riscv64` across per
 - [x] **Async `VirtIO-blk` / `VirtIO-fs` I/O Worker Pool:** Shared bounded multi-worker `AsyncIoPool` (`2..4` workers, `2048`-slot FIFO queue with two-step `TryReserve`/`SubmitReserved` backpressure and capacity watchers) backs both `VirtioBlkBackend` (stateless POSIX `pread`/`pwrite`/`fsync` + `VIRTIO_BLK_T_FLUSH` write-sequence barrier) and `VirtioFsBackend` (internally thread-safe `FuseServer` with lock-free concurrent `READ`/`WRITE`/`FSYNC` via `std::shared_ptr<OwnedFd>`), paired with a deadlock-free VirtIO 1.2 §4.2.2.1 two-phase reset/drain gate (`VirtioMmioDevice::ResetAndDrain`), headless `WFI` in-flight wake tracking, and safe `Machine` drain/shutdown teardown.
 - [ ] **Advanced `VirtIO-fs` features:** DAX windows (`FUSE_SETUPMAPPING`) and multi-queue `virtio-fs` sharding (`num_request_queues > 1`).
 - [ ] **PCIe ECAM Bus:** QEMU `virt` PCIe ECAM transport (`virtio-pci`).
-- [ ] **Multi-hart GDB debugging:** Per-hart thread awareness (`Hg`/`Hc`/`qfThreadInfo`) in `GdbStub` under `--smp > 1`.
+- [x] **Multi-hart GDB debugging:** QEMU-compatible all-stop multi-hart RSP (`qfThreadInfo`/`qsThreadInfo`, `qC`, `T<tid>`, `qThreadExtraInfo`, `Hg`/`Hc`, multi-clause `vCont`, thread-tagged stop replies) unified with `SmpCoordinator::RunAtSafepoint`, per-hart register/CSR/MMU inspection, shared breakpoint enforcement across all harts under both JIT (`SharedTbStore`) and IR interpreter, and race-free abrupt-disconnect safepoint cleanup.
 - [ ] **Block storage features:** Multiple drives, read-only / snapshot / qcow2 backing modes.
 
 ---
