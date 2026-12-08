@@ -20,5 +20,5 @@ Checks: >-
   -bugprone-unchecked-optional-access,
   -performance-enum-size
 
-HeaderFilterRegex: '^src/'
+HeaderFilterRegex: '(^|/)src/'
 WarningsAsErrors: ''
