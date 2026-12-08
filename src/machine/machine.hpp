@@ -86,7 +86,7 @@ struct MachineConfig {
 
   enum class NetMode {
     NONE,  // Omit VirtIO-net (zero extra sockets/timers for bare-metal / xv6 / riscv-tests).
-    USER,  // Mount VirtIO-net (Slot 3) backed by rootless `lwIP` user-mode NAT & `hostfwd`.
+    USER,  // Mount VirtIO-net (Slot 3) backed by rootless `libslirp` user-mode NAT & `hostfwd`.
   } net_mode = NetMode::NONE;
 
   std::vector<HostFwdRule> hostfwd_rules;

@@ -23,7 +23,6 @@
     "gtest",
     "libslirp",
     "libuv",
-    "lwip",
     "spdlog",
     "unordered-dense"
   ]

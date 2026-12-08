@@ -16,7 +16,6 @@ find_package(elfio CONFIG REQUIRED)
 find_package(fmt CONFIG REQUIRED)
 find_package(GTest CONFIG REQUIRED)
 find_package(libuv CONFIG REQUIRED)
-find_package(lwip CONFIG REQUIRED)
 find_package(PkgConfig REQUIRED)
 find_package(spdlog CONFIG REQUIRED)
 find_package(Threads REQUIRED)
@@ -58,7 +57,6 @@ foreach(_prism_dep IN ITEMS
     fmt::fmt
     GTest::gtest
     GTest::gtest_main
-    lwip::lwip
     PkgConfig::SLIRP
     prism_libfdt
     prism_libuv

@@ -101,7 +101,7 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
   machine->logger_->set_pattern("%v");
   machine->ConfigureTracing();
 
-  // 2. Optionally initialize user-mode networking (`lwIP` NAT + eager `hostfwd` bind).
+  // 2. Optionally initialize user-mode networking (`libslirp` NAT + eager `hostfwd` bind).
   if (cfg.net_mode == MachineConfig::NetMode::USER) {
     UserNetConfig net_cfg{};
     net_cfg.hostfwd_rules = cfg.hostfwd_rules;
