@@ -59,6 +59,11 @@ class VirtioFsBackend final : public VirtioDeviceBackend {
   // 128 KiB max write payload + generous headroom).
   static constexpr size_t kMaxRequestBytes = 256U * 1024U + 4096U;
 
+  // Defensive upper bound on a single FUSE response buffer (`FuseOutHeader` +
+  // `FuseServer::kMaxReadBytes` + headroom), clamping guest writable descriptor
+  // totals so huge/wrapping descriptors cannot trigger host OOM.
+  static constexpr size_t kMaxResponseBytes = 256U * 1024U + 4096U;
+
   explicit VirtioFsBackend(std::unique_ptr<FuseServer> server);
   ~VirtioFsBackend() override;
 

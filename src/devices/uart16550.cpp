@@ -20,7 +20,11 @@ void Uart16550::SetTxCallback(std::function<void(uint8_t)> cb) {
 
 void Uart16550::PushRxByte(uint8_t byte) {
   std::lock_guard<std::mutex> lock(mu_);
-  rx_fifo_.push_back(byte);
+  // Drop excess incoming bytes once `kMaxRxFifoBytes` is reached so an unread
+  // guest cannot grow `rx_fifo_` without bound.
+  if (rx_fifo_.size() < kMaxRxFifoBytes) {
+    rx_fifo_.push_back(byte);
+  }
   UpdateIrqLocked();
 }
 
@@ -140,8 +144,11 @@ void Uart16550::Write(uint64_t offset, uint8_t size, uint64_t value) {
           return;
         }
         if ((mcr_ & kMcrLoop) != 0U) {
-          // Local loopback routes transmitted bytes directly back to RX FIFO.
-          rx_fifo_.push_back(val);
+          // Local loopback routes transmitted bytes directly back to RX FIFO,
+          // dropping excess bytes once `kMaxRxFifoBytes` is reached to bound host memory.
+          if (rx_fifo_.size() < kMaxRxFifoBytes) {
+            rx_fifo_.push_back(val);
+          }
         } else {
           tx_cb = tx_callback_;
         }

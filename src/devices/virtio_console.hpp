@@ -38,6 +38,11 @@ class VirtioConsoleBackend final : public VirtioDeviceBackend {
   static constexpr uint64_t kFeatureSize = uint64_t{1} << 0;  // `VIRTIO_CONSOLE_F_SIZE`.
   static constexpr size_t kMaxRxBufferBytes = 4096U;
 
+  // Hard per-chain cap on guest -> host TX bytes to prevent a single oversized
+  // or looping descriptor chain from forcing unbounded host allocations or
+  // stalling the vCPU thread inside `ProcessTx`.
+  static constexpr size_t kMaxTxBytesPerChain = 64U * 1024U;
+
   explicit VirtioConsoleBackend(std::function<void(uint8_t)> tx_callback = {},
                                 uint16_t initial_cols = 80U, uint16_t initial_rows = 24U);
 

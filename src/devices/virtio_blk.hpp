@@ -47,6 +47,11 @@ class VirtioBlkBackend final : public VirtioDeviceBackend {
   static constexpr uint64_t kSectorSize = 512ULL;
   static constexpr uint64_t kFeatureFlush = uint64_t{1} << 9;  // `VIRTIO_BLK_F_FLUSH`.
 
+  // Hard per-request payload cap (4 MiB) across all data descriptors in a chain,
+  // preventing multi-descriptor chains aliasing guest DRAM from triggering
+  // unbounded `tls_read_buf` heap allocations or host I/O stalls.
+  static constexpr size_t kMaxRequestBytes = 4U * 1024U * 1024U;
+
   // `virtio_blk_req::type` operations & status codes (VirtIO 1.2 §5.2.6).
   static constexpr uint32_t kReqIn = 0U;
   static constexpr uint32_t kReqOut = 1U;

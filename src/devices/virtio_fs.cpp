@@ -24,6 +24,47 @@ constexpr std::array<VirtqueueConfig, 2> kFsQueues = {
 // Cap thread-local FUSE response buffer retention at 4 MiB per worker thread.
 constexpr size_t kMaxRetainedScratchBytes = 4U * 1024U * 1024U;
 
+// Partitions a VirtIO-FS descriptor chain into device-readable request prefix
+// and device-writable response suffix, enforcing `kMaxRequestBytes` and
+// saturating `out_total_out` at `kMaxResponseBytes` via overflow-safe math.
+bool PartitionDescriptors(const std::vector<VirtqDesc>& descs, size_t& out_write_start,
+                          size_t& out_total_in, size_t& out_total_out) noexcept {
+  out_write_start = 0U;
+  out_total_in = 0U;
+  out_total_out = 0U;
+  bool seen_writable = false;
+
+  for (size_t i = 0U; i < descs.size(); ++i) {
+    const VirtqDesc& desc = descs[i];
+    const bool is_write = (desc.flags & VirtioMmioDevice::kDescFlagWrite) != 0U;
+
+    if (!is_write) {
+      if (seen_writable) {
+        // VirtIO 1.2 §2.7.5 forbids device-readable descriptors after writable ones.
+        return false;
+      }
+      if (out_total_in > VirtioFsBackend::kMaxRequestBytes ||
+          desc.len > VirtioFsBackend::kMaxRequestBytes - out_total_in) {
+        return false;
+      }
+      out_total_in += desc.len;
+      out_write_start = i + 1U;
+    } else {
+      seen_writable = true;
+      // Saturate `total_out` at `kMaxResponseBytes` via overflow-safe subtraction
+      // so huge or wrapping writable descriptors never force unbounded allocation.
+      if (out_total_out >= VirtioFsBackend::kMaxResponseBytes ||
+          desc.len >= VirtioFsBackend::kMaxResponseBytes - out_total_out) {
+        out_total_out = VirtioFsBackend::kMaxResponseBytes;
+      } else {
+        out_total_out += desc.len;
+      }
+    }
+  }
+
+  return out_total_in >= sizeof(fuse::FuseInHeader);
+}
+
 }  // namespace
 
 VirtioFsBackend::VirtioFsBackend(std::unique_ptr<FuseServer> server) : server_(std::move(server)) {
@@ -159,36 +200,10 @@ void VirtioFsBackend::OnQueueNotifyAsync(uint32_t queue_idx, VirtioTransportAcce
       }
     };
 
-    // Partition descriptors into device-readable prefix (FUSE request) and
-    // device-writable suffix (FUSE response).
     size_t write_start = 0U;
     size_t total_in = 0U;
     size_t total_out = 0U;
-    bool seen_writable = false;
-    bool valid_layout = true;
-
-    for (size_t i = 0U; i < chain.descs.size(); ++i) {
-      const VirtqDesc& desc = chain.descs[i];
-      const bool is_write = (desc.flags & VirtioMmioDevice::kDescFlagWrite) != 0U;
-
-      if (!is_write) {
-        if (seen_writable) {
-          valid_layout = false;
-          break;
-        }
-        if (total_in > kMaxRequestBytes || desc.len > kMaxRequestBytes - total_in) {
-          valid_layout = false;
-          break;
-        }
-        total_in += desc.len;
-        write_start = i + 1U;
-      } else {
-        seen_writable = true;
-        total_out += desc.len;
-      }
-    }
-
-    if (!valid_layout || total_in < sizeof(fuse::FuseInHeader)) {
+    if (!PartitionDescriptors(chain.descs, write_start, total_in, total_out)) {
       complete_invalid_inline();
       continue;
     }
@@ -342,34 +357,10 @@ void VirtioFsBackend::DrainAsync() {
 
 uint32_t VirtioFsBackend::ProcessChainSync(const VirtqChain& chain,
                                            VirtioTransportAccess& transport) {
-  // Partition the scatter-gather descriptor chain into device-readable prefix
-  // (FUSE request) and device-writable suffix (FUSE response).
   size_t write_start = 0U;
   size_t total_in = 0U;
   size_t total_out = 0U;
-  bool seen_writable = false;
-
-  for (size_t i = 0U; i < chain.descs.size(); ++i) {
-    const VirtqDesc& desc = chain.descs[i];
-    const bool is_write = (desc.flags & VirtioMmioDevice::kDescFlagWrite) != 0U;
-
-    if (!is_write) {
-      if (seen_writable) {
-        // VirtIO 1.2 §2.7.5 forbids device-readable descriptors after writable ones.
-        return 0U;
-      }
-      if (total_in > kMaxRequestBytes || desc.len > kMaxRequestBytes - total_in) {
-        return 0U;
-      }
-      total_in += desc.len;
-      write_start = i + 1U;
-    } else {
-      seen_writable = true;
-      total_out += desc.len;
-    }
-  }
-
-  if (total_in < sizeof(fuse::FuseInHeader)) {
+  if (!PartitionDescriptors(chain.descs, write_start, total_in, total_out)) {
     return 0U;
   }
 

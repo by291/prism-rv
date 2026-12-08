@@ -8,6 +8,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -128,24 +129,49 @@ void VirtioConsoleBackend::DrainRx(VirtioTransportAccess& transport) {
 void VirtioConsoleBackend::ProcessTx(VirtioTransportAccess& transport) {
   VirtqChain chain;
   chain.descs.reserve(4U);
-  std::vector<uint8_t> chunk;
+
+  // Stream TX bytes through a fixed 4 KiB stack buffer instead of resizing a
+  // heap `std::vector` to `desc.len`, ensuring a malicious `len = 0xFFFF'FFFFU`
+  // descriptor can never trigger host OOM and excess chain bytes are dropped.
+  std::array<uint8_t, 4096U> buf{};
   bool processed_any = false;
 
   while (transport.PopAvail(kQueueTx, chain)) {
+    size_t chain_bytes = 0U;
+
     for (const VirtqDesc& desc : chain.descs) {
       if ((desc.flags & VirtioMmioDevice::kDescFlagWrite) != 0U || desc.len == 0U) {
         continue;
       }
-
-      chunk.resize(desc.len);
-      if (!transport.DmaRead(desc.addr, chunk.data(), chunk.size())) {
+      if (chain_bytes >= kMaxTxBytesPerChain) {
         break;
       }
 
-      if (tx_callback_) {
-        for (const uint8_t b : chunk) {
-          tx_callback_(b);
+      uint32_t offset = 0U;
+      bool dma_ok = true;
+      while (offset < desc.len && chain_bytes < kMaxTxBytesPerChain) {
+        const size_t remaining_desc = static_cast<size_t>(desc.len - offset);
+        const size_t remaining_cap = kMaxTxBytesPerChain - chain_bytes;
+        const size_t chunk_len = std::min<size_t>({buf.size(), remaining_desc, remaining_cap});
+
+        if (desc.addr > std::numeric_limits<uint64_t>::max() - offset ||
+            !transport.DmaRead(desc.addr + offset, buf.data(), chunk_len)) {
+          dma_ok = false;
+          break;
         }
+
+        if (tx_callback_) {
+          for (size_t i = 0U; i < chunk_len; ++i) {
+            tx_callback_(buf[i]);
+          }
+        }
+
+        offset += static_cast<uint32_t>(chunk_len);
+        chain_bytes += chunk_len;
+      }
+
+      if (!dma_ok) {
+        break;
       }
     }
 

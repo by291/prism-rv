@@ -58,6 +58,11 @@ class FuseServer {
   // Soft cap on simultaneously open guest file + directory handles.
   static constexpr size_t kMaxOpenHandles = 1024U;
 
+  // Hard cap on a single `FUSE_READ` / `FUSE_READDIR` payload so an untrusted
+  // guest cannot trigger a multi-gigabyte host allocation via `in.size` or
+  // `max_out_bytes`.
+  static constexpr size_t kMaxReadBytes = 256U * 1024U;
+
   // Opens `cfg.host_path` as the immutable sandbox root and constructs a server.
   static Result<std::unique_ptr<FuseServer>> Create(ShareConfig cfg, FuseServerLimits limits = {});
 

@@ -26,6 +26,7 @@
 // 3. `update_irq()` drives `plic_.set_irq(irq_, rx_irq || tx_irq)`.
 // =============================================================================
 
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -43,6 +44,10 @@ class Uart16550 final : public Device {
   static constexpr uint64_t kBaseAddr = virt_map::kUartBase;
   static constexpr uint64_t kSize = virt_map::kUartSize;
   static constexpr uint32_t kDefaultIrq = virt_map::kUartIrq;
+
+  // Bounded RX FIFO capacity preventing an unread guest (via `PushRxByte` or
+  // `MCR_LOOP` loopback writes) from growing `rx_fifo_` without limit.
+  static constexpr size_t kMaxRxFifoBytes = 4096U;
 
   // Standard 16550A register offsets (`+0..+7`).
   static constexpr uint64_t kRegRbrThrDll = 0ULL;

@@ -242,6 +242,18 @@ uint8_t VirtioBlkBackend::ExecuteBlkIoSync(const BlkReqHeader& req,
     return kStatusIoErr;
   }
 
+  // Validate total request bytes upfront using overflow-safe subtraction so
+  // multi-descriptor chains aliasing DRAM cannot exceed `kMaxRequestBytes` or
+  // partially mutate disk/DRAM before failing.
+  size_t total_bytes = 0U;
+  for (size_t i = 1U; i + 1U < chain.size(); ++i) {
+    const VirtqDesc& data_desc = chain[i];
+    if (total_bytes > kMaxRequestBytes || data_desc.len > kMaxRequestBytes - total_bytes) {
+      return kStatusIoErr;
+    }
+    total_bytes += data_desc.len;
+  }
+
   uint64_t disk_offset = req.sector * kSectorSize;
   for (size_t i = 1U; i + 1U < chain.size(); ++i) {
     const VirtqDesc& data_desc = chain[i];
@@ -398,6 +410,7 @@ void VirtioBlkBackend::OnQueueNotifyAsync(VirtioTransportAccess& transport) {
       }
 
       bool valid_slices = true;
+      size_t total_bytes = 0U;
       uint64_t disk_offset = req.sector * kSectorSize;
       job.slices.reserve(chain.descs.size() - 2U);
 
@@ -408,6 +421,14 @@ void VirtioBlkBackend::OnQueueNotifyAsync(VirtioTransportAccess& transport) {
           valid_slices = false;
           break;
         }
+
+        // Enforce `kMaxRequestBytes` across both reads and writes with
+        // overflow-safe subtraction before touching `tls_read_buf` or disk I/O.
+        if (total_bytes > kMaxRequestBytes || data_desc.len > kMaxRequestBytes - total_bytes) {
+          valid_slices = false;
+          break;
+        }
+        total_bytes += data_desc.len;
 
         if (disk_offset > disk_size_bytes_ || data_desc.len > disk_size_bytes_ - disk_offset) {
           valid_slices = false;

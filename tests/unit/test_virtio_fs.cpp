@@ -2159,4 +2159,214 @@ TEST(FuseServerTest, ResourceLimitsCapDirInodesLiveInodesSnapshotsAndPreventOrph
   }
 }
 
+TEST(VirtioFsTest, ClampsHugeGuestReadAndResponseBuffers) {
+  TempDir share("prism_fs_oom_cap");
+  const std::string small_data = "small-file-contents";
+  WriteHostFile(share.Path() / "small.txt", small_data);
+  const std::string large_data(FuseServer::kMaxReadBytes + 65536U, 'Z');
+  WriteHostFile(share.Path() / "large.bin", large_data);
+
+  // 1. Direct `FuseServer::HandleRequest` clamps huge `FUSE_READ` and `FUSE_READDIR`
+  //    sizes (`0x8000'0000U`) to `FuseServer::kMaxReadBytes` without OOM.
+  {
+    auto srv_res = FuseServer::Create(ShareConfig{share.Str(), "host", false});
+    ASSERT_TRUE(srv_res.IsOk()) << srv_res.GetStatus().Message();
+    FuseServer& srv = *srv_res.Value();
+
+    std::vector<uint8_t> out;
+    constexpr size_t kHugeSize = 0x8000'0000ULL;
+
+    fuse::FuseInitIn init_in{fuse::kKernelVersion, fuse::kKernelMinorVersion, 0U, 0U};
+    std::vector<uint8_t> body;
+    AppendPod(body, init_in);
+    srv.HandleRequest(BuildFuseReq(fuse::kOpInit, 1U, 0ULL, body), out, 4096U);
+    ASSERT_EQ(ParseOutHeader(out).error, 0);
+
+    auto lookup_and_open = [&](std::string_view name, uint64_t unique_base, uint64_t& nodeid,
+                               uint64_t& fh) {
+      body.clear();
+      AppendCString(body, name);
+      srv.HandleRequest(BuildFuseReq(fuse::kOpLookup, unique_base, fuse::kRootNodeId, body), out,
+                        4096U);
+      ASSERT_EQ(ParseOutHeader(out).error, 0);
+      nodeid = ParseOutBody<fuse::FuseEntryOut>(out).nodeid;
+
+      body.clear();
+      AppendPod(body, fuse::FuseOpenIn{fuse::kLinuxORdOnly, 0U});
+      srv.HandleRequest(BuildFuseReq(fuse::kOpOpen, unique_base + 1U, nodeid, body), out, 4096U);
+      ASSERT_EQ(ParseOutHeader(out).error, 0);
+      fh = ParseOutBody<fuse::FuseOpenOut>(out).fh;
+    };
+
+    uint64_t small_node = 0ULL;
+    uint64_t small_fh = 0ULL;
+    lookup_and_open("small.txt", 10U, small_node, small_fh);
+
+    fuse::FuseReadIn ri{};
+    ri.fh = small_fh;
+    ri.offset = 0ULL;
+    ri.size = 0x8000'0000U;
+    body.clear();
+    AppendPod(body, ri);
+    srv.HandleRequest(BuildFuseReq(fuse::kOpRead, 12U, small_node, body), out, kHugeSize);
+    ASSERT_EQ(ParseOutHeader(out).error, 0);
+    EXPECT_LE(out.size(), sizeof(fuse::FuseOutHeader) + FuseServer::kMaxReadBytes);
+    EXPECT_EQ(std::string(reinterpret_cast<const char*>(out.data() + sizeof(fuse::FuseOutHeader)),
+                          out.size() - sizeof(fuse::FuseOutHeader)),
+              small_data);
+
+    uint64_t large_node = 0ULL;
+    uint64_t large_fh = 0ULL;
+    lookup_and_open("large.bin", 20U, large_node, large_fh);
+
+    ri.fh = large_fh;
+    body.clear();
+    AppendPod(body, ri);
+    srv.HandleRequest(BuildFuseReq(fuse::kOpRead, 22U, large_node, body), out, kHugeSize);
+    ASSERT_EQ(ParseOutHeader(out).error, 0);
+    EXPECT_EQ(out.size(), sizeof(fuse::FuseOutHeader) + FuseServer::kMaxReadBytes);
+
+    srv.HandleRequest(BuildFuseReq(fuse::kOpOpendir, 30U, fuse::kRootNodeId), out, 4096U);
+    ASSERT_EQ(ParseOutHeader(out).error, 0);
+    const uint64_t dir_fh = ParseOutBody<fuse::FuseOpenOut>(out).fh;
+
+    fuse::FuseReadIn rdi{};
+    rdi.fh = dir_fh;
+    rdi.offset = 0ULL;
+    rdi.size = 0x8000'0000U;
+    body.clear();
+    AppendPod(body, rdi);
+    srv.HandleRequest(BuildFuseReq(fuse::kOpReaddir, 31U, fuse::kRootNodeId, body), out, kHugeSize);
+    ASSERT_EQ(ParseOutHeader(out).error, 0);
+    EXPECT_LE(out.size(), sizeof(fuse::FuseOutHeader) + FuseServer::kMaxReadBytes);
+  }
+
+  // 2. `VirtioFsBackend` (sync & async) with writable descriptor `len = 0xFFFF'FFFFU`
+  //    clamps `total_out` to `kMaxResponseBytes` and completes cleanly without OOM.
+  {
+    auto srv_res = FuseServer::Create(ShareConfig{share.Str(), "host", false});
+    ASSERT_TRUE(srv_res.IsOk()) << srv_res.GetStatus().Message();
+
+    AddressSpace bus(virt_map::kDramBase, 1024ULL * 1024ULL);
+    Plic plic;
+    auto fs_backend = std::make_unique<VirtioFsBackend>(std::move(srv_res.Value()));
+    VirtioFsBackend* fs_raw = fs_backend.get();
+    VirtioMmioDevice dev(bus, plic, 5U, std::move(fs_backend));
+
+    constexpr uint64_t kQ0Desc = virt_map::kDramBase + 0x00000ULL;
+    constexpr uint64_t kQ0Avail = virt_map::kDramBase + 0x01000ULL;
+    constexpr uint64_t kQ0Used = virt_map::kDramBase + 0x02000ULL;
+    constexpr uint64_t kQ1Desc = virt_map::kDramBase + 0x03000ULL;
+    constexpr uint64_t kQ1Avail = virt_map::kDramBase + 0x04000ULL;
+    constexpr uint64_t kQ1Used = virt_map::kDramBase + 0x05000ULL;
+    constexpr uint64_t kInPa = virt_map::kDramBase + 0x10000ULL;
+    constexpr uint64_t kOutPa =
+        virt_map::kDramBase + 0x20000ULL;  // >512 KiB headroom in 1 MiB DRAM.
+
+    auto setup_queue = [&](uint32_t qidx, uint32_t qnum, uint64_t desc_pa, uint64_t avail_pa,
+                           uint64_t used_pa) {
+      dev.Write(VirtioMmioDevice::kRegQueueSel, 4U, qidx);
+      dev.Write(VirtioMmioDevice::kRegQueueNum, 4U, qnum);
+      dev.Write(VirtioMmioDevice::kRegQueueDescLow, 4U, static_cast<uint32_t>(desc_pa));
+      dev.Write(VirtioMmioDevice::kRegQueueDescHigh, 4U, static_cast<uint32_t>(desc_pa >> 32));
+      dev.Write(VirtioMmioDevice::kRegQueueDriverLow, 4U, static_cast<uint32_t>(avail_pa));
+      dev.Write(VirtioMmioDevice::kRegQueueDriverHigh, 4U, static_cast<uint32_t>(avail_pa >> 32));
+      dev.Write(VirtioMmioDevice::kRegQueueDeviceLow, 4U, static_cast<uint32_t>(used_pa));
+      dev.Write(VirtioMmioDevice::kRegQueueDeviceHigh, 4U, static_cast<uint32_t>(used_pa >> 32));
+      dev.Write(VirtioMmioDevice::kRegQueueReady, 4U, 1U);
+    };
+
+    setup_queue(VirtioFsBackend::kQueueHiprio, 16U, kQ0Desc, kQ0Avail, kQ0Used);
+    setup_queue(VirtioFsBackend::kQueueRequest, 16U, kQ1Desc, kQ1Avail, kQ1Used);
+    dev.Write(VirtioMmioDevice::kRegStatus, 4U, VirtioMmioDevice::kStatusDriverOk);
+
+    // Initialize, lookup, and open `large.bin` via `Server()`.
+    std::vector<uint8_t> tmp_out;
+    {
+      std::vector<uint8_t> body;
+      AppendPod(body, fuse::FuseInitIn{fuse::kKernelVersion, fuse::kKernelMinorVersion, 0U, 0U});
+      fs_raw->Server().HandleRequest(BuildFuseReq(fuse::kOpInit, 1U, 0ULL, body), tmp_out, 4096U);
+      ASSERT_EQ(ParseOutHeader(tmp_out).error, 0);
+    }
+    uint64_t large_node = 0ULL;
+    uint64_t large_fh = 0ULL;
+    {
+      std::vector<uint8_t> body;
+      AppendCString(body, "large.bin");
+      fs_raw->Server().HandleRequest(BuildFuseReq(fuse::kOpLookup, 2U, fuse::kRootNodeId, body),
+                                     tmp_out, 4096U);
+      ASSERT_EQ(ParseOutHeader(tmp_out).error, 0);
+      large_node = ParseOutBody<fuse::FuseEntryOut>(tmp_out).nodeid;
+
+      body.clear();
+      AppendPod(body, fuse::FuseOpenIn{fuse::kLinuxORdOnly, 0U});
+      fs_raw->Server().HandleRequest(BuildFuseReq(fuse::kOpOpen, 3U, large_node, body), tmp_out,
+                                     4096U);
+      ASSERT_EQ(ParseOutHeader(tmp_out).error, 0);
+      large_fh = ParseOutBody<fuse::FuseOpenOut>(tmp_out).fh;
+    }
+
+    fuse::FuseReadIn ri{};
+    ri.fh = large_fh;
+    ri.offset = 0ULL;
+    ri.size = 0x8000'0000U;
+    std::vector<uint8_t> read_body;
+    AppendPod(read_body, ri);
+
+    auto submit_huge_read_chain = [&](uint64_t unique, uint16_t avail_slot, uint16_t avail_idx) {
+      const auto req = BuildFuseReq(fuse::kOpRead, unique, large_node, read_body);
+      std::memcpy(bus.DramHostPtr(kInPa, req.size()), req.data(), req.size());
+
+      const uint16_t d0 = static_cast<uint16_t>(avail_slot * 3U);
+      VirtqDesc d_in{kInPa, static_cast<uint32_t>(req.size()), VirtioMmioDevice::kDescFlagNext,
+                     static_cast<uint16_t>(d0 + 1U)};
+      // Two huge writable descriptors (`0xFFFF'FFFFU` each) also test overflow-safe addition.
+      VirtqDesc d_out0{kOutPa, 0xFFFF'FFFFU,
+                       VirtioMmioDevice::kDescFlagWrite | VirtioMmioDevice::kDescFlagNext,
+                       static_cast<uint16_t>(d0 + 2U)};
+      VirtqDesc d_out1{kOutPa, 0xFFFF'FFFFU, VirtioMmioDevice::kDescFlagWrite, 0U};
+      std::memcpy(bus.DramHostPtr(kQ1Desc + d0 * sizeof(VirtqDesc), sizeof(d_in)), &d_in,
+                  sizeof(d_in));
+      std::memcpy(bus.DramHostPtr(kQ1Desc + (d0 + 1U) * sizeof(VirtqDesc), sizeof(d_out0)), &d_out0,
+                  sizeof(d_out0));
+      std::memcpy(bus.DramHostPtr(kQ1Desc + (d0 + 2U) * sizeof(VirtqDesc), sizeof(d_out1)), &d_out1,
+                  sizeof(d_out1));
+      std::memcpy(bus.DramHostPtr(kQ1Avail + 4ULL + avail_slot * 2U, 2U), &d0, 2U);
+      std::memcpy(bus.DramHostPtr(kQ1Avail + 2ULL, 2U), &avail_idx, 2U);
+      dev.Write(VirtioMmioDevice::kRegQueueNotify, 4U, VirtioFsBackend::kQueueRequest);
+    };
+
+    // Sync path.
+    submit_huge_read_chain(100U, 0U, 1U);
+    uint16_t used_idx = 0U;
+    std::memcpy(&used_idx, bus.DramHostPtr(kQ1Used + 2ULL, 2U), 2U);
+    ASSERT_EQ(used_idx, 1U);
+    uint32_t used_len = 0U;
+    std::memcpy(&used_len, bus.DramHostPtr(kQ1Used + 8ULL, 4U), 4U);
+    EXPECT_LE(used_len, VirtioFsBackend::kMaxResponseBytes);
+    EXPECT_EQ(used_len, sizeof(fuse::FuseOutHeader) + FuseServer::kMaxReadBytes);
+    fuse::FuseOutHeader oh{};
+    std::memcpy(&oh, bus.DramHostPtr(kOutPa, sizeof(oh)), sizeof(oh));
+    EXPECT_EQ(oh.error, 0);
+
+    // Async path.
+    AsyncIoPool pool(/*num_workers=*/2U);
+    fs_raw->AttachAsyncIo(&pool, &dev);
+    std::memset(bus.DramHostPtr(kOutPa, sizeof(oh)), 0, sizeof(oh));
+
+    submit_huge_read_chain(101U, 1U, 2U);
+    ASSERT_TRUE(prism::test::WaitUntil([&]() {
+      return prism::test::AtomicLoadU16Acquire(bus.DramHostPtr(kQ1Used + 2ULL, 2U)) >= 2U;
+    }));
+    std::memcpy(&used_len, bus.DramHostPtr(kQ1Used + 16ULL, 4U), 4U);
+    EXPECT_LE(used_len, VirtioFsBackend::kMaxResponseBytes);
+    EXPECT_EQ(used_len, sizeof(fuse::FuseOutHeader) + FuseServer::kMaxReadBytes);
+    std::memcpy(&oh, bus.DramHostPtr(kOutPa, sizeof(oh)), sizeof(oh));
+    EXPECT_EQ(oh.error, 0);
+
+    fs_raw->AttachAsyncIo(nullptr, nullptr);
+    pool.Shutdown();
+  }
+}
+
 }  // namespace prism

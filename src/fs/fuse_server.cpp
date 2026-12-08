@@ -1641,7 +1641,10 @@ void FuseServer::HandleRead(const fuse::FuseInHeader& hdr, std::span<const uint8
     return;
   }
 
-  const size_t max_payload = max_out_bytes - sizeof(fuse::FuseOutHeader);
+  // Cap payload to `kMaxReadBytes` alongside caller's `max_out_bytes` so an
+  // untrusted guest passing huge `in.size` + `max_out_bytes` cannot trigger OOM.
+  const size_t max_payload =
+      std::min<size_t>(kMaxReadBytes, max_out_bytes - sizeof(fuse::FuseOutHeader));
   const size_t req_size = std::min<size_t>(in.size, max_payload);
 
   out_buf.resize(sizeof(fuse::FuseOutHeader) + req_size);
@@ -1933,7 +1936,9 @@ void FuseServer::HandleReaddir(const fuse::FuseInHeader& hdr, std::span<const ui
     return;
   }
 
-  const size_t max_payload = std::min<size_t>(in.size, max_out_bytes - sizeof(fuse::FuseOutHeader));
+  // Cap directory payload to `kMaxReadBytes` alongside `in.size` and `max_out_bytes`.
+  const size_t max_payload = std::min<size_t>(
+      {static_cast<size_t>(in.size), max_out_bytes - sizeof(fuse::FuseOutHeader), kMaxReadBytes});
   std::vector<uint8_t> payload;
   payload.reserve(std::min<size_t>(max_payload, 4096U));
 
@@ -1947,7 +1952,7 @@ void FuseServer::HandleReaddir(const fuse::FuseInHeader& hdr, std::span<const ui
 
     // Check buffer fit BEFORE doing any `READDIRPLUS` lookup so we never leak
     // an `nlookup` reference count for a truncated entry.
-    if (payload.size() + record_size > max_payload) {
+    if (record_size > max_payload - payload.size()) {
       break;
     }
 

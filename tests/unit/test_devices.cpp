@@ -2093,4 +2093,159 @@ TEST(VirtioBlkAsyncTest, ResetUnderLoadDropsStaleCompletionsWithoutDeadlock) {
   pool.Shutdown();
 }
 
+TEST(DevicesTest, GuestBufferCapsPreventHostOomInConsoleBlkAndUart) {
+  constexpr uint64_t kDramBase = 0x8000'0000ULL;
+
+  // 1. VirtioConsoleBackend: huge unmapped TX descriptor (`len = 0xFFFF'FFFFU`) completes
+  //    cleanly without host OOM, and valid TX chains exceeding `kMaxTxBytesPerChain`
+  //    emit at most `kMaxTxBytesPerChain` bytes.
+  {
+    AddressSpace bus(kDramBase, 128ULL * 1024ULL);
+    Plic plic;
+    std::string tx_output;
+    auto backend_ptr = std::make_unique<prism::VirtioConsoleBackend>(
+        [&](uint8_t b) { tx_output.push_back(static_cast<char>(b)); });
+    VirtioMmioDevice dev(bus, plic, 3U, std::move(backend_ptr));
+
+    constexpr uint64_t kRxDesc = kDramBase + 0x0000ULL;
+    constexpr uint64_t kRxAvail = kDramBase + 0x1000ULL;
+    constexpr uint64_t kRxUsed = kDramBase + 0x2000ULL;
+    constexpr uint64_t kTxDesc = kDramBase + 0x3000ULL;
+    constexpr uint64_t kTxAvail = kDramBase + 0x4000ULL;
+    constexpr uint64_t kTxUsed = kDramBase + 0x5000ULL;
+    constexpr uint64_t kTxBuf = kDramBase + 0x10000ULL;
+
+    SetupVirtioV2Queue(dev, 8U, kRxDesc, kRxAvail, kRxUsed, prism::VirtioConsoleBackend::kQueueRx);
+    SetupVirtioV2Queue(dev, 8U, kTxDesc, kTxAvail, kTxUsed, prism::VirtioConsoleBackend::kQueueTx);
+
+    // Chain 0: unmapped TX descriptor claiming 4 GiB completes cleanly without emitting bytes.
+    WriteVirtqDesc(bus, kTxDesc, 0U, kDramBase + 0x20000ULL, 0xFFFF'FFFFU, 0U, 0U);
+    WriteDramU16(bus, kTxAvail + 4ULL, 0U);
+    WriteDramU16(bus, kTxAvail + 2ULL, 1U);
+    dev.Write(kVirtioQueueNotify, 4, prism::VirtioConsoleBackend::kQueueTx);
+    EXPECT_EQ(ReadDramU16(bus, kTxUsed + 2ULL), 1U);
+    EXPECT_TRUE(tx_output.empty());
+
+    // Chain 1: descriptor near end of DRAM claiming 4 GiB also fails DmaRead cleanly without OOM.
+    WriteVirtqDesc(bus, kTxDesc, 1U, kDramBase + 128ULL * 1024ULL - 16ULL, 0xFFFF'FFFFU, 0U, 0U);
+    WriteDramU16(bus, kTxAvail + 6ULL, 1U);
+    WriteDramU16(bus, kTxAvail + 2ULL, 2U);
+    dev.Write(kVirtioQueueNotify, 4, prism::VirtioConsoleBackend::kQueueTx);
+    EXPECT_EQ(ReadDramU16(bus, kTxUsed + 2ULL), 2U);
+    EXPECT_TRUE(tx_output.empty());
+
+    // Chain 2: two valid 40 KiB descriptors (80 KiB total > 64 KiB cap) aliasing `kTxBuf`.
+    std::memset(bus.DramHostPtr(kTxBuf, 40960U), 'X', 40960U);
+    WriteVirtqDesc(bus, kTxDesc, 2U, kTxBuf, 40960U, kVirtqDescFlagNext, 3U);
+    WriteVirtqDesc(bus, kTxDesc, 3U, kTxBuf, 40960U, 0U, 0U);
+    WriteDramU16(bus, kTxAvail + 8ULL, 2U);
+    WriteDramU16(bus, kTxAvail + 2ULL, 3U);
+    dev.Write(kVirtioQueueNotify, 4, prism::VirtioConsoleBackend::kQueueTx);
+    EXPECT_EQ(ReadDramU16(bus, kTxUsed + 2ULL), 3U);
+    EXPECT_EQ(tx_output.size(), prism::VirtioConsoleBackend::kMaxTxBytesPerChain);
+  }
+
+  // 2. VirtioBlkBackend (sync & async): multi-descriptor chain aliasing DRAM to exceed
+  //    `kMaxRequestBytes` (4 MiB) returns `kVirtioBlkSIoErr` without allocating > 4 MiB.
+  {
+    AddressSpace bus(kDramBase, 128ULL * 1024ULL);
+    Plic plic;
+    VirtioBlkTestRig rig(bus, plic);
+    VirtioMmioDevice& blk = rig.dev;
+
+    // 5 MiB disk image so disk bounds do not mask the 4 MiB per-request cap.
+    rig.backend->AttachMemoryImage(std::vector<uint8_t>(5U * 1024U * 1024U, 0xABU));
+
+    constexpr uint64_t kDescPaddr = kDramBase + 0x0000ULL;
+    constexpr uint64_t kAvailPaddr = kDramBase + 0x1000ULL;
+    constexpr uint64_t kUsedPaddr = kDramBase + 0x2000ULL;
+    constexpr uint64_t kReqPaddr = kDramBase + 0x3000ULL;
+    constexpr uint64_t kStatusPaddr = kDramBase + 0x4000ULL;
+    constexpr uint64_t kDataPaddr = kDramBase + 0x10000ULL;  // 64 KiB buffer in upper half.
+
+    SetupVirtioV2Queue(blk, 128U, kDescPaddr, kAvailPaddr, kUsedPaddr);
+
+    constexpr uint16_t kDataDescs = 65U;  // 65 * 64 KiB = 4 MiB + 64 KiB > kMaxRequestBytes.
+    static_assert(65U * 65536U > VirtioBlkBackend::kMaxRequestBytes);
+
+    auto submit_oversized_blk = [&](uint32_t req_type, uint16_t avail_slot, uint16_t avail_idx) {
+      WriteVirtioBlkReq(bus, kReqPaddr, req_type, 0ULL);
+      ASSERT_TRUE(bus.WritePhys(kStatusPaddr, 1, 0xFFULL));
+      std::memset(bus.DramHostPtr(kDataPaddr, 65536U), 0x11, 65536U);
+
+      WriteVirtqDesc(bus, kDescPaddr, 0U, kReqPaddr, 16U, kVirtqDescFlagNext, 1U);
+      const uint16_t data_flags = (req_type == kVirtioBlkTIn)
+                                      ? (kVirtqDescFlagNext | kVirtqDescFlagWrite)
+                                      : kVirtqDescFlagNext;
+      for (uint16_t i = 0U; i < kDataDescs; ++i) {
+        const uint16_t idx = static_cast<uint16_t>(1U + i);
+        WriteVirtqDesc(bus, kDescPaddr, idx, kDataPaddr, 65536U, data_flags,
+                       static_cast<uint16_t>(idx + 1U));
+      }
+      WriteVirtqDesc(bus, kDescPaddr, static_cast<uint16_t>(1U + kDataDescs), kStatusPaddr, 1U,
+                     kVirtqDescFlagWrite, 0U);
+      WriteDramU16(bus, kAvailPaddr + 4ULL + static_cast<uint64_t>(avail_slot) * 2ULL, 0U);
+      WriteDramU16(bus, kAvailPaddr + 2ULL, avail_idx);
+      blk.Write(VirtioMmioDevice::kRegQueueNotify, 4, 0ULL);
+    };
+
+    // Sync read & write.
+    submit_oversized_blk(kVirtioBlkTIn, 0U, 1U);
+    EXPECT_EQ(ReadDramU16(bus, kUsedPaddr + 2ULL), 1U);
+    EXPECT_EQ(ReadDramU8(bus, kStatusPaddr), kVirtioBlkSIoErr);
+    EXPECT_EQ(ReadDramU8(bus, kDataPaddr), 0x11U);
+
+    submit_oversized_blk(kVirtioBlkTOut, 1U, 2U);
+    EXPECT_EQ(ReadDramU16(bus, kUsedPaddr + 2ULL), 2U);
+    EXPECT_EQ(ReadDramU8(bus, kStatusPaddr), kVirtioBlkSIoErr);
+
+    // Async read & write.
+    AsyncIoPool pool(/*num_workers=*/2U);
+    rig.backend->AttachAsyncIo(&pool, &blk);
+
+    submit_oversized_blk(kVirtioBlkTIn, 2U, 3U);
+    ASSERT_TRUE(prism::test::WaitUntil([&]() {
+      return prism::test::AtomicLoadU16Acquire(bus.DramHostPtr(kUsedPaddr + 2ULL, 2U)) >= 3U;
+    }));
+    EXPECT_EQ(ReadDramU8(bus, kStatusPaddr), kVirtioBlkSIoErr);
+    EXPECT_EQ(ReadDramU8(bus, kDataPaddr), 0x11U);
+
+    submit_oversized_blk(kVirtioBlkTOut, 3U, 4U);
+    ASSERT_TRUE(prism::test::WaitUntil([&]() {
+      return prism::test::AtomicLoadU16Acquire(bus.DramHostPtr(kUsedPaddr + 2ULL, 2U)) >= 4U;
+    }));
+    EXPECT_EQ(ReadDramU8(bus, kStatusPaddr), kVirtioBlkSIoErr);
+
+    rig.backend->AttachAsyncIo(nullptr, nullptr);
+    pool.Shutdown();
+  }
+
+  // 3. Uart16550: RX FIFO is bounded at `kMaxRxFifoBytes` across both `MCR_LOOP` and `PushRxByte`.
+  {
+    Plic plic;
+    Uart16550 uart(plic, Uart16550::kDefaultIrq);
+
+    auto drain_count = [&]() {
+      size_t count = 0U;
+      while ((uart.Read(Uart16550::kRegLsr, 1) & Uart16550::kLsrDataReady) != 0ULL) {
+        (void)uart.Read(Uart16550::kRegRbrThrDll, 1);
+        ++count;
+      }
+      return count;
+    };
+
+    uart.Write(Uart16550::kRegMcr, 1, Uart16550::kMcrLoop);
+    for (size_t i = 0U; i < Uart16550::kMaxRxFifoBytes + 512U; ++i) {
+      uart.Write(Uart16550::kRegRbrThrDll, 1, static_cast<uint64_t>(i & 0xFFU));
+    }
+    EXPECT_EQ(drain_count(), Uart16550::kMaxRxFifoBytes);
+
+    uart.Write(Uart16550::kRegMcr, 1, 0ULL);
+    for (size_t i = 0U; i < Uart16550::kMaxRxFifoBytes + 512U; ++i) {
+      uart.PushRxByte(static_cast<uint8_t>(i & 0xFFU));
+    }
+    EXPECT_EQ(drain_count(), Uart16550::kMaxRxFifoBytes);
+  }
+}
+
 }  // namespace
