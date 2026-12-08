@@ -2439,4 +2439,199 @@ TEST(IrVsJitDiffTest, Rv64ZicondAndCmoInlineFastPathSlowPathSmcLrScAndTraps) {
   }
 }
 
+TEST(IrVsJitDiffTest, Rv64PmpSubPageExecutionSvpbmtAndSvnapot) {
+  const IsaConfig isa =
+      IsaConfig::Parse("rv64gc_zba_zbb_zbc_zbs_zicond_zicboz_zicbom_zicntr_sstc_svnapot_svpbmt")
+          .Value();
+
+  // 1. Locked M-mode PMP + S-mode sub-page `NA4` data access + AMO boundary fault:
+  //    - Entry 0: 4 KiB NAPOT `code_pa` (`0x8000'0000..0x8000'0FFF`), R|X
+  //    - Entry 1: NA4 `data_pa + 0x100` (`0x8001'0100..0x8001'0103`), R|W (sub-page!)
+  //    - Entry 2: 4 KiB NAPOT `locked_pa` (`0x8001'1000..0x8001'1FFF`), L=1, R only
+  const uint64_t code_pa = kDramBase;
+  const uint64_t data_pa = kDramBase + 0x10000ULL;
+  const uint64_t locked_pa = kDramBase + 0x11000ULL;
+
+  auto configure_pmp = [&](ExecEnv& e) {
+    e.cpu.priv = PrivMode::MACHINE;
+    ASSERT_TRUE(
+        e.csrs.WriteWithEffects(prism::csr::kPmpaddr0, e.cpu, (code_pa >> 2) | 0x1FFULL).ok);
+    ASSERT_TRUE(e.csrs
+                    .WriteWithEffects(static_cast<uint16_t>(prism::csr::kPmpaddr0 + 1U), e.cpu,
+                                      (data_pa + 0x100ULL) >> 2)
+                    .ok);
+    ASSERT_TRUE(e.csrs
+                    .WriteWithEffects(static_cast<uint16_t>(prism::csr::kPmpaddr0 + 2U), e.cpu,
+                                      (locked_pa >> 2) | 0x1FFULL)
+                    .ok);
+    const uint64_t cfg0 =
+        (static_cast<uint64_t>(prism::csr::kPmpModeNapot | prism::csr::kPmpR | prism::csr::kPmpX)
+         << 0) |
+        (static_cast<uint64_t>(prism::csr::kPmpModeNa4 | prism::csr::kPmpR | prism::csr::kPmpW)
+         << 8) |
+        (static_cast<uint64_t>(prism::csr::kPmpL | prism::csr::kPmpModeNapot | prism::csr::kPmpR)
+         << 16);
+    ASSERT_TRUE(e.csrs.WriteWithEffects(prism::csr::kPmpcfg0, e.cpu, cfg0).ok);
+    e.mmu.FlushAllTlb();
+  };
+
+  // 1a. S-mode `lw`/`sw` inside sub-page NA4 succeeds (slow path, no SoftTLB install),
+  //     then `amoadd.w` at `+0x104` (outside NA4) traps with `STORE_AMO_ACCESS_FAULT`.
+  {
+    std::vector<uint8_t> prog;
+    PushU32(prog, 0x00052283U);  // lw x5, 0(x10)         -> succeeds inside NA4
+    PushU32(prog, 0x00652023U);  // sw x6, 0(x10)         -> succeeds inside NA4
+    PushU32(prog, 0x0075A3AFU);  // amoadd.w x7, x7, (x11)-> faults at +0x104
+    PushU32(prog, 0x00100413U);  // addi x8, x0, 1        -> must NOT run
+
+    ExecEnv ir(isa);
+    ExecEnv jit(isa);
+    ir.WriteBytes(code_pa, prog);
+    jit.WriteBytes(code_pa, prog);
+    ASSERT_TRUE(ir.bus.WritePhys(data_pa + 0x100ULL, 4, 0x1234'5678ULL));
+    ASSERT_TRUE(jit.bus.WritePhys(data_pa + 0x100ULL, 4, 0x1234'5678ULL));
+    configure_pmp(ir);
+    configure_pmp(jit);
+
+    ir.cpu.priv = jit.cpu.priv = PrivMode::SUPERVISOR;
+    ir.cpu.pc = jit.cpu.pc = code_pa;
+    ir.cpu.gpr[10] = jit.cpu.gpr[10] = data_pa + 0x100ULL;
+    ir.cpu.gpr[11] = jit.cpu.gpr[11] = data_pa + 0x104ULL;
+    ir.cpu.gpr[6] = jit.cpu.gpr[6] = 0xCAFE'BABEULL;
+    ir.cpu.gpr[7] = jit.cpu.gpr[7] = 1ULL;
+    ir.mmu.SyncActiveTlb(ir.cpu, ir.csrs);
+    jit.mmu.SyncActiveTlb(jit.cpu, jit.csrs);
+
+    ir.StepIrTb();
+    jit.StepJitTb();
+    AssertStatesIdentical(ir, jit, "S-mode sub-page NA4 + AMO PMP fault");
+    EXPECT_TRUE(jit.cpu.trap_pending);
+    EXPECT_EQ(jit.cpu.pending_trap.code,
+              static_cast<uint64_t>(prism::ExceptionCode::STORE_AMO_ACCESS_FAULT));
+    EXPECT_EQ(jit.cpu.pending_trap.tval, data_pa + 0x104ULL);
+    EXPECT_EQ(jit.cpu.gpr[5], 0x1234'5678ULL);
+    EXPECT_EQ(jit.cpu.gpr[8], 0ULL);
+    EXPECT_EQ(jit.tlb.EntryFor(prism::TlbBank::SUPERVISOR, data_pa).write_tag,
+              prism::kInvalidTlbTag);
+  }
+
+  // 1b. Locked M-mode PMP entry (`locked_pa`, `L=1`, R-only): M-mode `ld` passes,
+  //     then `cbo.zero` fails with `STORE_AMO_ACCESS_FAULT` (`tval == rs1`).
+  {
+    constexpr uint32_t kCboZeroX10 = 0x0040200FU | (10U << 15);
+    std::vector<uint8_t> prog;
+    PushU32(prog, 0x00053283U);  // ld x5, 0(x10)
+    PushU32(prog, kCboZeroX10);  // cbo.zero (x10) -> locked M-mode PMP fault
+    PushU32(prog, 0x00100313U);  // addi x6, x0, 1 (must NOT run)
+
+    ExecEnv ir(isa);
+    ExecEnv jit(isa);
+    ir.WriteBytes(code_pa, prog);
+    jit.WriteBytes(code_pa, prog);
+    ASSERT_TRUE(ir.bus.WritePhys(locked_pa, 8, 0xFACE'B00C'1122'3344ULL));
+    ASSERT_TRUE(jit.bus.WritePhys(locked_pa, 8, 0xFACE'B00C'1122'3344ULL));
+    configure_pmp(ir);
+    configure_pmp(jit);
+
+    ir.cpu.priv = jit.cpu.priv = PrivMode::MACHINE;
+    ir.cpu.pc = jit.cpu.pc = code_pa;
+    ir.cpu.gpr[10] = jit.cpu.gpr[10] = locked_pa + 0x10ULL;
+    ir.mmu.SyncActiveTlb(ir.cpu, ir.csrs);
+    jit.mmu.SyncActiveTlb(jit.cpu, jit.csrs);
+
+    ir.StepIrTb();
+    jit.StepJitTb();
+    AssertStatesIdentical(ir, jit, "M-mode locked PMP R-only + cbo.zero fault");
+    EXPECT_TRUE(jit.cpu.trap_pending);
+    EXPECT_EQ(jit.cpu.pending_trap.code,
+              static_cast<uint64_t>(prism::ExceptionCode::STORE_AMO_ACCESS_FAULT));
+    EXPECT_EQ(jit.cpu.pending_trap.tval, locked_pa + 0x10ULL);
+    EXPECT_EQ(jit.cpu.gpr[6], 0ULL);
+  }
+
+  // 2. `Svpbmt` + `Svnapot` 64 KiB paged execution + `sfence.vma rs1` invalidation parity.
+  {
+    const uint64_t l2_pt = kDramBase + 0x18000ULL;
+    const uint64_t l1_pt = kDramBase + 0x19000ULL;
+    const uint64_t l0_pt = kDramBase + 0x1A000ULL;
+    const uint64_t napot_pa =
+        kDramBase + 0x20000ULL;  // 64 KiB aligned (`0x8002'0000..0x8002'FFFF`).
+    const uint64_t va_code = 0x0000'0000'1000'0000ULL;
+    const uint64_t va_napot = 0x0000'0000'1001'0000ULL;  // 64 KiB aligned VA.
+
+    // Program: read from sub-page 0 and sub-page 5 of 64 KiB `Svnapot` + `PBMT=NC`,
+    // write to sub-page 15, then `sfence.vma x10, x0` (invalidates all 16 4 KiB slots).
+    std::vector<uint8_t> prog;
+    PushU32(prog, 0x00053283U);  // ld x5, 0(x10)      -> sub-page 0
+    PushU32(prog, 0x0005B303U);  // ld x6, 0(x11)      -> sub-page 5
+    PushU32(prog, 0x00563023U);  // sd x5, 0(x12)      -> sub-page 15
+    PushU32(prog, 0x12050073U);  // sfence.vma x10, x0 -> flushes entire 64 KiB NAPOT block
+    PushU32(prog, 0x0000006FU);  // jal x0, 0
+
+    auto setup_sv = [&](ExecEnv& e) {
+      e.WriteBytes(code_pa, prog);
+      ASSERT_TRUE(e.bus.WritePhys(napot_pa + 0x0000ULL, 8, 0x1111'AAAA'2222'BBBBULL));
+      ASSERT_TRUE(e.bus.WritePhys(napot_pa + 0x5000ULL, 8, 0x3333'CCCC'4444'DDDDULL));
+
+      constexpr uint64_t kV = 1ULL << 0;
+      constexpr uint64_t kR = 1ULL << 1;
+      constexpr uint64_t kW = 1ULL << 2;
+      constexpr uint64_t kX = 1ULL << 3;
+      constexpr uint64_t kA = 1ULL << 6;
+      constexpr uint64_t kD = 1ULL << 7;
+      constexpr uint64_t kPbmtNc = uint64_t{1} << 61;
+      constexpr uint64_t kNapot = uint64_t{1} << 63;
+
+      const uint64_t vpn2 = (va_code >> 30) & 0x1FFULL;
+      const uint64_t vpn1 = (va_code >> 21) & 0x1FFULL;
+      ASSERT_TRUE(e.bus.WritePhys(l2_pt + vpn2 * 8, 8, ((l1_pt >> 12) << 10) | kV));
+      ASSERT_TRUE(e.bus.WritePhys(l1_pt + vpn1 * 8, 8, ((l0_pt >> 12) << 10) | kV));
+      ASSERT_TRUE(e.bus.WritePhys(l0_pt + (((va_code >> 12) & 0x1FFULL) * 8), 8,
+                                  ((code_pa >> 12) << 10) | kV | kR | kX | kA));
+
+      const uint64_t napot_pte =
+          (((napot_pa >> 12) | 0x8ULL) << 10) | kV | kR | kW | kA | kD | kPbmtNc | kNapot;
+      for (uint64_t pg = 0; pg < 16ULL; ++pg) {
+        const uint64_t vpn0 = ((va_napot + (pg * 0x1000ULL)) >> 12) & 0x1FFULL;
+        ASSERT_TRUE(e.bus.WritePhys(l0_pt + (vpn0 * 8), 8, napot_pte));
+      }
+
+      e.cpu.priv = PrivMode::MACHINE;
+      ASSERT_TRUE(
+          e.csrs.WriteWithEffects(prism::csr::kMenvcfg, e.cpu, prism::csr::kMenvcfgPbmte).ok);
+      bool ctx = false;
+      ASSERT_TRUE(e.csrs.Write(
+          prism::csr::kSatp, e.cpu,
+          (prism::csr::kSatpModeSv39 << prism::csr::kSatpModeShift) | (l2_pt >> 12), ctx));
+      e.cpu.priv = PrivMode::SUPERVISOR;
+      e.cpu.pc = va_code;
+      e.cpu.gpr[10] = va_napot;
+      e.cpu.gpr[11] = va_napot + 0x5000ULL;
+      e.cpu.gpr[12] = va_napot + 0xF000ULL;
+      e.mmu.SyncActiveTlb(e.cpu, e.csrs);
+    };
+
+    ExecEnv ir(isa);
+    ExecEnv jit(isa);
+    setup_sv(ir);
+    setup_sv(jit);
+
+    ir.StepIrTb();
+    jit.StepJitTb();
+    AssertStatesIdentical(ir, jit, "Svpbmt + Svnapot 64 KiB + sfence.vma");
+    EXPECT_FALSE(jit.cpu.trap_pending);
+    EXPECT_EQ(jit.cpu.gpr[5], 0x1111'AAAA'2222'BBBBULL);
+    EXPECT_EQ(jit.cpu.gpr[6], 0x3333'CCCC'4444'DDDDULL);
+
+    uint64_t written = 0;
+    ASSERT_TRUE(jit.bus.ReadPhys(napot_pa + 0xF000ULL, 8, written));
+    EXPECT_EQ(written, 0x1111'AAAA'2222'BBBBULL);
+    // `sfence.vma x10, x0` must have cleared sub-page 5 and sub-page 15 too!
+    EXPECT_EQ(jit.tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_napot + 0x5000ULL).read_tag,
+              prism::kInvalidTlbTag);
+    EXPECT_EQ(jit.tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_napot + 0xF000ULL).write_tag,
+              prism::kInvalidTlbTag);
+  }
+}
+
 }  // namespace

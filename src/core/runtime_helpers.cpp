@@ -173,8 +173,16 @@ void ApplyCsrWriteEffects(uint8_t effects, CpuState& cpu, const CsrBank& csrs, M
     return;
   }
 
-  // 1. Sv39 TLB invalidation (`satp` writes).
-  if ((effects & csr_effect::kFlushSv39Tlb) != 0U) {
+  // 1. Full 4-bank TLB invalidation (`pmpcfg*`/`pmpaddr*` mutations, since
+  //    locked PMP rules also constrain M-mode) or 3-bank Sv39/Sv48/Sv57 TLB
+  //    invalidation (`satp` / `menvcfg.PBMTE`).
+  if ((effects & csr_effect::kFlushAllTlb) != 0U) {
+    if (mmu != nullptr) {
+      mmu->FlushAllTlb();
+    } else if (tlb != nullptr) {
+      tlb->FlushAll();
+    }
+  } else if ((effects & csr_effect::kFlushSv39Tlb) != 0U) {
     if (mmu != nullptr) {
       mmu->FlushSv39Tlb();
     } else if (tlb != nullptr) {
@@ -372,8 +380,10 @@ uint64_t HelperAmo(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
                      pc, insns);
   }
 
-  // AMOs always require write permission (and set both A and D bits in Sv39).
-  const TranslateResult tr = env->mmu->Translate(*cpu, *env->csrs, vaddr, AccessType::STORE);
+  // AMOs always require read+write permission (and set both A and D bits in
+  // Sv39/48/57; under base PMP WARL legalization `W=1` implies `R=1`, and
+  // passing `size` enforces exact 4/8-byte PMP boundary checks).
+  const TranslateResult tr = env->mmu->Translate(*cpu, *env->csrs, vaddr, AccessType::STORE, size);
   if (!tr.ok) {
     return RaiseTrap(cpu, tr.fault, pc, insns);
   }
@@ -484,7 +494,7 @@ uint64_t HelperLr(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t
                      insns);
   }
 
-  const TranslateResult tr = env->mmu->Translate(*cpu, *env->csrs, vaddr, AccessType::LOAD);
+  const TranslateResult tr = env->mmu->Translate(*cpu, *env->csrs, vaddr, AccessType::LOAD, size);
   if (!tr.ok) {
     return RaiseTrap(cpu, tr.fault, pc, insns);
   }
@@ -546,7 +556,7 @@ uint64_t HelperSc(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t
                      pc, insns);
   }
 
-  const TranslateResult tr = env->mmu->Translate(*cpu, *env->csrs, vaddr, AccessType::STORE);
+  const TranslateResult tr = env->mmu->Translate(*cpu, *env->csrs, vaddr, AccessType::STORE, size);
   if (!tr.ok) {
     return RaiseTrap(cpu, tr.fault, pc, insns);
   }
@@ -712,6 +722,8 @@ uint64_t HelperSfenceVma(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, u
     } else if (env->tlb != nullptr) {
       env->tlb->FlushSv39();
     }
+  } else if (env->mmu != nullptr) {
+    env->mmu->FlushTlbVaddr(vaddr);
   } else if (env->tlb != nullptr) {
     env->tlb->FlushVaddr(vaddr);
   }

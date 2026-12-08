@@ -1440,4 +1440,179 @@ TEST(MachineElfTest, WarmRebootReloadsGuestAndRespectsNoRebootAndMaxInsns) {
   }
 }
 
+TEST(MachineElfTest, PmpSubPageExecAndMidPageCsrwRevocationInIrInterpAndJit) {
+  // End-to-end test exercising both `JitExecutionEngine` and `SharedJitExecutionEngine`
+  // sub-page PMP execute fallback + `csrw pmpcfg0` immediate next-PC revocation:
+  //   1. S-mode warms up a SAME_PAGE branch (`0x8000'2000 -> 0x8000'2010`) across
+  //      4 loop iterations while PMP Entry 0 grants full 4 KiB NAPOT `R|X` on `0x8000'2000`.
+  //   2. S-mode `ecall`s to M-mode, which narrows Entry 0 to a sub-page 16-byte NAPOT
+  //      `[0x8000'2000 .. 0x8000'200F]` (revoking `X` at `0x8000'2010` on the SAME page!)
+  //      and `mret`s back to `0x8000'2000`.
+  //   3. Reaching `0x8000'2010` MUST trap (`INSTRUCTION_ACCESS_FAULT`, `mtval == 0x8000'2010`)
+  //      instead of following the previously warmed SAME_PAGE direct chain.
+  //   4. M-mode jumps to `0x8000'3000`, where `csrw pmpcfg0, t0` locks NA4 `[0x8000'3004..+3]`
+  //      with `L=1, RWX=0`; the very next instruction at `0x8000'3004` MUST immediately trap
+  //      (`INSTRUCTION_ACCESS_FAULT`, `mtval == 0x8000'3004`) without executing.
+  constexpr Addr kTrapHandlerAddr = kDramBase + 0x0400ULL;
+  constexpr Addr kSubPageAddr = kDramBase + 0x2000ULL;
+  constexpr Addr kSubPageTarget = kDramBase + 0x2010ULL;
+  constexpr Addr kSelfLockAddr = kDramBase + 0x3000ULL;
+  constexpr Addr kSelfLockVictim = kDramBase + 0x3004ULL;
+
+  std::vector<uint8_t> image(0x3100U, 0U);
+  auto write_at = [&](Addr addr, const std::vector<uint8_t>& bytes) {
+    const size_t off = static_cast<size_t>(addr - kDramBase);
+    ASSERT_LE(off + bytes.size(), image.size());
+    std::memcpy(image.data() + off, bytes.data(), bytes.size());
+  };
+
+  // --- M-mode startup at `kDramBase` (`0x8000'0000`) ---
+  std::vector<uint8_t> boot;
+  // Set `mtvec = kTrapHandlerAddr`.
+  EmitLoadU32Addr(boot, 5, static_cast<uint32_t>(kTrapHandlerAddr));  // t0
+  PushU32(boot, EncodeCsrrw(0, prism::csr::kMtvec, 5));
+  // Configure Entry 0 = 4 KiB NAPOT `0x8000'2000..0x8000'2FFF` (`R|X`).
+  EmitLoadU32Addr(boot, 5, static_cast<uint32_t>((kSubPageAddr >> 2) | 0x1FFULL));
+  PushU32(boot, EncodeCsrrw(0, prism::csr::kPmpaddr0, 5));
+  PushU32(boot, EncodeAddi(static_cast<int32_t>(prism::csr::kPmpModeNapot | prism::csr::kPmpR |
+                                                prism::csr::kPmpX),
+                           0, 5));
+  PushU32(boot, EncodeCsrrw(0, prism::csr::kPmpcfg0, 5));
+  // `s0(x8) = 0` (loop iterations at `0x8000'2000`), `s1(x9) = 0` (hits at `0x8000'2010`),
+  // `a2(x12) = 0` (trap stage counter).
+  PushU32(boot, EncodeAddi(0, 0, 8));
+  PushU32(boot, EncodeAddi(0, 0, 9));
+  PushU32(boot, EncodeAddi(0, 0, 12));
+  // Prepare `mstatus.MPP = Supervisor (1 << 11)` and `mepc = kSubPageAddr`, then `mret`.
+  PushU32(boot, EncodeLui(0x1U, 5));    // t0 = 0x1000
+  PushU32(boot, EncodeSrli(1U, 5, 5));  // t0 = 0x800 (`MPP = S`)
+  PushU32(boot, EncodeCsrrw(0, prism::csr::kMstatus, 5));
+  EmitLoadU32Addr(boot, 5, static_cast<uint32_t>(kSubPageAddr));
+  PushU32(boot, EncodeCsrrw(0, prism::csr::kMepc, 5));
+  PushU32(boot, EncodeMret());
+  write_at(kDramBase, boot);
+
+  // --- S-mode code at `kSubPageAddr` (`0x8000'2000`) ---
+  // `0x8000'2000`: addi s0, s0, 1
+  // `0x8000'2004`: jal x0, +12  (jumps to `0x8000'2010` on SAME 4 KiB page)
+  std::vector<uint8_t> sub_lo;
+  PushU32(sub_lo, EncodeAddi(1, 8, 8));
+  PushU32(sub_lo, EncodeJal(12, 0));
+  write_at(kSubPageAddr, sub_lo);
+
+  // `0x8000'2010`: addi s1, s1, 1; addi t0, x0, 4; beq s1, t0, +8; jal x0, -28 (`0x8000'2000`);
+  // ecall
+  std::vector<uint8_t> sub_hi;
+  PushU32(sub_hi, EncodeAddi(1, 9, 9));  // +0x00: s1++
+  PushU32(sub_hi, EncodeAddi(4, 0, 5));  // +0x04: t0 = 4
+  PushU32(sub_hi, EncodeBeq(8, 5, 9));   // +0x08: if s1 == 4 -> +0x10 (ecall)
+  PushU32(sub_hi, EncodeJal(-28, 0));    // +0x0C: loop back to `0x8000'2000` (warms SAME_PAGE)
+  PushU32(sub_hi, 0x0000'0073U);         // +0x10: ecall
+  write_at(kSubPageTarget, sub_hi);
+
+  // --- M-mode self-locking test at `kSelfLockAddr` (`0x8000'3000`) ---
+  // `0x8000'3000`: csrw pmpcfg0, t0 (locks NA4 `[0x8000'3004..+3]` with `L=1, RWX=0`)
+  // `0x8000'3004`: addi s4(x20), x0, 99 (MUST NOT execute!)
+  std::vector<uint8_t> self_lock;
+  PushU32(self_lock, EncodeCsrrw(0, prism::csr::kPmpcfg0, 5));
+  PushU32(self_lock, EncodeAddi(99, 0, 20));
+  write_at(kSelfLockAddr, self_lock);
+
+  // --- M-mode trap handler at `kTrapHandlerAddr` (`0x8000'0400`) ---
+  // Stage 0 (S-mode ecall): narrow Entry 0 to 16B NAPOT `[0x8000'2000..0x8000'200F]` (`| 0x1`)
+  //                         and `mret` back to `0x8000'2000`.
+  // Stage 1 (sub-page X fault): capture `mcause->s2(x18)`, `mtval->s3(x19)`, set up Entry 1
+  //                             NA4 `kSelfLockVictim`, load `t0` with Entry 1 `L|NA4`, jump to
+  //                             `kSelfLockAddr`.
+  // Stage 2 (self-lock X fault): capture `mcause->s5(x21)`, `mtval->s6(x22)`, write HTIF `tohost =
+  // 1`.
+  std::vector<uint8_t> trap;
+  // Branch on `a2(x12)`: 0 -> stage0, 1 -> stage1, else -> stage2.
+  const size_t b_stage1_idx = trap.size();
+  PushU32(trap, 0U);  // placeholder `addi t1, x0, 1; beq a2, t1, stage1`
+  PushU32(trap, 0U);
+  const size_t b_stage2_idx = trap.size();
+  PushU32(trap, 0U);  // placeholder `addi t1, x0, 2; beq a2, t1, stage2`
+  PushU32(trap, 0U);
+
+  // Stage 0:
+  PushU32(trap, EncodeAddi(1, 0, 12));                                   // a2 = 1
+  EmitLoadU32Addr(trap, 5,
+                  static_cast<uint32_t>((kSubPageAddr >> 2) | 0x1ULL));  // tz=1 -> 16B NAPOT
+  PushU32(trap, EncodeCsrrw(0, prism::csr::kPmpaddr0, 5));
+  EmitLoadU32Addr(trap, 5, static_cast<uint32_t>(kSubPageAddr));
+  PushU32(trap, EncodeCsrrw(0, prism::csr::kMepc, 5));
+  PushU32(trap, EncodeMret());
+
+  // Stage 1:
+  const size_t stage1_off = trap.size();
+  PushU32(trap, EncodeAddi(2, 0, 12));                     // a2 = 2
+  PushU32(trap, EncodeCsrrs(18, prism::csr::kMcause, 0));  // s2 = mcause
+  PushU32(trap, EncodeCsrrs(19, prism::csr::kMtval, 0));   // s3 = mtval
+  // Set `pmpaddr1 = kSelfLockVictim >> 2`, and prepare `t0 = (L | NA4) << 8 | Entry0_cfg`.
+  EmitLoadU32Addr(trap, 6, static_cast<uint32_t>(kSelfLockVictim >> 2));
+  PushU32(trap, EncodeCsrrw(0, static_cast<uint16_t>(prism::csr::kPmpaddr0 + 1U), 6));
+  const uint32_t lock_cfg =
+      static_cast<uint32_t>(prism::csr::kPmpModeNapot | prism::csr::kPmpR | prism::csr::kPmpX) |
+      (static_cast<uint32_t>(prism::csr::kPmpL | prism::csr::kPmpModeNa4) << 8);
+  EmitLoadU32Addr(trap, 5, lock_cfg);  // t0 = lock_cfg
+  EmitLoadU32Addr(trap, 6, static_cast<uint32_t>(kSelfLockAddr));
+  PushU32(trap, EncodeJalr(0, 6, 0));  // jr t1 -> `0x8000'3000`
+
+  // Stage 2:
+  const size_t stage2_off = trap.size();
+  PushU32(trap, EncodeCsrrs(21, prism::csr::kMcause, 0));  // s5 = mcause
+  PushU32(trap, EncodeCsrrs(22, prism::csr::kMtval, 0));   // s6 = mtval
+  EmitLoadU32Addr(trap, 5, static_cast<uint32_t>(kTohostAddr));
+  PushU32(trap, EncodeAddi(1, 0, 6));
+  PushU32(trap, EncodeSd(0, 6, 5));  // *tohost = 1 (pass)
+  PushU32(trap, EncodeJal(0, 0));    // halt spin
+
+  // Patch stage dispatch branches.
+  auto patch_u32 = [&](size_t off, uint32_t inst) {
+    std::memcpy(trap.data() + off, &inst, sizeof(inst));
+  };
+  patch_u32(b_stage1_idx, EncodeAddi(1, 0, 6));
+  patch_u32(b_stage1_idx + 4U,
+            EncodeBeq(static_cast<int32_t>(stage1_off - (b_stage1_idx + 4U)), 6, 12));
+  patch_u32(b_stage2_idx, EncodeAddi(2, 0, 6));
+  patch_u32(b_stage2_idx + 4U,
+            EncodeBeq(static_cast<int32_t>(stage2_off - (b_stage2_idx + 4U)), 6, 12));
+  write_at(kTrapHandlerAddr, trap);
+
+  TempElfFile elf_file("pmp_subpage_exec");
+  WriteRv64Elf(elf_file.path, kDramBase, kDramBase, kTohostAddr, image);
+
+  for (const auto mode : SupportedExecModes()) {
+    MachineConfig cfg;
+    cfg.kernel_path = elf_file.path.string();
+    cfg.ram_mb = 4;
+    cfg.exec_mode = mode;
+    cfg.enable_htif = true;
+    cfg.enable_stdin = false;
+    cfg.max_insns = 10000;
+
+    auto machine_res = Machine::Create(cfg);
+    ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
+    Machine& machine = *machine_res.Value();
+    const auto run_res = machine.Run();
+    ASSERT_TRUE(run_res.IsOk()) << run_res.GetStatus().Message();
+    EXPECT_EQ(run_res.Value(), 0);
+
+    // `0x8000'2000` executed 4 times during warmup + 1 time after narrowing Entry 0 == 5.
+    // `0x8000'2010` executed 4 times during warmup and 0 times after narrowing == 4.
+    EXPECT_EQ(machine.Cpu().gpr[8], 5ULL);
+    EXPECT_EQ(machine.Cpu().gpr[9], 4ULL);
+    EXPECT_EQ(machine.Cpu().gpr[18],
+              static_cast<uint64_t>(prism::ExceptionCode::INSTRUCTION_ACCESS_FAULT));
+    EXPECT_EQ(machine.Cpu().gpr[19], kSubPageTarget);
+
+    // Mid-page `csrw pmpcfg0` at `0x8000'3000` immediately blocked `0x8000'3004`.
+    EXPECT_EQ(machine.Cpu().gpr[20], 0ULL);
+    EXPECT_EQ(machine.Cpu().gpr[21],
+              static_cast<uint64_t>(prism::ExceptionCode::INSTRUCTION_ACCESS_FAULT));
+    EXPECT_EQ(machine.Cpu().gpr[22], kSelfLockVictim);
+  }
+}
+
 }  // namespace

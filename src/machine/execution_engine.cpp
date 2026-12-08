@@ -372,7 +372,7 @@ class JitExecutionEngine final : public ExecutionEngine {
       return static_cast<CachedTb*>(nullptr);
     }
 
-    const TranslateResult tr = hart.mmu.Translate(hart.cpu, hart.csrs, pc, AccessType::FETCH);
+    const TranslateResult tr = hart.mmu.Translate(hart.cpu, hart.csrs, pc, AccessType::FETCH, 2U);
     if (!tr.ok) {
       DeliverTrapToHart(hart, tr.fault, opts_.trace_trap, opts_.logger.get());
       return static_cast<CachedTb*>(nullptr);
@@ -403,7 +403,7 @@ class JitExecutionEngine final : public ExecutionEngine {
         }
         if ((lo16 & 0x3ULL) == 0x3ULL) {
           const TranslateResult tr2 =
-              hart.mmu.Translate(hart.cpu, hart.csrs, pc + 2ULL, AccessType::FETCH);
+              hart.mmu.Translate(hart.cpu, hart.csrs, pc + 2ULL, AccessType::FETCH, 2U);
           if (!tr2.ok) {
             DeliverTrapToHart(hart, tr2.fault, opts_.trace_trap, opts_.logger.get());
             return false;
@@ -427,6 +427,20 @@ class JitExecutionEngine final : public ExecutionEngine {
       if (!mark_and_check_straddle()) {
         return static_cast<CachedTb*>(nullptr);
       }
+    }
+
+    // Sub-page PMP execute boundary: if a PMP boundary splits this 4 KiB code
+    // page (or the second page of a `0xFFE` straddle), execute a single
+    // instruction via the IR interpreter (which validates every 2-byte parcel
+    // via `FetchNoTrap`) without caching or chaining TBs.
+    const bool pmp_exec_uniform =
+        hart.csrs.CheckPmpPageUniform(tr.paddr, hart.cpu.priv, csr::kPmpX) &&
+        (!straddle_paddr2.has_value() ||
+         hart.csrs.CheckPmpPageUniform(*straddle_paddr2, hart.cpu.priv, csr::kPmpX));
+    if (!pmp_exec_uniform) {
+      hart.cpu.pc = pc;
+      RunIrInterpBlock(hart, opts_, breakpoints, /*max_insns_override=*/1U);
+      return static_cast<CachedTb*>(nullptr);
     }
 
     const bool has_bps = (breakpoints != nullptr && !breakpoints->empty());
@@ -779,7 +793,7 @@ class SharedJitExecutionEngine final : public ExecutionEngine {
       }
       (void)SyncSharedFlushGen();
 
-      const TranslateResult tr = hart.mmu.Translate(hart.cpu, hart.csrs, pc, AccessType::FETCH);
+      const TranslateResult tr = hart.mmu.Translate(hart.cpu, hart.csrs, pc, AccessType::FETCH, 2U);
       if (!tr.ok) {
         DeliverTrapToHart(hart, tr.fault, opts_.trace_trap, opts_.logger.get());
         return static_cast<CachedTb*>(nullptr);
@@ -811,7 +825,7 @@ class SharedJitExecutionEngine final : public ExecutionEngine {
         }
         if ((lo16 & 0x3ULL) == 0x3ULL) {
           const TranslateResult tr2 =
-              hart.mmu.Translate(hart.cpu, hart.csrs, pc + 2ULL, AccessType::FETCH);
+              hart.mmu.Translate(hart.cpu, hart.csrs, pc + 2ULL, AccessType::FETCH, 2U);
           if (!tr2.ok) {
             DeliverTrapToHart(hart, tr2.fault, opts_.trace_trap, opts_.logger.get());
             return static_cast<CachedTb*>(nullptr);
@@ -827,6 +841,19 @@ class SharedJitExecutionEngine final : public ExecutionEngine {
             callbacks_.mark_code_page(hart, *straddle_paddr2);
           }
         }
+      }
+
+      // Sub-page PMP execute boundary: never look up or insert into the shared
+      // TB store (PMP is per-hart and `SAME_PAGE` chains assume uniform page
+      // execute rights). Fall back to single-instruction IR interpretation.
+      const bool pmp_exec_uniform =
+          hart.csrs.CheckPmpPageUniform(tr.paddr, hart.cpu.priv, csr::kPmpX) &&
+          (!straddle_paddr2.has_value() ||
+           hart.csrs.CheckPmpPageUniform(*straddle_paddr2, hart.cpu.priv, csr::kPmpX));
+      if (!pmp_exec_uniform) {
+        hart.cpu.pc = pc;
+        RunIrInterpBlock(hart, opts_, breakpoints, /*max_insns_override=*/1U);
+        return static_cast<CachedTb*>(nullptr);
       }
 
       // Capture `(FlushGen, SmcWriteSeq)` BEFORE inspecting guest bytes or
