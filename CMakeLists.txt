@@ -399,6 +399,9 @@ add_executable(prism_unit_tests
   tests/unit/test_translators.cpp
   tests/unit/test_virtio_fs.cpp
 )
+target_include_directories(prism_unit_tests PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/tests
+)
 target_link_libraries(prism_unit_tests PRIVATE
   prism_machine
   prism_debug

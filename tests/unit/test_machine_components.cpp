@@ -20,6 +20,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "common/wait_helpers.hpp"
 #include "core/cpu_state.hpp"
 #include "core/csr.hpp"
 #include "core/isa_config.hpp"
@@ -530,10 +531,8 @@ TEST(MachineComponentsTest, IoEventLoopThreadSafeReentrantAndCrossThreadRemove) 
 
   const char byte = 'X';
   ASSERT_EQ(::write(p1[1], &byte, 1), 1);
-  for (int i = 0; i < 100 && !reentrant_done.load(std::memory_order_acquire); ++i) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-  }
-  EXPECT_TRUE(reentrant_done.load(std::memory_order_acquire));
+  EXPECT_TRUE(
+      prism::test::WaitUntil([&]() { return reentrant_done.load(std::memory_order_acquire); }));
 
   // 2. Cross-thread `RemoveFd` must block until an in-flight callback finishes.
   std::atomic<bool> cb_entered{false};
@@ -549,9 +548,7 @@ TEST(MachineComponentsTest, IoEventLoopThreadSafeReentrantAndCrossThreadRemove) 
       });
 
   ASSERT_EQ(::write(p2[1], &byte, 1), 1);
-  while (!cb_entered.load(std::memory_order_acquire)) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  }
+  ASSERT_TRUE(prism::test::WaitUntil([&]() { return cb_entered.load(std::memory_order_acquire); }));
 
   // `RemoveFd` returns strictly AFTER `cb_finished` becomes true.
   loop.RemoveFd(barrier_wid);
@@ -587,10 +584,7 @@ TEST(MachineComponentsTest, IoEventLoopPostRunsTasksOnLoopThreadAndWakesPoll) {
     loop.Post([&]() { done.store(true, std::memory_order_release); });
   });
 
-  for (int i = 0; i < 100 && !done.load(std::memory_order_acquire); ++i) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-  }
-  EXPECT_TRUE(done.load(std::memory_order_acquire));
+  EXPECT_TRUE(prism::test::WaitUntil([&]() { return done.load(std::memory_order_acquire); }));
   EXPECT_NE(worker_tid, std::thread::id{});
   EXPECT_NE(worker_tid, caller_tid);
 
@@ -1064,17 +1058,13 @@ TEST(VirtBoardAsyncIoTest, CrossDeviceBackpressureDoesNotStallSiblingDevice) {
   blk_dev.Write(prism::VirtioMmioDevice::kRegQueueNotify, 4U, 0U);
   fs_dev.Write(prism::VirtioMmioDevice::kRegQueueNotify, 4U, prism::VirtioFsBackend::kQueueRequest);
 
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
   uint16_t blk_used = 0U;
   uint16_t fs_used = 0U;
-  while (std::chrono::steady_clock::now() < deadline) {
+  ASSERT_TRUE(prism::test::WaitUntil([&]() {
     std::memcpy(&blk_used, bus.DramHostPtr(kBlkUsed + 2ULL, 2U), 2U);
     std::memcpy(&fs_used, bus.DramHostPtr(kFsUsed + 2ULL, 2U), 2U);
-    if (blk_used == kN && fs_used == kN) {
-      break;
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  }
+    return blk_used == kN && fs_used == kN;
+  }));
 
   EXPECT_EQ(blk_used, kN);
   EXPECT_EQ(fs_used, kN);

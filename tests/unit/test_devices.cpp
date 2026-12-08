@@ -18,6 +18,7 @@
 #include <thread>
 #include <vector>
 
+#include "common/wait_helpers.hpp"
 #include "core/types.hpp"
 #include "devices/async_io_pool.hpp"
 #include "devices/clint.hpp"
@@ -1865,15 +1866,8 @@ TEST(VirtioBlkAsyncTest, ConcurrentReadWriteFlushBarrierSmcAndPersistence) {
   SetupVirtioV2Queue(blk, 64U, kDescPaddr, kAvailPaddr, kUsedPaddr);
 
   auto wait_used_idx = [&](uint16_t expected) -> bool {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (std::chrono::steady_clock::now() < deadline) {
-      const uint16_t cur = ReadDramU16(bus, kUsedPaddr + 2ULL);
-      if (cur == expected) {
-        return true;
-      }
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    return false;
+    return prism::test::WaitUntil(
+        [&]() { return ReadDramU16(bus, kUsedPaddr + 2ULL) == expected; });
   };
 
   // 1. Submit 16 concurrent sector writes followed immediately by a `FLUSH`
@@ -2005,11 +1999,8 @@ TEST(VirtioBlkAsyncTest, BackpressureRedrainWithTinyQueueDepth) {
   WriteDramU16(bus, kAvailPaddr + 2ULL, kCount);
   blk.Write(VirtioMmioDevice::kRegQueueNotify, 4, 0ULL);
 
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-  while (ReadDramU16(bus, kUsedPaddr + 2ULL) < kCount &&
-         std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  }
+  ASSERT_TRUE(
+      prism::test::WaitUntil([&]() { return ReadDramU16(bus, kUsedPaddr + 2ULL) >= kCount; }));
 
   ASSERT_EQ(ReadDramU16(bus, kUsedPaddr + 2ULL), kCount);
   for (uint16_t i = 0U; i < kCount; ++i) {
@@ -2088,10 +2079,7 @@ TEST(VirtioBlkAsyncTest, ResetUnderLoadDropsStaleCompletionsWithoutDeadlock) {
   WriteDramU16(bus, kAvailPaddr + 2ULL, 1U);
   blk.Write(VirtioMmioDevice::kRegQueueNotify, 4, 0ULL);
 
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-  while (ReadDramU16(bus, kUsedPaddr + 2ULL) < 1U && std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  }
+  ASSERT_TRUE(prism::test::WaitUntil([&]() { return ReadDramU16(bus, kUsedPaddr + 2ULL) >= 1U; }));
 
   ASSERT_EQ(ReadDramU16(bus, kUsedPaddr + 2ULL), 1U);
   EXPECT_EQ(ReadDramU8(bus, kStatusBase), kVirtioBlkSOk);

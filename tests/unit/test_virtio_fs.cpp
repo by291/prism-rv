@@ -33,6 +33,7 @@
 
 #include <gtest/gtest.h>
 
+#include "common/wait_helpers.hpp"
 #include "devices/async_io_pool.hpp"
 #include "devices/plic.hpp"
 #include "devices/virtio_fs.hpp"
@@ -1104,16 +1105,11 @@ TEST(VirtioFsTest, AsyncConcurrentRequestsBackpressureAndResetUnderLoad) {
   dev.Write(VirtioMmioDevice::kRegStatus, 4U, VirtioMmioDevice::kStatusDriverOk);
 
   auto wait_used = [&](uint64_t used_pa, uint16_t target) -> bool {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (std::chrono::steady_clock::now() < deadline) {
+    return prism::test::WaitUntil([&]() {
       uint16_t cur = 0U;
       std::memcpy(&cur, bus.DramHostPtr(used_pa + 2ULL, 2U), 2U);
-      if (cur == target) {
-        return true;
-      }
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    return false;
+      return cur == target;
+    });
   };
 
   // Batch 6 LOOKUP requests in one `QueueNotify` on the 1-slot bounded pool.

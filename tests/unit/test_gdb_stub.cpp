@@ -24,6 +24,7 @@
 #include <gtest/gtest.h>
 #include <elfio/elfio.hpp>
 
+#include "common/wait_helpers.hpp"
 #include "core/cpu_state.hpp"
 #include "core/csr.hpp"
 #include "core/isa_config.hpp"
@@ -547,26 +548,18 @@ TEST(GdbStubTest, TcpLoopbackHandlesNoAckCtrlCAndReconnect) {
   EXPECT_EQ(a1, prism::GdbAction::CONTINUE);
   EXPECT_TRUE(stub->HasClient());
 
-  // Send async Ctrl-C (`0x03`) and verify `PollRunning()` detects it immediately.
+  // Send async Ctrl-C (`0x03`) and verify `PollRunning()` detects it promptly.
   const uint8_t ctrl_c = 0x03U;
   ASSERT_EQ(::send(c1, &ctrl_c, 1, 0), 1);
 
-  bool interrupted = false;
-  for (int i = 0; i < 100 && !interrupted; ++i) {
-    interrupted = stub->PollRunning();
-    if (!interrupted) {
-      ::usleep(1000);
-    }
-  }
-  EXPECT_TRUE(interrupted);
+  EXPECT_TRUE(prism::test::WaitUntil([&]() { return stub->PollRunning(); }));
 
   // Drop client 1 abruptly and verify a second client can reconnect cleanly.
   ::close(c1);
-  for (int i = 0; i < 100 && stub->HasClient(); ++i) {
+  EXPECT_TRUE(prism::test::WaitUntil([&]() {
     (void)stub->PollRunning();
-    ::usleep(1000);
-  }
-  EXPECT_FALSE(stub->HasClient());
+    return !stub->HasClient();
+  }));
 
   const int c2 = connect_client(stub->BoundPort());
   ASSERT_GE(c2, 0);
@@ -745,7 +738,8 @@ class TestRspClient {
 
   bool SendPacket(std::string_view payload) { return SendRaw(EncodePacket(payload)); }
 
-  bool RecvPacket(std::string& out_payload, int timeout_ms = 2000) {
+  // Generous 5-second default timeout preserves reliability under TSan/ASan runs.
+  bool RecvPacket(std::string& out_payload, int timeout_ms = 5000) {
     for (;;) {
       while (const auto ev = parser_.PopEvent()) {
         if (ev->kind == RspEventKind::PACKET) {
@@ -768,7 +762,7 @@ class TestRspClient {
     }
   }
 
-  bool Exchange(std::string_view payload, std::string& out_reply, int timeout_ms = 2000) {
+  bool Exchange(std::string_view payload, std::string& out_reply, int timeout_ms = 5000) {
     return SendPacket(payload) && RecvPacket(out_reply, timeout_ms);
   }
 
@@ -930,7 +924,7 @@ TEST_P(GdbMachineTest, CtrlCInterruptsWfiAndSpinLoopAndKillExits) {
 
   // 1. Continue into `WFI` loop, wait briefly, interrupt with `Ctrl-C` (`0x03`).
   ASSERT_TRUE(client.SendPacket("c"));
-  ::usleep(20000);
+  prism::test::SleepMs(20);
   ASSERT_TRUE(client.SendRaw("\x03"));
   ASSERT_TRUE(client.RecvPacket(reply));
   EXPECT_EQ(reply, "S02");
@@ -939,7 +933,7 @@ TEST_P(GdbMachineTest, CtrlCInterruptsWfiAndSpinLoopAndKillExits) {
   ASSERT_TRUE(client.Exchange("P20=" + EncodeRegLe64(kEntry + 8ULL), reply));
   EXPECT_EQ(reply, "OK");
   ASSERT_TRUE(client.SendPacket("c"));
-  ::usleep(20000);
+  prism::test::SleepMs(20);
   ASSERT_TRUE(client.SendRaw("\x03"));
   ASSERT_TRUE(client.RecvPacket(reply));
   EXPECT_EQ(reply, "S02");
@@ -1103,7 +1097,7 @@ TEST_P(GdbMachineTest, SmpCtrlCInterruptsWfiAndSpinningHartsAndAbruptDisconnectC
   std::thread runner([&]() { run_res = machine->Run(); });
 
   // Wait briefly so Hart 0 enters WFI and Hart 1 spins before late-attaching.
-  ::usleep(15000);
+  prism::test::SleepMs(15);
 
   {
     TestRspClient client1(port);
@@ -1117,7 +1111,7 @@ TEST_P(GdbMachineTest, SmpCtrlCInterruptsWfiAndSpinningHartsAndAbruptDisconnectC
 
     // Resume, let both harts run, then send async Ctrl-C (`0x03`).
     ASSERT_TRUE(client1.SendRaw(EncodePacket("c")));
-    ::usleep(15000);
+    prism::test::SleepMs(15);
     ASSERT_TRUE(client1.SendRaw(std::string("\x03", 1)));
     ASSERT_TRUE(client1.RecvPacket(reply));
     EXPECT_EQ(reply, "T02thread:01;");
@@ -1130,7 +1124,8 @@ TEST_P(GdbMachineTest, SmpCtrlCInterruptsWfiAndSpinningHartsAndAbruptDisconnectC
     // Let client1's destructor close the socket abruptly mid-run.
   }
 
-  ::usleep(20000);
+  // Allow the emulator's async poll loop to observe EOF and clear stale breakpoints.
+  prism::test::SleepMs(20);
 
   // Reconnect a second client, verify `client1`'s stale breakpoint on Hart 1
   // was cleared (continuing does not hit `0x80000010`), and terminate via `k`.
@@ -1144,7 +1139,7 @@ TEST_P(GdbMachineTest, SmpCtrlCInterruptsWfiAndSpinningHartsAndAbruptDisconnectC
     EXPECT_EQ(reply, "T02thread:01;");
 
     ASSERT_TRUE(client2.SendRaw(EncodePacket("c")));
-    ::usleep(15000);
+    prism::test::SleepMs(15);
     ASSERT_TRUE(client2.SendRaw(std::string("\x03", 1)));
     ASSERT_TRUE(client2.RecvPacket(reply));
     EXPECT_EQ(reply, "T02thread:01;");
@@ -1422,7 +1417,8 @@ TEST_P(GdbMachineTest, SmpSecondaryHartWatchpointLrScReservationAndAbruptDisconn
     ASSERT_TRUE(client1.SendRaw(EncodePacket("c")));
   }
 
-  ::usleep(20000);
+  // Allow the emulator to detect EOF and clear `client1`'s watchpoints before reconnect.
+  prism::test::SleepMs(20);
 
   // 3. Reconnect `client2`: verify stale watchpoint from `client1` was cleared
   //    (continuing for 15ms and sending Ctrl-C returns `T02thread:01;` without
@@ -1437,7 +1433,7 @@ TEST_P(GdbMachineTest, SmpSecondaryHartWatchpointLrScReservationAndAbruptDisconn
     EXPECT_EQ(reply, "T02thread:01;");
 
     ASSERT_TRUE(client2.SendRaw(EncodePacket("c")));
-    ::usleep(15000);
+    prism::test::SleepMs(15);
     ASSERT_TRUE(client2.SendRaw(std::string("\x03", 1)));
     ASSERT_TRUE(client2.RecvPacket(reply));
     EXPECT_EQ(reply, "T02thread:01;");
@@ -1501,7 +1497,7 @@ TEST(GdbMachineReviewFixesTest, WarmedJumpCacheEvictedOnIndirectTargetBreakpoint
   std::string reply;
   ASSERT_TRUE(client.Exchange("QStartNoAckMode", reply));
   ASSERT_TRUE(client.SendPacket("c"));
-  ::usleep(20000);  // Warm JumpCache on `+24` over thousands of iterations.
+  prism::test::SleepMs(20);  // Warm JumpCache on `+24` over thousands of iterations.
   ASSERT_TRUE(client.SendRaw("\x03"));
   ASSERT_TRUE(client.RecvPacket(reply));
   EXPECT_EQ(reply, "S02");
@@ -1543,7 +1539,7 @@ TEST(GdbMachineReviewFixesTest, NowaitLateAttachWakesWfiWithoutUnsolicitedStop) 
   prism::Result<int> run_res = 1;
   std::thread runner([&]() { run_res = machine->Run(); });
 
-  ::usleep(20000);  // Let guest settle inside `HandleWfiIdle()`.
+  prism::test::SleepMs(20);  // Let guest settle inside `HandleWfiIdle()`.
 
   TestRspClient client(port);
   ASSERT_TRUE(client.Connected());
@@ -1629,7 +1625,7 @@ TEST(GdbMachineReviewFixesTest, GdbWriteFrmInvalidFlushesVaddrCacheAndTrapsDynam
   // Run the `fadd.d` loop under valid `frm = 0` so the TB at `+20` is compiled
   // and cached in `TbCache::vaddr_slots_` with `frm_invalid == 0`.
   ASSERT_TRUE(client.SendPacket("c"));
-  ::usleep(20000);
+  prism::test::SleepMs(20);
   ASSERT_TRUE(client.SendRaw("\x03"));
   ASSERT_TRUE(client.RecvPacket(reply));
   EXPECT_EQ(reply, "S02");
