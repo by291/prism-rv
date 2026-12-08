@@ -8,6 +8,7 @@
 #include <type_traits>
 #include <vector>
 
+#include "common/wait_helpers.hpp"
 #include "core/cpu_state.hpp"
 #include "core/isa_config.hpp"
 #include "core/stats.hpp"
@@ -445,6 +446,21 @@ TEST(DisassemblerTest, RepeatedAndMultiThreadedReuseProducesIdenticalOutput) {
   for (size_t t = 0; t < kNumThreads; ++t) {
     EXPECT_TRUE(thread_ok[t]) << "Worker thread " << t << " observed mismatched disassembly";
   }
+}
+
+TEST(WaitHelpersTest, WaitUntilAndAtomicLoadU16AcquireHandleNullAndUnaligned) {
+  // 1. `WaitUntil` returns immediately when already satisfied and returns false on timeout.
+  EXPECT_TRUE(prism::test::WaitUntil([]() { return true; }, std::chrono::milliseconds(50)));
+  EXPECT_FALSE(prism::test::WaitUntil([]() { return false; }, std::chrono::milliseconds(5),
+                                      std::chrono::milliseconds(1)));
+
+  // 2. `AtomicLoadU16Acquire` handles nullptr safely without crashing.
+  EXPECT_EQ(prism::test::AtomicLoadU16Acquire(nullptr), 0U);
+
+  // 3. Both 2-byte aligned and odd-aligned buffers decode identical little-endian values cleanly.
+  alignas(4) std::array<uint8_t, 4> buf{0x34U, 0x12U, 0x78U, 0x56U};
+  EXPECT_EQ(prism::test::AtomicLoadU16Acquire(buf.data()), 0x1234U);
+  EXPECT_EQ(prism::test::AtomicLoadU16Acquire(buf.data() + 1U), 0x7812U);
 }
 
 }  // namespace

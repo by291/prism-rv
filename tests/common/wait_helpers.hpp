@@ -19,6 +19,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <thread>
 
 namespace prism::test {
@@ -29,12 +30,25 @@ inline constexpr std::chrono::milliseconds kDefaultWaitTimeout{5000};
 // Default probe cadence between predicate checks inside `WaitUntil`.
 inline constexpr std::chrono::milliseconds kDefaultPollInterval{1};
 
-// Atomically loads a 2-byte aligned VirtIO ring index from guest DRAM with
-// acquire semantics, pairing with `VirtioMmioDevice`'s release `atomic_ref`
-// store on `used->idx` so TSan observes the happens-before edge cleanly.
+// Atomically loads a VirtIO ring index from guest DRAM with acquire semantics,
+// pairing with `VirtioMmioDevice`'s release `atomic_ref` store on `used->idx`
+// so TSan observes the happens-before edge cleanly. Returns `0` for `nullptr`
+// and falls back to `memcpy` + acquire fence if the address is misaligned.
 [[nodiscard]] inline uint16_t AtomicLoadU16Acquire(uint8_t* dram_ptr) noexcept {
-  return std::atomic_ref<uint16_t>(*reinterpret_cast<uint16_t*>(dram_ptr))
-      .load(std::memory_order_acquire);
+  if (dram_ptr == nullptr) {
+    return 0U;
+  }
+
+  const auto addr = reinterpret_cast<std::uintptr_t>(dram_ptr);
+  if ((addr % std::atomic_ref<uint16_t>::required_alignment) == 0U) {
+    return std::atomic_ref<uint16_t>(*reinterpret_cast<uint16_t*>(dram_ptr))
+        .load(std::memory_order_acquire);
+  }
+
+  uint16_t val = 0U;
+  std::memcpy(&val, dram_ptr, sizeof(val));
+  std::atomic_thread_fence(std::memory_order_acquire);
+  return val;
 }
 
 // Repeatedly invokes `pred()` until it returns `true` or `timeout` elapses on
