@@ -64,10 +64,21 @@ const IrRuntimeHooks& SharedIrRuntimeHooks() {
   return kHooks;
 }
 
-// Translates and executes one flat-IR block on `hart`, delivering any pending
-// synchronous trap immediately via `DeliverTrapToHart`.
-void RunIrInterpBlock(HartContext& hart, const ExecutionOptions& opts,
+// Translates and executes one flat-IR block on `hart`, checking any armed
+// `Sdtrig` `execute=1` trigger BEFORE fetching/translating `pc` (RISC-V
+// Privileged Spec Table 3.7 priority) and delivering any pending architectural
+// trap via `DeliverTrapToHart`. Returns `true` if a host GDB watchpoint stopped
+// the block (leaving `hart.env.gdb_watch_hit == true` without delivering a
+// guest trap).
+bool RunIrInterpBlock(HartContext& hart, const ExecutionOptions& opts,
                       const std::unordered_set<Addr>* breakpoints, uint32_t max_insns_override) {
+  Addr trigger_tval = 0;
+  if (hart.csrs.MatchExecTrigger(hart.cpu.pc, hart.cpu.priv, trigger_tval)) {
+    DeliverTrapToHart(hart, TrapCause::Exception(ExceptionCode::BREAKPOINT, trigger_tval),
+                      opts.trace_trap, opts.logger.get());
+    return false;
+  }
+
   const auto* active_bps =
       (breakpoints != nullptr && !breakpoints->empty()) ? breakpoints : nullptr;
   const IrBlock block = hart.translator.TranslateBlock(hart.cpu, hart.csrs, hart.mmu, hart.cpu.pc,
@@ -85,11 +96,21 @@ void RunIrInterpBlock(HartContext& hart, const ExecutionOptions& opts,
   RunIrBlock(block, hart.cpu, SharedIrRuntimeHooks());
 
   if (hart.cpu.trap_pending) {
+    if (hart.env.gdb_watch_hit) {
+      // Host GDB watchpoint fired pre-access: clear `trap_pending` cleanly and
+      // return control to the debugger without raising a guest trap.
+      hart.cpu.trap_pending = false;
+      hart.cpu.pending_trap = {};
+      return true;
+    }
+
     const TrapCause trap = hart.cpu.pending_trap;
     hart.cpu.trap_pending = false;
     hart.cpu.pending_trap = {};
     DeliverTrapToHart(hart, trap, opts.trace_trap, opts.logger.get());
   }
+
+  return false;
 }
 
 // Reference flat-IR interpreter execution engine (`--exec ir-interp`).
@@ -99,15 +120,20 @@ class IrInterpExecutionEngine final : public ExecutionEngine {
 
   Result<SliceOutcome> RunSlice(HartContext& hart, uint64_t /*slice_budget*/,
                                 const std::unordered_set<Addr>* breakpoints) override {
-    RunIrInterpBlock(hart, opts_, breakpoints, /*max_insns_override=*/0U);
+    // When an `Sdtrig` `execute=1` trigger covers the current 4 KiB page on
+    // this hart, single-step instructions so every PC on the page is checked
+    // against `MatchExecTrigger` before executing.
+    const uint32_t max_insns = hart.csrs.HasExecTriggerOnPage(hart.cpu.pc, hart.cpu.priv) ? 1U : 0U;
+    const bool hit_watch = RunIrInterpBlock(hart, opts_, breakpoints, max_insns);
     return SliceOutcome{
         .hit_breakpoint = false,
+        .hit_watchpoint = hit_watch,
         .max_expected_insns = hart.translator.MaxTbInsns(),
     };
   }
 
   void StepOne(HartContext& hart, const std::unordered_set<Addr>* breakpoints) override {
-    RunIrInterpBlock(hart, opts_, breakpoints, /*max_insns_override=*/1U);
+    (void)RunIrInterpBlock(hart, opts_, breakpoints, /*max_insns_override=*/1U);
   }
 
   void InvalidatePhysPage(HartContext& /*hart*/, Addr /*page_base*/) override {}
@@ -158,6 +184,7 @@ class JitExecutionEngine final : public ExecutionEngine {
 
     const bool has_bps = (breakpoints != nullptr && !breakpoints->empty());
     bool hit_bp = false;
+    bool hit_watch = false;
     CachedTb* next_tb = nullptr;
 
     for (uint32_t hop = 0; hop < kMaxJitHopsPerSlice; ++hop) {
@@ -179,6 +206,27 @@ class JitExecutionEngine final : public ExecutionEngine {
       if (has_bps && breakpoints->contains(hart.cpu.pc)) {
         hit_bp = true;
         break;
+      }
+
+      // Page-scoped single-step fallback for active `Sdtrig` `execute=1`
+      // triggers: guarantees exact pre-fetch Breakpoint Exception matching
+      // (including NAPOT ranges) without polluting `TbCache` or `JumpCache`.
+      if (hart.csrs.HasExecTriggerOnPage(hart.cpu.pc, hart.cpu.priv)) {
+        next_tb = nullptr;
+        const uint64_t instret_before = hart.cpu.instret;
+        if (RunIrInterpBlock(hart, opts_, breakpoints, /*max_insns_override=*/1U)) {
+          hit_watch = true;
+          break;
+        }
+        if (hart.cpu.instret == instret_before || hart.env.wfi_requested) {
+          // A synchronous trap (including `Sdtrig` Breakpoint) or `WFI` fired.
+          break;
+        }
+        --hart.cpu.exec_budget;
+        if (hart.cpu.exec_budget <= 0) {
+          break;
+        }
+        continue;
       }
 
       CachedTb* tb = next_tb;
@@ -211,6 +259,13 @@ class JitExecutionEngine final : public ExecutionEngine {
       }
 
       if (hart.cpu.trap_pending) {
+        if (hart.env.gdb_watch_hit) {
+          hart.cpu.trap_pending = false;
+          hart.cpu.pending_trap = {};
+          hit_watch = true;
+          break;
+        }
+
         const TrapCause trap = hart.cpu.pending_trap;
         hart.cpu.trap_pending = false;
         hart.cpu.pending_trap = {};
@@ -232,6 +287,12 @@ class JitExecutionEngine final : public ExecutionEngine {
           // return cleanly to the dispatcher so the breakpoint fires before execution.
           hit_bp = true;
           break;
+        }
+
+        if (hart.csrs.HasExecTriggerOnPage(hart.cpu.next_pc, hart.cpu.priv)) {
+          // Never compile or direct-chain into an `Sdtrig` execute-trigger page;
+          // loop back so the page-scoped single-step path handles `next_pc`.
+          continue;
         }
 
         void* const exit_slot = reinterpret_cast<void*>(hart.cpu.exit_slot_addr);
@@ -312,6 +373,11 @@ class JitExecutionEngine final : public ExecutionEngine {
           break;
         }
 
+        if (hart.csrs.HasExecTriggerOnPage(hart.cpu.pc, hart.cpu.priv)) {
+          // Do not install an `Sdtrig` execute-trigger page into `JumpCache`.
+          continue;
+        }
+
         auto target_res = ResolveTb(hart, hart.cpu.pc, breakpoints);
         if (!target_res.IsOk()) {
           return target_res.GetStatus();
@@ -338,12 +404,13 @@ class JitExecutionEngine final : public ExecutionEngine {
     // before the target TB's entry budget-expired check fires.
     return SliceOutcome{
         .hit_breakpoint = hit_bp,
+        .hit_watchpoint = hit_watch,
         .max_expected_insns = slice_budget + hart.translator.MaxTbInsns(),
     };
   }
 
   void StepOne(HartContext& hart, const std::unordered_set<Addr>* breakpoints) override {
-    RunIrInterpBlock(hart, opts_, breakpoints, /*max_insns_override=*/1U);
+    (void)RunIrInterpBlock(hart, opts_, breakpoints, /*max_insns_override=*/1U);
   }
 
   void InvalidatePhysPage(HartContext& /*hart*/, Addr page_base) override {
@@ -555,6 +622,7 @@ class SharedJitExecutionEngine final : public ExecutionEngine {
 
     const bool has_bps = (breakpoints != nullptr && !breakpoints->empty());
     bool hit_bp = false;
+    bool hit_watch = false;
     CachedTb* next_tb = nullptr;
 
     for (uint32_t hop = 0; hop < kMaxJitHopsPerSlice; ++hop) {
@@ -580,6 +648,26 @@ class SharedJitExecutionEngine final : public ExecutionEngine {
       if (has_bps && breakpoints->contains(hart.cpu.pc)) {
         hit_bp = true;
         break;
+      }
+
+      // Per-hart page-scoped single-step fallback for `Sdtrig` `execute=1`
+      // triggers: isolates this hart cleanly without polluting or flushing the
+      // machine-wide `SharedTbStore` used by sibling harts.
+      if (hart.csrs.HasExecTriggerOnPage(hart.cpu.pc, hart.cpu.priv)) {
+        next_tb = nullptr;
+        const uint64_t instret_before = hart.cpu.instret;
+        if (RunIrInterpBlock(hart, opts_, breakpoints, /*max_insns_override=*/1U)) {
+          hit_watch = true;
+          break;
+        }
+        if (hart.cpu.instret == instret_before || hart.env.wfi_requested) {
+          break;
+        }
+        --hart.cpu.exec_budget;
+        if (hart.cpu.exec_budget <= 0) {
+          break;
+        }
+        continue;
       }
 
       if (next_tb != nullptr && next_tb->IsInvalidated()) {
@@ -616,6 +704,13 @@ class SharedJitExecutionEngine final : public ExecutionEngine {
       }
 
       if (hart.cpu.trap_pending) {
+        if (hart.env.gdb_watch_hit) {
+          hart.cpu.trap_pending = false;
+          hart.cpu.pending_trap = {};
+          hit_watch = true;
+          break;
+        }
+
         const TrapCause trap = hart.cpu.pending_trap;
         hart.cpu.trap_pending = false;
         hart.cpu.pending_trap = {};
@@ -633,6 +728,10 @@ class SharedJitExecutionEngine final : public ExecutionEngine {
         if (has_bps && breakpoints->contains(hart.cpu.next_pc)) {
           hit_bp = true;
           break;
+        }
+
+        if (hart.csrs.HasExecTriggerOnPage(hart.cpu.next_pc, hart.cpu.priv)) {
+          continue;
         }
 
         void* const exit_slot = reinterpret_cast<void*>(hart.cpu.exit_slot_addr);
@@ -702,6 +801,9 @@ class SharedJitExecutionEngine final : public ExecutionEngine {
           hit_bp = true;
           break;
         }
+        if (hart.csrs.HasExecTriggerOnPage(hart.cpu.pc, hart.cpu.priv)) {
+          continue;
+        }
 
         auto target_res = ResolveTb(hart, hart.cpu.pc, breakpoints);
         if (!target_res.IsOk()) {
@@ -725,12 +827,13 @@ class SharedJitExecutionEngine final : public ExecutionEngine {
 
     return SliceOutcome{
         .hit_breakpoint = hit_bp,
+        .hit_watchpoint = hit_watch,
         .max_expected_insns = slice_budget + hart.translator.MaxTbInsns(),
     };
   }
 
   void StepOne(HartContext& hart, const std::unordered_set<Addr>* breakpoints) override {
-    RunIrInterpBlock(hart, opts_, breakpoints, /*max_insns_override=*/1U);
+    (void)RunIrInterpBlock(hart, opts_, breakpoints, /*max_insns_override=*/1U);
   }
 
   void InvalidatePhysPage(HartContext& /*hart*/, Addr /*page_base*/) override {

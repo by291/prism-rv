@@ -25,8 +25,10 @@
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <vector>
 
 #include "core/types.hpp"
+#include "core/watchpoint.hpp"
 
 namespace prism {
 
@@ -57,6 +59,13 @@ struct RuntimeEnv {
   // the initiating hart zeros its own `CpuState::exec_budget` without TLS globals.
   const std::atomic<bool>* stop_requested = nullptr;
   bool wfi_requested = false;
+
+  // Read-only pointer to active host GDB watchpoints (mutated strictly at global
+  // safepoints) plus per-hart pre-access watchpoint hit handoff fields.
+  const std::vector<Watchpoint>* gdb_watchpoints = nullptr;
+  bool suppress_gdb_watchpoints_once = false;
+  bool gdb_watch_hit = false;
+  WatchpointHit gdb_watch_info{};
 };
 
 // Unified C-ABI signature shared by every runtime helper callable from both

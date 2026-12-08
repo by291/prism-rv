@@ -906,4 +906,141 @@ TEST(SmpTest, SharedTinyCodeCacheSafepointFlushWfiAndSmcStress) {
   }
 }
 
+TEST(SmpTest, SdtrigPerHartIsolationAcrossSharedCodeAndDataPages) {
+  if (!prism::HostHasJitBackend()) {
+    GTEST_SKIP() << "Host JIT backend not yet implemented for this architecture";
+  }
+
+  // Verify that under `--smp 2` with `SharedTbStore`, Hart 1 arming per-hart
+  // `Sdtrig` execute + store triggers on shared code/data pages traps ONLY on
+  // Hart 1 while Hart 0 executes the exact same shared pages 64 times with zero traps.
+  constexpr uint64_t kSharedFnPage = 0x8000'3000ULL;
+  constexpr uint64_t kSharedDataPage = 0x8000'4000ULL;
+  constexpr uint64_t kTrapPage = 0x8000'5000ULL;
+
+  auto encode_or = [](uint8_t rs2, uint8_t rs1, uint8_t rd) -> uint32_t {
+    return (uint32_t{rs2 & 0x1FU} << 20) | (uint32_t{rs1 & 0x1FU} << 15) | (6U << 12) |
+           (uint32_t{rd & 0x1FU} << 7) | 0x33U;
+  };
+  auto encode_slli = [](uint32_t shamt, uint8_t rs1, uint8_t rd) -> uint32_t {
+    return ((shamt & 0x3FU) << 20) | (uint32_t{rs1 & 0x1FU} << 15) | (1U << 12) |
+           (uint32_t{rd & 0x1FU} << 7) | 0x13U;
+  };
+  auto encode_csrrsi = [](uint8_t rd, uint16_t csr, uint8_t zimm) -> uint32_t {
+    return (uint32_t{csr} << 20) | (uint32_t{zimm & 0x1FU} << 15) | (6U << 12) |
+           (uint32_t{rd & 0x1FU} << 7) | 0x73U;
+  };
+  auto encode_jalr = [](int32_t imm12, uint8_t rs1, uint8_t rd) -> uint32_t {
+    return ((static_cast<uint32_t>(imm12) & 0xFFFU) << 20) | (uint32_t{rs1 & 0x1FU} << 15) |
+           (uint32_t{rd & 0x1FU} << 7) | 0x67U;
+  };
+  auto emit_mcontrol6 = [&](std::vector<uint32_t>& out, uint8_t dst, uint8_t tmp, uint32_t lo) {
+    out.push_back(EncodeAddi(6, 0, dst));
+    out.push_back(encode_slli(60, dst, dst));
+    out.push_back(EncodeAddi(static_cast<int32_t>(lo), 0, tmp));
+    out.push_back(encode_or(tmp, dst, dst));
+  };
+
+  // Shared helper at `kSharedFnPage`:
+  //   +0: addi s2, s2, 1     (execute trigger armed here ONLY on Hart 1)
+  //   +4: sd   s2, 0(s3)     (store trigger armed at `kSharedDataPage` ONLY on Hart 1)
+  //   +8: ret
+  const std::vector<uint32_t> shared_fn = {
+      EncodeAddi(1, 18, 18),
+      EncodeSd(0, 18, 19),
+      encode_jalr(0, 1, 0),
+  };
+
+  // Per-hart trap handler at `kTrapPage`: increment `s4` (x20), advance `mepc += 4`, `mret`.
+  const std::vector<uint32_t> trap_fn = {
+      EncodeAddi(1, 20, 20), EncodeCsrrs(5, prism::csr::kMepc, 0),
+      EncodeAddi(4, 5, 5),   EncodeCsrrw(0, prism::csr::kMepc, 5),
+      0x3020'0073U,  // mret
+  };
+
+  std::vector<uint32_t> main_code;
+  EmitLoadAddr32(main_code, 8, static_cast<uint32_t>(kDataBase));
+  EmitLoadAddr32(main_code, 17, static_cast<uint32_t>(kSharedFnPage));
+  EmitLoadAddr32(main_code, 19, static_cast<uint32_t>(kSharedDataPage));
+  EmitLoadAddr32(main_code, 5, static_cast<uint32_t>(kTrapPage));
+  main_code.push_back(EncodeCsrrw(0, prism::csr::kMtvec, 5));
+  main_code.push_back(encode_csrrsi(0, prism::csr::kMstatus, 8U));  // MIE = 1 on both harts
+  main_code.push_back(EncodeCsrrs(9, prism::csr::kMhartid, 0));
+
+  const size_t bne_hart1_idx = main_code.size();
+  main_code.push_back(0);  // Patched below: `bne s1, x0, hart1_entry`
+
+  // Hart 0: run `shared_fn` 64 times with no triggers armed, wait for Hart 1 done, poweroff.
+  main_code.push_back(EncodeAddi(64, 0, 21));
+  const size_t h0_loop_idx = main_code.size();
+  main_code.push_back(encode_jalr(0, 17, 1));
+  main_code.push_back(EncodeAddi(-1, 21, 21));
+  main_code.push_back(EncodeBne(static_cast<int32_t>((h0_loop_idx - main_code.size()) * 4), 0, 21));
+
+  // Wait for Hart 1 (`kDataBase + 0` == 1).
+  const size_t wait_h1_idx = main_code.size();
+  main_code.push_back(EncodeLd(0, 8, 22));
+  main_code.push_back(EncodeBeq(static_cast<int32_t>((wait_h1_idx - main_code.size()) * 4), 0, 22));
+  main_code.push_back(EncodeSd(8, 20, 8));   // hart0 trap count -> kDataBase + 8
+  main_code.push_back(EncodeSd(16, 18, 8));  // hart0 exec count -> kDataBase + 16
+  EmitSifivePoweroffPass(main_code, 30, 31);
+
+  // Hart 1: arm Trigger 0 (`execute=1` at `kSharedFnPage`) and Trigger 1 (`store=1` at
+  // `kSharedDataPage`), call `shared_fn` once -> must take 2 Breakpoint traps!
+  const size_t hart1_entry_idx = main_code.size();
+  main_code.push_back(EncodeCsrrw(0, prism::csr::kTselect, 0));
+  main_code.push_back(EncodeCsrrw(0, prism::csr::kTdata2, 17));
+  emit_mcontrol6(main_code, 5, 6,
+                 static_cast<uint32_t>(prism::csr::kMcontrol6M | prism::csr::kMcontrol6Execute));
+  main_code.push_back(EncodeCsrrw(0, prism::csr::kTdata1, 5));
+
+  main_code.push_back(EncodeAddi(1, 0, 5));
+  main_code.push_back(EncodeCsrrw(0, prism::csr::kTselect, 5));
+  main_code.push_back(EncodeCsrrw(0, prism::csr::kTdata2, 19));
+  emit_mcontrol6(main_code, 5, 6,
+                 static_cast<uint32_t>(prism::csr::kMcontrol6M | prism::csr::kMcontrol6Store));
+  main_code.push_back(EncodeCsrrw(0, prism::csr::kTdata1, 5));
+
+  main_code.push_back(encode_jalr(0, 17, 1));
+  main_code.push_back(EncodeSd(24, 20, 8));  // hart1 trap count -> kDataBase + 24
+  main_code.push_back(EncodeSd(32, 18, 8));  // hart1 exec count -> kDataBase + 32 (must be 0!)
+  main_code.push_back(EncodeAddi(1, 0, 5));
+  main_code.push_back(EncodeAmo(0x00U, true, true, 5, 8, 3U, 0));  // hart1_done = 1
+  main_code.push_back(EncodeWfi());
+  main_code.push_back(EncodeJal(-4, 0));
+
+  main_code[bne_hart1_idx] =
+      EncodeBne(static_cast<int32_t>((hart1_entry_idx - bne_hart1_idx) * 4), 0, 9);
+
+  TempElfFile elf("smp_sdtrig_isolation", kCodeBase,
+                  {{kCodeBase, main_code}, {kSharedFnPage, shared_fn}, {kTrapPage, trap_fn}});
+
+  MachineConfig cfg{};
+  cfg.kernel_path = elf.Path();
+  cfg.ram_mb = 4;
+  cfg.num_harts = 2;
+  cfg.exec_mode = MachineConfig::ExecMode::JIT;
+  cfg.enable_stdin = false;
+
+  auto machine_res = Machine::Create(cfg);
+  ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
+  auto machine = std::move(machine_res).Value();
+  const auto rc = machine->Run();
+  ASSERT_TRUE(rc.IsOk()) << rc.GetStatus().Message();
+  EXPECT_EQ(rc.Value(), 0);
+
+  uint64_t h0_traps = 99;
+  uint64_t h0_execs = 0;
+  uint64_t h1_traps = 0;
+  uint64_t h1_execs = 99;
+  ASSERT_TRUE(machine->Bus().ReadPhys(kDataBase + 8ULL, 8, h0_traps));
+  ASSERT_TRUE(machine->Bus().ReadPhys(kDataBase + 16ULL, 8, h0_execs));
+  ASSERT_TRUE(machine->Bus().ReadPhys(kDataBase + 24ULL, 8, h1_traps));
+  ASSERT_TRUE(machine->Bus().ReadPhys(kDataBase + 32ULL, 8, h1_execs));
+  EXPECT_EQ(h0_traps, 0ULL);
+  EXPECT_EQ(h0_execs, 64ULL);
+  EXPECT_EQ(h1_traps, 2ULL);
+  EXPECT_EQ(h1_execs, 0ULL);
+}
+
 }  // namespace

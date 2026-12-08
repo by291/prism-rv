@@ -1615,4 +1615,227 @@ TEST(MachineElfTest, PmpSubPageExecAndMidPageCsrwRevocationInIrInterpAndJit) {
   }
 }
 
+TEST(MachineElfTest, SdtrigExecLoadStoreAmoCboZeroAndMedelegInIrAndJit) {
+  constexpr uint64_t kTohostAddr = kDramBase + 0x1000ULL;
+  constexpr uint64_t kExecPage = kDramBase + 0x2000ULL;
+  constexpr uint64_t kDataPage = kDramBase + 0x3000ULL;
+  constexpr uint64_t kMTrapAddr = kDramBase + 0x4000ULL;
+  constexpr uint64_t kSTrapAddr = kDramBase + 0x5000ULL;
+  constexpr uint64_t kSCodeAddr = kDramBase + 0x6000ULL;
+
+  auto encode_or = [](RegIdx rs2, RegIdx rs1, RegIdx rd) -> uint32_t {
+    return (uint32_t{rs2 & 0x1FU} << 20) | (uint32_t{rs1 & 0x1FU} << 15) | (6U << 12) |
+           (uint32_t{rd & 0x1FU} << 7) | 0x33U;
+  };
+  auto encode_ld = [](int32_t imm12, RegIdx rs1, RegIdx rd) -> uint32_t {
+    return EncodeI(imm12, rs1, 3U, rd, 0x03U);
+  };
+  auto encode_cbo_zero = [](RegIdx rs1) -> uint32_t {
+    return (0x004U << 20) | (uint32_t{rs1 & 0x1FU} << 15) | (2U << 12) | 0x0FU;
+  };
+  auto encode_amoadd_d = [](RegIdx rs2, RegIdx rs1, RegIdx rd) -> uint32_t {
+    return (uint32_t{rs2 & 0x1FU} << 20) | (uint32_t{rs1 & 0x1FU} << 15) | (3U << 12) |
+           (uint32_t{rd & 0x1FU} << 7) | 0x2FU;
+  };
+  auto emit_mcontrol6 = [&](std::vector<uint8_t>& out, RegIdx dst, RegIdx tmp, uint32_t lo_bits) {
+    PushU32(out, EncodeAddi(6, 0, dst));
+    PushU32(out, EncodeSlli(60, dst, dst));
+    PushU32(out, EncodeAddi(static_cast<int32_t>(lo_bits), 0, tmp));
+    PushU32(out, encode_or(tmp, dst, dst));
+  };
+
+  std::vector<uint8_t> image(0x7000, 0);
+  auto write_at = [&](uint64_t addr, const std::vector<uint8_t>& bytes) {
+    const size_t off = static_cast<size_t>(addr - kDramBase);
+    ASSERT_LE(off + bytes.size(), image.size());
+    std::memcpy(image.data() + off, bytes.data(), bytes.size());
+  };
+
+  // Helper code at `kExecPage` (`0x8000'2000`):
+  //   +0: addi s0, s0, 1
+  //   +4: addi s0, s0, 1
+  //   +8: addi s1, s1, 1  <-- execute trigger armed here (`0x8000'2008`)
+  //   +12: ret
+  {
+    std::vector<uint8_t> exec_fn;
+    PushU32(exec_fn, EncodeAddi(1, 8, 8));
+    PushU32(exec_fn, EncodeAddi(1, 8, 8));
+    PushU32(exec_fn, EncodeAddi(1, 9, 9));
+    PushU32(exec_fn, EncodeJalr(0, 1, 0));
+    write_at(kExecPage, exec_fn);
+  }
+
+  // M-mode trap handler at `kMTrapAddr` (`0x8000'4000`):
+  //   Increments trap counter `s10` (x26), records `mcause` -> `s2` (x18),
+  //   `mtval` -> `s3` (x19), `mepc` -> `s4` (x20), advances `mepc += 4` to skip
+  //   the trapped instruction, and returns via `mret` (re-enabling `MIE = MPIE`).
+  {
+    std::vector<uint8_t> mtrap;
+    PushU32(mtrap, EncodeAddi(1, 26, 26));
+    PushU32(mtrap, EncodeCsrrs(18, prism::csr::kMcause, 0));
+    PushU32(mtrap, EncodeCsrrs(19, prism::csr::kMtval, 0));
+    PushU32(mtrap, EncodeCsrrs(20, prism::csr::kMepc, 0));
+    PushU32(mtrap, EncodeAddi(4, 20, 5));
+    PushU32(mtrap, EncodeCsrrw(0, prism::csr::kMepc, 5));
+    PushU32(mtrap, EncodeMret());
+    write_at(kMTrapAddr, mtrap);
+  }
+
+  // S-mode trap handler at `kSTrapAddr` (`0x8000'5000`):
+  //   Records `scause` -> `s5` (x21), `stval` -> `s6` (x22), increments `s11` (x27),
+  //   writes `tohost = 1` to finish cleanly.
+  {
+    std::vector<uint8_t> strap;
+    PushU32(strap, EncodeAddi(1, 27, 27));
+    PushU32(strap, EncodeCsrrs(21, prism::csr::kScause, 0));
+    PushU32(strap, EncodeCsrrs(22, prism::csr::kStval, 0));
+    EmitLoadU32Addr(strap, 5, static_cast<uint32_t>(kTohostAddr));
+    PushU32(strap, EncodeAddi(1, 0, 6));
+    PushU32(strap, EncodeSd(0, 6, 5));
+    PushU32(strap, EncodeJal(0, 0));
+    write_at(kSTrapAddr, strap);
+  }
+
+  // S-mode entry at `kSCodeAddr` (`0x8000'6000`):
+  //   Store `0x55` into `kDataPage + 0x40` (armed S-mode store trigger -> `kSTrapAddr`).
+  {
+    std::vector<uint8_t> scode;
+    EmitLoadU32Addr(scode, 5, static_cast<uint32_t>(kDataPage + 0x40ULL));
+    PushU32(scode, EncodeAddi(0x55, 0, 6));
+    PushU32(scode, EncodeSd(0, 6, 5));
+    PushU32(scode, EncodeJal(0, 0));
+    write_at(kSCodeAddr, scode);
+  }
+
+  // Main M-mode program at `kDramBase`:
+  std::vector<uint8_t> main_code;
+  EmitLoadU32Addr(main_code, 5, static_cast<uint32_t>(kMTrapAddr));
+  PushU32(main_code, EncodeCsrrw(0, prism::csr::kMtvec, 5));
+
+  // Warm `kExecPage` TB and `kDataPage` SoftTLB (`read_tag` + `write_tag`) first.
+  EmitLoadU32Addr(main_code, 10, static_cast<uint32_t>(kDataPage));
+  PushU32(main_code, EncodeAddi(0x111, 0, 11));
+  PushU32(main_code, EncodeSd(0, 11, 10));  // *[kDataPage] = 0x111
+  PushU32(main_code, encode_ld(0, 10, 12));
+  EmitLoadU32Addr(main_code, 13, static_cast<uint32_t>(kExecPage));
+  PushU32(main_code, EncodeJalr(0, 13, 1));  // Warmup call: s0=2, s1=1
+
+  // Stage 1: Arm Trigger 0 (`execute=1, m=1, exact`) at `kExecPage + 8`.
+  PushU32(main_code, EncodeCsrrw(0, prism::csr::kTselect, 0));
+  EmitLoadU32Addr(main_code, 5, static_cast<uint32_t>(kExecPage + 8ULL));
+  PushU32(main_code, EncodeCsrrw(0, prism::csr::kTdata2, 5));
+  emit_mcontrol6(main_code, 5, 6,
+                 static_cast<uint32_t>(prism::csr::kMcontrol6M | prism::csr::kMcontrol6Execute));
+  PushU32(main_code, EncodeCsrrw(0, prism::csr::kTdata1, 5));
+
+  // With `MIE == 0`, native `action=0` trigger is suppressed -> `s1` increments to 2!
+  PushU32(main_code, EncodeJalr(0, 13, 1));
+
+  // Enable `mstatus.MIE = 1` -> next call traps BEFORE `kExecPage + 8` (`s1` stays 2!).
+  PushU32(main_code, EncodeCsrrsi(0, prism::csr::kMstatus, 8U));
+  PushU32(main_code, EncodeJalr(0, 13, 1));
+  PushU32(main_code, EncodeCsrrs(23, prism::csr::kTdata1, 0));  // s7 = tdata1 (hit0 == 1)
+
+  // Disarm Trigger 0.
+  PushU32(main_code, EncodeCsrrw(0, prism::csr::kTdata1, 0));
+
+  // Stage 2: Arm Trigger 1 NAPOT store trigger `[kDataPage..kDataPage+7]` (`tdata2 = kDataPage |
+  // 3`).
+  PushU32(main_code, EncodeAddi(1, 0, 5));
+  PushU32(main_code, EncodeCsrrw(0, prism::csr::kTselect, 5));
+  EmitLoadU32Addr(main_code, 5, static_cast<uint32_t>(kDataPage | 3ULL));
+  PushU32(main_code, EncodeCsrrw(0, prism::csr::kTdata2, 5));
+  emit_mcontrol6(main_code, 5, 6,
+                 static_cast<uint32_t>(prism::csr::kMcontrol6MatchNapot | prism::csr::kMcontrol6M |
+                                       prism::csr::kMcontrol6Store));
+  PushU32(main_code, EncodeCsrrw(0, prism::csr::kTdata1, 5));
+
+  // 2a: Store `0x222` to `kDataPage` -> traps pre-commit (memory stays `0x111`).
+  PushU32(main_code, EncodeAddi(0x222, 0, 14));
+  PushU32(main_code, EncodeSd(0, 14, 10));
+
+  // 2b: `cbo.zero` on `kDataPage` -> traps pre-commit (memory stays `0x111`).
+  PushU32(main_code, encode_cbo_zero(10));
+
+  // 2c: Switch Trigger 1 to `load=1` and run `amoadd.d` -> traps pre-commit (memory stays `0x111`).
+  emit_mcontrol6(main_code, 5, 6,
+                 static_cast<uint32_t>(prism::csr::kMcontrol6MatchNapot | prism::csr::kMcontrol6M |
+                                       prism::csr::kMcontrol6Load));
+  PushU32(main_code, EncodeCsrrw(0, prism::csr::kTdata1, 5));
+  PushU32(main_code, encode_amoadd_d(14, 10, 15));
+
+  // Disarm Trigger 1.
+  PushU32(main_code, EncodeCsrrw(0, prism::csr::kTdata1, 0));
+
+  // Stage 3: Delegate `BREAKPOINT` (`medeleg[3] = 1`), arm Trigger 2 for S-mode
+  // store at `kDataPage + 0x40`, configure PMP catch-all RWX for S-mode, and `mret`
+  // into S-mode with `SIE = 1`.
+  PushU32(main_code, EncodeAddi(8, 0, 5));
+  PushU32(main_code, EncodeCsrrw(0, prism::csr::kMedeleg, 5));
+  EmitLoadU32Addr(main_code, 5, static_cast<uint32_t>(kSTrapAddr));
+  PushU32(main_code, EncodeCsrrw(0, prism::csr::kStvec, 5));
+
+  PushU32(main_code, EncodeAddi(2, 0, 5));
+  PushU32(main_code, EncodeCsrrw(0, prism::csr::kTselect, 5));
+  EmitLoadU32Addr(main_code, 5, static_cast<uint32_t>(kDataPage + 0x40ULL));
+  PushU32(main_code, EncodeCsrrw(0, prism::csr::kTdata2, 5));
+  emit_mcontrol6(main_code, 5, 6,
+                 static_cast<uint32_t>(prism::csr::kMcontrol6S | prism::csr::kMcontrol6Store));
+  PushU32(main_code, EncodeCsrrw(0, prism::csr::kTdata1, 5));
+
+  // `mstatus = (MPP=S << 11) | SIE(2)`, `mepc = kSCodeAddr`, `mret`.
+  PushU32(main_code, EncodeAddi(1, 0, 5));
+  PushU32(main_code, EncodeSlli(11, 5, 5));
+  PushU32(main_code, EncodeAddi(2, 5, 5));
+  PushU32(main_code, EncodeCsrrw(0, prism::csr::kMstatus, 5));
+  EmitLoadU32Addr(main_code, 5, static_cast<uint32_t>(kSCodeAddr));
+  PushU32(main_code, EncodeCsrrw(0, prism::csr::kMepc, 5));
+  PushU32(main_code, EncodeMret());
+  write_at(kDramBase, main_code);
+
+  TempElfFile elf_file("sdtrig_e2e");
+  WriteRv64Elf(elf_file.path, kDramBase, kDramBase, kTohostAddr, image);
+
+  for (const auto mode : SupportedExecModes()) {
+    MachineConfig cfg;
+    cfg.kernel_path = elf_file.path.string();
+    cfg.ram_mb = 4;
+    cfg.exec_mode = mode;
+    cfg.enable_htif = true;
+    cfg.enable_stdin = false;
+    cfg.max_insns = 20000;
+
+    auto machine_res = Machine::Create(cfg);
+    ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
+    Machine& machine = *machine_res.Value();
+    const auto run_res = machine.Run();
+    ASSERT_TRUE(run_res.IsOk()) << run_res.GetStatus().Message();
+    EXPECT_EQ(run_res.Value(), 0);
+
+    // Stage 1: `kExecPage + 0/+4` ran 3 times (`s0 == 6`), while `kExecPage + 8`
+    // ran twice (warmup + MIE=0) and trapped before executing on the MIE=1 call (`s1 == 2`).
+    EXPECT_EQ(machine.Cpu().gpr[8], 6ULL);
+    EXPECT_EQ(machine.Cpu().gpr[9], 2ULL);
+    EXPECT_NE(machine.Cpu().gpr[23] & prism::csr::kMcontrol6Hit0, 0ULL);
+
+    // Stage 1 + Stage 2 produced 4 M-mode Breakpoint traps: exec, sd, cbo.zero, amoadd.d.
+    EXPECT_EQ(machine.Cpu().gpr[26], 4ULL);
+    EXPECT_EQ(machine.Cpu().gpr[18], static_cast<uint64_t>(prism::ExceptionCode::BREAKPOINT));
+    EXPECT_EQ(machine.Cpu().gpr[19], kDataPage);
+
+    // None of the trapped writes/cbo.zero/amoadd.d modified `kDataPage`.
+    uint64_t data_val = 0;
+    ASSERT_TRUE(machine.Bus().ReadPhys(kDataPage, 8, data_val));
+    EXPECT_EQ(data_val, 0x111ULL);
+
+    // Stage 3 delegated directly to S-mode `stvec` without modifying `kDataPage + 0x40`.
+    EXPECT_EQ(machine.Cpu().gpr[27], 1ULL);
+    EXPECT_EQ(machine.Cpu().gpr[21], static_cast<uint64_t>(prism::ExceptionCode::BREAKPOINT));
+    EXPECT_EQ(machine.Cpu().gpr[22], kDataPage + 0x40ULL);
+    uint64_t sdata_val = 0;
+    ASSERT_TRUE(machine.Bus().ReadPhys(kDataPage + 0x40ULL, 8, sdata_val));
+    EXPECT_EQ(sdata_val, 0ULL);
+  }
+}
+
 }  // namespace

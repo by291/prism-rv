@@ -564,6 +564,21 @@ bool Mmu::WritePhysBytes(uint64_t paddr, size_t len, const uint8_t* src) {
   return true;
 }
 
+bool Mmu::IsPageWatchedForData(const CsrBank& csrs, uint64_t vaddr, PrivMode eff_priv,
+                               bool is_write) const noexcept {
+  const Addr page_vaddr = vaddr & ~kPageMask;
+  if (csrs.HasDataTriggerOnPage(page_vaddr, eff_priv, is_write)) {
+    return true;
+  }
+
+  if (gdb_watchpoints_ != nullptr && !gdb_watchpoints_->empty() &&
+      WatchpointsCoverPage(*gdb_watchpoints_, page_vaddr, is_write)) {
+    return true;
+  }
+
+  return false;
+}
+
 bool Mmu::ReadSinglePageSliceCore(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr,
                                   size_t len, AccessType type, uint8_t* dst, TrapCause& fault_out,
                                   CpuState* mutable_cpu) {
@@ -614,10 +629,12 @@ bool Mmu::ReadSinglePageSliceCore(const CpuState& cpu, const CsrBank& csrs, uint
   }
 
   // Install into the 4 KiB SoftTLB only when PMP permissions are uniform
-  // across the entire 4 KiB physical page; sub-page PMP regions skip SoftTLB
-  // installation and continue taking this exact slow path.
+  // across the entire 4 KiB physical page AND (for loads) no active `Sdtrig`
+  // data trigger or host GDB read/access watchpoint covers this virtual page.
   const PrivMode eff_priv = ResolveEffectivePriv(cpu, csrs, type);
-  if (use_tlb && csrs.CheckPmpPageUniform(res.paddr, eff_priv, PmpPermFor(type))) {
+  const bool data_watched =
+      (type == AccessType::LOAD) && IsPageWatchedForData(csrs, vaddr, eff_priv, /*is_write=*/false);
+  if (use_tlb && !data_watched && csrs.CheckPmpPageUniform(res.paddr, eff_priv, PmpPermFor(type))) {
     if (uint8_t* page_host = bus_.DramHostPtr(res.paddr & ~kPageMask, kPageSize)) {
       if (type == AccessType::FETCH) {
         tlb_.InstallExec(vaddr, page_host);
@@ -855,7 +872,8 @@ bool Mmu::StoreTranslatedPhys(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr
 
   const bool use_tlb = SyncTlbContext(cpu, csrs, AccessType::STORE);
   const PrivMode eff_priv = ResolveEffectivePriv(cpu, csrs, AccessType::STORE);
-  const bool can_install_tlb = csrs.CheckPmpPageUniform(paddr, eff_priv, csr::kPmpW);
+  const bool can_install_tlb = !IsPageWatchedForData(csrs, vaddr, eff_priv, /*is_write=*/true) &&
+                               csrs.CheckPmpPageUniform(paddr, eff_priv, csr::kPmpW);
   HandleStoreTlbAndSmc(vaddr, paddr, use_tlb, can_install_tlb, /*is_napot=*/false);
   return true;
 }
@@ -909,7 +927,8 @@ bool Mmu::Store(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size
       return false;
     }
 
-    const bool can_install_tlb = csrs.CheckPmpPageUniform(res.paddr, eff_priv, csr::kPmpW);
+    const bool can_install_tlb = !IsPageWatchedForData(csrs, vaddr, eff_priv, /*is_write=*/true) &&
+                                 csrs.CheckPmpPageUniform(res.paddr, eff_priv, csr::kPmpW);
     HandleStoreTlbAndSmc(vaddr, res.paddr, use_tlb, can_install_tlb, is_napot);
     if (phys_out != nullptr) {
       phys_out->paddr1 = res.paddr;
@@ -982,8 +1001,10 @@ bool Mmu::Store(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size
     return false;
   }
 
-  const bool can_install_1 = csrs.CheckPmpPageUniform(walk1.translate.paddr, eff_priv, csr::kPmpW);
-  const bool can_install_2 = csrs.CheckPmpPageUniform(walk2.translate.paddr, eff_priv, csr::kPmpW);
+  const bool can_install_1 = !IsPageWatchedForData(csrs, vaddr, eff_priv, /*is_write=*/true) &&
+                             csrs.CheckPmpPageUniform(walk1.translate.paddr, eff_priv, csr::kPmpW);
+  const bool can_install_2 = !IsPageWatchedForData(csrs, vaddr2, eff_priv, /*is_write=*/true) &&
+                             csrs.CheckPmpPageUniform(walk2.translate.paddr, eff_priv, csr::kPmpW);
   HandleStoreTlbAndSmc(vaddr, walk1.translate.paddr, use_tlb, can_install_1, walk1.is_napot);
   HandleStoreTlbAndSmc(vaddr2, walk2.translate.paddr, use_tlb, can_install_2, walk2.is_napot);
   if (phys_out != nullptr) {
@@ -1038,7 +1059,9 @@ bool Mmu::CboZero(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint64_t* 
   }
 
   std::memset(dram_ptr, 0, csr::kCacheBlockSize);
-  const bool can_install_tlb = csrs.CheckPmpPageUniform(res.paddr, eff_priv, csr::kPmpW);
+  const bool can_install_tlb =
+      !IsPageWatchedForData(csrs, vaddr_base, eff_priv, /*is_write=*/true) &&
+      csrs.CheckPmpPageUniform(res.paddr, eff_priv, csr::kPmpW);
   HandleStoreTlbAndSmc(vaddr_base, res.paddr, use_tlb, can_install_tlb, is_napot);
 
   if (paddr_out != nullptr) {

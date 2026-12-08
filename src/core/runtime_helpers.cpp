@@ -59,6 +59,60 @@ uint64_t RaiseTrap(CpuState* cpu, const TrapCause& trap, uint64_t pc,
   return 0;
 }
 
+// Resolves the effective data-access privilege mode (`mstatus.MPRV`/`MPP` when
+// in M-mode, else `cpu.priv`), matching `Mmu`'s translation privilege rules.
+PrivMode EffectiveDataPriv(const CpuState& cpu, const CsrBank& csrs) noexcept {
+  if (cpu.priv == PrivMode::MACHINE && (csrs.Mstatus() & csr::kMstatusMprv) != 0ULL) {
+    const uint64_t mpp = (csrs.Mstatus() & csr::kMstatusMppMask) >> csr::kMstatusMppShift;
+    if (mpp == 0ULL) {
+      return PrivMode::USER;
+    }
+    if (mpp == 1ULL && csrs.Isa().HasSupervisor()) {
+      return PrivMode::SUPERVISOR;
+    }
+  }
+
+  return cpu.priv;
+}
+
+// Checks host GDB watchpoints (`Z2`/`Z3`/`Z4`) and architectural `Sdtrig` data
+// triggers (`load`/`store`) BEFORE a memory access commits.
+//
+// Priority matches RISC-V Privileged Spec Table 3.7 (Host GDB > Guest `Sdtrig`
+// Load/Store/AMO Address Breakpoint > Address Misaligned > Access/Page Fault):
+//   - On host GDB watchpoint hit: sets `env->gdb_watch_hit` and reuses
+//     `cpu->trap_pending = true` to abort the TB cleanly with exact `pc` and
+//     `instret` while PRESERVING `cpu->reservation_valid` so `sc.w`/`sc.d`
+//     succeeds across GDB's remove-step-reinsert cycle.
+//   - On guest `Sdtrig` hit: raises architectural `ExceptionCode::BREAKPOINT`
+//     (`cause = 3`, `tval = matched_addr`).
+bool CheckDataWatchOrTrigger(CpuState* cpu, RuntimeEnv* env, Addr vaddr, uint64_t len, bool is_read,
+                             bool is_write, Addr pc, uint16_t insns) noexcept {
+  if (!env->suppress_gdb_watchpoints_once && env->gdb_watchpoints != nullptr &&
+      !env->gdb_watchpoints->empty()) {
+    WatchpointHit hit{};
+    if (MatchWatchpoint(*env->gdb_watchpoints, vaddr, len, is_read, is_write, hit)) {
+      env->gdb_watch_hit = true;
+      env->gdb_watch_info = hit;
+      cpu->trap_pending = true;
+      cpu->pending_trap = {};
+      cpu->pc = pc;
+      cpu->instret += insns;
+      return true;
+    }
+  }
+
+  const PrivMode eff_priv = EffectiveDataPriv(*cpu, *env->csrs);
+  Addr matched_tval = 0;
+  if (env->csrs->MatchDataTrigger(vaddr, len, cpu->priv, eff_priv, is_read, is_write,
+                                  matched_tval)) {
+    (void)RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::BREAKPOINT, matched_tval), pc, insns);
+    return true;
+  }
+
+  return false;
+}
+
 void InvalidateReservationIfOverlapping(CpuState& cpu, uint64_t paddr, uint64_t len) noexcept {
   if (!cpu.reservation_valid) {
     return;
@@ -232,8 +286,14 @@ uint64_t HelperLoadSlow(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, ui
     ++env->stats->tlb_misses;
   }
 
+  const uint8_t size = MemWidthBytes(width);
+  if (CheckDataWatchOrTrigger(cpu, env, vaddr, size, /*is_read=*/true, /*is_write=*/false, pc,
+                              insns)) {
+    return 0;
+  }
+
   uint64_t raw = 0;
-  if (!env->mmu->Load(*cpu, *env->csrs, vaddr, MemWidthBytes(width), raw)) {
+  if (!env->mmu->Load(*cpu, *env->csrs, vaddr, size, raw)) {
     return RaiseTrap(cpu, cpu->pending_trap, pc, insns);
   }
 
@@ -258,6 +318,11 @@ uint64_t HelperStoreSlow(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, u
   }
 
   const uint8_t size = MemWidthBytes(width);
+  if (CheckDataWatchOrTrigger(cpu, env, vaddr, size, /*is_read=*/false, /*is_write=*/true, pc,
+                              insns)) {
+    return 0;
+  }
+
   StorePhysInfo phys_info{};
   StorePhysInfo* phys_out = cpu->reservation_valid ? &phys_info : nullptr;
   if (!env->mmu->Store(*cpu, *env->csrs, vaddr, size, val, phys_out)) {
@@ -375,6 +440,11 @@ uint64_t HelperAmo(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
                      insns);
   }
 
+  if (CheckDataWatchOrTrigger(cpu, env, vaddr, size, /*is_read=*/true, /*is_write=*/true, pc,
+                              insns)) {
+    return 0;
+  }
+
   if ((vaddr & (static_cast<uint64_t>(size) - 1ULL)) != 0ULL) {
     return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::STORE_AMO_ADDRESS_MISALIGNED, vaddr),
                      pc, insns);
@@ -489,6 +559,11 @@ uint64_t HelperLr(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t
     return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::LOAD_ACCESS_FAULT, vaddr), pc, insns);
   }
 
+  if (CheckDataWatchOrTrigger(cpu, env, vaddr, size, /*is_read=*/true, /*is_write=*/false, pc,
+                              insns)) {
+    return 0;
+  }
+
   if ((vaddr & (static_cast<uint64_t>(size) - 1ULL)) != 0ULL) {
     return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::LOAD_ADDRESS_MISALIGNED, vaddr), pc,
                      insns);
@@ -549,6 +624,11 @@ uint64_t HelperSc(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t
   if (size != 4U && size != 8U) {
     return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::STORE_AMO_ACCESS_FAULT, vaddr), pc,
                      insns);
+  }
+
+  if (CheckDataWatchOrTrigger(cpu, env, vaddr, size, /*is_read=*/false, /*is_write=*/true, pc,
+                              insns)) {
+    return 0;
   }
 
   if ((vaddr & (static_cast<uint64_t>(size) - 1ULL)) != 0ULL) {
@@ -796,6 +876,11 @@ uint64_t HelperCboZero(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uin
 
   if (env->stats != nullptr) {
     ++env->stats->tlb_misses;
+  }
+
+  if (CheckDataWatchOrTrigger(cpu, env, vaddr & ~csr::kCacheBlockMask, csr::kCacheBlockSize,
+                              /*is_read=*/false, /*is_write=*/true, pc, insns)) {
+    return 0;
   }
 
   uint64_t paddr_base = 0;

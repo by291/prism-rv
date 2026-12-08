@@ -63,6 +63,7 @@ struct ExecutionCallbacks {
 // Summary returned after executing one slice on a hart.
 struct SliceOutcome {
   bool hit_breakpoint = false;
+  bool hit_watchpoint = false;
   uint64_t max_expected_insns = 0;  // Upper bound for CLINT retired-insn accounting.
 };
 

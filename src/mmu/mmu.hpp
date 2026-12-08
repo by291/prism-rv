@@ -40,11 +40,13 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <vector>
 
 #include "core/cpu_state.hpp"
 #include "core/csr.hpp"
 #include "core/trap.hpp"
 #include "core/types.hpp"
+#include "core/watchpoint.hpp"
 #include "mmu/address_space.hpp"
 #include "mmu/soft_tlb.hpp"
 
@@ -150,6 +152,14 @@ class Mmu {
   bool DebugWrite(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, size_t len,
                   const uint8_t* src);
 
+  // Binds an optional read-only host GDB watchpoint list (mutated strictly at
+  // global safepoints). Pages covered by active watchpoints skip `SoftTlb`
+  // `read_tag`/`write_tag` installation while all other pages stay on the fast
+  // path.
+  void SetWatchpoints(const std::vector<Watchpoint>* watchpoints) noexcept {
+    gdb_watchpoints_ = watchpoints;
+  }
+
   // Selects the active `SoftTlb` bank for `(cpu.priv, satp, mstatus.MPRV/MPP,
   // sstatus.SUM/MXR)`, flushes that bank only if its cached `(satp, MXR)`
   // drifted, and updates `cpu.tlb_ptr` (when non-null) without flushing other banks.
@@ -228,9 +238,16 @@ class Mmu {
   void HandleStoreTlbAndSmc(uint64_t vaddr, uint64_t paddr, bool use_tlb, bool can_install_tlb,
                             bool is_napot);
 
+  // Returns `true` when `SoftTlb` must skip installing `read_tag` (`!is_write`)
+  // or `write_tag` (`is_write`) on `vaddr`'s 4 KiB page due to an active guest
+  // `Sdtrig` data trigger or host GDB watchpoint.
+  bool IsPageWatchedForData(const CsrBank& csrs, uint64_t vaddr, PrivMode eff_priv,
+                            bool is_write) const noexcept;
+
   AddressSpace& bus_;
   SoftTlb& tlb_;
   std::function<void(uint64_t paddr)> on_code_page_write_;
+  const std::vector<Watchpoint>* gdb_watchpoints_ = nullptr;
   bool smp_mode_ = false;
   bool has_napot_tlb_entry_ = false;
   std::array<BankContext, SoftTlb::kNumBanks> bank_ctx_{};
