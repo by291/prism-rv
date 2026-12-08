@@ -718,6 +718,72 @@ TEST(MachineComponentsTest, SmpWfiHonorsShortTimerWhenSiblingActive) {
   EXPECT_TRUE(board.ClintDev().MtipPending(1U));
 }
 
+TEST(MachineComponentsTest, SafepointUnlocksActionAndWakesSteppedWfiHart) {
+  const prism::IsaConfig isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+  const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
+
+  prism::VirtBoardConfig bcfg{};
+  bcfg.ram_mb = 4;
+  bcfg.num_harts = 2U;
+  bcfg.isa = isa;
+  auto board_res = prism::VirtBoard::Create(bcfg);
+  ASSERT_TRUE(board_res.IsOk()) << board_res.GetStatus().Message();
+  prism::VirtBoard& board = *board_res.Value();
+
+  HostConsole console(/*enable_stdin=*/false, /*stdin_fd=*/-1);
+  std::vector<std::unique_ptr<prism::HartContext>> harts;
+  harts.push_back(std::make_unique<prism::HartContext>(0U, isa, helpers, board.Bus(), nullptr,
+                                                       /*smp_mode=*/true));
+  harts.push_back(std::make_unique<prism::HartContext>(1U, isa, helpers, board.Bus(), nullptr,
+                                                       /*smp_mode=*/true));
+
+  prism::SmpCoordinator smp(board, isa, harts, console, /*logger=*/nullptr);
+  smp.ResetRunState();
+
+  // Park Hart 1 in a `RunHartLoop`-style WFI loop (`HandleWfiIdle` returns on
+  // periodic 2 ms slices while a sibling is active, looping until `wfi_requested`
+  // is cleared by an IRQ or by GDB stepping / redirecting PC at a safepoint).
+  harts[1]->env.wfi_requested = true;
+  std::atomic<bool> hart1_entered{false};
+  std::atomic<bool> hart1_exited{false};
+  std::thread hart1_thread([&]() {
+    hart1_entered.store(true, std::memory_order_release);
+    while (harts[1]->env.wfi_requested) {
+      smp.CheckSafepoint();
+      if (!harts[1]->env.wfi_requested) {
+        break;
+      }
+      const prism::WfiOutcome out =
+          smp.HandleWfiIdle(*harts[1], /*has_external_wake_sources=*/[]() { return true; });
+      EXPECT_TRUE(out.keep_running);
+    }
+    hart1_exited.store(true, std::memory_order_release);
+    smp.MarkHartExited();
+  });
+
+  while (!hart1_entered.load(std::memory_order_acquire)) {
+    std::this_thread::yield();
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+  // Hart 0 runs a GDB-style safepoint (`wake_wfi_after = true`), mutating Hart 1's
+  // `wfi_requested` safely while Hart 1 is parked. Hart 1 must NOT exit early
+  // during `action()`, and MUST exit promptly once `RunAtSafepoint` completes.
+  bool ran = smp.RunAtSafepoint(
+      [&]() {
+        EXPECT_FALSE(hart1_exited.load(std::memory_order_acquire));
+        harts[1]->env.wfi_requested = false;
+        harts[1]->cpu.pc = prism::virt_map::kDramBase + 0x100ULL;
+      },
+      /*wake_wfi_after=*/true);
+  EXPECT_TRUE(ran);
+
+  hart1_thread.join();
+  EXPECT_TRUE(hart1_exited.load(std::memory_order_acquire));
+  EXPECT_EQ(harts[1]->cpu.pc, prism::virt_map::kDramBase + 0x100ULL);
+  smp.MarkHartExited();
+}
+
 TEST(VirtBoardAsyncIoTest, SharedPoolAttachedAndDrainsCleanlyOnResetAndShutdown) {
   std::string share_dir =
       (std::filesystem::temp_directory_path() / "prism_vb_async_XXXXXX").string();

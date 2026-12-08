@@ -76,6 +76,7 @@ void SmpCoordinator::PrepareForReboot() {
   worker_error_ = Status::Ok();
   sleeping_harts_ = 0;
   hart_next_timer_.fill(std::numeric_limits<uint64_t>::max());
+  wfi_wake_epoch_.store(0ULL, std::memory_order_release);
 
   {
     std::lock_guard<std::mutex> lock(safepoint_mu_);
@@ -272,12 +273,12 @@ void SmpCoordinator::MarkHartExited() {
   safepoint_cv_.notify_all();
 }
 
-bool SmpCoordinator::RunAtSafepoint(const std::function<void()>& action) {
+bool SmpCoordinator::RunAtSafepoint(const std::function<void()>& action, bool wake_wfi_after) {
   std::unique_lock<std::mutex> lock(safepoint_mu_);
 
   if (safepoint_requested_.load(std::memory_order_relaxed)) {
-    // Another hart is already leading a safepoint flush: park as a follower
-    // until the leader completes so we never double-flush.
+    // Another hart is already leading a safepoint flush or GDB pause: park as
+    // a follower until the leader completes so we never double-flush or race.
     ++parked_harts_;
     safepoint_cv_.notify_all();
     safepoint_cv_.wait(lock,
@@ -292,13 +293,28 @@ bool SmpCoordinator::RunAtSafepoint(const std::function<void()>& action) {
   ++parked_harts_;
   safepoint_cv_.wait(lock, [this]() { return parked_harts_ >= total_active_harts_; });
 
+  // Release `safepoint_mu_` while executing `action()` (keeping
+  // `safepoint_requested_ == true` so no parked hart can resume) so long
+  // blocking actions such as `GdbStub::ServeUntilResume()` never stall harts
+  // transitioning from `WFI` into `LeaveWfiSafepoint()`.
   if (action) {
+    lock.unlock();
     action();
+    lock.lock();
   }
 
   safepoint_requested_.store(false, std::memory_order_release);
   --parked_harts_;
   safepoint_cv_.notify_all();
+  lock.unlock();
+
+  // Strictly outside `safepoint_mu_` (never nesting `safepoint_mu_` and
+  // `wake_mu_`), bump `wfi_wake_epoch_` and wake all `WFI` sleepers so any
+  // hart stepped or PC-modified by GDB exits `HandleWfiIdle` in 0 ms.
+  if (wake_wfi_after) {
+    wfi_wake_epoch_.fetch_add(1U, std::memory_order_acq_rel);
+    NotifyWakeAll();
+  }
   return true;
 }
 
@@ -372,6 +388,7 @@ WfiOutcome SmpCoordinator::HandleWfiIdle(HartContext& hart,
   }
 
   const uint64_t mie = hart.csrs.Mie();
+  const uint64_t wake_epoch = wfi_wake_epoch_.load(std::memory_order_acquire);
   Clint& clint = board_.ClintDev();
   const Plic& plic = board_.PlicDev();
 
@@ -380,7 +397,8 @@ WfiOutcome SmpCoordinator::HandleWfiIdle(HartContext& hart,
   };
 
   auto has_enabled_wake = [&]() -> bool {
-    if (ShouldStop()) {
+    if (ShouldStop() || SafepointRequested() ||
+        wfi_wake_epoch_.load(std::memory_order_acquire) != wake_epoch) {
       return true;
     }
     if (extra_wake_ready && extra_wake_ready()) {

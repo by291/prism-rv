@@ -109,14 +109,19 @@ class SmpCoordinator {
   void InvalidateHartCodePage(HartContext& hart, uint64_t page_base);
   void FlushAllHartJit(HartContext& hart);
 
-  // Deadlock-free global safepoint barrier for shared `CodeCache` resets.
-  // `safepoint_mu_` is NEVER nested with `wake_mu_` or `SharedTbStore::mu_`.
+  // Deadlock-free global safepoint barrier for shared `CodeCache` resets and
+  // multi-hart GDB all-stop pauses. `safepoint_mu_` is NEVER nested with
+  // `wake_mu_` or `SharedTbStore::mu_`, and is unlocked while `action()` runs
+  // (with `safepoint_requested_ == true`) so blocking GDB sessions never stall
+  // sibling WFI transitions. Setting `wake_wfi_after = true` bumps
+  // `wfi_wake_epoch_` and calls `NotifyWakeAll()` after releasing the barrier
+  // so GDB-stepped or PC-redirected WFI harts resume immediately.
   bool SafepointRequested() const noexcept {
     return safepoint_requested_.load(std::memory_order_acquire);
   }
   void CheckSafepoint();
   void MarkHartExited();
-  bool RunAtSafepoint(const std::function<void()>& action);
+  bool RunAtSafepoint(const std::function<void()>& action, bool wake_wfi_after = false);
   void RequestSharedFlush();
 
   // Unified single-hart and multi-hart `WFI` idle handler backed by `wake_cv_`.
@@ -148,6 +153,7 @@ class SmpCoordinator {
   std::condition_variable wake_cv_;
   uint32_t sleeping_harts_ = 0;
   std::array<uint64_t, virt_map::kMaxHarts> hart_next_timer_{};
+  std::atomic<uint64_t> wfi_wake_epoch_{0ULL};
 
   std::mutex safepoint_mu_;
   std::condition_variable safepoint_cv_;
