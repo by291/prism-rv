@@ -179,7 +179,7 @@ TEST(FdtBootTest, FdtBuilderHeaderDeduplicationAndErrorHandling) {
   ASSERT_GE(dtb.size(), 56U);
   EXPECT_EQ(ReadBe32(dtb, 0U), 0xD00DFEEDU);  // magic
   EXPECT_EQ(ReadBe32(dtb, 4U), dtb.size());   // totalsize
-  EXPECT_EQ(ReadBe32(dtb, 16U), 40U);         // off_mem_rsvmap (8-byte aligned)
+  EXPECT_EQ(ReadBe32(dtb, 16U), 48U);         // off_mem_rsvmap (16-byte aligned by libfdt)
   EXPECT_EQ(ReadBe32(dtb, 20U), 17U);         // version
   EXPECT_EQ(ReadBe32(dtb, 24U), 16U);         // last_comp_version
   EXPECT_EQ(ReadBe32(dtb, 28U), 0U);          // boot_cpuid_phys
@@ -202,6 +202,88 @@ TEST(FdtBootTest, FdtBuilderHeaderDeduplicationAndErrorHandling) {
   auto underflow_res = underflow.Finish();
   ASSERT_FALSE(underflow_res.IsOk());
   EXPECT_EQ(underflow_res.GetStatus().Code(), ErrorCode::INVALID_ARGUMENT);
+
+  // Duplicate root node, non-empty root name, and property outside a node must all fail cleanly.
+  FdtBuilder dup_root;
+  dup_root.BeginNode("");
+  dup_root.EndNode();
+  dup_root.BeginNode("");
+  dup_root.EndNode();
+  auto dup_root_res = dup_root.Finish();
+  ASSERT_FALSE(dup_root_res.IsOk());
+  EXPECT_EQ(dup_root_res.GetStatus().Code(), ErrorCode::INVALID_ARGUMENT);
+
+  FdtBuilder bad_root_name;
+  bad_root_name.BeginNode("not-root");
+  bad_root_name.EndNode();
+  auto bad_root_res = bad_root_name.Finish();
+  ASSERT_FALSE(bad_root_res.IsOk());
+  EXPECT_EQ(bad_root_res.GetStatus().Code(), ErrorCode::INVALID_ARGUMENT);
+
+  FdtBuilder prop_outside_node;
+  prop_outside_node.PropU32("orphan", 1U);
+  auto orphan_res = prop_outside_node.Finish();
+  ASSERT_FALSE(orphan_res.IsOk());
+  EXPECT_EQ(orphan_res.GetStatus().Code(), ErrorCode::INVALID_ARGUMENT);
+}
+
+TEST(FdtBootTest, FdtBuilderDynamicGrowthExceedingInitialBuffer) {
+  // Exceeds the 4 KiB initial sequential-write staging buffer by >3x so `fdt_resize`
+  // must double the backing buffer at least twice (4 KiB -> 8 KiB -> 16 KiB).
+  constexpr size_t kLargePayloadBytes = 12U * 1024U + 137U;
+  std::vector<uint8_t> large_payload(kLargePayloadBytes);
+  for (size_t i = 0U; i < large_payload.size(); ++i) {
+    large_payload[i] = static_cast<uint8_t>((i * 31U + 7U) & 0xFFU);
+  }
+
+  FdtBuilder b;
+  b.BeginNode("");
+  b.PropU32("#address-cells", 2U);
+  b.PropU32("#size-cells", 2U);
+  b.PropString("model", "prism-growth-test");
+  const std::array<std::string_view, 2> root_compat{"prism,test-a", "prism,test-b"};
+  b.PropStringList("compatible", root_compat);
+  b.PropEmpty("ranges");
+
+  b.BeginNode("blob@0");
+  const std::array<uint64_t, 2> reg_cells{0x8000'0000ULL, 0x0001'0000ULL};
+  b.PropU64Array("reg", reg_cells);
+  const std::array<uint32_t, 3> u32_cells{1U, 2U, 0x1234'5678U};
+  b.PropU32Array("cells", u32_cells);
+  b.PropU64("tag-u64", 0x0123'4567'89AB'CDEFULL);
+  b.PropEmpty("flag");
+  b.PropBytes("empty-bytes", {});
+  b.PropBytes("large-payload", large_payload);
+  b.EndNode();
+
+  b.EndNode();
+
+  // Calling `Finish()` twice on a `const FdtBuilder` must remain non-mutating and idempotent.
+  const FdtBuilder& const_builder = b;
+  auto first_res = const_builder.Finish();
+  ASSERT_TRUE(first_res.IsOk()) << first_res.GetStatus().Message();
+  auto second_res = const_builder.Finish();
+  ASSERT_TRUE(second_res.IsOk()) << second_res.GetStatus().Message();
+
+  const std::vector<uint8_t>& dtb = first_res.Value();
+  EXPECT_EQ(dtb, second_res.Value());
+  ASSERT_GT(dtb.size(), kLargePayloadBytes);
+  EXPECT_EQ(ReadBe32(dtb, 0U), FdtBuilder::kFdtMagic);
+  EXPECT_EQ(ReadBe32(dtb, 4U), dtb.size());
+  EXPECT_EQ(ReadBe32(dtb, 16U), 48U);
+  EXPECT_EQ(ReadBe32(dtb, 20U), FdtBuilder::kFdtVersion);
+  EXPECT_EQ(ReadBe32(dtb, 24U), FdtBuilder::kFdtLastCompVersion);
+
+  std::string dts;
+  if (DecompileDtbWithDtc(dtb, "dynamic_growth", dts)) {
+    EXPECT_NE(dts.find("model = \"prism-growth-test\""), std::string::npos);
+    EXPECT_NE(dts.find("compatible = \"prism,test-a\", \"prism,test-b\""), std::string::npos);
+    EXPECT_NE(dts.find("blob@0"), std::string::npos);
+    EXPECT_NE(dts.find("flag;"), std::string::npos);
+    EXPECT_NE(dts.find("empty-bytes;"), std::string::npos);
+    EXPECT_NE(dts.find("large-payload = ["), std::string::npos);
+    EXPECT_NE(dts.find("tag-u64 = <0x1234567 0x89abcdef>"), std::string::npos);
+  }
 }
 
 TEST(FdtBootTest, BuildVirtFdtSingleAndMultiHartValidatesWithDtc) {

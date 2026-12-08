@@ -1,40 +1,47 @@
 #pragma once
 
 // =============================================================================
-// loader/fdt_builder.hpp — Zero-Dependency Flattened Device Tree (DTB v17)
+// loader/fdt_builder.hpp — `libfdt`-Backed Flattened Device Tree (DTB v17)
 // =============================================================================
 //
-// Implements a streaming, big-endian Devicetree Blob (FDT v17) writer and a
-// QEMU `virt`-compatible RISC-V platform DTB generator (`BuildVirtFdt`):
-//   - `FdtBuilder` encodes the 40-byte `fdt_header` (`0xD00DFEED`, version 17,
-//     last_comp_version 16), 8-byte-aligned empty `mem_rsvmap` terminator,
+// Implements a streaming, big-endian Devicetree Blob (FDT v17) writer backed by
+// `libfdt`'s Sequential Write API (`fdt_create`, `fdt_resize`, `fdt_finish`,
+// `fdt_check_full`) and a QEMU `virt`-compatible RISC-V platform DTB generator
+// (`BuildVirtFdt`):
+//   - `FdtBuilder` delegates binary header, 16-byte-aligned `mem_rsvmap`,
 //     4-byte-aligned structure block tokens (`FDT_BEGIN_NODE`, `FDT_END_NODE`,
-//     `FDT_PROP`, `FDT_END`), and deduplicated strings block.
+//     `FDT_PROP`, `FDT_END`), and deduplicated strings block encoding to
+//     `libfdt`, while growing its internal staging buffer dynamically (2x up to
+//     `kMaxBufferBytes`) whenever `-FDT_ERR_NOSPACE` is reported.
 //   - `BuildVirtFdt` synthesizes the complete QEMU `virt` device tree consumed
 //     by OpenSBI (`fw_dynamic.bin` / `fw_jump.bin`) and upstream Linux:
 //       * `/` root, `/poweroff` (`syscon-poweroff`), `/reboot` (`syscon-reboot`)
 //       * `/memory@<dram_base>`
-//       * `/cpus` (`cpu@0..N-1` with `riscv,sv39`, `riscv,isa`,
+//       * `/cpus` (`cpu@0..N-1` with `riscv,sv57`, `riscv,isa`,
 //         `riscv,isa-extensions`, `riscv,cpu-intc`, and `cpu-map`)
 //       * `/aliases` (`serial0`), `/chosen` (`stdout-path`, `bootargs`,
 //         optional `linux,initrd-start`/`linux,initrd-end`, 32-byte `rng-seed`)
 //       * `/soc` (`clint@2000000`, `interrupt-controller@c000000`,
-//         `serial@10000000`, `test@100000`, optional `virtio_mmio@10001000`).
+//         `serial@10000000`, `test@100000`, `rtc@101000`, optional
+//         `virtio_mmio@10001000..`).
 //
 // ARCHITECTURAL INVARIANTS:
-// 1. Zero external C library dependencies (`libfdt` not required) and zero C++
-//    exceptions: structural misuse (unclosed or over-closed nodes) surfaces as
-//    `Status::Error(ErrorCode::INVALID_ARGUMENT, ...)` from `Finish()`.
-// 2. All integer tokens and cell arrays are serialized in big-endian byte order
-//    per Devicetree Specification v0.4 §5.
+// 1. `<libfdt.h>` stays strictly private inside `fdt_builder.cpp`; callers only
+//    see the C++20 `FdtBuilder` interface and `Result<std::vector<uint8_t>>`.
+// 2. Structural validation (`depth_`, `saw_root_`, `invalid_`) is enforced in
+//    addition to `libfdt` because `libfdt`'s sequential-write API does not
+//    track node nesting depth, underflow, or duplicate root nodes.
+// 3. `Finish() const` operates on a copy of the staging buffer so repeated
+//    calls remain non-mutating and idempotent, and validates every emitted DTB
+//    with `fdt_check_full`.
 // =============================================================================
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -51,7 +58,9 @@ class FdtBuilder {
   static constexpr uint32_t kFdtVersion = 17U;
   static constexpr uint32_t kFdtLastCompVersion = 16U;
 
-  FdtBuilder() = default;
+  // Initializes a sequential-write `libfdt` staging buffer with an empty
+  // memory reservation map ready for the root node (`BeginNode("")`).
+  FdtBuilder();
 
   // Opens a child node (pass `""` for the mandatory root node).
   void BeginNode(std::string_view name);
@@ -73,14 +82,14 @@ class FdtBuilder {
   Result<std::vector<uint8_t>> Finish() const;
 
  private:
-  void AppendBe32(std::vector<uint8_t>& out, uint32_t value) const;
-  void AppendBe64(std::vector<uint8_t>& out, uint64_t value) const;
-  void PadTo4Bytes(std::vector<uint8_t>& out) const;
-  uint32_t InternString(std::string_view name);
+  static constexpr size_t kInitialBufferBytes = 4096U;
+  static constexpr size_t kMaxBufferBytes = 16U * 1024U * 1024U;
 
-  std::vector<uint8_t> structs_;
-  std::vector<char> strings_;
-  std::unordered_map<std::string, uint32_t> string_offsets_;
+  // Encodes a single property into the currently open node with UBSan-safe
+  // empty-payload handling and automatic 2x buffer growth.
+  void AppendProperty(std::string_view name, const void* data, size_t len);
+
+  std::vector<uint8_t> buf_;
   int depth_ = 0;
   bool saw_root_ = false;
   bool invalid_ = false;

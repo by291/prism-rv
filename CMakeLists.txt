@@ -42,7 +42,7 @@ if(TARGET PkgConfig::FDT)
 else()
   find_path(PRISM_FDT_INCLUDE_DIR libfdt.h REQUIRED)
   find_library(PRISM_FDT_LIBRARY NAMES fdt REQUIRED)
-  target_include_directories(prism_libfdt INTERFACE "${PRISM_FDT_INCLUDE_DIR}")
+  target_include_directories(prism_libfdt SYSTEM INTERFACE "${PRISM_FDT_INCLUDE_DIR}")
   target_link_libraries(prism_libfdt INTERFACE "${PRISM_FDT_LIBRARY}")
 endif()
 
@@ -290,7 +290,7 @@ target_link_libraries(prism_debug
     prism_warnings
 )
 
-# RV64 ELF64 / raw firmware binary loader and zero-dependency FDT v17 builder.
+# RV64 ELF64 / raw firmware binary loader and `libfdt`-backed FDT v17 builder.
 add_library(prism_loader STATIC
   src/loader/boot_loader.cpp
   src/loader/elf_loader.cpp
@@ -302,6 +302,7 @@ target_link_libraries(prism_loader
     prism_mmu
   PRIVATE
     elfio::elfio
+    prism_libfdt
     prism_warnings
 )
 

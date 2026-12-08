@@ -1,12 +1,15 @@
 // =============================================================================
-// loader/fdt_builder.cpp — Zero-Dependency Flattened Device Tree (DTB v17)
+// loader/fdt_builder.cpp — `libfdt`-Backed Flattened Device Tree (DTB v17)
 // =============================================================================
 
 #include "loader/fdt_builder.hpp"
 
+#include <libfdt.h>
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -18,16 +21,6 @@
 
 namespace prism {
 namespace {
-
-// Devicetree Specification v0.4 §5.4 structure block tokens.
-constexpr uint32_t kFdtBeginNode = 1U;
-constexpr uint32_t kFdtEndNode = 2U;
-constexpr uint32_t kFdtProp = 3U;
-constexpr uint32_t kFdtEnd = 9U;
-
-// Fixed DTB header (40 bytes) + 16-byte empty `mem_rsvmap` terminator.
-constexpr uint32_t kFdtHeaderSize = 40U;
-constexpr uint32_t kFdtRsvMapSize = 16U;
 
 // RISC-V local interrupt cause codes referenced by `interrupts-extended`.
 constexpr uint32_t kIrqMSoft = 3U;
@@ -45,123 +38,204 @@ constexpr uint32_t IntcPhandle(uint32_t hart_id) noexcept {
 constexpr uint32_t kPlicPhandle = 100U;
 constexpr uint32_t kTestPhandle = 101U;
 
+// Doubles a sequential-write `libfdt` buffer via `fdt_resize` up to `max_bytes`.
+// `libfdt`'s sequential-write format packs structure tokens from the front and
+// strings backwards from the tail, so `fdt_resize` must relocate the strings
+// block into the new larger allocation before swapping buffers.
+bool ResizeFdtBuffer(std::vector<uint8_t>& buf, size_t max_bytes) {
+  if (buf.empty() || buf.size() >= max_bytes) {
+    return false;
+  }
+
+  const size_t next_size = (buf.size() > (max_bytes / 2U)) ? max_bytes : (buf.size() * 2U);
+  if (next_size > static_cast<size_t>(std::numeric_limits<int>::max())) {
+    return false;
+  }
+
+  std::vector<uint8_t> resized(next_size, 0U);
+  const int rc = fdt_resize(buf.data(), resized.data(), static_cast<int>(resized.size()));
+  if (rc != 0) {
+    return false;
+  }
+
+  buf.swap(resized);
+  return true;
+}
+
+// Executes a `libfdt` sequential-write operation (`fn()`), growing `buf`
+// exponentially on `-FDT_ERR_NOSPACE` until it succeeds or hits `max_bytes`.
+// `fn` must dereference `buf.data()` freshly on each invocation because
+// `ResizeFdtBuffer` replaces the underlying allocation.
+template <typename Fn>
+bool WithGrowth(std::vector<uint8_t>& buf, size_t max_bytes, Fn&& fn) {
+  while (true) {
+    const int rc = fn();
+    if (rc == 0) {
+      return true;
+    }
+
+    if (rc != -FDT_ERR_NOSPACE || !ResizeFdtBuffer(buf, max_bytes)) {
+      return false;
+    }
+  }
+}
+
 }  // namespace
 
-void FdtBuilder::AppendBe32(std::vector<uint8_t>& out, uint32_t value) const {
-  out.push_back(static_cast<uint8_t>((value >> 24) & 0xFFU));
-  out.push_back(static_cast<uint8_t>((value >> 16) & 0xFFU));
-  out.push_back(static_cast<uint8_t>((value >> 8) & 0xFFU));
-  out.push_back(static_cast<uint8_t>(value & 0xFFU));
-}
+FdtBuilder::FdtBuilder() : buf_(kInitialBufferBytes, 0U) {
+  // Initialize the sequential-write blob header and immediately finalize an
+  // empty memory reservation map so callers start directly at `BeginNode("")`.
+  const int create_rc = fdt_create(buf_.data(), static_cast<int>(buf_.size()));
+  if (create_rc != 0) {
+    invalid_ = true;
+    return;
+  }
 
-void FdtBuilder::AppendBe64(std::vector<uint8_t>& out, uint64_t value) const {
-  AppendBe32(out, static_cast<uint32_t>(value >> 32));
-  AppendBe32(out, static_cast<uint32_t>(value & 0xFFFF'FFFFULL));
-}
-
-void FdtBuilder::PadTo4Bytes(std::vector<uint8_t>& out) const {
-  while ((out.size() & 3U) != 0U) {
-    out.push_back(0U);
+  const int rsv_rc = fdt_finish_reservemap(buf_.data());
+  if (rsv_rc != 0) {
+    invalid_ = true;
   }
 }
 
-uint32_t FdtBuilder::InternString(std::string_view name) {
-  const std::string key(name);
-  if (const auto it = string_offsets_.find(key); it != string_offsets_.end()) {
-    return it->second;
+void FdtBuilder::AppendProperty(std::string_view name, const void* data, size_t len) {
+  if (invalid_ || depth_ <= 0) {
+    invalid_ = true;
+    return;
   }
 
-  const uint32_t offset = static_cast<uint32_t>(strings_.size());
-  strings_.insert(strings_.end(), name.begin(), name.end());
-  strings_.push_back('\0');
-  string_offsets_.emplace(key, offset);
-  return offset;
+  if (name.empty() || name.find('\0') != std::string_view::npos ||
+      len > static_cast<size_t>(std::numeric_limits<int>::max())) {
+    invalid_ = true;
+    return;
+  }
+
+  // Never pass `nullptr` as `val` to `fdt_property(..., 0)` because `libfdt`
+  // forwards `val` directly to `memcpy(dst, val, 0)`, which triggers UBSan's
+  // nonnull-attribute diagnostic even for zero-length copies.
+  static constexpr uint8_t kEmptyPropSentinel = 0U;
+  const void* safe_data = (len == 0U) ? static_cast<const void*>(&kEmptyPropSentinel) : data;
+  if (safe_data == nullptr) {
+    invalid_ = true;
+    return;
+  }
+
+  const std::string name_z(name);
+  const int int_len = static_cast<int>(len);
+  if (!WithGrowth(buf_, kMaxBufferBytes, [&]() {
+        return fdt_property(buf_.data(), name_z.c_str(), safe_data, int_len);
+      })) {
+    invalid_ = true;
+  }
 }
 
 void FdtBuilder::BeginNode(std::string_view name) {
+  if (invalid_) {
+    return;
+  }
+
+  // Reject embedded NUL bytes before converting to a C string for `libfdt`.
+  if (name.find('\0') != std::string_view::npos) {
+    invalid_ = true;
+    return;
+  }
+
+  // `libfdt`'s sequential-write API does not track nesting depth or reject a
+  // second top-level node, so enforce single empty-named root invariants here.
   if (depth_ == 0) {
-    if (saw_root_) {
+    if (saw_root_ || !name.empty()) {
       invalid_ = true;
       return;
     }
     saw_root_ = true;
   }
 
-  AppendBe32(structs_, kFdtBeginNode);
-  structs_.insert(structs_.end(), name.begin(), name.end());
-  structs_.push_back('\0');
-  PadTo4Bytes(structs_);
+  const std::string name_z(name);
+  if (!WithGrowth(buf_, kMaxBufferBytes,
+                  [&]() { return fdt_begin_node(buf_.data(), name_z.c_str()); })) {
+    invalid_ = true;
+    return;
+  }
+
   ++depth_;
 }
 
 void FdtBuilder::EndNode() {
-  if (depth_ <= 0) {
+  if (invalid_ || depth_ <= 0) {
     invalid_ = true;
     return;
   }
 
-  AppendBe32(structs_, kFdtEndNode);
+  if (!WithGrowth(buf_, kMaxBufferBytes, [&]() { return fdt_end_node(buf_.data()); })) {
+    invalid_ = true;
+    return;
+  }
+
   --depth_;
 }
 
 void FdtBuilder::PropEmpty(std::string_view name) {
-  PropBytes(name, {});
+  AppendProperty(name, nullptr, 0U);
 }
 
 void FdtBuilder::PropU32(std::string_view name, uint32_t value) {
-  const std::array<uint32_t, 1> arr{value};
-  PropU32Array(name, arr);
+  const fdt32_t be = cpu_to_fdt32(value);
+  AppendProperty(name, &be, sizeof(be));
 }
 
 void FdtBuilder::PropU64(std::string_view name, uint64_t value) {
-  const std::array<uint64_t, 1> arr{value};
-  PropU64Array(name, arr);
+  const fdt64_t be = cpu_to_fdt64(value);
+  AppendProperty(name, &be, sizeof(be));
 }
 
 void FdtBuilder::PropU32Array(std::string_view name, std::span<const uint32_t> values) {
-  std::vector<uint8_t> bytes;
-  bytes.reserve(values.size() * sizeof(uint32_t));
-  for (uint32_t v : values) {
-    AppendBe32(bytes, v);
+  std::vector<fdt32_t> cells;
+  cells.reserve(values.size());
+  for (uint32_t value : values) {
+    cells.push_back(cpu_to_fdt32(value));
   }
-  PropBytes(name, bytes);
+
+  AppendProperty(name, cells.data(), cells.size() * sizeof(fdt32_t));
 }
 
 void FdtBuilder::PropU64Array(std::string_view name, std::span<const uint64_t> values) {
-  std::vector<uint8_t> bytes;
-  bytes.reserve(values.size() * sizeof(uint64_t));
-  for (uint64_t v : values) {
-    AppendBe64(bytes, v);
+  std::vector<fdt64_t> cells;
+  cells.reserve(values.size());
+  for (uint64_t value : values) {
+    cells.push_back(cpu_to_fdt64(value));
   }
-  PropBytes(name, bytes);
+
+  AppendProperty(name, cells.data(), cells.size() * sizeof(fdt64_t));
 }
 
 void FdtBuilder::PropString(std::string_view name, std::string_view value) {
-  const std::array<std::string_view, 1> list{value};
-  PropStringList(name, list);
+  // Avoid `fdt_property_string` because `std::string_view` is not guaranteed
+  // NUL-terminated and the macro passes `strlen(str) + 1` as `size_t` -> `int`.
+  std::string encoded;
+  encoded.reserve(value.size() + 1U);
+  encoded.append(value.data(), value.size());
+  encoded.push_back('\0');
+
+  AppendProperty(name, encoded.data(), encoded.size());
 }
 
 void FdtBuilder::PropStringList(std::string_view name, std::span<const std::string_view> values) {
-  std::vector<uint8_t> bytes;
-  for (std::string_view s : values) {
-    bytes.insert(bytes.end(), s.begin(), s.end());
-    bytes.push_back('\0');
+  size_t total_len = 0U;
+  for (std::string_view item : values) {
+    total_len += item.size() + 1U;
   }
-  PropBytes(name, bytes);
+
+  std::vector<char> encoded;
+  encoded.reserve(total_len);
+  for (std::string_view item : values) {
+    encoded.insert(encoded.end(), item.begin(), item.end());
+    encoded.push_back('\0');
+  }
+
+  AppendProperty(name, encoded.data(), encoded.size());
 }
 
 void FdtBuilder::PropBytes(std::string_view name, std::span<const uint8_t> bytes) {
-  if (depth_ <= 0) {
-    invalid_ = true;
-    return;
-  }
-
-  const uint32_t name_off = InternString(name);
-  AppendBe32(structs_, kFdtProp);
-  AppendBe32(structs_, static_cast<uint32_t>(bytes.size()));
-  AppendBe32(structs_, name_off);
-  structs_.insert(structs_.end(), bytes.begin(), bytes.end());
-  PadTo4Bytes(structs_);
+  AppendProperty(name, bytes.data(), bytes.size());
 }
 
 Result<std::vector<uint8_t>> FdtBuilder::Finish() const {
@@ -170,39 +244,31 @@ Result<std::vector<uint8_t>> FdtBuilder::Finish() const {
                          "FdtBuilder: unbalanced or empty Devicetree structure");
   }
 
-  const uint32_t struct_size = static_cast<uint32_t>(structs_.size() + sizeof(uint32_t));
-  const uint32_t strings_size = static_cast<uint32_t>(strings_.size());
-  const uint32_t off_mem_rsvmap = kFdtHeaderSize;
-  const uint32_t off_dt_struct = off_mem_rsvmap + kFdtRsvMapSize;
-  const uint32_t off_dt_strings = off_dt_struct + struct_size;
-  const uint32_t total_size = off_dt_strings + strings_size;
+  // Finalize on a copy of the sequential-write staging buffer so `Finish() const`
+  // remains strictly non-mutating and idempotent across repeated invocations.
+  std::vector<uint8_t> out = buf_;
 
-  std::vector<uint8_t> dtb;
-  dtb.reserve(total_size);
+  if (!WithGrowth(out, kMaxBufferBytes, [&]() { return fdt_finish(out.data()); })) {
+    return Status::Error(ErrorCode::INTERNAL_ERROR,
+                         "FdtBuilder: libfdt failed to finalize Devicetree blob");
+  }
 
-  // 40-byte big-endian `struct fdt_header` (Devicetree Spec §5.2).
-  AppendBe32(dtb, kFdtMagic);
-  AppendBe32(dtb, total_size);
-  AppendBe32(dtb, off_dt_struct);
-  AppendBe32(dtb, off_dt_strings);
-  AppendBe32(dtb, off_mem_rsvmap);
-  AppendBe32(dtb, kFdtVersion);
-  AppendBe32(dtb, kFdtLastCompVersion);
-  AppendBe32(dtb, 0U);  // `boot_cpuid_phys = 0`
-  AppendBe32(dtb, strings_size);
-  AppendBe32(dtb, struct_size);
+  const size_t total_size = static_cast<size_t>(fdt_totalsize(out.data()));
+  if (total_size > out.size()) {
+    return Status::Error(ErrorCode::INTERNAL_ERROR,
+                         "FdtBuilder: finalized DTB totalsize exceeds staging buffer");
+  }
+  out.resize(total_size);
 
-  // Empty 16-byte `mem_rsvmap` terminator (`address = 0, size = 0`).
-  AppendBe64(dtb, 0ULL);
-  AppendBe64(dtb, 0ULL);
+  // Run full structural and bounds validation on the finalized DTB before
+  // handing it off to firmware/kernel loaders.
+  const int check_rc = fdt_check_full(out.data(), out.size());
+  if (check_rc != 0) {
+    return Status::Errorf(ErrorCode::INTERNAL_ERROR,
+                          "FdtBuilder: libfdt validation failed (error {})", check_rc);
+  }
 
-  // Structure block followed by `FDT_END`.
-  dtb.insert(dtb.end(), structs_.begin(), structs_.end());
-  AppendBe32(dtb, kFdtEnd);
-
-  // Deduplicated strings block.
-  dtb.insert(dtb.end(), strings_.begin(), strings_.end());
-  return dtb;
+  return out;
 }
 
 Result<std::vector<uint8_t>> BuildVirtFdt(const VirtFdtConfig& cfg) {
