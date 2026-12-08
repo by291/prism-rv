@@ -89,10 +89,12 @@ class Mmu {
       bool smp_mode = false);
 
   // Translates `vaddr` under current architectural state (`cpu.priv`, `satp`,
-  // `mstatus.MPRV`/`MPP`, `sstatus.SUM`/`MXR`), performing hardware `A`/`D`
-  // PTE updates when required. Does not populate `SoftTlb` or set `cpu.trap_pending`.
+  // `mstatus.MPRV`/`MPP`, `sstatus.SUM`/`MXR`, `menvcfg.PBMTE`, and active PMP
+  // rules), performing hardware `A`/`D` PTE updates only after both page-table
+  // and final `[paddr, paddr + access_len)` PMP checks succeed. Does not
+  // populate `SoftTlb` or set `cpu.trap_pending`.
   TranslateResult Translate(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr,
-                            AccessType type);
+                            AccessType type, size_t access_len = 1U);
 
   // Performs a `size`-byte (`1`, `2`, `4`, or `8`) guest load, store, or
   // instruction fetch, splitting across 4 KiB page boundaries when unaligned.
@@ -153,10 +155,21 @@ class Mmu {
   // drifted, and updates `cpu.tlb_ptr` (when non-null) without flushing other banks.
   void SyncActiveTlb(CpuState& cpu, const CsrBank& csrs) noexcept;
 
-  // Invalidates all three Sv39 `SoftTlb` banks (`USER`, `SUPERVISOR`,
+  // Invalidates all three Sv39/Sv48/Sv57 `SoftTlb` banks (`USER`, `SUPERVISOR`,
   // `SUPERVISOR_SUM`) and resets their cached contexts while keeping the bare
   // `MACHINE` bank warm.
   void FlushSv39Tlb() noexcept;
+
+  // Invalidates all four `SoftTlb` banks (including `MACHINE`) and resets every
+  // cached bank context. Used when PMP configuration (`pmpcfg*`/`pmpaddr*`)
+  // mutates, since locked PMP rules also constrain M-mode accesses.
+  void FlushAllTlb() noexcept;
+
+  // Invalidates `SoftTlb` slot(s) for `vaddr` on `sfence.vma rs1 != 0`.
+  // When any 64 KiB `Svnapot` page has been cached since the last full TLB
+  // flush, flushes all 16 constituent 4 KiB slots of the containing 64 KiB
+  // block; otherwise flushes only the single 4 KiB slot for `vaddr`.
+  void FlushTlbVaddr(uint64_t vaddr) noexcept;
 
  private:
   struct BankContext {
@@ -173,6 +186,7 @@ class Mmu {
     uint64_t original_pte = 0;
     uint64_t required_ad = 0;
     bool needs_ad_write = false;
+    bool is_napot = false;
   };
 
   // Shared 3/4/5-level Sv39/Sv48/Sv57 page-table walker backing both
@@ -182,7 +196,9 @@ class Mmu {
                            AccessType type, bool debug_mode) const;
   WalkResult WalkPaged(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr,
                        AccessType type) const;
-  bool CommitAdUpdate(const WalkResult& walk, bool& retry_walk);
+  TranslateResult TranslateInternal(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr,
+                                    AccessType type, size_t access_len, bool* is_napot_out);
+  bool CommitAdUpdate(const CsrBank& csrs, const WalkResult& walk, bool& retry_walk);
 
   // Selects the `TlbBank` matching `(cpu.priv, satp, mstatus.MPRV/MPP,
   // sstatus.SUM/MXR)` and flushes that bank if its cached `(satp, MXR)` drifted.
@@ -209,12 +225,14 @@ class Mmu {
   // side-effect-free `AddressSpace::PeekPhys` for debugger reads).
   bool ReadPhysBytes(uint64_t paddr, size_t len, uint8_t* dst, bool peek = false) const;
   bool WritePhysBytes(uint64_t paddr, size_t len, const uint8_t* src);
-  void HandleStoreTlbAndSmc(uint64_t vaddr, uint64_t paddr, bool use_tlb);
+  void HandleStoreTlbAndSmc(uint64_t vaddr, uint64_t paddr, bool use_tlb, bool can_install_tlb,
+                            bool is_napot);
 
   AddressSpace& bus_;
   SoftTlb& tlb_;
   std::function<void(uint64_t paddr)> on_code_page_write_;
   bool smp_mode_ = false;
+  bool has_napot_tlb_entry_ = false;
   std::array<BankContext, SoftTlb::kNumBanks> bank_ctx_{};
 };
 

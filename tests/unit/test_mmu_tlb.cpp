@@ -1466,4 +1466,331 @@ TEST(MmuTlbTest, CboZeroAndCheckCboMPermissionsSmcAndMmioFaults) {
   EXPECT_EQ(cpu.pending_trap.tval, 0x5000'0024ULL);
 }
 
+TEST(MmuTlbTest, PmpEnforcementAndSubPageSoftTlbGating) {
+  AddressSpace bus(kDramBase, kDramSize);
+  SoftTlb tlb;
+  Mmu mmu(bus, tlb);
+
+  const IsaConfig isa = IsaConfig::Parse("rv64gc_zicboz_zicbom_zicntr_sstc_svnapot_svpbmt").Value();
+  CsrBank csrs(isa);
+  CpuState cpu{};
+  cpu.tlb_ptr = tlb.Data();
+
+  constexpr uint16_t kPmpaddr1 = static_cast<uint16_t>(prism::csr::kPmpaddr0 + 1U);
+  constexpr uint16_t kPmpaddr2 = static_cast<uint16_t>(prism::csr::kPmpaddr0 + 2U);
+  constexpr uint16_t kPmpaddr3 = static_cast<uint16_t>(prism::csr::kPmpaddr0 + 3U);
+
+  const uint64_t page0_pa = kDramBase + 0x0000ULL;  // Denied to S-mode once PMP configured.
+  const uint64_t page1_pa = kDramBase + 0x1000ULL;  // Full 4 KiB NAPOT R|W for S-mode.
+  const uint64_t page2_pa = kDramBase + 0x2000ULL;  // Sub-page NA4 R|W at `+0x100..+0x103`.
+  const uint64_t page3_pa = kDramBase + 0x3000ULL;  // Read-only 4 KiB NAPOT for S-mode.
+  const uint64_t l2_pt = kDramBase + 0x4000ULL;
+  const uint64_t l1_pt = kDramBase + 0x5000ULL;
+  const uint64_t l0_pt = kDramBase + 0x6000ULL;
+
+  WriteU64Dram(bus, page0_pa, 0x1111'2222'3333'4444ULL);
+  WriteU64Dram(bus, page1_pa + 0xFF8ULL, 0xAAAA'BBBB'CCCC'DDDDULL);
+  WriteU64Dram(bus, page2_pa + 0x100ULL, 0xDEAD'BEEF'CAFE'BABEULL);
+
+  // 1. M-mode populates `TlbBank::MACHINE` for `page0_pa`, then configures PMP
+  //    that does NOT permit `page0_pa` in S-mode (`satp == Bare`). S-mode MUST
+  //    use `TlbBank::SUPERVISOR` (not `MACHINE`) and fault on `page0_pa`.
+  cpu.priv = PrivMode::MACHINE;
+  uint64_t val = 0;
+  ASSERT_TRUE(mmu.Load(cpu, csrs, page0_pa, 8, val));
+  EXPECT_EQ(val, 0x1111'2222'3333'4444ULL);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::MACHINE, page0_pa).read_tag, page0_pa);
+
+  // PMP layout:
+  //   Entry 0: 4 KiB NAPOT `page1_pa`, R|W
+  //   Entry 1: NA4 `page2_pa + 0x100`, R|W (sub-page split!)
+  //   Entry 2: 4 KiB NAPOT `page3_pa`, R only
+  //   Entry 3: 16 KiB NAPOT `l2_pt .. l0_pt + 0xFFF` (`0x8000'4000..0x8000'7FFF`), R|W (page
+  //   tables)
+  ASSERT_TRUE(csrs.WriteWithEffects(prism::csr::kPmpaddr0, cpu, (page1_pa >> 2) | 0x1FFULL).ok);
+  ASSERT_TRUE(csrs.WriteWithEffects(kPmpaddr1, cpu, (page2_pa + 0x100ULL) >> 2).ok);
+  ASSERT_TRUE(csrs.WriteWithEffects(kPmpaddr2, cpu, (page3_pa >> 2) | 0x1FFULL).ok);
+  ASSERT_TRUE(csrs.WriteWithEffects(kPmpaddr3, cpu, (l2_pt >> 2) | 0x7FFULL).ok);
+  const uint64_t pmpcfg0 =
+      (static_cast<uint64_t>(prism::csr::kPmpModeNapot | prism::csr::kPmpR | prism::csr::kPmpW)
+       << 0) |
+      (static_cast<uint64_t>(prism::csr::kPmpModeNa4 | prism::csr::kPmpR | prism::csr::kPmpW)
+       << 8) |
+      (static_cast<uint64_t>(prism::csr::kPmpModeNapot | prism::csr::kPmpR) << 16) |
+      (static_cast<uint64_t>(prism::csr::kPmpModeNapot | prism::csr::kPmpR | prism::csr::kPmpW)
+       << 24);
+  ASSERT_TRUE(csrs.WriteWithEffects(prism::csr::kPmpcfg0, cpu, pmpcfg0).ok);
+
+  // Drop to S-mode Bare WITHOUT flushing `TlbBank::MACHINE` manually: bank
+  // isolation alone must prevent S-mode from hitting M-mode's cached `page0_pa`.
+  cpu.priv = PrivMode::SUPERVISOR;
+  cpu.trap_pending = false;
+  EXPECT_FALSE(mmu.Load(cpu, csrs, page0_pa, 8, val));
+  EXPECT_TRUE(cpu.trap_pending);
+  EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::LOAD_ACCESS_FAULT));
+  EXPECT_EQ(cpu.pending_trap.tval, page0_pa);
+
+  // 2. Full 4 KiB NAPOT (`page1_pa`) succeeds and DOES install into SoftTLB.
+  cpu.trap_pending = false;
+  ASSERT_TRUE(mmu.Load(cpu, csrs, page1_pa + 0xFF8ULL, 8, val));
+  EXPECT_EQ(val, 0xAAAA'BBBB'CCCC'DDDDULL);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, page1_pa).read_tag, page1_pa);
+
+  // 3. Sub-page NA4 (`page2_pa + 0x100..0x103`) succeeds via slow path WITHOUT
+  //    installing into SoftTLB; adjacent byte `+0x104` and straddling `+0x102` fault.
+  ASSERT_TRUE(mmu.Load(cpu, csrs, page2_pa + 0x100ULL, 4, val));
+  EXPECT_EQ(val, 0xCAFE'BABEULL);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, page2_pa).read_tag, prism::kInvalidTlbTag);
+
+  ASSERT_TRUE(mmu.Store(cpu, csrs, page2_pa + 0x100ULL, 4, 0x1234'5678ULL));
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, page2_pa).write_tag, prism::kInvalidTlbTag);
+  ASSERT_TRUE(mmu.Load(cpu, csrs, page2_pa + 0x100ULL, 4, val));
+  EXPECT_EQ(val, 0x1234'5678ULL);
+
+  cpu.trap_pending = false;
+  EXPECT_FALSE(mmu.Load(cpu, csrs, page2_pa + 0x104ULL, 4, val));
+  EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::LOAD_ACCESS_FAULT));
+
+  cpu.trap_pending = false;
+  EXPECT_FALSE(mmu.Store(cpu, csrs, page2_pa + 0x102ULL, 4, 0x9999'9999ULL));
+  EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::STORE_AMO_ACCESS_FAULT));
+  EXPECT_EQ(ReadU64Dram(bus, page2_pa + 0x100ULL) & 0xFFFF'FFFFULL, 0x1234'5678ULL);
+
+  // 4. Cross-page store atomicity: `[page1_pa + 0xFFC .. page2_pa + 0x003]`
+  //    passes page 1 (`R|W`) but fails page 2 (`+0x000` denied by PMP) -> page 1 untouched.
+  WriteU64Dram(bus, page1_pa + 0xFF8ULL, 0x1122'3344'5566'7788ULL);
+  cpu.trap_pending = false;
+  EXPECT_FALSE(mmu.Store(cpu, csrs, page1_pa + 0xFFCULL, 8, 0xDEAD'DEAD'DEAD'DEADULL));
+  EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::STORE_AMO_ACCESS_FAULT));
+  EXPECT_EQ(cpu.pending_trap.tval, page2_pa);
+  EXPECT_EQ(ReadU64Dram(bus, page1_pa + 0xFF8ULL), 0x1122'3344'5566'7788ULL);
+
+  // 5. `CboZero` & `CheckCboM` PMP checks on read-only `page3_pa` (`R` only, no `W`):
+  //    - `CboZero` fails with `STORE_AMO_ACCESS_FAULT` and exact `tval == rs1`.
+  //    - `CheckCboM(require_write=false)` passes (`R` suffices for clean/flush).
+  //    - `CheckCboM(require_write=true)` fails (`W` required for true inval).
+  cpu.trap_pending = false;
+  EXPECT_FALSE(mmu.CboZero(cpu, csrs, page3_pa + 0x17ULL));
+  EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::STORE_AMO_ACCESS_FAULT));
+  EXPECT_EQ(cpu.pending_trap.tval, page3_pa + 0x17ULL);
+  EXPECT_TRUE(mmu.CheckCboM(cpu, csrs, page3_pa + 0x17ULL, /*require_write=*/false));
+  cpu.trap_pending = false;
+  EXPECT_FALSE(mmu.CheckCboM(cpu, csrs, page3_pa + 0x17ULL, /*require_write=*/true));
+  EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::STORE_AMO_ACCESS_FAULT));
+  EXPECT_EQ(cpu.pending_trap.tval, page3_pa + 0x17ULL);
+
+  // 6. Sv39 paged PMP checks:
+  //    Map `va_denied = 0x1000` -> `page0_pa` (PTE has `V|R|W` with `A=0, D=0`).
+  //    Because final PMP denies `page0_pa`, `Store` MUST raise `STORE_AMO_ACCESS_FAULT`
+  //    and MUST NOT mutate the PTE's `A`/`D` bits!
+  const uint64_t va_denied = 0x1000ULL;
+  const uint64_t va_ok = 0x2000ULL;
+  MapSv394k(bus, l2_pt, l1_pt, l0_pt, va_denied, page0_pa, kPteV | kPteR | kPteW);
+  MapSv394k(bus, l2_pt, l1_pt, l0_pt, va_ok, page1_pa, kPteV | kPteR | kPteW);
+
+  bool ctx_changed = false;
+  ASSERT_TRUE(csrs.Write(prism::csr::kSatp, cpu, MakeSv39Satp(l2_pt), ctx_changed));
+  mmu.FlushAllTlb();
+
+  const uint64_t pte_denied_addr = l0_pt + (((va_denied >> 12) & 0x1FFULL) * 8ULL);
+  const uint64_t pte_before = ReadU64Dram(bus, pte_denied_addr);
+  EXPECT_EQ(pte_before & (kPteA | kPteD), 0ULL);
+
+  cpu.trap_pending = false;
+  EXPECT_FALSE(mmu.Store(cpu, csrs, va_denied, 8, 0x5555ULL));
+  EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::STORE_AMO_ACCESS_FAULT));
+  EXPECT_EQ(ReadU64Dram(bus, pte_denied_addr), pte_before);
+
+  // 7. Implicit PTE hardware `A`/`D` writeback PMP failure:
+  //    Downgrade Entry 3 (`l2_pt..l0_pt`) from `R|W` to `R` only -> PTE read
+  //    succeeds, final `page1_pa` PMP succeeds, but `CommitAdUpdate` write to
+  //    `l0_pt` fails PMP with `STORE_AMO_ACCESS_FAULT` (not Page Fault!).
+  cpu.priv = PrivMode::MACHINE;
+  const uint64_t pmpcfg0_pt_ro =
+      (pmpcfg0 & ~(0xFFULL << 24)) |
+      (static_cast<uint64_t>(prism::csr::kPmpModeNapot | prism::csr::kPmpR) << 24);
+  ASSERT_TRUE(csrs.WriteWithEffects(prism::csr::kPmpcfg0, cpu, pmpcfg0_pt_ro).ok);
+  mmu.FlushAllTlb();
+
+  cpu.priv = PrivMode::SUPERVISOR;
+  cpu.trap_pending = false;
+  EXPECT_FALSE(mmu.Store(cpu, csrs, va_ok, 8, 0x7777ULL));
+  EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::STORE_AMO_ACCESS_FAULT));
+
+  // Revoke even `R` on Entry 3 (`l2_pt..l0_pt`) -> implicit PTE read fails PMP
+  // with `LOAD_ACCESS_FAULT` (not `LOAD_PAGE_FAULT`!).
+  cpu.priv = PrivMode::MACHINE;
+  const uint64_t pmpcfg0_pt_none =
+      (pmpcfg0 & ~(0xFFULL << 24)) | (static_cast<uint64_t>(prism::csr::kPmpModeNapot) << 24);
+  ASSERT_TRUE(csrs.WriteWithEffects(prism::csr::kPmpcfg0, cpu, pmpcfg0_pt_none).ok);
+  mmu.FlushAllTlb();
+
+  cpu.priv = PrivMode::SUPERVISOR;
+  cpu.trap_pending = false;
+  EXPECT_FALSE(mmu.Load(cpu, csrs, va_ok, 8, val));
+  EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::LOAD_ACCESS_FAULT));
+
+  // 8. Debugger access (`TranslateDebug`/`DebugRead`/`DebugWrite`) bypasses PMP cleanly.
+  const auto dbg_pa = mmu.TranslateDebug(cpu, csrs, va_denied);
+  ASSERT_TRUE(dbg_pa.has_value());
+  EXPECT_EQ(*dbg_pa, page0_pa);
+  uint64_t dbg_val = 0;
+  ASSERT_TRUE(mmu.DebugRead(cpu, csrs, va_denied, 8, reinterpret_cast<uint8_t*>(&dbg_val)));
+  EXPECT_EQ(dbg_val, 0x1111'2222'3333'4444ULL);
+  const uint64_t dbg_new = 0xFEED'FACE'CAFE'F00DULL;
+  ASSERT_TRUE(mmu.DebugWrite(cpu, csrs, va_denied, 8, reinterpret_cast<const uint8_t*>(&dbg_new)));
+  EXPECT_EQ(ReadU64Dram(bus, page0_pa), dbg_new);
+}
+
+TEST(MmuTlbTest, SvpbmtAndSvnapotTranslationValidationAndSfence) {
+  constexpr size_t kLargeDramSize = 256ULL * 1024ULL;
+  AddressSpace bus(kDramBase, kLargeDramSize);
+  SoftTlb tlb;
+  Mmu mmu(bus, tlb);
+
+  const IsaConfig full_isa =
+      IsaConfig::Parse("rv64gc_zicboz_zicbom_zicntr_sstc_svnapot_svpbmt").Value();
+  CsrBank csrs(full_isa);
+  CpuState cpu{};
+  cpu.tlb_ptr = tlb.Data();
+
+  constexpr uint64_t kPtePbmtNc = uint64_t{1} << 61;
+  constexpr uint64_t kPtePbmtIo = uint64_t{2} << 61;
+  constexpr uint64_t kPtePbmtReserved = uint64_t{3} << 61;
+  constexpr uint64_t kPteNapot = uint64_t{1} << 63;
+
+  // Page tables at `+0x0000..+0x2FFF`, regular 4 KiB pages at `+0x4000..+0x7FFF`,
+  // and a 64 KiB-aligned NAPOT block at `kDramBase + 0x10000 .. +0x1FFFF`.
+  const uint64_t l2_pt = kDramBase + 0x0000ULL;
+  const uint64_t l1_pt = kDramBase + 0x1000ULL;
+  const uint64_t l0_pt = kDramBase + 0x2000ULL;
+  const uint64_t data_pa = kDramBase + 0x4000ULL;
+  const uint64_t other_pa = kDramBase + 0x5000ULL;
+  const uint64_t napot_pa_base = kDramBase + 0x10000ULL;  // 64 KiB aligned (`PPN[3:0] == 0`).
+
+  WriteU64Dram(bus, data_pa, 0xAAAA'1111'2222'3333ULL);
+  WriteU64Dram(bus, other_pa, 0xBBBB'4444'5555'6666ULL);
+  for (uint64_t pg = 0; pg < 16ULL; ++pg) {
+    WriteU64Dram(bus, napot_pa_base + (pg * 0x1000ULL) + 0x10ULL, 0x1000'0000ULL + pg);
+  }
+
+  const uint64_t va_nc = 0x0000'1000ULL;
+  const uint64_t va_io = 0x0000'2000ULL;
+  const uint64_t va_pbmt3 = 0x0000'3000ULL;
+  const uint64_t va_other = 0x0000'4000ULL;
+  const uint64_t va_napot_base = 0x0001'0000ULL;  // 64 KiB aligned VA (`0x10000..0x1FFFF`).
+  const uint64_t va_napot_bad_ppn = 0x0002'0000ULL;
+
+  const uint64_t rw_ad = kPteV | kPteR | kPteW | kPteA | kPteD;
+  MapSv394k(bus, l2_pt, l1_pt, l0_pt, va_nc, data_pa, rw_ad | kPtePbmtNc);
+  MapSv394k(bus, l2_pt, l1_pt, l0_pt, va_io, data_pa, rw_ad | kPtePbmtIo);
+  MapSv394k(bus, l2_pt, l1_pt, l0_pt, va_pbmt3, data_pa, rw_ad | kPtePbmtReserved);
+  MapSv394k(bus, l2_pt, l1_pt, l0_pt, va_other, other_pa, rw_ad);
+
+  // Install 16 contiguous `Svnapot` 64 KiB leaf PTEs (`N=1`, `PPN[3:0] == 0b1000`).
+  const uint64_t napot_pte = (((napot_pa_base >> 12) | 0x8ULL) << 10) | rw_ad | kPteNapot;
+  for (uint64_t pg = 0; pg < 16ULL; ++pg) {
+    const uint64_t va = va_napot_base + (pg * 0x1000ULL);
+    const uint64_t vpn0 = (va >> 12) & 0x1FFULL;
+    WriteU64Dram(bus, l0_pt + (vpn0 * 8ULL), napot_pte);
+  }
+
+  // Invalid `Svnapot`: `N=1` with `PPN[3:0] == 0b0000` (must be `0b1000`).
+  MapSv394k(bus, l2_pt, l1_pt, l0_pt, va_napot_bad_ppn, napot_pa_base, rw_ad | kPteNapot);
+
+  cpu.priv = PrivMode::SUPERVISOR;
+  bool ctx_changed = false;
+  ASSERT_TRUE(csrs.Write(prism::csr::kSatp, cpu, MakeSv39Satp(l2_pt), ctx_changed));
+
+  // 1. `Svpbmt` gated by `menvcfg.PBMTE == 0`: `PBMT=NC` and `PBMT=IO` fault.
+  uint64_t val = 0;
+  cpu.trap_pending = false;
+  EXPECT_FALSE(mmu.Load(cpu, csrs, va_nc, 8, val));
+  EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::LOAD_PAGE_FAULT));
+  cpu.trap_pending = false;
+  EXPECT_FALSE(mmu.CheckCboM(cpu, csrs, va_nc, /*require_write=*/false));
+  EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::STORE_AMO_PAGE_FAULT));
+
+  // Enable `menvcfg.PBMTE = 1`: `PBMT=NC` and `PBMT=IO` succeed; `PBMT=3` still faults!
+  cpu.priv = PrivMode::MACHINE;
+  ASSERT_TRUE(csrs.WriteWithEffects(prism::csr::kMenvcfg, cpu, prism::csr::kMenvcfgPbmte).ok);
+  mmu.FlushSv39Tlb();
+  cpu.priv = PrivMode::SUPERVISOR;
+
+  ASSERT_TRUE(mmu.Load(cpu, csrs, va_nc, 8, val));
+  EXPECT_EQ(val, 0xAAAA'1111'2222'3333ULL);
+  ASSERT_TRUE(mmu.Load(cpu, csrs, va_io, 8, val));
+  EXPECT_EQ(val, 0xAAAA'1111'2222'3333ULL);
+  EXPECT_TRUE(mmu.CheckCboM(cpu, csrs, va_nc, /*require_write=*/true));
+
+  cpu.trap_pending = false;
+  EXPECT_FALSE(mmu.Load(cpu, csrs, va_pbmt3, 8, val));
+  EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::LOAD_PAGE_FAULT));
+  cpu.trap_pending = false;
+  EXPECT_FALSE(mmu.CheckCboM(cpu, csrs, va_pbmt3, /*require_write=*/false));
+  EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::STORE_AMO_PAGE_FAULT));
+
+  // 2. `Svnapot` 64 KiB contiguous translation: every sub-page `0..15` resolves
+  //    to `napot_pa_base + (pg << 12) + offset`, and `CheckCboM` matches.
+  for (uint64_t pg = 0; pg < 16ULL; ++pg) {
+    const uint64_t va = va_napot_base + (pg * 0x1000ULL) + 0x10ULL;
+    ASSERT_TRUE(mmu.Load(cpu, csrs, va, 8, val));
+    EXPECT_EQ(val, 0x1000'0000ULL + pg);
+  }
+  EXPECT_TRUE(mmu.CheckCboM(cpu, csrs, va_napot_base + 0x7040ULL, /*require_write=*/true));
+
+  // Invalid `PPN[3:0] != 0b1000` with `N=1` raises `LOAD_PAGE_FAULT`.
+  cpu.trap_pending = false;
+  EXPECT_FALSE(mmu.Load(cpu, csrs, va_napot_bad_ppn, 8, val));
+  EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::LOAD_PAGE_FAULT));
+
+  // 3. `FlushTlbVaddr` on any address inside the 64 KiB `Svnapot` block must
+  //    invalidate ALL 16 constituent 4 KiB SoftTLB slots while preserving
+  //    unrelated page `va_other` outside the 64 KiB block!
+  ASSERT_TRUE(mmu.Load(cpu, csrs, va_other, 8, val));
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_other).read_tag, va_other);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_napot_base).read_tag, va_napot_base);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_napot_base + 0xF000ULL).read_tag,
+            va_napot_base + 0xF000ULL);
+
+  mmu.FlushTlbVaddr(va_napot_base + 0x5000ULL);
+  for (uint64_t pg = 0; pg < 16ULL; ++pg) {
+    const uint64_t sub_va = va_napot_base + (pg * 0x1000ULL);
+    EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, sub_va).read_tag, prism::kInvalidTlbTag)
+        << "sub-page " << pg;
+  }
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_other).read_tag, va_other);
+
+  // 4. Non-leaf PTE with `PBMT != 0` or `N == 1`, and level-1 superpage with `N == 1`,
+  //    all raise Page Fault.
+  const uint64_t l1_vpn1 = (va_other >> 21) & 0x1FFULL;
+  const uint64_t orig_l1_pte = ReadU64Dram(bus, l1_pt + (l1_vpn1 * 8ULL));
+  WriteU64Dram(bus, l1_pt + (l1_vpn1 * 8ULL), orig_l1_pte | kPtePbmtNc);
+  mmu.FlushSv39Tlb();
+  cpu.trap_pending = false;
+  EXPECT_FALSE(mmu.Load(cpu, csrs, va_other, 8, val));
+  EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::LOAD_PAGE_FAULT));
+
+  WriteU64Dram(bus, l1_pt + (l1_vpn1 * 8ULL), orig_l1_pte | kPteNapot);
+  cpu.trap_pending = false;
+  EXPECT_FALSE(mmu.Load(cpu, csrs, va_other, 8, val));
+  EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::LOAD_PAGE_FAULT));
+
+  // Level-1 (2 MiB) leaf superpage with `N=1` is illegal even with `PPN[3:0] == 0b1000`.
+  const uint64_t bad_super_pte = (((0x8000'0000ULL >> 12) | 0x8ULL) << 10) | rw_ad | kPteNapot;
+  WriteU64Dram(bus, l1_pt + (l1_vpn1 * 8ULL), bad_super_pte);
+  cpu.trap_pending = false;
+  EXPECT_FALSE(mmu.Load(cpu, csrs, va_other, 8, val));
+  EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::LOAD_PAGE_FAULT));
+
+  // Restore L1 PTE and verify `Svnapot` faults when `IsaExt::SVNAPOT` is disabled.
+  WriteU64Dram(bus, l1_pt + (l1_vpn1 * 8ULL), orig_l1_pte);
+  CsrBank no_napot_csrs(MakePhase1Isa());
+  ASSERT_TRUE(no_napot_csrs.Write(prism::csr::kSatp, cpu, MakeSv39Satp(l2_pt), ctx_changed));
+  mmu.FlushSv39Tlb();
+  cpu.trap_pending = false;
+  EXPECT_FALSE(mmu.Load(cpu, no_napot_csrs, va_napot_base, 8, val));
+  EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::LOAD_PAGE_FAULT));
+}
+
 }  // namespace
