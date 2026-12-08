@@ -589,6 +589,68 @@ void CsrBank::RebuildPmpRules() noexcept {
 
   pmp_active_count_ = active;
   pmp_has_locked_ = has_locked;
+
+  // Precompute the widest contiguous inclusive `[fast_start, fast_end]` span
+  // covered by a single `R|W|X` rule and completely disjoint from all
+  // higher-priority enabled rules (`0 .. k-1`). On OpenSBI + Linux, this
+  // collapses the 8-region loop into a 2-comparison inline check for all DRAM
+  // above firmware (`[0x8006'0000 .. ~0ULL]`).
+  constexpr uint8_t kPmpRwx = csr::kPmpR | csr::kPmpW | csr::kPmpX;
+  uint64_t best_start = 1ULL;
+  uint64_t best_end = 0ULL;
+  uint64_t best_span = 0ULL;  // Inclusive span minus 1 (`end - start`) when non-empty.
+  bool have_best = false;
+
+  for (std::size_t idx = 0U; idx < kNumPmpRegions; ++idx) {
+    const PmpRule& rule = pmp_rules_[idx];
+    if (!rule.enabled || (rule.cfg & kPmpRwx) != kPmpRwx) {
+      continue;
+    }
+
+    uint64_t cur_start = rule.start;
+    uint64_t cur_end = rule.end;
+    bool valid = true;
+
+    for (std::size_t hi = 0U; hi < idx; ++hi) {
+      const PmpRule& prior = pmp_rules_[hi];
+      if (!prior.enabled || prior.end < cur_start || prior.start > cur_end) {
+        continue;
+      }
+
+      // Subtract `[prior.start, prior.end]` from `[cur_start, cur_end]` and
+      // retain the wider surviving side (left or right).
+      const bool has_left = (cur_start < prior.start);
+      const bool has_right = (prior.end < cur_end);
+      if (!has_left && !has_right) {
+        valid = false;
+        break;
+      }
+
+      const uint64_t left_end = has_left ? (prior.start - 1ULL) : 0ULL;
+      const uint64_t right_start = has_right ? (prior.end + 1ULL) : 0ULL;
+      const uint64_t left_span = has_left ? (left_end - cur_start) : 0ULL;
+      const uint64_t right_span = has_right ? (cur_end - right_start) : 0ULL;
+
+      if (has_right && (!has_left || right_span >= left_span)) {
+        cur_start = right_start;
+      } else {
+        cur_end = left_end;
+      }
+    }
+
+    if (valid) {
+      const uint64_t span = cur_end - cur_start;
+      if (!have_best || span > best_span) {
+        best_start = cur_start;
+        best_end = cur_end;
+        best_span = span;
+        have_best = true;
+      }
+    }
+  }
+
+  pmp_fast_rwx_start_ = best_start;
+  pmp_fast_rwx_end_ = best_end;
 }
 
 bool CsrBank::CheckPmpRangeFrom(uint64_t req_start, uint64_t req_end, PrivMode priv,
@@ -636,36 +698,9 @@ bool CsrBank::CheckPmpRangeFrom(uint64_t req_start, uint64_t req_end, PrivMode p
   return priv == PrivMode::MACHINE;
 }
 
-bool CsrBank::CheckPmpRange(uint64_t paddr, uint64_t len, PrivMode priv, uint8_t req_perm,
-                            bool any_perm) const noexcept {
-  if (len == 0ULL || pmp_active_count_ == 0U) {
-    return true;
-  }
-
-  if (priv == PrivMode::MACHINE && !pmp_has_locked_) {
-    return true;
-  }
-
-  if (paddr > ~uint64_t{0} - (len - 1ULL)) {
-    return false;
-  }
-
-  return CheckPmpRangeFrom(paddr, paddr + (len - 1ULL), priv, req_perm, any_perm, /*start_idx=*/0U);
-}
-
-bool CsrBank::CheckPmpPageUniform(uint64_t page_paddr, PrivMode priv,
-                                  uint8_t req_perm) const noexcept {
-  if (pmp_active_count_ == 0U) {
-    return true;
-  }
-
-  if (priv == PrivMode::MACHINE && !pmp_has_locked_) {
-    return true;
-  }
-
-  const uint64_t page_base = page_paddr & ~kPageMask;
-  return CheckPmpRangeFrom(page_base, page_base + kPageMask, priv, req_perm, /*any_perm=*/false,
-                           /*start_idx=*/0U);
+bool CsrBank::CheckPmpRangeSlow(uint64_t req_start, uint64_t req_end, PrivMode priv,
+                                uint8_t req_perm, bool any_perm) const noexcept {
+  return CheckPmpRangeFrom(req_start, req_end, priv, req_perm, any_perm, /*start_idx=*/0U);
 }
 
 void CsrBank::RegisterUnprivilegedCsrs() {

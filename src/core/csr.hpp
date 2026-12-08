@@ -363,13 +363,55 @@ class CsrBank {
   // requested permission mask `req_perm` (`csr::kPmp{R,W,X}`).
   // When `any_perm == true` (used by `cbo.clean`/`cbo.flush`/`CBIE=01 inval`),
   // matching any bit in `req_perm` suffices; otherwise all bits are required.
+  //
+  // Inline O(1) fast paths avoid cross-TU calls and rule-table scans for:
+  //   1. Unconfigured PMP (`pmp_active_count_ == 0`, QEMU 0-rule passthrough),
+  //   2. M-mode with zero locked entries (`!pmp_has_locked_`), and
+  //   3. Ranges fully inside the precomputed disjoint `R|W|X` fast span
+  //      `[pmp_fast_rwx_start_, pmp_fast_rwx_end_]` (covers 99.99%+ of Linux/xv6 DRAM).
   bool CheckPmpRange(uint64_t paddr, uint64_t len, PrivMode priv, uint8_t req_perm,
-                     bool any_perm = false) const noexcept;
+                     bool any_perm = false) const noexcept {
+    if (len == 0ULL || pmp_active_count_ == 0U) {
+      return true;
+    }
+
+    if (priv == PrivMode::MACHINE && !pmp_has_locked_) {
+      return true;
+    }
+
+    const uint64_t req_end = paddr + (len - 1ULL);
+    if (req_end < paddr) {
+      return false;
+    }
+
+    if (paddr >= pmp_fast_rwx_start_ && req_end <= pmp_fast_rwx_end_ &&
+        (!any_perm || (req_perm & (csr::kPmpR | csr::kPmpW | csr::kPmpX)) != 0U)) {
+      return true;
+    }
+
+    return CheckPmpRangeSlow(paddr, req_end, priv, req_perm, any_perm);
+  }
 
   // Returns true iff the entire 4 KiB physical page containing `page_paddr`
   // has uniform permission `req_perm` under PMP (no sub-page boundary splits
   // the page), making it safe to install in `SoftTlb` or cache/chain TBs.
-  bool CheckPmpPageUniform(uint64_t page_paddr, PrivMode priv, uint8_t req_perm) const noexcept;
+  bool CheckPmpPageUniform(uint64_t page_paddr, PrivMode priv, uint8_t req_perm) const noexcept {
+    if (pmp_active_count_ == 0U) {
+      return true;
+    }
+
+    if (priv == PrivMode::MACHINE && !pmp_has_locked_) {
+      return true;
+    }
+
+    const uint64_t page_base = page_paddr & ~kPageMask;
+    const uint64_t page_end = page_base + kPageMask;
+    if (page_base >= pmp_fast_rwx_start_ && page_end <= pmp_fast_rwx_end_) {
+      return true;
+    }
+
+    return CheckPmpRangeSlow(page_base, page_end, priv, req_perm, /*any_perm=*/false);
+  }
 
  private:
   // Precomputed inclusive physical range for one RV64 PMP entry (`0..15`),
@@ -391,6 +433,8 @@ class CsrBank {
   uint64_t ReadMtime() const;
   bool SstcTimerActive() const noexcept;
   void RebuildPmpRules() noexcept;
+  bool CheckPmpRangeSlow(uint64_t req_start, uint64_t req_end, PrivMode priv, uint8_t req_perm,
+                         bool any_perm) const noexcept;
   bool CheckPmpRangeFrom(uint64_t req_start, uint64_t req_end, PrivMode priv, uint8_t req_perm,
                          bool any_perm, std::size_t start_idx) const noexcept;
 
@@ -442,6 +486,13 @@ class CsrBank {
   uint64_t pmpcfg2_ = 0;
   std::array<uint64_t, kNumPmpRegions> pmpaddr_{};
   std::array<PmpRule, kNumPmpRegions> pmp_rules_{};
+  // Largest contiguous inclusive interval `[pmp_fast_rwx_start_, pmp_fast_rwx_end_]`
+  // completely inside a single `R|W|X` rule and disjoint from all higher-priority
+  // rules (`start > end` sentinel means empty). Enables 2-comparison O(1) inline
+  // PMP fast paths for OS DRAM regions (e.g. OpenSBI catch-all Region 7 above
+  // firmware/MMIO regions).
+  uint64_t pmp_fast_rwx_start_ = 1ULL;
+  uint64_t pmp_fast_rwx_end_ = 0ULL;
   uint8_t pmp_active_count_ = 0;
   bool pmp_has_locked_ = false;
 };

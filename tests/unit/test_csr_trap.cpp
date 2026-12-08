@@ -1184,6 +1184,27 @@ TEST(CsrTrapTest, PmpWarlRuleDecodingPriorityAndWriteEffects) {
   EXPECT_TRUE(csrs.CheckPmpRange(0x8000'8000ULL, 4ULL, PrivMode::MACHINE, prism::csr::kPmpW));
   EXPECT_FALSE(csrs.CheckPmpRange(0x8000'8000ULL, 8ULL, PrivMode::MACHINE, prism::csr::kPmpW));
   EXPECT_FALSE(csrs.CheckPmpPageUniform(0x8000'8000ULL, PrivMode::MACHINE, prism::csr::kPmpR));
+
+  // 6. OpenSBI-style layout (higher-priority denied firmware/MMIO regions above a
+  //    catch-all `R|W|X` NAPOT rule): verify the precomputed disjoint `R|W|X`
+  //    fast span permits DRAM above firmware while strictly rejecting firmware
+  //    and accesses straddling the firmware/DRAM boundary.
+  csrs.Reset();
+  ASSERT_TRUE(
+      csrs.WriteWithEffects(prism::csr::kPmpaddr0, cpu, (0x8000'0000ULL >> 2) | 0x7FFFULL).ok);
+  ASSERT_TRUE(csrs.WriteWithEffects(kPmpaddr1, cpu, ~uint64_t{0}).ok);
+  const uint64_t opensbi_cfg =
+      (static_cast<uint64_t>(prism::csr::kPmpModeNapot) << 0) |  // 256 KiB firmware: S/U denied
+      (static_cast<uint64_t>(prism::csr::kPmpModeNapot | prism::csr::kPmpR | prism::csr::kPmpW |
+                             prism::csr::kPmpX)
+       << 8);
+  ASSERT_TRUE(csrs.WriteWithEffects(prism::csr::kPmpcfg0, cpu, opensbi_cfg).ok);
+
+  EXPECT_FALSE(csrs.CheckPmpRange(0x8000'0000ULL, 8ULL, PrivMode::SUPERVISOR, prism::csr::kPmpR));
+  EXPECT_FALSE(csrs.CheckPmpRange(0x8003'FFFCULL, 8ULL, PrivMode::SUPERVISOR, prism::csr::kPmpR));
+  EXPECT_TRUE(csrs.CheckPmpRange(0x8004'0000ULL, 8ULL, PrivMode::SUPERVISOR, prism::csr::kPmpW));
+  EXPECT_TRUE(csrs.CheckPmpPageUniform(0x8004'0000ULL, PrivMode::SUPERVISOR, prism::csr::kPmpX));
+  EXPECT_FALSE(csrs.CheckPmpPageUniform(0x8003'F000ULL, PrivMode::SUPERVISOR, prism::csr::kPmpR));
 }
 
 }  // namespace
