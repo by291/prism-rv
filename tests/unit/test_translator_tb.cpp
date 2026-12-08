@@ -985,6 +985,7 @@ TEST(TranslatorTbTest, SstatusSieToggleAndSamePrivSretPreserveTlbAndVaddrCache) 
   ASSERT_TRUE(h.csrs.Write(prism::csr::kSstatus, h.cpu,
                            prism::csr::kSstatusSie | prism::csr::kSstatusSpp, changed));
   ASSERT_TRUE(h.csrs.Write(prism::csr::kSepc, h.cpu, kDramBase + 0x100ULL, changed));
+  h.mmu.SyncActiveTlb(h.cpu, h.csrs);
 
   // 1. `csrci sstatus, 2` (SIE 1 -> 0): preserves SoftTLB, vaddr cache, and exec_budget.
   h.tlb.InstallRead(kDataPage, dummy_page);
