@@ -4,10 +4,12 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "core/cpu_state.hpp"
 #include "core/csr.hpp"
@@ -23,6 +25,7 @@ namespace {
 using prism::CpuState;
 using prism::CsrBank;
 using prism::CsrDescriptor;
+using prism::CsrMeta;
 using prism::ExceptionCode;
 using prism::InterruptCode;
 using prism::IsaConfig;
@@ -792,17 +795,17 @@ TEST(CsrTrapTest, DescriptorMetadataDynamicGatesWriteEffectsAndIteration) {
   CpuState cpu{};
   cpu.priv = PrivMode::MACHINE;
 
-  // 1. `Descriptors()` enumerates every registered CSR with non-empty
+  // 1. `ImplementedCsrs()` enumerates every implemented CSR with non-empty
   //    null-terminated names and unique 12-bit addresses.
-  const auto descs = csrs.Descriptors();
-  EXPECT_GE(descs.size(), 61U);
+  const auto metas = csrs.ImplementedCsrs();
+  EXPECT_EQ(metas.size(), 62U);
 
   std::unordered_map<uint16_t, std::string> by_addr;
-  for (const CsrDescriptor& desc : descs) {
-    ASSERT_NE(desc.name, nullptr);
-    EXPECT_NE(desc.name[0], '\0') << "Missing CSR name for addr 0x" << std::hex << desc.addr;
-    EXPECT_TRUE(by_addr.emplace(desc.addr, desc.name).second)
-        << "Duplicate CSR descriptor for addr 0x" << std::hex << desc.addr;
+  for (const CsrMeta& meta : metas) {
+    ASSERT_NE(meta.name, nullptr);
+    EXPECT_NE(meta.name[0], '\0') << "Missing CSR name for addr 0x" << std::hex << meta.addr;
+    EXPECT_TRUE(by_addr.emplace(meta.addr, meta.name).second)
+        << "Duplicate CSR metadata for addr 0x" << std::hex << meta.addr;
   }
 
   EXPECT_EQ(by_addr[prism::csr::kFflags], "fflags");
@@ -1458,6 +1461,168 @@ TEST(CsrTrapTest, DecodeMppAndEffectiveDataPrivRespectIsaAndMprv) {
     cpu.priv = PrivMode::SUPERVISOR;
     EXPECT_EQ(prism::EffectiveDataPriv(cpu, csrs), PrivMode::SUPERVISOR);
   }
+}
+
+TEST(CsrTrapTest, StaticTableStorageFootprintAndIsaFilteredMetadata) {
+  // Confirm the per-hart 8 KiB CSR address lookup array has been replaced by
+  // the shared `.rodata` static table.
+  static_assert(sizeof(CsrBank) < 2048U,
+                "CsrBank must not embed a per-hart 4096-entry lookup table");
+  EXPECT_EQ(CsrBank::BuiltinCsrs().size(), 62U);
+
+  auto collect_addrs = [](const std::vector<CsrMeta>& metas) {
+    std::unordered_map<uint16_t, std::string> by_addr;
+    for (const CsrMeta& meta : metas) {
+      EXPECT_TRUE(by_addr.emplace(meta.addr, meta.name).second)
+          << "Duplicate CSR addr 0x" << std::hex << meta.addr;
+    }
+    return by_addr;
+  };
+
+  // 1. Full `rv64gc_zicntr_sstc` with S-mode enables all 62 built-in CSRs.
+  {
+    const IsaConfig full_isa = IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+    const CsrBank csrs(full_isa);
+    const auto metas = csrs.ImplementedCsrs();
+    EXPECT_EQ(metas.size(), 62U);
+
+    const auto by_addr = collect_addrs(metas);
+    EXPECT_TRUE(by_addr.contains(prism::csr::kFflags));
+    EXPECT_TRUE(by_addr.contains(prism::csr::kCycle));
+    EXPECT_TRUE(by_addr.contains(prism::csr::kStimecmp));
+    EXPECT_TRUE(by_addr.contains(prism::csr::kSatp));
+    EXPECT_TRUE(by_addr.contains(prism::csr::kMstatus));
+    EXPECT_TRUE(by_addr.contains(prism::csr::kTinfo));
+    EXPECT_TRUE(csrs.IsImplemented(prism::csr::kStimecmp));
+    EXPECT_FALSE(csrs.IsImplemented(0xFFFU));
+    EXPECT_FALSE(csrs.IsImplemented(4096U));
+  }
+
+  // 2. `rv64imac` (S-mode enabled, without F/Zicntr/Sstc) exposes 55 CSRs
+  //    (`62 - 3(F) - 3(Zicntr) - 1(Sstc)`).
+  {
+    const IsaConfig imac_isa = IsaConfig::Parse("rv64imac").Value();
+    const CsrBank csrs(imac_isa);
+    const auto metas = csrs.ImplementedCsrs();
+    EXPECT_EQ(metas.size(), 55U);
+
+    const auto by_addr = collect_addrs(metas);
+    EXPECT_FALSE(by_addr.contains(prism::csr::kFflags));
+    EXPECT_FALSE(by_addr.contains(prism::csr::kFrm));
+    EXPECT_FALSE(by_addr.contains(prism::csr::kFcsr));
+    EXPECT_FALSE(by_addr.contains(prism::csr::kCycle));
+    EXPECT_FALSE(by_addr.contains(prism::csr::kTime));
+    EXPECT_FALSE(by_addr.contains(prism::csr::kInstret));
+    EXPECT_FALSE(by_addr.contains(prism::csr::kStimecmp));
+    EXPECT_TRUE(by_addr.contains(prism::csr::kSstatus));
+    EXPECT_TRUE(by_addr.contains(prism::csr::kSatp));
+    EXPECT_TRUE(by_addr.contains(prism::csr::kMstatus));
+    EXPECT_FALSE(csrs.IsImplemented(prism::csr::kFcsr));
+    EXPECT_FALSE(csrs.IsImplemented(prism::csr::kCycle));
+    EXPECT_FALSE(csrs.IsImplemented(prism::csr::kStimecmp));
+    EXPECT_TRUE(csrs.IsImplemented(prism::csr::kSatp));
+  }
+
+  // 3. `rv64i` with S-mode disabled exposes exactly 44 CSRs (`62 - 12(S) -
+  //    3(F) - 3(Zicntr)`), and all 12 S-mode CSRs must fail across both
+  //    architectural and debugger read/write paths.
+  {
+    IsaConfig no_s_isa = IsaConfig::Parse("rv64i").Value();
+    no_s_isa.SetSupervisor(false);
+
+    CsrBank csrs(no_s_isa);
+    CpuState cpu{};
+    cpu.priv = PrivMode::MACHINE;
+
+    const auto metas = csrs.ImplementedCsrs();
+    EXPECT_EQ(metas.size(), 44U);
+    const auto by_addr = collect_addrs(metas);
+
+    constexpr std::array<uint16_t, 12> kSupervisorCsrs = {
+        prism::csr::kSstatus, prism::csr::kSie,      prism::csr::kStvec,    prism::csr::kScounteren,
+        prism::csr::kSenvcfg, prism::csr::kSscratch, prism::csr::kSepc,     prism::csr::kScause,
+        prism::csr::kStval,   prism::csr::kSip,      prism::csr::kStimecmp, prism::csr::kSatp,
+    };
+
+    for (const uint16_t addr : kSupervisorCsrs) {
+      EXPECT_FALSE(by_addr.contains(addr)) << "S-mode CSR 0x" << std::hex << addr;
+      EXPECT_FALSE(csrs.IsImplemented(addr)) << "S-mode CSR 0x" << std::hex << addr;
+      EXPECT_FALSE(csrs.Read(addr, cpu).ok) << "S-mode CSR 0x" << std::hex << addr;
+      EXPECT_FALSE(csrs.WriteWithEffects(addr, cpu, 0ULL).ok)
+          << "S-mode CSR 0x" << std::hex << addr;
+      EXPECT_FALSE(csrs.DebugRead(addr, cpu).ok) << "S-mode CSR 0x" << std::hex << addr;
+      EXPECT_FALSE(csrs.DebugWriteWithEffects(addr, cpu, 0ULL).ok)
+          << "S-mode CSR 0x" << std::hex << addr;
+    }
+
+    // M-mode CSRs remain accessible when S-mode is disabled.
+    EXPECT_TRUE(csrs.IsImplemented(prism::csr::kMstatus));
+    EXPECT_TRUE(csrs.Read(prism::csr::kMstatus, cpu).ok);
+    EXPECT_TRUE(csrs.DebugRead(prism::csr::kMstatus, cpu).ok);
+  }
+}
+
+TEST(CsrTrapTest, CustomCsrOverridesBuiltinAddressWithPrecedenceAndDeduplication) {
+  const IsaConfig isa = IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+  CsrBank csrs(isa);
+  CpuState cpu{};
+  cpu.priv = PrivMode::MACHINE;
+
+  // Baseline write to built-in `mscratch` (`0x340`).
+  ASSERT_TRUE(csrs.WriteWithEffects(prism::csr::kMscratch, cpu, 0x1111ULL).ok);
+  EXPECT_EQ(csrs.Read(prism::csr::kMscratch, cpu).value, 0x1111ULL);
+
+  // Register a custom CSR overriding `mscratch` (`0x340`).
+  uint64_t override_backing = 0xCAFE'BABEULL;
+  CsrDescriptor override_desc{};
+  override_desc.addr = prism::csr::kMscratch;
+  override_desc.name = "custom_mscratch";
+  override_desc.min_priv = PrivMode::MACHINE;
+  override_desc.read_only = false;
+  override_desc.write_effects = prism::csr_effect::kExitSlice;
+  override_desc.read = [&override_backing](const CsrBank&, const CpuState&) {
+    return override_backing;
+  };
+  override_desc.write = [&override_backing](CsrBank&, CpuState&, uint64_t val) {
+    override_backing = val ^ 0xFFULL;
+  };
+  ASSERT_TRUE(csrs.RegisterCsr(std::move(override_desc)).IsOk());
+
+  // Custom overlay takes precedence on architectural and debugger read/write.
+  EXPECT_TRUE(csrs.IsImplemented(prism::csr::kMscratch));
+  const auto rd = csrs.Read(prism::csr::kMscratch, cpu);
+  ASSERT_TRUE(rd.ok);
+  EXPECT_EQ(rd.value, 0xCAFE'BABEULL);
+
+  const auto dbg_rd = csrs.DebugRead(prism::csr::kMscratch, cpu);
+  ASSERT_TRUE(dbg_rd.ok);
+  EXPECT_EQ(dbg_rd.value, 0xCAFE'BABEULL);
+
+  const auto wr = csrs.WriteWithEffects(prism::csr::kMscratch, cpu, 0x4200ULL);
+  ASSERT_TRUE(wr.ok);
+  EXPECT_EQ(wr.effects, prism::csr_effect::kExitSlice);
+  EXPECT_EQ(csrs.Read(prism::csr::kMscratch, cpu).value, 0x42FFULL);
+
+  const auto dbg_wr = csrs.DebugWriteWithEffects(prism::csr::kMscratch, cpu, 0x5500ULL);
+  ASSERT_TRUE(dbg_wr.ok);
+  EXPECT_EQ(dbg_wr.effects, prism::csr_effect::kExitSlice);
+  EXPECT_EQ(csrs.DebugRead(prism::csr::kMscratch, cpu).value, 0x55FFULL);
+
+  // `ImplementedCsrs()` must emit address `0x340` exactly once with the custom
+  // name and preserve the total count (still 62).
+  const auto metas = csrs.ImplementedCsrs();
+  EXPECT_EQ(metas.size(), 62U);
+
+  std::size_t mscratch_count = 0U;
+  std::string mscratch_name;
+  for (const CsrMeta& meta : metas) {
+    if (meta.addr == prism::csr::kMscratch) {
+      ++mscratch_count;
+      mscratch_name = meta.name;
+    }
+  }
+  EXPECT_EQ(mscratch_count, 1U);
+  EXPECT_EQ(mscratch_name, "custom_mscratch");
 }
 
 }  // namespace

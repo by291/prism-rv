@@ -1,30 +1,30 @@
 #pragma once
 
 // =============================================================================
-// core/csr.hpp — Extensible RISC-V CSR Registry & Architectural CSR Bank
+// core/csr.hpp — Static RISC-V CSR Table & Architectural CSR Bank
 // =============================================================================
 //
-// Defines the descriptor-driven Control and Status Register (`CsrBank`) layer
-// shared by instruction translators, runtime helpers, the Sv39 MMU, and trap
-// transitions.
+// Defines the table-driven Control and Status Register (`CsrBank`) layer
+// shared by instruction translators, runtime helpers, the Sv39 MMU, GDB target
+// XML generation, and trap transitions.
 //
 // ARCHITECTURAL INVARIANTS:
-// 1. Every CSR is registered via `CsrDescriptor` with explicit minimum
-//    privilege (`min_priv`), read-only status (`addr[11:10] == 0b11`), and
-//    optional `IsaExt` gating (`Zicntr`, `Sstc`, etc.).
-// 2. Dynamic architectural traps that depend on runtime control bits
-//    (`mcounteren`/`scounteren` on `cycle`/`time`/`instret`, `mstatus.TVM` on
-//    `satp`, `mstatus.FS == Off` on FP CSRs, and `menvcfg.STCE`/`mcounteren.TM`
-//    on `stimecmp`) are declared directly on each `CsrDescriptor::can_access`
-//    predicate and enforced before invoking descriptor callbacks.
+// 1. All 62 built-in RV64 CSRs live in a shared process-wide `.rodata`
+//    `constexpr` dispatch table indexed by an O(1) `consteval`-validated
+//    lookup table, incurring zero per-hart heap allocations in production.
+// 2. Every CSR declares explicit minimum privilege (`min_priv`), read-only
+//    status (`addr[11:10] == 0b11`), and optional `IsaExt` gating (`F`,
+//    `Zicntr`, `Sstc`, etc.). Dynamic runtime traps (`mcounteren`/`scounteren`
+//    on `cycle`/`time`/`instret`, `mstatus.TVM` on `satp`, `mstatus.FS == Off`
+//    on FP CSRs, and `menvcfg.STCE`/`mcounteren.TM` on `stimecmp`) are
+//    enforced before invoking handlers on architectural paths.
 // 3. `sstatus`, `sie`, and `sip` are live masked views over `mstatus`, `mie`,
-//    and `effective_mip()`/`mideleg` rather than duplicated shadow copies.
-// 4. `effective_mip()` dynamically ORs `STIP` (bit 5) when `IsaExt::Sstc` is
+//    and `EffectiveMip()`/`mideleg` rather than duplicated shadow copies.
+// 4. `EffectiveMip()` dynamically ORs `STIP` (bit 5) when `IsaExt::SSTC` is
 //    enabled, `menvcfg.STCE == 1`, and `mtime >= stimecmp`.
-// 5. Each `CsrDescriptor` owns its canonical name, dynamic access gate, and
-//    post-write invalidation side effects (`csr_effect::*`), acting as the
-//    single source of truth for `HelperCsr`, `MachineGdbAdapter::WriteReg`, and
-//    `MachineGdbAdapter::InitCsrList`.
+// 5. Optional custom CSRs registered via `RegisterCsr(CsrDescriptor)` live in
+//    an empty-by-default `custom_descriptors_` overlay that takes precedence
+//    over built-in entries at the same 12-bit address.
 // =============================================================================
 
 #include <array>
@@ -258,10 +258,19 @@ struct CsrWriteResult {
   uint8_t effects = csr_effect::kNone;  // Bitmask of `csr_effect::*` post-write actions.
 };
 
-// Declarative registration entry for a single 12-bit RISC-V CSR.
-// Acts as the single source of truth for address, canonical GDB/debug name,
-// static privilege/ISA gating, dynamic runtime gating, read/write behavior,
-// and post-write cache/slice invalidation effects.
+// Lightweight, trivially copyable metadata for a single 12-bit RISC-V CSR.
+// Shared across `CsrBank::BuiltinCsrs()`, `CsrBank::ImplementedCsrs()`, and
+// GDB Target XML generation without copying `std::function` handlers.
+struct CsrMeta {
+  uint16_t addr = 0;                                  // 12-bit CSR address (`0x000..0xFFF`).
+  const char* name = "";                              // Canonical non-null CSR name.
+  PrivMode min_priv = PrivMode::MACHINE;              // Minimum architectural privilege level.
+  bool read_only = false;                             // True for `addr[11:10] == 0b11` CSRs.
+  std::optional<IsaExt> required_ext = std::nullopt;  // Optional gating ISA extension.
+};
+
+// Declarative registration entry for a custom or overridden 12-bit RISC-V CSR
+// registered dynamically via `CsrBank::RegisterCsr`.
 struct CsrDescriptor {
   uint16_t addr = 0;                                  // 12-bit CSR address (`0x000..0xFFF`).
   PrivMode min_priv = PrivMode::MACHINE;              // Minimum privilege required to access.
@@ -291,11 +300,37 @@ class CsrBank {
   // the bound CLINT `mtime` callback.
   void Reset() noexcept;
 
-  // Registers (or replaces) a CSR descriptor for a 12-bit CSR address.
+  // Registers (or replaces) a custom CSR descriptor for a 12-bit CSR address.
+  // Custom descriptors take precedence over built-in CSRs at the same address.
   Status RegisterCsr(CsrDescriptor desc);
 
-  // Returns a read-only view of all registered CSR descriptors in registration order.
-  std::span<const CsrDescriptor> Descriptors() const noexcept { return descriptors_; }
+  // Returns the process-wide static table of all 62 built-in RV64 CSR
+  // descriptors in `.rodata` (declaration order: unprivileged -> supervisor ->
+  // machine).
+  static std::span<const CsrMeta> BuiltinCsrs() noexcept;
+
+  // Pure static ISA availability predicate shared by `CsrBank` and GDB Target
+  // XML: enforces supervisor-mode presence for S-mode CSRs and `required_ext`
+  // gating. Kept non-`constexpr` because `IsaConfig::Has()` is out-of-line in
+  // `isa_config.cpp`.
+  static inline bool IsImplementedForIsa(const CsrMeta& meta, const IsaConfig& isa) noexcept {
+    if (meta.min_priv == PrivMode::SUPERVISOR && !isa.HasSupervisor()) {
+      return false;
+    }
+    if (meta.required_ext.has_value() && !isa.Has(*meta.required_ext)) {
+      return false;
+    }
+    return true;
+  }
+
+  // Returns true if `addr` is implemented by this `CsrBank` (either as a
+  // custom overlay CSR whose `required_ext` is enabled, or an ISA-enabled
+  // built-in CSR).
+  bool IsImplemented(uint16_t addr) const noexcept;
+
+  // Returns all CSRs implemented on this hart (ISA-filtered built-ins plus any
+  // custom-registered overrides/additions, with no duplicate addresses).
+  std::vector<CsrMeta> ImplementedCsrs() const;
 
   // Attempts a privilege-, extension-, and dynamic-gate-checked CSR read.
   CsrResult Read(uint16_t addr, const CpuState& cpu) const;
@@ -499,11 +534,12 @@ class CsrBank {
     bool enabled = false;  // True iff `A != OFF` and non-empty (`TOR` with `start < end_excl`).
   };
 
+  friend struct CsrStaticTable;
   friend void TakeTrap(CpuState& cpu, CsrBank& csrs, const TrapCause& trap);
   friend bool ExecMret(CpuState& cpu, CsrBank& csrs);
   friend bool ExecSret(CpuState& cpu, CsrBank& csrs);
 
-  const CsrDescriptor* FindDescriptor(uint16_t addr) const noexcept;
+  const CsrDescriptor* FindCustomDescriptor(uint16_t addr) const noexcept;
   bool CanAccess(const CsrDescriptor& desc, const CpuState& cpu) const noexcept;
   uint8_t InvokeWrite(const CsrDescriptor& desc, CpuState& cpu, uint64_t val);
   uint64_t ReadMtime() const;
@@ -517,17 +553,26 @@ class CsrBank {
   bool CheckPmpRangeFrom(uint64_t req_start, uint64_t req_end, PrivMode priv, uint8_t req_perm,
                          bool any_perm, std::size_t start_idx) const noexcept;
 
-  void RegisterCsrUnchecked(CsrDescriptor desc);
-  void RegisterUnprivilegedCsrs();
-  void RegisterSupervisorCsrs();
-  void RegisterMachineCsrs();
+  // Thin PMP CSR accessors routed from `CsrStaticTable` so extracting PMP
+  // state into a dedicated `PmpUnit` requires zero changes to the static table.
+  uint64_t ReadPmpCfg(uint16_t addr) const noexcept;
+  uint8_t WritePmpCfg(uint16_t addr, uint64_t val) noexcept;
+  uint64_t ReadPmpAddr(uint16_t addr) const noexcept;
+  uint8_t WritePmpAddr(uint16_t addr, uint64_t val) noexcept;
+
+  // Thin `Sdtrig` CSR accessors routed from `CsrStaticTable` so extracting
+  // trigger state into a dedicated `TriggerUnit` requires zero table changes.
+  uint64_t ReadTselect() const noexcept;
+  void WriteTselect(uint64_t val) noexcept;
+  uint64_t ReadTdata(uint16_t addr) const noexcept;
+  uint8_t WriteTdata(uint16_t addr, uint64_t val) noexcept;
+  uint64_t ReadTinfo() const noexcept;
 
   IsaConfig isa_;
 
-  // O(1) lookup table mapping 12-bit CSR addresses to indices in `descriptors_`,
-  // initialized to `-1` for unregistered slots.
-  std::array<int16_t, kCsrSpaceSize> index_by_addr_{};
-  std::vector<CsrDescriptor> descriptors_;
+  // Optional dynamic CSR overlay populated only by `RegisterCsr()`. Remains
+  // empty in production so `CsrBank` construction performs zero heap allocations.
+  std::vector<CsrDescriptor> custom_descriptors_;
 
   std::function<uint64_t()> mtime_source_;
 

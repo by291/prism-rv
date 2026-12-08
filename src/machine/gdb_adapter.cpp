@@ -72,21 +72,19 @@ const HartContext* MachineGdbAdapter::HartAt(uint32_t hart_id) const noexcept {
 
 void MachineGdbAdapter::InitCsrList() {
   // Derive the published GDB CSR XML table directly from Hart 0's `CsrBank`
-  // descriptor registry (homogeneous across all harts) so adding or gating a
-  // CSR never requires updating a second hardcoded name table.
+  // metadata (homogeneous across all harts) with zero live `DebugRead` calls
+  // so adding or gating a CSR never requires updating a second name table.
   gdb_csr_list_.clear();
   const HartContext* const hart0 = HartAt(0U);
   if (hart0 == nullptr) {
     return;
   }
 
-  for (const CsrDescriptor& desc : hart0->csrs.Descriptors()) {
-    if (desc.name == nullptr || desc.name[0] == '\0') {
+  for (const CsrMeta& meta : hart0->csrs.ImplementedCsrs()) {
+    if (meta.name == nullptr || meta.name[0] == '\0') {
       continue;
     }
-    if (hart0->csrs.DebugRead(desc.addr, hart0->cpu).ok) {
-      gdb_csr_list_.push_back(GdbCsrEntry{desc.addr, desc.name});
-    }
+    gdb_csr_list_.push_back(GdbCsrEntry{meta.addr, meta.name});
   }
 }
 
