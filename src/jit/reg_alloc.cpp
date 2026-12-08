@@ -39,12 +39,6 @@ using IntervalAssignment = RegAllocScratch::IntervalAssignment;
 
 constexpr size_t kNoIntervalIdx = ~size_t{0};
 
-constexpr bool IsShiftOp(IrOp op) noexcept {
-  return op == IrOp::SHL || op == IrOp::SHR_U || op == IrOp::SHR_S || op == IrOp::SHL_W ||
-         op == IrOp::SHR_UW || op == IrOp::SHR_SW || op == IrOp::ROL || op == IrOp::ROR ||
-         op == IrOp::ROL_W || op == IrOp::ROR_W;
-}
-
 constexpr uint64_t PhysRegBit(PhysReg reg) noexcept {
   return (reg < 64U) ? (uint64_t{1} << reg) : 0ULL;
 }
@@ -122,8 +116,7 @@ void BuildLiveIntervals(const IrBlock& block, const TargetRegInfo& target,
 
     if (inst.op == IrOp::CALL_HELPER) {
       s.call_sites.push_back(i);
-    } else if (inst.op == IrOp::GUEST_LOAD || inst.op == IrOp::GUEST_STORE ||
-               inst.op == IrOp::CBO_ZERO) {
+    } else if (IrOpIsMemSlow(inst.op)) {
       if (target.preserve_caller_saved_in_mem_slow_stub) {
         s.mem_slow_sites.push_back(i);
       } else {
@@ -138,7 +131,7 @@ void BuildLiveIntervals(const IrBlock& block, const TargetRegInfo& target,
     // without touching `CL`/`RCX` on x86_64, so skip recording a clobber even
     // when a shared constant is still materialized for another instruction.
     const bool skip_shift_clobber =
-        IsShiftOp(inst.op) &&
+        IrOpIsShift(inst.op) &&
         (fold == FoldSlot::SRC2 || (inst.src2 != kInvalidTemp && is_elided_temp(inst.src2)));
     if (constraint.clobber_mask != 0ULL && !skip_shift_clobber) {
       s.clobber_sites.push_back(ClobberSite{i, constraint.clobber_mask});

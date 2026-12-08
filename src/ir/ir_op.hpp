@@ -8,19 +8,21 @@
 // branch comparison codes (`CondCode`), guest memory access widths (`MemWidth`),
 // and virtual temporary identifier (`IrTemp`) shared across the RISC-V frontend,
 // verifier, printer, optimizer, reference IR interpreter, linear-scan register
-// allocator, and ARM64 JIT backend.
+// allocator, and JIT backends.
 //
 // ARCHITECTURAL INVARIANTS:
 // 1. All IR temporaries are 64-bit untyped bit containers (`uint64_t`); 32-bit
 //    RISC-V `W` instructions (`ADD_W`..`SHR_SW`) compute on low 32 bits and
 //    explicitly sign-extend bit 31 into bits [63:32].
 // 2. Pure ALU semantics (`EvalIrAlu`, `EvalIrCond`) implement exact RISC-V
-//    RV64I/M behavior (including `DIV`/`REM` by zero, `INT_MIN / -1`, 6-bit /
-//    5-bit shift masks, and 128-bit high products) in one shared constexpr home
-//    used by both `IrOptimizer` (constant folding) and `IrInterpreter`.
-// 3. Opcode names, source arities, destination rules, and barrier/side-effect
-//    flags live exclusively in `kIrOpTable` so downstream passes never maintain
-//    divergent per-opcode switches or fragile enum-order range predicates.
+//    RV64I/M/Zbb/Zbc/Zicond behavior (including `DIV`/`REM` by zero,
+//    `INT_MIN / -1`, 6-bit / 5-bit shift masks, and 128-bit high products) in
+//    one shared constexpr home used by both `IrOptimizer` (constant folding)
+//    and `IrInterpreter`.
+// 3. Opcode enumerators, mnemonics, source arities, destination rules, and
+//    semantic/barrier/side-effect flags are generated in lockstep from
+//    `src/ir/ir_ops.def` into `enum class IrOp` and `kIrOpTable` so downstream
+//    passes never maintain divergent per-opcode switches or parallel lists.
 // =============================================================================
 
 #include <array>
@@ -40,7 +42,7 @@ using IrTemp = uint16_t;
 // Sentinel denoting an unused `IrTemp` operand or destination slot.
 inline constexpr IrTemp kInvalidTemp = 0xFFFF;
 
-// Comparison predicates used by `IrOp::SetCond` and `IrOp::BranchCond`.
+// Comparison predicates used by `IrOp::SET_COND` and `IrOp::BRANCH_COND`.
 enum class CondCode : uint8_t {
   EQ = 0,    // Signed/unsigned equality (`lhs == rhs`).
   NE = 1,    // Signed/unsigned inequality (`lhs != rhs`).
@@ -50,102 +52,12 @@ enum class CondCode : uint8_t {
   GE_U = 5,  // Unsigned greater-or-equal (`lhs >= rhs`).
 };
 
-// Platform-independent flat 3-address IR opcode set (Spec §5.3).
+// Platform-independent flat 3-address IR opcode set, generated in lockstep
+// with `kIrOpTable` from `src/ir/ir_ops.def` (`CONST_I64 = 0` .. `COUNT = 72`).
 enum class IrOp : uint8_t {
-  // Constants, moves, and architectural guest GPR/FPR transfers.
-  CONST_I64 = 0,      // `dst = imm`
-  MOV,                // `dst = src1`
-  READ_GPR,           // `dst = cpu.gpr[subop]` (`x0` reads 0)
-  WRITE_GPR,          // `cpu.gpr[subop] = src1` (`x0` writes dropped)
-  READ_FPR,           // `dst = cpu.fpr[subop]` (`f0` is normal R/W)
-  WRITE_FPR,          // `cpu.fpr[subop] = src1` (`f0` is normal R/W)
-  READ_PC_PAGE_BASE,  // `dst = cpu.pc_page_base` (active 4 KiB VA page base for pcrel TBs)
-
-  // 64-bit integer ALU.
-  ADD,      // `dst = src1 + src2`
-  SUB,      // `dst = src1 - src2`
-  MUL,      // `dst = src1 * src2` (low 64 bits)
-  MUL_H,    // `dst = high64(int64(src1) * int64(src2))`
-  MUL_HU,   // `dst = high64(uint64(src1) * uint64(src2))`
-  MUL_HSU,  // `dst = high64(int64(src1) * uint64(src2))`
-  DIV,      // Signed 64-bit division (`x/0 -> -1`, `MIN/-1 -> MIN`)
-  DIV_U,    // Unsigned 64-bit division (`x/0 -> UINT64_MAX`)
-  REM,      // Signed 64-bit remainder (`x%0 -> x`, `MIN/-1 -> 0`)
-  REM_U,    // Unsigned 64-bit remainder (`x%0 -> x`)
-  AND,      // `dst = src1 & src2`
-  OR,       // `dst = src1 | src2`
-  XOR,      // `dst = src1 ^ src2`
-  SHL,      // `dst = src1 << (src2 & 63)`
-  SHR_U,    // `dst = src1 >> (src2 & 63)` (logical)
-  SHR_S,    // `dst = int64(src1) >> (src2 & 63)` (arithmetic)
-
-  // 32-bit `W`-variant integer ALU (always sign-extended from bit 31 to 64 bits).
-  ADD_W,   // `dst = sext32(uint32(src1) + uint32(src2))`
-  SUB_W,   // `dst = sext32(uint32(src1) - uint32(src2))`
-  MUL_W,   // `dst = sext32(uint32(src1) * uint32(src2))`
-  DIV_W,   // Signed 32-bit div, sext32 (`x/0 -> -1`, `INT32_MIN/-1 -> INT32_MIN`)
-  DIV_UW,  // Unsigned 32-bit div, sext32 (`x/0 -> -1`)
-  REM_W,   // Signed 32-bit rem, sext32 (`x%0 -> sext32(x)`, `INT32_MIN/-1 -> 0`)
-  REM_UW,  // Unsigned 32-bit rem, sext32 (`x%0 -> sext32(x)`)
-  SHL_W,   // `dst = sext32(uint32(src1) << (src2 & 31))`
-  SHR_UW,  // `dst = sext32(uint32(src1) >> (src2 & 31))`
-  SHR_SW,  // `dst = sext32(int32(src1) >> (src2 & 31))`
-
-  // Explicit width conversions (sign- and zero-extension).
-  SEXT8,   // `dst = sext8(uint8(src1))`
-  SEXT16,  // `dst = sext16(uint16(src1))`
-  ZEXT16,  // `dst = uint64(uint16(src1))`
-  SEXT32,  // `dst = sext32(uint32(src1))`
-  ZEXT32,  // `dst = uint64(uint32(src1))`
-
-  // RV64 Bitmanip (`Zbb` / `Zbc`) pure integer ALU ops.
-  ANDN,     // `dst = src1 & ~src2`
-  ORN,      // `dst = src1 | ~src2`
-  XNOR,     // `dst = ~(src1 ^ src2)`
-  MIN,      // `dst = min(int64(src1), int64(src2))`
-  MIN_U,    // `dst = min(uint64(src1), uint64(src2))`
-  MAX,      // `dst = max(int64(src1), int64(src2))`
-  MAX_U,    // `dst = max(uint64(src1), uint64(src2))`
-  ROL,      // `dst = rotl64(src1, src2 & 63)`
-  ROR,      // `dst = rotr64(src1, src2 & 63)`
-  ROL_W,    // `dst = sext32(rotl32(uint32(src1), src2 & 31))`
-  ROR_W,    // `dst = sext32(rotr32(uint32(src1), src2 & 31))`
-  CLZ,      // `dst = countl_zero(uint64(src1))` (`0 -> 64`)
-  CLZ_W,    // `dst = countl_zero(uint32(src1))` (`0 -> 32`)
-  CTZ,      // `dst = countr_zero(uint64(src1))` (`0 -> 64`)
-  CTZ_W,    // `dst = countr_zero(uint32(src1))` (`0 -> 32`)
-  CPOP,     // `dst = popcount(uint64(src1))` (`0..64`)
-  CPOP_W,   // `dst = popcount(uint32(src1))` (`0..32`)
-  REV8,     // `dst = byteswap64(src1)`
-  ORC_B,    // Per-byte `dst[i] = (src1[i] != 0) ? 0xFF : 0x00`
-  CLMUL,    // Low 64 bits of 128-bit carry-less product `clmul128(src1, src2)`
-  CLMUL_H,  // High 64 bits of 128-bit carry-less product `clmul128(src1, src2) >> 64`
-  CLMUL_R,  // Bits `[126:63]` of 128-bit carry-less product (`clmul128(src1, src2) >> 63`)
-
-  // RV64 Zicond conditional-zero pure ALU ops.
-  CZERO_EQZ,  // `dst = (src2 == 0) ? 0 : src1`
-  CZERO_NEZ,  // `dst = (src2 != 0) ? 0 : src1`
-
-  // Comparisons.
-  SET_COND,  // `dst = eval_cond(CondCode(subop), src1, src2) ? 1 : 0`
-
-  // SoftTLB-backed guest memory accesses (precise trap boundary).
-  GUEST_LOAD,   // `dst = load(MemWidth(subop), vaddr=src1)`
-  GUEST_STORE,  // `store(MemWidth(subop), vaddr=src1, val=src2)`
-  CBO_ZERO,     // `cbo.zero [src1 & ~63]` (`Zicboz` 64-byte cache-block clear)
-
-  // Control flow and TB exits.
-  BRANCH_COND,    // If `eval_cond(CondCode(subop), src1, src2)` jump to IR idx `imm`
-  EXIT_DIRECT,    // Exit TB to `imm` (absolute PC, or signed delta from `pc_page_base` when pcrel)
-                  // via slot `subop` (`0` or `1`)
-  EXIT_INDIRECT,  // Exit TB to dynamic `next_pc = src1` (probing `JumpCache` in JIT)
-  EXIT_TRAP,      // Exit TB immediately after a synchronous trap helper (no patch slot)
-
-  // C-ABI runtime helper call: `uint64_t fn(CpuState*, a0, a1, a2, a3)`.
-  CALL_HELPER,  // Invokes `imm` (`fn*`) with `helper_args[0..helper_argc-1]`; optional `dst`
-
-  // Full inner-shareable memory barrier (`FENCE` -> ARM64 `dmb ish` / C++ `seq_cst` fence).
-  FENCE,
+#define PRISM_IR_OP(ENUM_NAME, NAME, NUM_SRCS, DST_KIND, FLAGS) ENUM_NAME,
+#include "ir/ir_ops.def"
+#undef PRISM_IR_OP
 
   // Sentinel equal to the number of valid `IrOp` enumerators (must remain last).
   COUNT,
@@ -162,13 +74,15 @@ enum class IrOpDstKind : uint8_t {
 namespace ir_op_flag {
 inline constexpr uint16_t kNone = 0U;
 inline constexpr uint16_t kBinaryAlu = 1U << 0;  // Pure 2-operand integer ALU op.
-inline constexpr uint16_t kUnaryAlu = 1U
-                                      << 1;    // Pure 1-operand value op (`MOV`/`SEXT32`/`ZEXT32`).
-inline constexpr uint16_t kSext32 = 1U << 2;   // Output is guaranteed sign-extended from bit 31.
-inline constexpr uint16_t kCanTrap = 1U << 3;  // May raise synchronous trap or invoke C++ helper.
+inline constexpr uint16_t kUnaryAlu = 1U << 1;   // Pure 1-operand value op (`MOV`, ext, bitmanip).
+inline constexpr uint16_t kSext32 = 1U << 2;     // Output is guaranteed sign-extended from bit 31.
+inline constexpr uint16_t kCanTrap = 1U << 3;    // May raise synchronous trap or invoke C++ helper.
 inline constexpr uint16_t kTerminator = 1U << 4;  // Exits the Translation Block.
 inline constexpr uint16_t kGprBarrier = 1U << 5;  // Requires dirty GPRs/FPRs flushed beforehand.
 inline constexpr uint16_t kSideEffect = 1U << 6;  // Must survive dead-code elimination.
+inline constexpr uint16_t kShift = 1U << 7;       // Shift/rotate op (`src2` is shift/rotate count).
+inline constexpr uint16_t kZext32 = 1U << 8;      // Output is guaranteed zero-extended in [63:32].
+inline constexpr uint16_t kMemSlow = 1U << 9;     // SoftTLB guest memory op with cold slow path.
 }  // namespace ir_op_flag
 
 // Side-effect classification stored in `IrInst::subop` for `IrOp::CALL_HELPER`.
@@ -190,107 +104,60 @@ struct IrOpDesc {
 
 // Single source of truth for all `IrOp` metadata, indexed directly by `IrOp`.
 inline constexpr std::array<IrOpDesc, static_cast<size_t>(IrOp::COUNT)> kIrOpTable = {{
-    // Constants, moves, and architectural guest GPR/FPR transfers.
-    {"const.i64", 0, IrOpDstKind::REQUIRED, ir_op_flag::kNone},
-    {"mov", 1, IrOpDstKind::REQUIRED, ir_op_flag::kUnaryAlu},
-    {"read_gpr", 0, IrOpDstKind::REQUIRED, ir_op_flag::kNone},
-    {"write_gpr", 1, IrOpDstKind::NONE, ir_op_flag::kSideEffect},
-    {"read_fpr", 0, IrOpDstKind::REQUIRED, ir_op_flag::kNone},
-    {"write_fpr", 1, IrOpDstKind::NONE, ir_op_flag::kSideEffect},
-    {"read_pc_page_base", 0, IrOpDstKind::REQUIRED, ir_op_flag::kNone},
-
-    // 64-bit integer ALU.
-    {"add", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu},
-    {"sub", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu},
-    {"mul", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu},
-    {"mulh", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu},
-    {"mulhu", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu},
-    {"mulhsu", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu},
-    {"div", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu},
-    {"divu", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu},
-    {"rem", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu},
-    {"remu", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu},
-    {"and", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu},
-    {"or", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu},
-    {"xor", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu},
-    {"shl", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu},
-    {"shru", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu},
-    {"shrs", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu},
-
-    // 32-bit `W`-variant integer ALU (output always sign-extended from bit 31).
-    {"addw", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu | ir_op_flag::kSext32},
-    {"subw", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu | ir_op_flag::kSext32},
-    {"mulw", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu | ir_op_flag::kSext32},
-    {"divw", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu | ir_op_flag::kSext32},
-    {"divuw", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu | ir_op_flag::kSext32},
-    {"remw", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu | ir_op_flag::kSext32},
-    {"remuw", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu | ir_op_flag::kSext32},
-    {"shlw", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu | ir_op_flag::kSext32},
-    {"shruw", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu | ir_op_flag::kSext32},
-    {"shrsw", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu | ir_op_flag::kSext32},
-
-    // Explicit width conversions (sign- and zero-extension).
-    {"sext8", 1, IrOpDstKind::REQUIRED, ir_op_flag::kUnaryAlu | ir_op_flag::kSext32},
-    {"sext16", 1, IrOpDstKind::REQUIRED, ir_op_flag::kUnaryAlu | ir_op_flag::kSext32},
-    {"zext16", 1, IrOpDstKind::REQUIRED, ir_op_flag::kUnaryAlu | ir_op_flag::kSext32},
-    {"sext32", 1, IrOpDstKind::REQUIRED, ir_op_flag::kUnaryAlu | ir_op_flag::kSext32},
-    {"zext32", 1, IrOpDstKind::REQUIRED, ir_op_flag::kUnaryAlu},
-
-    // RV64 Bitmanip (`Zbb` / `Zbc`) pure integer ALU ops.
-    {"andn", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu},
-    {"orn", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu},
-    {"xnor", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu},
-    {"min", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu},
-    {"minu", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu},
-    {"max", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu},
-    {"maxu", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu},
-    {"rol", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu},
-    {"ror", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu},
-    {"rolw", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu | ir_op_flag::kSext32},
-    {"rorw", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu | ir_op_flag::kSext32},
-    {"clz", 1, IrOpDstKind::REQUIRED, ir_op_flag::kUnaryAlu | ir_op_flag::kSext32},
-    {"clzw", 1, IrOpDstKind::REQUIRED, ir_op_flag::kUnaryAlu | ir_op_flag::kSext32},
-    {"ctz", 1, IrOpDstKind::REQUIRED, ir_op_flag::kUnaryAlu | ir_op_flag::kSext32},
-    {"ctzw", 1, IrOpDstKind::REQUIRED, ir_op_flag::kUnaryAlu | ir_op_flag::kSext32},
-    {"cpop", 1, IrOpDstKind::REQUIRED, ir_op_flag::kUnaryAlu | ir_op_flag::kSext32},
-    {"cpopw", 1, IrOpDstKind::REQUIRED, ir_op_flag::kUnaryAlu | ir_op_flag::kSext32},
-    {"rev8", 1, IrOpDstKind::REQUIRED, ir_op_flag::kUnaryAlu},
-    {"orc_b", 1, IrOpDstKind::REQUIRED, ir_op_flag::kUnaryAlu},
-    {"clmul", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu},
-    {"clmulh", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu},
-    {"clmulr", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu},
-
-    // RV64 Zicond conditional-zero pure ALU ops.
-    {"czero.eqz", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu},
-    {"czero.nez", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu},
-
-    // Comparisons.
-    {"set_cond", 2, IrOpDstKind::REQUIRED, ir_op_flag::kNone},
-
-    // SoftTLB-backed guest memory accesses (precise trap boundary).
-    {"guest_load", 1, IrOpDstKind::REQUIRED,
-     ir_op_flag::kCanTrap | ir_op_flag::kGprBarrier | ir_op_flag::kSideEffect},
-    {"guest_store", 2, IrOpDstKind::NONE,
-     ir_op_flag::kCanTrap | ir_op_flag::kGprBarrier | ir_op_flag::kSideEffect},
-    {"cbo.zero", 1, IrOpDstKind::NONE,
-     ir_op_flag::kCanTrap | ir_op_flag::kGprBarrier | ir_op_flag::kSideEffect},
-
-    // Control flow and TB exits.
-    {"br_cond", 2, IrOpDstKind::NONE, ir_op_flag::kGprBarrier | ir_op_flag::kSideEffect},
-    {"exit_direct", 0, IrOpDstKind::NONE,
-     ir_op_flag::kTerminator | ir_op_flag::kGprBarrier | ir_op_flag::kSideEffect},
-    {"exit_indirect", 1, IrOpDstKind::NONE,
-     ir_op_flag::kTerminator | ir_op_flag::kGprBarrier | ir_op_flag::kSideEffect},
-    {"exit_trap", 0, IrOpDstKind::NONE,
-     ir_op_flag::kTerminator | ir_op_flag::kGprBarrier | ir_op_flag::kSideEffect},
-
-    // C-ABI runtime helper call (`helper_args[0..helper_argc-1]` visited separately).
-    {"call_helper", 0, IrOpDstKind::OPTIONAL,
-     ir_op_flag::kCanTrap | ir_op_flag::kGprBarrier | ir_op_flag::kSideEffect},
-
-    // Full inner-shareable memory barrier.
-    {"fence", 0, IrOpDstKind::NONE, ir_op_flag::kSideEffect},
+#define PRISM_IR_OP(ENUM_NAME, NAME, NUM_SRCS, DST_KIND, FLAGS) \
+  IrOpDesc{NAME, NUM_SRCS, DST_KIND, FLAGS},
+#include "ir/ir_ops.def"
+#undef PRISM_IR_OP
 }};
+
+namespace ir_detail {
+
+// Compile-time validation of `kIrOpTable` structural and semantic invariants.
+consteval bool ValidateIrOpTable() noexcept {
+  if (static_cast<uint8_t>(IrOp::CONST_I64) != 0U) {
+    return false;
+  }
+  if (kIrOpTable.size() != static_cast<size_t>(IrOp::COUNT)) {
+    return false;
+  }
+  if (static_cast<size_t>(IrOp::COUNT) != 72U) {
+    return false;
+  }
+
+  constexpr uint16_t kMemSlowRequired =
+      ir_op_flag::kCanTrap | ir_op_flag::kGprBarrier | ir_op_flag::kSideEffect;
+
+  for (const IrOpDesc& desc : kIrOpTable) {
+    if (desc.name.empty() || desc.num_srcs > 2U) {
+      return false;
+    }
+
+    const bool is_binary = (desc.flags & ir_op_flag::kBinaryAlu) != 0U;
+    const bool is_unary = (desc.flags & ir_op_flag::kUnaryAlu) != 0U;
+    if (is_binary && is_unary) {
+      return false;
+    }
+    if (is_binary && (desc.num_srcs != 2U || desc.dst_kind != IrOpDstKind::REQUIRED)) {
+      return false;
+    }
+    if (is_unary && (desc.num_srcs != 1U || desc.dst_kind != IrOpDstKind::REQUIRED)) {
+      return false;
+    }
+    if ((desc.flags & ir_op_flag::kShift) != 0U && !is_binary) {
+      return false;
+    }
+    if ((desc.flags & ir_op_flag::kMemSlow) != 0U &&
+        (desc.flags & kMemSlowRequired) != kMemSlowRequired) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+}  // namespace ir_detail
+
+static_assert(ir_detail::ValidateIrOpTable(), "kIrOpTable structural/semantic invariants failed");
 
 // True for valid `IrOp` enumerators (`0 <= op < IrOp::COUNT`).
 constexpr bool IsValidIrOp(IrOp op) noexcept {
@@ -335,7 +202,7 @@ constexpr bool IrOpIsBinaryAlu(IrOp op) noexcept {
   return (GetIrOpDesc(op).flags & ir_op_flag::kBinaryAlu) != 0U;
 }
 
-// True for 1-operand pure value ops (`MOV`, `SEXT32`, `ZEXT32`).
+// True for 1-operand pure value ops (`MOV`, extensions, `CLZ*`, `CTZ*`, `CPOP*`, `REV8`, `ORC_B`).
 constexpr bool IrOpIsUnaryAlu(IrOp op) noexcept {
   return (GetIrOpDesc(op).flags & ir_op_flag::kUnaryAlu) != 0U;
 }
@@ -343,6 +210,21 @@ constexpr bool IrOpIsUnaryAlu(IrOp op) noexcept {
 // True for ops whose 64-bit output is guaranteed sign-extended from bit 31.
 constexpr bool IrOpIsSext32(IrOp op) noexcept {
   return (GetIrOpDesc(op).flags & ir_op_flag::kSext32) != 0U;
+}
+
+// True for ops whose 64-bit output is guaranteed zero-extended in bits `[63:32]`.
+constexpr bool IrOpIsZext32(IrOp op) noexcept {
+  return (GetIrOpDesc(op).flags & ir_op_flag::kZext32) != 0U;
+}
+
+// True for shift and rotate ops whose `src2` is a shift/rotate count.
+constexpr bool IrOpIsShift(IrOp op) noexcept {
+  return (GetIrOpDesc(op).flags & ir_op_flag::kShift) != 0U;
+}
+
+// True for SoftTLB-backed guest memory ops that branch to a cold slow-path stub.
+constexpr bool IrOpIsMemSlow(IrOp op) noexcept {
+  return (GetIrOpDesc(op).flags & ir_op_flag::kMemSlow) != 0U;
 }
 
 // True for ops that MUST define a non-`kInvalidTemp` destination temporary.
@@ -462,8 +344,9 @@ constexpr bool EvalIrCond(CondCode cc, uint64_t lhs, uint64_t rhs) noexcept {
   return false;
 }
 
-// Evaluates any pure integer ALU / extension op (`Mov`, `Add`..`ShrSW`,
-// `Sext32`, `Zext32`) using exact RISC-V RV64I/M semantics.
+// Evaluates any pure integer ALU / extension / bitmanip / Zicond op (`MOV`,
+// `ADD`..`SHR_SW`, `SEXT8`..`ZEXT32`, `ANDN`..`CZERO_NEZ`) using exact RISC-V
+// RV64I/M/Zbb/Zbc/Zicond semantics.
 constexpr uint64_t EvalIrAlu(IrOp op, uint64_t lhs, uint64_t rhs) noexcept {
   switch (op) {
     case IrOp::MOV:

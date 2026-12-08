@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <bit>
 #include <cstdint>
 #include <limits>
 #include <string>
@@ -1393,6 +1394,145 @@ TEST(IrTest, ZicondEvalAluAndCboZeroBarrierOptimizerAndInterpreter) {
             static_cast<uint64_t>(prism::ExceptionCode::STORE_AMO_ACCESS_FAULT));
   EXPECT_EQ(cpu_null.pending_trap.tval, 0x9999ULL);
   EXPECT_EQ(cpu_null.pc, 0x0000'0040'0000'0104ULL);
+}
+
+TEST(IrTest, OpTableSemanticFlagCountsAndExtensionPredicates) {
+  using prism::IrOp;
+
+  constexpr size_t kOpCount = static_cast<size_t>(IrOp::COUNT);
+  EXPECT_EQ(kOpCount, 72U);
+
+  size_t shift_count = 0;
+  size_t zext32_count = 0;
+  size_t mem_slow_count = 0;
+  size_t gpr_barrier_count = 0;
+
+  for (size_t raw = 0; raw < kOpCount; ++raw) {
+    const auto op = static_cast<IrOp>(raw);
+    if (prism::IrOpIsShift(op)) {
+      ++shift_count;
+    }
+    if (prism::IrOpIsZext32(op)) {
+      ++zext32_count;
+    }
+    if (prism::IrOpIsMemSlow(op)) {
+      ++mem_slow_count;
+    }
+    if (prism::IrOpIsGprBarrier(op)) {
+      ++gpr_barrier_count;
+    }
+  }
+
+  EXPECT_EQ(shift_count, 10U);
+  EXPECT_EQ(zext32_count, 9U);
+  EXPECT_EQ(mem_slow_count, 3U);
+  EXPECT_EQ(gpr_barrier_count, 8U);
+
+  // `SET_COND` yields 0 or 1 (both sign- and zero-extended across [63:32]).
+  EXPECT_TRUE(prism::IrOpIsSext32(IrOp::SET_COND));
+  EXPECT_TRUE(prism::IrOpIsZext32(IrOp::SET_COND));
+
+  // `ZEXT32` sets ONLY `kZext32` (bit 31 may be 1, so it is NOT `kSext32`).
+  EXPECT_TRUE(prism::IrOpIsZext32(IrOp::ZEXT32));
+  EXPECT_FALSE(prism::IrOpIsSext32(IrOp::ZEXT32));
+
+  // Narrow unsigned and bit-count ops fit in `[0, 65535]` -> both `kSext32` and `kZext32`.
+  for (IrOp op :
+       {IrOp::ZEXT16, IrOp::CLZ, IrOp::CLZ_W, IrOp::CTZ, IrOp::CTZ_W, IrOp::CPOP, IrOp::CPOP_W}) {
+    EXPECT_TRUE(prism::IrOpIsSext32(op)) << prism::IrOpName(op);
+    EXPECT_TRUE(prism::IrOpIsZext32(op)) << prism::IrOpName(op);
+  }
+
+  // SoftTLB guest memory ops carry `kMemSlow`.
+  for (IrOp op : {IrOp::GUEST_LOAD, IrOp::GUEST_STORE, IrOp::CBO_ZERO}) {
+    EXPECT_TRUE(prism::IrOpIsMemSlow(op)) << prism::IrOpName(op);
+  }
+  EXPECT_FALSE(prism::IrOpIsMemSlow(IrOp::CALL_HELPER));
+}
+
+TEST(IrTest, OptimizerEliminatesRedundantZext32ViaFlagsAndKeepsPreservesGprCache) {
+  using prism::IrOp;
+
+  auto count_op = [](const prism::IrBlock& blk, IrOp op) {
+    size_t n = 0;
+    for (const prism::IrInst& inst : blk.insts) {
+      if (inst.op == op) {
+        ++n;
+      }
+    }
+    return n;
+  };
+
+  // 1. Redundant `ZEXT32` after `CLZ`, `ZEXT16`, and `SET_COND` must be folded
+  //    to `MOV` and eliminated by DCE, while `SEXT32` after `ZEXT32` must stay.
+  {
+    prism::IrBuilder b(0x8000'5000ULL);
+    const prism::IrTemp a = b.EmitReadGpr(5);
+    const prism::IrTemp c = b.EmitReadGpr(6);
+
+    const prism::IrTemp clz_v = b.EmitAlu(IrOp::CLZ, a);
+    const prism::IrTemp zext16_v = b.EmitAlu(IrOp::ZEXT16, a);
+    const prism::IrTemp cmp_v = b.EmitSetCond(prism::CondCode::LT_U, a, c);
+    const prism::IrTemp zext32_v = b.EmitAlu(IrOp::ZEXT32, a);
+
+    b.EmitWriteGpr(10, b.EmitAlu(IrOp::ZEXT32, clz_v));
+    b.EmitWriteGpr(11, b.EmitAlu(IrOp::ZEXT32, zext16_v));
+    b.EmitWriteGpr(12, b.EmitAlu(IrOp::ZEXT32, cmp_v));
+    // Must NOT be eliminated: bit 31 of `zext32_v` can be 1.
+    b.EmitWriteGpr(13, b.EmitAlu(IrOp::SEXT32, zext32_v));
+    b.EmitExitDirect(0, 0x8000'5004ULL, 1);
+
+    prism::IrBlock blk = b.TakeBlock();
+    prism::OptimizeIr(blk);
+    std::string err;
+    ASSERT_TRUE(prism::VerifyIr(blk, &err)) << err;
+
+    // Only the original `zext32_v` remains; all 3 redundant `ZEXT32` ops vanish.
+    EXPECT_EQ(count_op(blk, IrOp::ZEXT32), 1U);
+    EXPECT_EQ(count_op(blk, IrOp::SEXT32), 1U);
+
+    prism::CpuState cpu{};
+    cpu.gpr[5] = 0x1234'5678'8000'BEEFULL;
+    cpu.gpr[6] = 0xFFFF'FFFF'FFFF'FFFFULL;
+    prism::RunIrBlock(blk, cpu, prism::IrRuntimeHooks{});
+    EXPECT_EQ(cpu.gpr[10], static_cast<uint64_t>(std::countl_zero(cpu.gpr[5])));
+    EXPECT_EQ(cpu.gpr[11], 0xBEEFULL);
+    EXPECT_EQ(cpu.gpr[12], 1ULL);
+    EXPECT_EQ(cpu.gpr[13], 0xFFFF'FFFF'8000'BEEFULL);
+  }
+
+  // 2. `CoalesceGprsAndInsertBarriers` handles `CALL_HELPER(PRESERVES_GPR)`
+  //    before the `IrOpIsGprBarrier` fallback so read-only GPR caching survives
+  //    across `PRESERVES_GPR` helpers while still flushing dirty GPRs beforehand.
+  {
+    auto preserves_gpr_helper =
+        +[](prism::CpuState* cpu, uint64_t, uint64_t, uint64_t, uint64_t) -> uint64_t {
+      EXPECT_EQ(cpu->gpr[8], 0x1234ULL);
+      return 0ULL;
+    };
+
+    prism::IrBuilder b(0x8000'6000ULL);
+    const prism::IrTemp x5_first = b.EmitReadGpr(5);
+    b.EmitWriteGpr(8, b.EmitConst(0x1234ULL));
+    (void)b.EmitCallHelper(reinterpret_cast<void*>(preserves_gpr_helper), {x5_first}, false,
+                           prism::CallHelperEffect::PRESERVES_GPR);
+    const prism::IrTemp x5_second = b.EmitReadGpr(5);
+    b.EmitWriteGpr(9, x5_second);
+    b.EmitExitDirect(0, 0x8000'6004ULL, 1);
+
+    prism::IrBlock blk = b.TakeBlock();
+    prism::OptimizeIr(blk);
+    std::string err;
+    ASSERT_TRUE(prism::VerifyIr(blk, &err)) << err;
+
+    EXPECT_EQ(count_op(blk, IrOp::READ_GPR), 1U);
+
+    prism::CpuState cpu{};
+    cpu.gpr[5] = 0xCAFE'BABEULL;
+    prism::RunIrBlock(blk, cpu, prism::IrRuntimeHooks{});
+    EXPECT_EQ(cpu.gpr[8], 0x1234ULL);
+    EXPECT_EQ(cpu.gpr[9], 0xCAFE'BABEULL);
+  }
 }
 
 }  // namespace

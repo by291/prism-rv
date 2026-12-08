@@ -1502,7 +1502,7 @@ void EmitInst(EmitCtx& ctx, size_t idx) {
   if (ctx.folding.elided_shl[idx] != 0U) {
     return;
   }
-  if (inst.dst != kInvalidTemp && inst.op != IrOp::GUEST_LOAD && inst.op != IrOp::CALL_HELPER &&
+  if (inst.dst != kInvalidTemp && !IrOpHasSideEffects(inst.op) &&
       ctx.regalloc.locations[inst.dst].IsUnused()) {
     return;
   }

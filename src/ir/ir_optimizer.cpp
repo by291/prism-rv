@@ -294,15 +294,6 @@ void FoldAndSimplifyPass(IrBlock& block, IrOptScratch& s) {
       s.const_val[inst.dst] = s.const_val[inst.src1];
       s.is_sext32[inst.dst] = s.is_sext32[inst.src1];
       s.is_zext32[inst.dst] = s.is_zext32[inst.src1];
-    } else if (IrOpIsSext32(inst.op)) {
-      s.is_sext32[inst.dst] = 1U;
-    } else if (inst.op == IrOp::ZEXT32) {
-      s.is_zext32[inst.dst] = 1U;
-    } else if (inst.op == IrOp::SET_COND) {
-      // `SET_COND` strictly yields `0` or `1`, satisfying both 32-bit sign-
-      // extension and 32-bit zero-extension invariants.
-      s.is_sext32[inst.dst] = 1U;
-      s.is_zext32[inst.dst] = 1U;
     } else if (inst.op == IrOp::GUEST_LOAD) {
       switch (static_cast<MemWidth>(inst.subop)) {
         case MemWidth::I8:
@@ -322,6 +313,17 @@ void FoldAndSimplifyPass(IrBlock& block, IrOptScratch& s) {
           break;
         case MemWidth::U64:
           break;
+      }
+    } else {
+      // Independently propagate 32-bit sign-extension and zero-extension facts
+      // from `kIrOpTable` so ops whose output lies in `[0, 65535]` (e.g.,
+      // `ZEXT16`, `CLZ*`, `CTZ*`, `CPOP*`, `SET_COND`) set both flags while
+      // `ZEXT32` sets only `is_zext32`.
+      if (IrOpIsSext32(inst.op)) {
+        s.is_sext32[inst.dst] = 1U;
+      }
+      if (IrOpIsZext32(inst.op)) {
+        s.is_zext32[inst.dst] = 1U;
       }
     }
   }
@@ -484,20 +486,13 @@ void CoalesceGprsAndInsertBarriers(IrBlock& block, IrOptScratch& s) {
         }
         break;
 
-      case IrOp::GUEST_LOAD:
-      case IrOp::GUEST_STORE:
-      case IrOp::CBO_ZERO:
-        // Flush all modified GPRs/FPRs before potentially trapping memory ops;
-        // cached read values remain valid if no trap occurs.
-        flush_dirty();
-        s.out_insts.push_back(inst);
-        break;
-
       case IrOp::CALL_HELPER:
         // Always flush dirty architectural state before a C helper call so any
         // trap or helper inspection sees exact state. After the call, preserve
         // the read-only GPR cache when the helper promises `PRESERVES_GPR`
         // (e.g., SoftFloat FP helpers), while always invalidating FPRs.
+        // Handled explicitly before the `IrOpIsGprBarrier` fallback so
+        // `PRESERVES_GPR` keeps the read-only GPR cache warm.
         flush_dirty();
         s.out_insts.push_back(inst);
         if (static_cast<CallHelperEffect>(inst.subop) == CallHelperEffect::PRESERVES_GPR) {
@@ -508,17 +503,21 @@ void CoalesceGprsAndInsertBarriers(IrBlock& block, IrOptScratch& s) {
         }
         break;
 
-      case IrOp::BRANCH_COND:
-      case IrOp::EXIT_DIRECT:
-      case IrOp::EXIT_INDIRECT:
-      case IrOp::EXIT_TRAP:
-        flush_dirty();
-        invalidate_all();
-        s.out_insts.push_back(inst);
-        break;
-
       default:
-        s.out_insts.push_back(inst);
+        if (IrOpIsMemSlow(inst.op)) {
+          // Flush all modified GPRs/FPRs before potentially trapping memory ops;
+          // cached read values remain valid if no trap occurs.
+          flush_dirty();
+          s.out_insts.push_back(inst);
+        } else if (IrOpIsGprBarrier(inst.op)) {
+          // Control-flow and TB-exit barriers (`BRANCH_COND`, `EXIT_*`) flush
+          // dirty state and invalidate all cached guest registers.
+          flush_dirty();
+          invalidate_all();
+          s.out_insts.push_back(inst);
+        } else {
+          s.out_insts.push_back(inst);
+        }
         break;
     }
   }

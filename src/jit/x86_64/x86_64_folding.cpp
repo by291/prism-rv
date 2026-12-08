@@ -29,6 +29,12 @@ namespace {
 
 FoldSlot SelectX86_64ImmFold(const IrInst& inst, bool s1_const, uint64_t s1_val, bool s2_const,
                              uint64_t s2_val) noexcept {
+  // Immediate shifts and rotates encode into `shl/shr/sar/rol/ror reg, imm8`
+  // without needing `CL` (`RCX`).
+  if (IrOpIsShift(inst.op)) {
+    return s2_const ? FoldSlot::SRC2 : FoldSlot::NONE;
+  }
+
   switch (inst.op) {
     case IrOp::ADD:
     case IrOp::AND:
@@ -57,20 +63,6 @@ FoldSlot SelectX86_64ImmFold(const IrInst& inst, bool s1_const, uint64_t s1_val,
 
     case IrOp::SUB_W:
       // Any 32-bit constant fits in a 32-bit `sub r32, imm32`.
-      return s2_const ? FoldSlot::SRC2 : FoldSlot::NONE;
-
-    case IrOp::SHL:
-    case IrOp::SHR_U:
-    case IrOp::SHR_S:
-    case IrOp::SHL_W:
-    case IrOp::SHR_UW:
-    case IrOp::SHR_SW:
-    case IrOp::ROL:
-    case IrOp::ROR:
-    case IrOp::ROL_W:
-    case IrOp::ROR_W:
-      // Immediate shifts and rotates encode into `shl/shr/sar/rol/ror reg, imm8`
-      // without needing `CL` (`RCX`).
       return s2_const ? FoldSlot::SRC2 : FoldSlot::NONE;
 
     case IrOp::SET_COND:

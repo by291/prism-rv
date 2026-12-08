@@ -76,68 +76,6 @@ void RunIrBlock(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hooks
         temps[inst.dst] = cpu.pc_page_base;
         break;
 
-      case IrOp::MOV:
-      case IrOp::SEXT8:
-      case IrOp::SEXT16:
-      case IrOp::ZEXT16:
-      case IrOp::SEXT32:
-      case IrOp::ZEXT32:
-      case IrOp::CLZ:
-      case IrOp::CLZ_W:
-      case IrOp::CTZ:
-      case IrOp::CTZ_W:
-      case IrOp::CPOP:
-      case IrOp::CPOP_W:
-      case IrOp::REV8:
-      case IrOp::ORC_B:
-        temps[inst.dst] = EvalIrAlu(inst.op, temps[inst.src1], 0ULL);
-        break;
-
-      case IrOp::ADD:
-      case IrOp::SUB:
-      case IrOp::MUL:
-      case IrOp::MUL_H:
-      case IrOp::MUL_HU:
-      case IrOp::MUL_HSU:
-      case IrOp::DIV:
-      case IrOp::DIV_U:
-      case IrOp::REM:
-      case IrOp::REM_U:
-      case IrOp::AND:
-      case IrOp::OR:
-      case IrOp::XOR:
-      case IrOp::SHL:
-      case IrOp::SHR_U:
-      case IrOp::SHR_S:
-      case IrOp::ADD_W:
-      case IrOp::SUB_W:
-      case IrOp::MUL_W:
-      case IrOp::DIV_W:
-      case IrOp::DIV_UW:
-      case IrOp::REM_W:
-      case IrOp::REM_UW:
-      case IrOp::SHL_W:
-      case IrOp::SHR_UW:
-      case IrOp::SHR_SW:
-      case IrOp::ANDN:
-      case IrOp::ORN:
-      case IrOp::XNOR:
-      case IrOp::MIN:
-      case IrOp::MIN_U:
-      case IrOp::MAX:
-      case IrOp::MAX_U:
-      case IrOp::ROL:
-      case IrOp::ROR:
-      case IrOp::ROL_W:
-      case IrOp::ROR_W:
-      case IrOp::CLMUL:
-      case IrOp::CLMUL_H:
-      case IrOp::CLMUL_R:
-      case IrOp::CZERO_EQZ:
-      case IrOp::CZERO_NEZ:
-        temps[inst.dst] = EvalIrAlu(inst.op, temps[inst.src1], temps[inst.src2]);
-        break;
-
       case IrOp::SET_COND:
         temps[inst.dst] =
             EvalIrCond(static_cast<CondCode>(inst.subop), temps[inst.src1], temps[inst.src2])
@@ -270,7 +208,14 @@ void RunIrBlock(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hooks
         std::atomic_thread_fence(std::memory_order_seq_cst);
         break;
 
-      case IrOp::COUNT:
+      default:
+        // Table-driven dispatch for all pure unary and binary integer ALU ops
+        // (`IrOpIsUnaryAlu` / `IrOpIsBinaryAlu`); invalid opcodes are no-ops.
+        if (IrOpIsUnaryAlu(inst.op)) {
+          temps[inst.dst] = EvalIrAlu(inst.op, temps[inst.src1], 0ULL);
+        } else if (IrOpIsBinaryAlu(inst.op)) {
+          temps[inst.dst] = EvalIrAlu(inst.op, temps[inst.src1], temps[inst.src2]);
+        }
         break;
     }
 

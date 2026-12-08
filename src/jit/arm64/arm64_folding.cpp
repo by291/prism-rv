@@ -52,6 +52,10 @@ namespace {
 
 FoldSlot SelectArm64ImmFold(const IrInst& inst, bool s1_const, uint64_t s1_val, bool s2_const,
                             uint64_t s2_val) noexcept {
+  if (IrOpIsShift(inst.op)) {
+    return s2_const ? FoldSlot::SRC2 : FoldSlot::NONE;
+  }
+
   switch (inst.op) {
     case IrOp::ADD:
       if (s2_const && CanFoldAddSub64(s2_val)) {
@@ -76,18 +80,6 @@ FoldSlot SelectArm64ImmFold(const IrInst& inst, bool s1_const, uint64_t s1_val, 
 
     case IrOp::SUB_W:
       return (s2_const && CanFoldAddSub32(s2_val)) ? FoldSlot::SRC2 : FoldSlot::NONE;
-
-    case IrOp::SHL:
-    case IrOp::SHR_U:
-    case IrOp::SHR_S:
-    case IrOp::SHL_W:
-    case IrOp::SHR_UW:
-    case IrOp::SHR_SW:
-    case IrOp::ROL:
-    case IrOp::ROR:
-    case IrOp::ROL_W:
-    case IrOp::ROR_W:
-      return s2_const ? FoldSlot::SRC2 : FoldSlot::NONE;
 
     case IrOp::AND:
     case IrOp::OR:

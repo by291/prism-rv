@@ -147,9 +147,11 @@ inline TargetRegInfo MakeX86_64TargetRegInfo() {
 
   // Variable shifts and rotates require count in `CL` (`RCX`); `RegAlloc` skips
   // the `RCX` clobber automatically when `src2` is an elided immediate constant.
-  for (IrOp op : {IrOp::SHL, IrOp::SHR_U, IrOp::SHR_S, IrOp::SHL_W, IrOp::SHR_UW, IrOp::SHR_SW,
-                  IrOp::ROL, IrOp::ROR, IrOp::ROL_W, IrOp::ROR_W}) {
-    auto& c = ops[static_cast<size_t>(op)];
+  for (size_t raw = 0; raw < static_cast<size_t>(IrOp::COUNT); ++raw) {
+    if (!IrOpIsShift(static_cast<IrOp>(raw))) {
+      continue;
+    }
+    auto& c = ops[raw];
     c.tie_dst_to_src1 = true;
     c.fixed_src2 = kRcx;
     c.clobber_mask = uint64_t{1} << kRcx;

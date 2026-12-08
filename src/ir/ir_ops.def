@@ -1,0 +1,181 @@
+// =============================================================================
+// ir/ir_ops.def — Single Source of Truth for Flat IR Opcodes & Semantic Flags
+// =============================================================================
+//
+// X-macro table defining every `prism::IrOp` enumerator in exact enum order
+// alongside its canonical lowercase mnemonic, fixed source operand count,
+// destination temporary requirement, and semantic property bitflags.
+//
+// Included by `src/ir/ir_op.hpp` to generate `enum class IrOp : uint8_t` and
+// `kIrOpTable` in lockstep, preventing parallel-table drift.
+//
+// Schema:
+//   PRISM_IR_OP(ENUM_NAME, "mnemonic", num_srcs, DST_KIND, FLAGS)
+//
+// Invariants enforced at compile time in `src/ir/ir_op.hpp`:
+//   - Every `kBinaryAlu` op has `num_srcs == 2` and `dst_kind == REQUIRED`.
+//   - Every `kUnaryAlu` op has `num_srcs == 1` and `dst_kind == REQUIRED`.
+//   - Every `kShift` op carries `kBinaryAlu`.
+//   - Every `kMemSlow` op carries `kCanTrap | kGprBarrier | kSideEffect`.
+//   - Every mnemonic is non-empty.
+// =============================================================================
+
+#ifndef PRISM_IR_OP
+#error "PRISM_IR_OP must be defined before including ir_ops.def"
+#endif
+
+// -----------------------------------------------------------------------------
+// Constants, moves, and architectural guest GPR/FPR transfers
+// -----------------------------------------------------------------------------
+
+PRISM_IR_OP(CONST_I64, "const.i64", 0, IrOpDstKind::REQUIRED, ir_op_flag::kNone)
+PRISM_IR_OP(MOV, "mov", 1, IrOpDstKind::REQUIRED, ir_op_flag::kUnaryAlu)
+PRISM_IR_OP(READ_GPR, "read_gpr", 0, IrOpDstKind::REQUIRED, ir_op_flag::kNone)
+PRISM_IR_OP(WRITE_GPR, "write_gpr", 1, IrOpDstKind::NONE, ir_op_flag::kSideEffect)
+PRISM_IR_OP(READ_FPR, "read_fpr", 0, IrOpDstKind::REQUIRED, ir_op_flag::kNone)
+PRISM_IR_OP(WRITE_FPR, "write_fpr", 1, IrOpDstKind::NONE, ir_op_flag::kSideEffect)
+PRISM_IR_OP(READ_PC_PAGE_BASE, "read_pc_page_base", 0, IrOpDstKind::REQUIRED, ir_op_flag::kNone)
+
+// -----------------------------------------------------------------------------
+// 64-bit integer ALU
+// -----------------------------------------------------------------------------
+
+PRISM_IR_OP(ADD, "add", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu)
+PRISM_IR_OP(SUB, "sub", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu)
+PRISM_IR_OP(MUL, "mul", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu)
+PRISM_IR_OP(MUL_H, "mulh", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu)
+PRISM_IR_OP(MUL_HU, "mulhu", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu)
+PRISM_IR_OP(MUL_HSU, "mulhsu", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu)
+PRISM_IR_OP(DIV, "div", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu)
+PRISM_IR_OP(DIV_U, "divu", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu)
+PRISM_IR_OP(REM, "rem", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu)
+PRISM_IR_OP(REM_U, "remu", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu)
+PRISM_IR_OP(AND, "and", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu)
+PRISM_IR_OP(OR, "or", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu)
+PRISM_IR_OP(XOR, "xor", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu)
+PRISM_IR_OP(SHL, "shl", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu | ir_op_flag::kShift)
+PRISM_IR_OP(SHR_U, "shru", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu | ir_op_flag::kShift)
+PRISM_IR_OP(SHR_S, "shrs", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu | ir_op_flag::kShift)
+
+// -----------------------------------------------------------------------------
+// 32-bit `W`-variant integer ALU (always sign-extended from bit 31 to 64 bits)
+// -----------------------------------------------------------------------------
+
+PRISM_IR_OP(ADD_W, "addw", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu | ir_op_flag::kSext32)
+PRISM_IR_OP(SUB_W, "subw", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu | ir_op_flag::kSext32)
+PRISM_IR_OP(MUL_W, "mulw", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu | ir_op_flag::kSext32)
+PRISM_IR_OP(DIV_W, "divw", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu | ir_op_flag::kSext32)
+PRISM_IR_OP(DIV_UW, "divuw", 2, IrOpDstKind::REQUIRED,
+            ir_op_flag::kBinaryAlu | ir_op_flag::kSext32)
+PRISM_IR_OP(REM_W, "remw", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu | ir_op_flag::kSext32)
+PRISM_IR_OP(REM_UW, "remuw", 2, IrOpDstKind::REQUIRED,
+            ir_op_flag::kBinaryAlu | ir_op_flag::kSext32)
+PRISM_IR_OP(SHL_W, "shlw", 2, IrOpDstKind::REQUIRED,
+            ir_op_flag::kBinaryAlu | ir_op_flag::kSext32 | ir_op_flag::kShift)
+PRISM_IR_OP(SHR_UW, "shruw", 2, IrOpDstKind::REQUIRED,
+            ir_op_flag::kBinaryAlu | ir_op_flag::kSext32 | ir_op_flag::kShift)
+PRISM_IR_OP(SHR_SW, "shrsw", 2, IrOpDstKind::REQUIRED,
+            ir_op_flag::kBinaryAlu | ir_op_flag::kSext32 | ir_op_flag::kShift)
+
+// -----------------------------------------------------------------------------
+// Explicit width conversions (sign- and zero-extension)
+// -----------------------------------------------------------------------------
+
+PRISM_IR_OP(SEXT8, "sext8", 1, IrOpDstKind::REQUIRED, ir_op_flag::kUnaryAlu | ir_op_flag::kSext32)
+PRISM_IR_OP(SEXT16, "sext16", 1, IrOpDstKind::REQUIRED,
+            ir_op_flag::kUnaryAlu | ir_op_flag::kSext32)
+PRISM_IR_OP(ZEXT16, "zext16", 1, IrOpDstKind::REQUIRED,
+            ir_op_flag::kUnaryAlu | ir_op_flag::kSext32 | ir_op_flag::kZext32)
+PRISM_IR_OP(SEXT32, "sext32", 1, IrOpDstKind::REQUIRED,
+            ir_op_flag::kUnaryAlu | ir_op_flag::kSext32)
+PRISM_IR_OP(ZEXT32, "zext32", 1, IrOpDstKind::REQUIRED,
+            ir_op_flag::kUnaryAlu | ir_op_flag::kZext32)
+
+// -----------------------------------------------------------------------------
+// RV64 Bitmanip (`Zbb` / `Zbc`) pure integer ALU ops
+// -----------------------------------------------------------------------------
+
+PRISM_IR_OP(ANDN, "andn", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu)
+PRISM_IR_OP(ORN, "orn", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu)
+PRISM_IR_OP(XNOR, "xnor", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu)
+PRISM_IR_OP(MIN, "min", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu)
+PRISM_IR_OP(MIN_U, "minu", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu)
+PRISM_IR_OP(MAX, "max", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu)
+PRISM_IR_OP(MAX_U, "maxu", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu)
+PRISM_IR_OP(ROL, "rol", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu | ir_op_flag::kShift)
+PRISM_IR_OP(ROR, "ror", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu | ir_op_flag::kShift)
+PRISM_IR_OP(ROL_W, "rolw", 2, IrOpDstKind::REQUIRED,
+            ir_op_flag::kBinaryAlu | ir_op_flag::kSext32 | ir_op_flag::kShift)
+PRISM_IR_OP(ROR_W, "rorw", 2, IrOpDstKind::REQUIRED,
+            ir_op_flag::kBinaryAlu | ir_op_flag::kSext32 | ir_op_flag::kShift)
+PRISM_IR_OP(CLZ, "clz", 1, IrOpDstKind::REQUIRED,
+            ir_op_flag::kUnaryAlu | ir_op_flag::kSext32 | ir_op_flag::kZext32)
+PRISM_IR_OP(CLZ_W, "clzw", 1, IrOpDstKind::REQUIRED,
+            ir_op_flag::kUnaryAlu | ir_op_flag::kSext32 | ir_op_flag::kZext32)
+PRISM_IR_OP(CTZ, "ctz", 1, IrOpDstKind::REQUIRED,
+            ir_op_flag::kUnaryAlu | ir_op_flag::kSext32 | ir_op_flag::kZext32)
+PRISM_IR_OP(CTZ_W, "ctzw", 1, IrOpDstKind::REQUIRED,
+            ir_op_flag::kUnaryAlu | ir_op_flag::kSext32 | ir_op_flag::kZext32)
+PRISM_IR_OP(CPOP, "cpop", 1, IrOpDstKind::REQUIRED,
+            ir_op_flag::kUnaryAlu | ir_op_flag::kSext32 | ir_op_flag::kZext32)
+PRISM_IR_OP(CPOP_W, "cpopw", 1, IrOpDstKind::REQUIRED,
+            ir_op_flag::kUnaryAlu | ir_op_flag::kSext32 | ir_op_flag::kZext32)
+PRISM_IR_OP(REV8, "rev8", 1, IrOpDstKind::REQUIRED, ir_op_flag::kUnaryAlu)
+PRISM_IR_OP(ORC_B, "orc_b", 1, IrOpDstKind::REQUIRED, ir_op_flag::kUnaryAlu)
+PRISM_IR_OP(CLMUL, "clmul", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu)
+PRISM_IR_OP(CLMUL_H, "clmulh", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu)
+PRISM_IR_OP(CLMUL_R, "clmulr", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu)
+
+// -----------------------------------------------------------------------------
+// RV64 Zicond conditional-zero pure ALU ops
+// -----------------------------------------------------------------------------
+
+PRISM_IR_OP(CZERO_EQZ, "czero.eqz", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu)
+PRISM_IR_OP(CZERO_NEZ, "czero.nez", 2, IrOpDstKind::REQUIRED, ir_op_flag::kBinaryAlu)
+
+// -----------------------------------------------------------------------------
+// Comparisons (yields strictly 0 or 1, satisfying both sext32 and zext32)
+// -----------------------------------------------------------------------------
+
+PRISM_IR_OP(SET_COND, "set_cond", 2, IrOpDstKind::REQUIRED,
+            ir_op_flag::kSext32 | ir_op_flag::kZext32)
+
+// -----------------------------------------------------------------------------
+// SoftTLB-backed guest memory accesses (precise trap boundary & cold slow path)
+// -----------------------------------------------------------------------------
+
+PRISM_IR_OP(GUEST_LOAD, "guest_load", 1, IrOpDstKind::REQUIRED,
+            ir_op_flag::kCanTrap | ir_op_flag::kGprBarrier | ir_op_flag::kSideEffect |
+                ir_op_flag::kMemSlow)
+PRISM_IR_OP(GUEST_STORE, "guest_store", 2, IrOpDstKind::NONE,
+            ir_op_flag::kCanTrap | ir_op_flag::kGprBarrier | ir_op_flag::kSideEffect |
+                ir_op_flag::kMemSlow)
+PRISM_IR_OP(CBO_ZERO, "cbo.zero", 1, IrOpDstKind::NONE,
+            ir_op_flag::kCanTrap | ir_op_flag::kGprBarrier | ir_op_flag::kSideEffect |
+                ir_op_flag::kMemSlow)
+
+// -----------------------------------------------------------------------------
+// Control flow and Translation Block exits
+// -----------------------------------------------------------------------------
+
+PRISM_IR_OP(BRANCH_COND, "br_cond", 2, IrOpDstKind::NONE,
+            ir_op_flag::kGprBarrier | ir_op_flag::kSideEffect)
+PRISM_IR_OP(EXIT_DIRECT, "exit_direct", 0, IrOpDstKind::NONE,
+            ir_op_flag::kTerminator | ir_op_flag::kGprBarrier | ir_op_flag::kSideEffect)
+PRISM_IR_OP(EXIT_INDIRECT, "exit_indirect", 1, IrOpDstKind::NONE,
+            ir_op_flag::kTerminator | ir_op_flag::kGprBarrier | ir_op_flag::kSideEffect)
+PRISM_IR_OP(EXIT_TRAP, "exit_trap", 0, IrOpDstKind::NONE,
+            ir_op_flag::kTerminator | ir_op_flag::kGprBarrier | ir_op_flag::kSideEffect)
+
+// -----------------------------------------------------------------------------
+// C-ABI runtime helper call (`helper_args[0..helper_argc-1]` visited separately)
+// -----------------------------------------------------------------------------
+
+PRISM_IR_OP(CALL_HELPER, "call_helper", 0, IrOpDstKind::OPTIONAL,
+            ir_op_flag::kCanTrap | ir_op_flag::kGprBarrier | ir_op_flag::kSideEffect)
+
+// -----------------------------------------------------------------------------
+// Full inner-shareable memory barrier
+// -----------------------------------------------------------------------------
+
+PRISM_IR_OP(FENCE, "fence", 0, IrOpDstKind::NONE, ir_op_flag::kSideEffect)

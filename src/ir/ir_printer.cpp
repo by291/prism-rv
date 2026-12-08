@@ -50,13 +50,6 @@ std::string PrintIr(const IrBlock& block) {
         out += fmt::format("{} = const.i64 0x{:x}\n", FormatTemp(inst.dst), inst.imm);
         break;
 
-      case IrOp::MOV:
-      case IrOp::SEXT32:
-      case IrOp::ZEXT32:
-        out += fmt::format("{} = {} {}\n", FormatTemp(inst.dst), IrOpName(inst.op),
-                           FormatTemp(inst.src1));
-        break;
-
       case IrOp::READ_GPR:
         out += fmt::format("{} = read_gpr x{}\n", FormatTemp(inst.dst), inst.subop);
         break;
