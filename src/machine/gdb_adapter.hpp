@@ -1,18 +1,29 @@
 #pragma once
 
 // =============================================================================
-// machine/gdb_adapter.hpp — Single-Hart `GdbTarget` Adapter & Breakpoint Table
+// machine/gdb_adapter.hpp — Multi-Hart `GdbTarget` Adapter & Breakpoint Table
 // =============================================================================
 //
-// Bridges `GdbStub` to Hart 0's `HartContext` (CPU registers, descriptor-driven
-// CSR XML table, side-effect-free MMU reads/writes, and SW/HW breakpoint sets)
-// without coupling `GdbStub` to `Machine` internals or needing `friend` access.
+// Bridges `GdbStub` to all guest `HartContext` instances (per-hart registers,
+// descriptor-driven CSR XML table, side-effect-free MMU reads/writes, thread
+// extra info, and shared SW/HW breakpoint sets) without coupling `GdbStub` to
+// `Machine` internals or needing `friend` access.
+//
+// CONCURRENCY CONTRACT:
+//   - All `GdbTarget` methods (`ReadReg`, `WriteReg`, `ReadMemory`,
+//     `WriteMemory`, `AddBreakpoint`, `RemoveBreakpoint`, `ClearAllBreakpoints`,
+//     `ThreadExtraInfo`) are invoked strictly while ALL guest harts are parked
+//     inside GDB's all-stop safepoint (or before worker threads spawn).
+//   - While harts are running, `AllBreakpoints()` is strictly read-only, so
+//     every hart's `RunSlice()` can probe it lock-free without data races.
 // =============================================================================
 
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <span>
+#include <string>
 #include <unordered_set>
 #include <vector>
 
@@ -24,20 +35,24 @@ namespace prism {
 struct HartContext;
 class IsaConfig;
 
-// Adapts Hart 0's `HartContext` to `GdbTarget` and manages active breakpoints.
+// Adapts all guest `HartContext`s to `GdbTarget` and manages active breakpoints.
 class MachineGdbAdapter final : public GdbTarget {
  public:
-  MachineGdbAdapter(HartContext& hart0, const IsaConfig& isa,
+  MachineGdbAdapter(std::vector<std::unique_ptr<HartContext>>& harts, const IsaConfig& isa,
                     std::function<void()> on_flush_all_jit);
 
   const IsaConfig& Isa() const noexcept override { return isa_; }
   std::span<const GdbCsrEntry> CsrList() const noexcept override { return gdb_csr_list_; }
 
-  bool ReadReg(uint32_t regnum, std::vector<uint8_t>& out) const override;
-  bool WriteReg(uint32_t regnum, std::span<const uint8_t> data) override;
+  uint32_t HartCount() const noexcept override { return static_cast<uint32_t>(harts_.size()); }
+  std::string ThreadExtraInfo(uint32_t hart_id) const override;
 
-  bool ReadMemory(Addr vaddr, size_t len, std::vector<uint8_t>& out) const override;
-  bool WriteMemory(Addr vaddr, std::span<const uint8_t> data) override;
+  bool ReadReg(uint32_t hart_id, uint32_t regnum, std::vector<uint8_t>& out) const override;
+  bool WriteReg(uint32_t hart_id, uint32_t regnum, std::span<const uint8_t> data) override;
+
+  bool ReadMemory(uint32_t hart_id, Addr vaddr, size_t len,
+                  std::vector<uint8_t>& out) const override;
+  bool WriteMemory(uint32_t hart_id, Addr vaddr, std::span<const uint8_t> data) override;
 
   bool AddBreakpoint(Addr vaddr, bool is_hw) override;
   bool RemoveBreakpoint(Addr vaddr, bool is_hw) override;
@@ -51,8 +66,10 @@ class MachineGdbAdapter final : public GdbTarget {
 
  private:
   void InitCsrList();
+  HartContext* HartAt(uint32_t hart_id) noexcept;
+  const HartContext* HartAt(uint32_t hart_id) const noexcept;
 
-  HartContext& hart_;
+  std::vector<std::unique_ptr<HartContext>>& harts_;
   const IsaConfig& isa_;
   std::function<void()> on_flush_all_jit_;
 

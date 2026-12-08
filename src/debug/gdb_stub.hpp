@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -59,22 +60,37 @@ class GdbStub {
   // (`client_fd_` when connected, otherwise `listen_fd_`, or `-1` if unbound).
   int PollFd() const noexcept { return (client_fd_ >= 0) ? client_fd_ : listen_fd_; }
 
+  // Returns `true` when already-parsed RSP events remain buffered in `parser_`
+  // (e.g., pipelined `$c#63\x03` received in a single `recv()`).
+  bool HasPendingEvents() const noexcept { return parser_.HasPendingEvents(); }
+
   // Non-blocking poll invoked while the guest is running:
   //   - If no client is connected, accepts a pending connection and returns
   //     `true` so the guest pauses immediately for the newly attached client.
   //   - If a client is connected, drains incoming bytes; returns `true` iff an
   //     asynchronous `Ctrl-C` (`0x03`) interrupt was received.
+  // Clears target breakpoints immediately on disconnect (suitable for
+  // single-threaded / standalone callers).
   bool PollRunning();
 
+  // Running-time poll variant for SMP callers: closes `client_fd_` on abrupt
+  // disconnect WITHOUT calling `target_.ClearAllBreakpoints()` (sets
+  // `out_disconnected = true` instead) so the caller can clear breakpoints and
+  // flush `SharedTbStore` strictly inside a global safepoint.
+  bool PollRunningDeferredDisconnect(bool& out_disconnected);
+
   // Blocks until the client issues a resume/step/detach/kill command (or
-  // `should_abort()` becomes `true`, e.g., host `SIGINT`).
-  GdbAction ServeUntilResume(GdbStopReason stop_reason, int exit_code,
-                             const std::function<bool()>& should_abort);
+  // `should_abort()` becomes `true`, e.g., host `SIGINT`). `stop_hart` is the
+  // 0-based guest hart index that caused `stop_reason`.
+  GdbResumeRequest ServeUntilResume(GdbStopReason stop_reason, uint32_t stop_hart, int exit_code,
+                                    const std::function<bool()>& should_abort);
 
   // Sends an exit reply (`W<exit_code>`) if a client is currently connected.
   void NotifyExit(int exit_code);
 
   // Directly dispatches one RSP packet payload without sockets (for unit tests).
+  std::string HandlePacketForTest(std::string_view payload, GdbStopReason current_stop,
+                                  GdbResumeRequest& out_req, uint32_t stop_hart = 0U);
   std::string HandlePacketForTest(std::string_view payload, GdbStopReason current_stop,
                                   GdbAction& out_action);
 
@@ -83,18 +99,24 @@ class GdbStub {
           std::shared_ptr<spdlog::logger> logger);
 
   void BuildXmlDocuments();
+  uint32_t ClampHart(uint32_t hart_id) const noexcept;
   bool TryAcceptClient();
   void CloseClient(bool clear_breakpoints);
-  bool ReadClientNonBlocking();
-  bool DrainRunningEvents();
-  bool SendAll(std::string_view data, const std::function<bool()>& should_abort = {});
+  bool ReadClientNonBlocking(bool clear_breakpoints, bool* out_disconnected = nullptr);
+  bool DrainRunningEvents(bool clear_breakpoints, bool* out_disconnected = nullptr);
+  bool PollRunningImpl(bool clear_breakpoints, bool* out_disconnected);
+  bool SendAll(std::string_view data, const std::function<bool()>& should_abort = {},
+               bool clear_breakpoints_on_error = true, bool* out_disconnected = nullptr);
   bool SendPacket(std::string_view payload, const std::function<bool()>& should_abort = {});
-  std::string FormatStopReply(GdbStopReason reason, int exit_code) const;
+  std::string FormatStopReply(GdbStopReason reason, uint32_t stop_hart, int exit_code) const;
   std::string DispatchPacket(std::string_view payload, GdbStopReason stop_reason, int exit_code,
-                             GdbAction& out_action, bool& send_reply);
+                             GdbResumeRequest& out_req, bool& send_reply);
 
   std::string HandleQuery(std::string_view payload);
   std::string HandleXferFeatures(std::string_view args);
+  std::string HandleThreadSelect(std::string_view payload);
+  std::string HandleThreadAlive(std::string_view tid_hex) const;
+  std::string HandleThreadExtraInfo(std::string_view tid_hex) const;
   std::string HandleReadAllRegs();
   std::string HandleWriteAllRegs(std::string_view hex);
   std::string HandleReadOneReg(std::string_view hex_reg);
@@ -103,7 +125,7 @@ class GdbStub {
   std::string HandleWriteMemoryHex(std::string_view args);
   std::string HandleWriteMemoryBinary(std::string_view args);
   std::string HandleBreakpoint(std::string_view payload, bool insert);
-  std::string HandleVCont(std::string_view payload, GdbAction& out_action, bool& send_reply);
+  std::string HandleVCont(std::string_view payload, GdbResumeRequest& out_req, bool& send_reply);
 
   GdbTarget& target_;
   std::shared_ptr<spdlog::logger> logger_;
@@ -114,6 +136,11 @@ class GdbStub {
 
   bool no_ack_mode_ = false;
   bool fresh_connect_ = false;
+
+  // All-stop multi-hart thread selectors (0-based guest hart indices).
+  uint32_t stop_hart_ = 0U;
+  uint32_t general_hart_ = 0U;
+  std::optional<uint32_t> continue_hart_;
 
   gdb::RspParser parser_;
   std::string last_sent_frame_;

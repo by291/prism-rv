@@ -87,6 +87,10 @@ class RspParser {
   // Pops the next completed event in FIFO order, or `std::nullopt` if none.
   std::optional<RspEvent> PopEvent();
 
+  // Returns `true` iff at least one already-parsed event is queued (for example,
+  // a pipelined `Ctrl-C` read alongside `$c#63` in the same `recv()`).
+  bool HasPendingEvents() const noexcept { return !events_.empty(); }
+
   // Resets parser state and drops any buffered bytes/events (used on reconnect).
   void Reset();
 

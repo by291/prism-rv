@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <string>
 #include <vector>
 
 #include "core/isa_config.hpp"
@@ -55,13 +56,22 @@ enum class GdbAction : uint8_t {
   KILL,
 };
 
+// Resume directive returned by `GdbStub::ServeUntilResume`, pairing the
+// requested action with the 0-based guest hart index targeted by `s`/`vCont;s`.
+struct GdbResumeRequest {
+  GdbAction action = GdbAction::NONE;
+  uint32_t target_hart = 0U;
+};
+
 // Declarative CSR descriptor published in `riscv-64bit-csr.xml`.
 struct GdbCsrEntry {
   uint16_t addr = 0;
   const char* name = "";
 };
 
-// Abstract target inspected and controlled by `GdbStub`.
+// Abstract stateless multi-hart target inspected and controlled by `GdbStub`.
+// All RSP thread-selection state (`Hg`, `Hc`, stop thread) lives in `GdbStub`,
+// which passes the resolved 0-based `hart_id` explicitly on each call.
 class GdbTarget {
  public:
   virtual ~GdbTarget() = default;
@@ -71,22 +81,32 @@ class GdbTarget {
   // Returns the list of ISA-enabled CSRs to publish in `riscv-64bit-csr.xml`.
   virtual std::span<const GdbCsrEntry> CsrList() const noexcept = 0;
 
-  // Reads register `regnum` into `out` in target little-endian byte order.
-  // Returns `false` if `regnum` is not supported under the active ISA.
-  virtual bool ReadReg(uint32_t regnum, std::vector<uint8_t>& out) const = 0;
+  // Number of guest harts exposed as 1-based GDB threads (`1..HartCount()`).
+  virtual uint32_t HartCount() const noexcept { return 1U; }
 
-  // Writes register `regnum` from little-endian `data`. Returns `false` if
-  // `regnum` is unsupported, read-only, or `data.size()` mismatches width.
-  virtual bool WriteReg(uint32_t regnum, std::span<const uint8_t> data) = 0;
+  // Human-readable per-hart summary returned for `qThreadExtraInfo,<tid>`
+  // (for example, `"Hart 0 (M)"` or `"Hart 1 (S, WFI)"`).
+  virtual std::string ThreadExtraInfo(uint32_t hart_id) const {
+    return "Hart " + std::to_string(hart_id);
+  }
 
-  // Side-effect-free virtual/physical guest memory read (`m` packet).
-  virtual bool ReadMemory(Addr vaddr, size_t len, std::vector<uint8_t>& out) const = 0;
+  // Reads register `regnum` on `hart_id` into `out` in target little-endian
+  // byte order. Returns `false` if `hart_id` or `regnum` is unsupported.
+  virtual bool ReadReg(uint32_t hart_id, uint32_t regnum, std::vector<uint8_t>& out) const = 0;
 
-  // Side-effect-free atomic guest memory write (`M` / `X` packets).
-  virtual bool WriteMemory(Addr vaddr, std::span<const uint8_t> data) = 0;
+  // Writes register `regnum` on `hart_id` from little-endian `data`. Returns
+  // `false` if `hart_id`/`regnum` is unsupported, read-only, or size mismatches.
+  virtual bool WriteReg(uint32_t hart_id, uint32_t regnum, std::span<const uint8_t> data) = 0;
+
+  // Side-effect-free virtual/physical guest memory read using `hart_id`'s MMU (`m`).
+  virtual bool ReadMemory(uint32_t hart_id, Addr vaddr, size_t len,
+                          std::vector<uint8_t>& out) const = 0;
+
+  // Side-effect-free atomic guest memory write using `hart_id`'s MMU (`M` / `X`).
+  virtual bool WriteMemory(uint32_t hart_id, Addr vaddr, std::span<const uint8_t> data) = 0;
 
   // Adds/removes software (`is_hw == false`) or hardware (`is_hw == true`)
-  // instruction breakpoints at guest virtual PC `vaddr`.
+  // instruction breakpoints at guest virtual PC `vaddr` across all harts.
   virtual bool AddBreakpoint(Addr vaddr, bool is_hw) = 0;
   virtual bool RemoveBreakpoint(Addr vaddr, bool is_hw) = 0;
   virtual void ClearAllBreakpoints() = 0;

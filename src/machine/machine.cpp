@@ -294,7 +294,7 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
   // 5. Optionally bind the single-hart GDB RSP server to Hart 0.
   if (!cfg.gdb_listen.empty()) {
     machine->gdb_adapter_ = std::make_unique<MachineGdbAdapter>(
-        *machine->harts_[0], machine->isa_,
+        machine->harts_, machine->isa_,
         [raw = machine.get()]() { raw->smp_->FlushAllHartJit(*raw->harts_[0]); });
 
     auto stub_res = GdbStub::Create(cfg.gdb_listen, *machine->gdb_adapter_, machine->logger_);
@@ -659,8 +659,10 @@ Status Machine::RunHartLoop(HartContext& hart, bool is_primary, bool initial_gdb
         SyncGdbWatch(false);
         gdb_wake_requested_.store(false, std::memory_order_release);
 
-        const GdbAction action = gdb_stub_->ServeUntilResume(
-            gdb_stop_reason, exit_code, [this]() { return console_->SigintReceived(); });
+        const GdbResumeRequest resume =
+            gdb_stub_->ServeUntilResume(gdb_stop_reason, hart.hart_id, exit_code,
+                                        [this]() { return console_->SigintReceived(); });
+        const GdbAction action = resume.action;
         if (action == GdbAction::KILL) {
           smp_->RequestStop(0);
           break;

@@ -287,7 +287,10 @@ TEST(MachineComponentsTest, ExecutionEngineIrAndJitStepAndBreakpoints) {
   ASSERT_NE(dram, nullptr);
   std::memcpy(dram, insns.data(), sizeof(insns));
 
-  prism::HartContext hart(0U, isa, helpers, board.Bus(), nullptr, /*smp_mode=*/false);
+  std::vector<std::unique_ptr<prism::HartContext>> harts;
+  harts.push_back(std::make_unique<prism::HartContext>(0U, isa, helpers, board.Bus(), nullptr,
+                                                       /*smp_mode=*/false));
+  prism::HartContext& hart = *harts[0];
   hart.cpu.pc = prism::virt_map::kDramBase;
   hart.cpu.priv = prism::PrivMode::MACHINE;
   hart.cpu.tlb_ptr = hart.tlb.Data();
@@ -312,7 +315,7 @@ TEST(MachineComponentsTest, ExecutionEngineIrAndJitStepAndBreakpoints) {
     hart.cpu.gpr[11] = 0ULL;
     hart.engine = std::move(engine);
 
-    prism::MachineGdbAdapter gdb_adapter(hart, isa, [&]() { hart.engine->FlushAll(hart); });
+    prism::MachineGdbAdapter gdb_adapter(harts, isa, [&]() { hart.engine->FlushAll(hart); });
     EXPECT_FALSE(gdb_adapter.CsrList().empty());
     EXPECT_TRUE(gdb_adapter.AddBreakpoint(prism::virt_map::kDramBase + 4ULL, /*is_hw=*/false));
     EXPECT_EQ(gdb_adapter.BreakpointStopReason(prism::virt_map::kDramBase + 4ULL),

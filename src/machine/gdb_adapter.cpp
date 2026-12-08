@@ -1,5 +1,5 @@
 // =============================================================================
-// machine/gdb_adapter.cpp — Single-Hart `GdbTarget` Implementation
+// machine/gdb_adapter.cpp — Multi-Hart `GdbTarget` Implementation
 // =============================================================================
 
 #include "machine/gdb_adapter.hpp"
@@ -7,6 +7,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <utility>
+
+#include <fmt/format.h>
 
 #include "core/csr.hpp"
 #include "core/isa_config.hpp"
@@ -49,36 +51,64 @@ uint32_t LoadLe32(std::span<const uint8_t> data) noexcept {
 
 }  // namespace
 
-MachineGdbAdapter::MachineGdbAdapter(HartContext& hart0, const IsaConfig& isa,
-                                     std::function<void()> on_flush_all_jit)
-    : hart_(hart0), isa_(isa), on_flush_all_jit_(std::move(on_flush_all_jit)) {
+MachineGdbAdapter::MachineGdbAdapter(std::vector<std::unique_ptr<HartContext>>& harts,
+                                     const IsaConfig& isa, std::function<void()> on_flush_all_jit)
+    : harts_(harts), isa_(isa), on_flush_all_jit_(std::move(on_flush_all_jit)) {
   InitCsrList();
 }
 
-void MachineGdbAdapter::InitCsrList() {
-  // Derive the published GDB CSR XML table directly from `CsrBank`'s
-  // descriptor registry so adding or gating a CSR never requires updating a
-  // second hardcoded name table.
-  gdb_csr_list_.clear();
+HartContext* MachineGdbAdapter::HartAt(uint32_t hart_id) noexcept {
+  return (hart_id < harts_.size()) ? harts_[hart_id].get() : nullptr;
+}
 
-  for (const CsrDescriptor& desc : hart_.csrs.Descriptors()) {
+const HartContext* MachineGdbAdapter::HartAt(uint32_t hart_id) const noexcept {
+  return (hart_id < harts_.size()) ? harts_[hart_id].get() : nullptr;
+}
+
+void MachineGdbAdapter::InitCsrList() {
+  // Derive the published GDB CSR XML table directly from Hart 0's `CsrBank`
+  // descriptor registry (homogeneous across all harts) so adding or gating a
+  // CSR never requires updating a second hardcoded name table.
+  gdb_csr_list_.clear();
+  const HartContext* const hart0 = HartAt(0U);
+  if (hart0 == nullptr) {
+    return;
+  }
+
+  for (const CsrDescriptor& desc : hart0->csrs.Descriptors()) {
     if (desc.name == nullptr || desc.name[0] == '\0') {
       continue;
     }
-    if (hart_.csrs.DebugRead(desc.addr, hart_.cpu).ok) {
+    if (hart0->csrs.DebugRead(desc.addr, hart0->cpu).ok) {
       gdb_csr_list_.push_back(GdbCsrEntry{desc.addr, desc.name});
     }
   }
 }
 
-bool MachineGdbAdapter::ReadReg(uint32_t regnum, std::vector<uint8_t>& out) const {
+std::string MachineGdbAdapter::ThreadExtraInfo(uint32_t hart_id) const {
+  const HartContext* const hart = HartAt(hart_id);
+  if (hart == nullptr) {
+    return fmt::format("Hart {}", hart_id);
+  }
+
+  return fmt::format("Hart {} ({}{})", hart_id, PrivModeName(hart->cpu.priv),
+                     hart->env.wfi_requested ? ", WFI" : "");
+}
+
+bool MachineGdbAdapter::ReadReg(uint32_t hart_id, uint32_t regnum,
+                                std::vector<uint8_t>& out) const {
+  const HartContext* const hart = HartAt(hart_id);
+  if (hart == nullptr) {
+    return false;
+  }
+
   if (regnum < kGdbRegCountGpr) {
-    StoreLe64(hart_.cpu.gpr[regnum], out);
+    StoreLe64(hart->cpu.gpr[regnum], out);
     return true;
   }
 
   if (regnum == kGdbRegPc) {
-    StoreLe64(hart_.cpu.pc, out);
+    StoreLe64(hart->cpu.pc, out);
     return true;
   }
 
@@ -86,7 +116,7 @@ bool MachineGdbAdapter::ReadReg(uint32_t regnum, std::vector<uint8_t>& out) cons
     if (!isa_.Has(IsaExt::F)) {
       return false;
     }
-    const uint64_t raw = hart_.cpu.fpr[regnum - kGdbRegFprBase];
+    const uint64_t raw = hart->cpu.fpr[regnum - kGdbRegFprBase];
     if (isa_.Has(IsaExt::D)) {
       StoreLe64(raw, out);
     } else {
@@ -96,13 +126,13 @@ bool MachineGdbAdapter::ReadReg(uint32_t regnum, std::vector<uint8_t>& out) cons
   }
 
   if (regnum == kGdbRegPriv) {
-    StoreLe64(static_cast<uint64_t>(hart_.cpu.priv), out);
+    StoreLe64(static_cast<uint64_t>(hart->cpu.priv), out);
     return true;
   }
 
   if (regnum > kGdbRegCsrBase && regnum < kGdbRegCsrBase + CsrBank::kCsrSpaceSize) {
     const uint16_t addr = static_cast<uint16_t>(regnum - kGdbRegCsrBase);
-    const CsrResult res = hart_.csrs.DebugRead(addr, hart_.cpu);
+    const CsrResult res = hart->csrs.DebugRead(addr, hart->cpu);
     if (!res.ok) {
       return false;
     }
@@ -113,7 +143,12 @@ bool MachineGdbAdapter::ReadReg(uint32_t regnum, std::vector<uint8_t>& out) cons
   return false;
 }
 
-bool MachineGdbAdapter::WriteReg(uint32_t regnum, std::span<const uint8_t> data) {
+bool MachineGdbAdapter::WriteReg(uint32_t hart_id, uint32_t regnum, std::span<const uint8_t> data) {
+  HartContext* const hart = HartAt(hart_id);
+  if (hart == nullptr) {
+    return false;
+  }
+
   if (regnum == 0U) {
     return data.size() == 8U;  // `x0` is architecturally hardwired to zero.
   }
@@ -122,7 +157,7 @@ bool MachineGdbAdapter::WriteReg(uint32_t regnum, std::span<const uint8_t> data)
     if (data.size() != 8U) {
       return false;
     }
-    hart_.cpu.gpr[regnum] = LoadLe64(data);
+    hart->cpu.gpr[regnum] = LoadLe64(data);
     return true;
   }
 
@@ -130,8 +165,8 @@ bool MachineGdbAdapter::WriteReg(uint32_t regnum, std::span<const uint8_t> data)
     if (data.size() != 8U) {
       return false;
     }
-    hart_.cpu.pc = LoadLe64(data);
-    hart_.env.wfi_requested = false;
+    hart->cpu.pc = LoadLe64(data);
+    hart->env.wfi_requested = false;
     return true;
   }
 
@@ -145,17 +180,17 @@ bool MachineGdbAdapter::WriteReg(uint32_t regnum, std::span<const uint8_t> data)
       if (data.size() != 8U) {
         return false;
       }
-      hart_.cpu.fpr[idx] = LoadLe64(data);
+      hart->cpu.fpr[idx] = LoadLe64(data);
     } else {
       if (data.size() != 4U) {
         return false;
       }
       // NaN-box single-precision writes into 64-bit FPR storage.
-      hart_.cpu.fpr[idx] = 0xFFFF'FFFF'0000'0000ULL | static_cast<uint64_t>(LoadLe32(data));
+      hart->cpu.fpr[idx] = 0xFFFF'FFFF'0000'0000ULL | static_cast<uint64_t>(LoadLe32(data));
     }
 
-    if (hart_.csrs.MarkFsDirty() && hart_.engine != nullptr) {
-      hart_.engine->FlushVaddr(hart_);
+    if (hart->csrs.MarkFsDirty() && hart->engine != nullptr) {
+      hart->engine->FlushVaddr(*hart);
     }
     return true;
   }
@@ -178,10 +213,10 @@ bool MachineGdbAdapter::WriteReg(uint32_t regnum, std::span<const uint8_t> data)
       return false;
     }
 
-    hart_.cpu.priv = static_cast<PrivMode>(val);
-    hart_.mmu.SyncActiveTlb(hart_.cpu, hart_.csrs);
-    if (hart_.engine != nullptr) {
-      hart_.engine->SyncPriv(hart_, hart_.cpu.priv);
+    hart->cpu.priv = static_cast<PrivMode>(val);
+    hart->mmu.SyncActiveTlb(hart->cpu, hart->csrs);
+    if (hart->engine != nullptr) {
+      hart->engine->SyncPriv(*hart, hart->cpu.priv);
     }
     return true;
   }
@@ -192,14 +227,14 @@ bool MachineGdbAdapter::WriteReg(uint32_t regnum, std::span<const uint8_t> data)
     }
 
     const uint16_t addr = static_cast<uint16_t>(regnum - kGdbRegCsrBase);
-    const CsrWriteResult wr = hart_.csrs.DebugWriteWithEffects(addr, hart_.cpu, LoadLe64(data));
+    const CsrWriteResult wr = hart->csrs.DebugWriteWithEffects(addr, hart->cpu, LoadLe64(data));
     if (!wr.ok) {
       return false;
     }
 
-    ApplyCsrWriteEffects(wr.effects, hart_.cpu, hart_.csrs, &hart_.mmu, &hart_.tlb, [this]() {
-      if (hart_.engine != nullptr) {
-        hart_.engine->FlushVaddr(hart_);
+    ApplyCsrWriteEffects(wr.effects, hart->cpu, hart->csrs, &hart->mmu, &hart->tlb, [hart]() {
+      if (hart->engine != nullptr) {
+        hart->engine->FlushVaddr(*hart);
       }
     });
     return true;
@@ -208,19 +243,30 @@ bool MachineGdbAdapter::WriteReg(uint32_t regnum, std::span<const uint8_t> data)
   return false;
 }
 
-bool MachineGdbAdapter::ReadMemory(Addr vaddr, size_t len, std::vector<uint8_t>& out) const {
+bool MachineGdbAdapter::ReadMemory(uint32_t hart_id, Addr vaddr, size_t len,
+                                   std::vector<uint8_t>& out) const {
+  const HartContext* const hart = HartAt(hart_id);
+  if (hart == nullptr) {
+    return false;
+  }
+
   out.resize(len);
   if (len == 0U) {
     return true;
   }
-  return hart_.mmu.DebugRead(hart_.cpu, hart_.csrs, vaddr, len, out.data());
+  return hart->mmu.DebugRead(hart->cpu, hart->csrs, vaddr, len, out.data());
 }
 
-bool MachineGdbAdapter::WriteMemory(Addr vaddr, std::span<const uint8_t> data) {
+bool MachineGdbAdapter::WriteMemory(uint32_t hart_id, Addr vaddr, std::span<const uint8_t> data) {
+  HartContext* const hart = HartAt(hart_id);
+  if (hart == nullptr) {
+    return false;
+  }
+
   if (data.empty()) {
     return true;
   }
-  return hart_.mmu.DebugWrite(hart_.cpu, hart_.csrs, vaddr, data.size(), data.data());
+  return hart->mmu.DebugWrite(hart->cpu, hart->csrs, vaddr, data.size(), data.data());
 }
 
 bool MachineGdbAdapter::AddBreakpoint(Addr vaddr, bool is_hw) {
@@ -228,8 +274,8 @@ bool MachineGdbAdapter::AddBreakpoint(Addr vaddr, bool is_hw) {
   specific.insert(vaddr);
   const bool newly_added = all_breakpoints_.insert(vaddr).second;
   if (newly_added && on_flush_all_jit_) {
-    // Flush cached multi-instruction TBs so no previously compiled block
-    // spans across `vaddr` or chains directly into it.
+    // Flush cached multi-instruction TBs across `SharedTbStore` and all harts
+    // so no previously compiled block spans across `vaddr` or chains into it.
     on_flush_all_jit_();
   }
   return true;

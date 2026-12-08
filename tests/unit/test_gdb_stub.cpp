@@ -162,40 +162,64 @@ TEST(GdbRspTest, IncrementalParserHandlesFragmentedPacketsInterruptsAndBadChecks
 
 class MockGdbTarget : public prism::GdbTarget {
  public:
-  explicit MockGdbTarget(prism::IsaConfig isa) : isa_(isa) {
+  struct HartRegs {
+    std::array<uint64_t, 32> gpr{};
+    std::array<uint64_t, 32> fpr{};
+    uint64_t pc = 0x8000'0000ULL;
+    uint64_t priv = 3ULL;
+    std::unordered_map<uint16_t, uint64_t> csr_values;
+    std::vector<uint8_t> mem;
+    std::string extra_info;
+  };
+
+  explicit MockGdbTarget(prism::IsaConfig isa, uint32_t hart_count = 1U)
+      : harts_(std::max<uint32_t>(1U, hart_count)), isa_(isa) {
     csrs_ = {
         {prism::csr::kFflags, "fflags"},   {prism::csr::kFrm, "frm"},
         {prism::csr::kFcsr, "fcsr"},       {prism::csr::kSatp, "satp"},
         {prism::csr::kMstatus, "mstatus"},
     };
-    csr_values_[prism::csr::kSatp] = 0x8000'0000'0008'0001ULL;
-    csr_values_[prism::csr::kMstatus] = 0x0000'000A'0000'6000ULL;
-    mem_.resize(256, 0x5AU);
+    for (uint32_t h = 0U; h < harts_.size(); ++h) {
+      harts_[h].csr_values[prism::csr::kSatp] = 0x8000'0000'0008'0001ULL + h;
+      harts_[h].csr_values[prism::csr::kMstatus] = 0x0000'000A'0000'6000ULL;
+      harts_[h].mem.resize(256, static_cast<uint8_t>(0x5AU + h));
+      harts_[h].extra_info = "Hart " + std::to_string(h) + " (M)";
+    }
   }
 
   const prism::IsaConfig& Isa() const noexcept override { return isa_; }
 
   std::span<const prism::GdbCsrEntry> CsrList() const noexcept override { return csrs_; }
 
-  bool ReadReg(uint32_t regnum, std::vector<uint8_t>& out) const override {
+  uint32_t HartCount() const noexcept override { return static_cast<uint32_t>(harts_.size()); }
+
+  std::string ThreadExtraInfo(uint32_t hart_id) const override {
+    return (hart_id < harts_.size()) ? harts_[hart_id].extra_info : "";
+  }
+
+  bool ReadReg(uint32_t hart_id, uint32_t regnum, std::vector<uint8_t>& out) const override {
+    if (hart_id >= harts_.size()) {
+      return false;
+    }
+    const HartRegs& h = harts_[hart_id];
     if (regnum < 32U) {
-      return AppendLe64(gpr_[regnum], out);
+      return AppendLe64(h.gpr[regnum], out);
     }
     if (regnum == prism::kGdbRegPc) {
-      return AppendLe64(pc_, out);
+      return AppendLe64(h.pc, out);
     }
     if (regnum >= prism::kGdbRegFprBase && regnum < prism::kGdbRegFprBase + 32U &&
         isa_.Has(prism::IsaExt::F)) {
-      const uint64_t val = fpr_[regnum - prism::kGdbRegFprBase];
+      const uint64_t val = h.fpr[regnum - prism::kGdbRegFprBase];
       return isa_.Has(prism::IsaExt::D) ? AppendLe64(val, out)
                                         : AppendLe32(static_cast<uint32_t>(val), out);
     }
     if (regnum == prism::kGdbRegPriv) {
-      return AppendLe64(priv_, out);
+      return AppendLe64(h.priv, out);
     }
     if (regnum > prism::kGdbRegCsrBase && regnum < prism::kGdbRegCsrBase + 4096U) {
-      const auto it = csr_values_.find(static_cast<uint16_t>(regnum - prism::kGdbRegCsrBase));
-      if (it == csr_values_.end()) {
+      const auto it = h.csr_values.find(static_cast<uint16_t>(regnum - prism::kGdbRegCsrBase));
+      if (it == h.csr_values.end()) {
         return false;
       }
       return AppendLe64(it->second, out);
@@ -203,65 +227,78 @@ class MockGdbTarget : public prism::GdbTarget {
     return false;
   }
 
-  bool WriteReg(uint32_t regnum, std::span<const uint8_t> data) override {
+  bool WriteReg(uint32_t hart_id, uint32_t regnum, std::span<const uint8_t> data) override {
+    if (hart_id >= harts_.size()) {
+      return false;
+    }
     if (fail_write_reg_.has_value() && regnum == *fail_write_reg_) {
       return false;
     }
+    HartRegs& h = harts_[hart_id];
     if (regnum == 0U) {
       return data.size() == 8U;  // `x0` writes are architectural no-ops.
     }
     if (regnum < 32U && data.size() == 8U) {
-      gpr_[regnum] = ReadLe64(data);
+      h.gpr[regnum] = ReadLe64(data);
       return true;
     }
     if (regnum == prism::kGdbRegPc && data.size() == 8U) {
-      pc_ = ReadLe64(data);
+      h.pc = ReadLe64(data);
       return true;
     }
     if (regnum >= prism::kGdbRegFprBase && regnum < prism::kGdbRegFprBase + 32U &&
         isa_.Has(prism::IsaExt::F)) {
       if (isa_.Has(prism::IsaExt::D) && data.size() == 8U) {
-        fpr_[regnum - prism::kGdbRegFprBase] = ReadLe64(data);
+        h.fpr[regnum - prism::kGdbRegFprBase] = ReadLe64(data);
         return true;
       }
       if (!isa_.Has(prism::IsaExt::D) && data.size() == 4U) {
-        fpr_[regnum - prism::kGdbRegFprBase] = 0xFFFF'FFFF'0000'0000ULL | ReadLe32(data);
+        h.fpr[regnum - prism::kGdbRegFprBase] = 0xFFFF'FFFF'0000'0000ULL | ReadLe32(data);
         return true;
       }
       return false;
     }
     if (regnum == prism::kGdbRegPriv && data.size() == 8U) {
-      priv_ = ReadLe64(data);
+      h.priv = ReadLe64(data);
       return true;
     }
     if (regnum > prism::kGdbRegCsrBase && regnum < prism::kGdbRegCsrBase + 4096U &&
         data.size() == 8U) {
       const uint16_t addr = static_cast<uint16_t>(regnum - prism::kGdbRegCsrBase);
-      if (!csr_values_.contains(addr)) {
+      if (!h.csr_values.contains(addr)) {
         return false;
       }
-      csr_values_[addr] = ReadLe64(data);
+      h.csr_values[addr] = ReadLe64(data);
       return true;
     }
     return false;
   }
 
-  bool ReadMemory(prism::Addr vaddr, size_t len, std::vector<uint8_t>& out) const override {
-    if (vaddr < 0x1000ULL || (vaddr - 0x1000ULL) + len > mem_.size()) {
+  bool ReadMemory(uint32_t hart_id, prism::Addr vaddr, size_t len,
+                  std::vector<uint8_t>& out) const override {
+    if (hart_id >= harts_.size()) {
+      return false;
+    }
+    const auto& mem = harts_[hart_id].mem;
+    if (vaddr < 0x1000ULL || (vaddr - 0x1000ULL) + len > mem.size()) {
       return false;
     }
     const size_t off = static_cast<size_t>(vaddr - 0x1000ULL);
-    out.assign(mem_.begin() + static_cast<std::ptrdiff_t>(off),
-               mem_.begin() + static_cast<std::ptrdiff_t>(off + len));
+    out.assign(mem.begin() + static_cast<std::ptrdiff_t>(off),
+               mem.begin() + static_cast<std::ptrdiff_t>(off + len));
     return true;
   }
 
-  bool WriteMemory(prism::Addr vaddr, std::span<const uint8_t> data) override {
-    if (vaddr < 0x1000ULL || (vaddr - 0x1000ULL) + data.size() > mem_.size()) {
+  bool WriteMemory(uint32_t hart_id, prism::Addr vaddr, std::span<const uint8_t> data) override {
+    if (hart_id >= harts_.size()) {
+      return false;
+    }
+    auto& mem = harts_[hart_id].mem;
+    if (vaddr < 0x1000ULL || (vaddr - 0x1000ULL) + data.size() > mem.size()) {
       return false;
     }
     const size_t off = static_cast<size_t>(vaddr - 0x1000ULL);
-    std::memcpy(mem_.data() + off, data.data(), data.size());
+    std::memcpy(mem.data() + off, data.data(), data.size());
     return true;
   }
 
@@ -280,12 +317,13 @@ class MockGdbTarget : public prism::GdbTarget {
     hw_bps_.clear();
   }
 
-  std::array<uint64_t, 32> gpr_{};
-  std::array<uint64_t, 32> fpr_{};
-  uint64_t pc_ = 0x8000'0000ULL;
-  uint64_t priv_ = 3ULL;
-  std::unordered_map<uint16_t, uint64_t> csr_values_;
-  std::vector<uint8_t> mem_;
+  std::vector<HartRegs> harts_;
+  std::array<uint64_t, 32>& gpr_ = harts_[0].gpr;
+  std::array<uint64_t, 32>& fpr_ = harts_[0].fpr;
+  uint64_t& pc_ = harts_[0].pc;
+  uint64_t& priv_ = harts_[0].priv;
+  std::unordered_map<uint16_t, uint64_t>& csr_values_ = harts_[0].csr_values;
+  std::vector<uint8_t>& mem_ = harts_[0].mem;
   std::unordered_set<prism::Addr> sw_bps_;
   std::unordered_set<prism::Addr> hw_bps_;
   std::optional<uint32_t> fail_write_reg_;
@@ -481,7 +519,7 @@ TEST(GdbStubTest, TcpLoopbackHandlesNoAckCtrlCAndReconnect) {
   ASSERT_EQ(::send(c1, req_cont.data(), req_cont.size(), 0), static_cast<ssize_t>(req_cont.size()));
 
   const prism::GdbAction a1 =
-      stub->ServeUntilResume(prism::GdbStopReason::TRAP, 0, []() { return false; });
+      stub->ServeUntilResume(prism::GdbStopReason::TRAP, 0U, 0, []() { return false; }).action;
   EXPECT_EQ(a1, prism::GdbAction::CONTINUE);
   EXPECT_TRUE(stub->HasClient());
 
@@ -511,7 +549,7 @@ TEST(GdbStubTest, TcpLoopbackHandlesNoAckCtrlCAndReconnect) {
   const std::string req_kill = EncodePacket("k");
   ASSERT_EQ(::send(c2, req_kill.data(), req_kill.size(), 0), static_cast<ssize_t>(req_kill.size()));
   const prism::GdbAction a2 =
-      stub->ServeUntilResume(prism::GdbStopReason::TRAP, 0, []() { return false; });
+      stub->ServeUntilResume(prism::GdbStopReason::TRAP, 0U, 0, []() { return false; }).action;
   EXPECT_EQ(a2, prism::GdbAction::KILL);
   ::close(c2);
 }
@@ -538,8 +576,9 @@ TEST(GdbStubTest, PipelinedContinueAndCtrlCAndAckModeBadChecksumNack) {
   ASSERT_EQ(::send(fd, wire.data(), wire.size(), 0), static_cast<ssize_t>(wire.size()));
 
   const prism::GdbAction act =
-      stub->ServeUntilResume(prism::GdbStopReason::TRAP, 0, []() { return false; });
+      stub->ServeUntilResume(prism::GdbStopReason::TRAP, 0U, 0, []() { return false; }).action;
   EXPECT_EQ(act, prism::GdbAction::CONTINUE);
+  EXPECT_TRUE(stub->HasPendingEvents());
 
   // Read stub responses and verify `-` NACK preceded `+` ACK and stop reply.
   std::string recv_buf;
@@ -1200,6 +1239,96 @@ TEST(GdbStubTest, WriteAllRegsRollsBackOnMidLoopFailure) {
     EXPECT_EQ(target.gpr_[r], 0x1000ULL + r) << "Register x" << r << " was not rolled back";
   }
   EXPECT_EQ(target.pc_, 0x8000'1234ULL);
+}
+
+TEST(GdbStubTest, MultiHartThreadQueriesSelectionVContAndStopReplies) {
+  const auto isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+  MockGdbTarget target(isa, /*hart_count=*/3U);
+  target.harts_[0].gpr[10] = 0x1000'0000'0000'0001ULL;
+  target.harts_[1].gpr[10] = 0x2000'0000'0000'0002ULL;
+  target.harts_[2].gpr[10] = 0x3000'0000'0000'0003ULL;
+  target.harts_[1].pc = 0x8000'2222ULL;
+  target.harts_[2].pc = 0x8000'3333ULL;
+  target.harts_[1].extra_info = "Hart 1 (S, WFI)";
+
+  auto stub = prism::GdbStub::CreateForTest(target);
+  ASSERT_NE(stub, nullptr);
+
+  prism::GdbResumeRequest req{};
+
+  // 1. Thread enumeration, thread-alive queries, and `qThreadExtraInfo`.
+  EXPECT_EQ(stub->HandlePacketForTest("qfThreadInfo", prism::GdbStopReason::TRAP, req, 0U),
+            "m01,02,03");
+  EXPECT_EQ(stub->HandlePacketForTest("qsThreadInfo", prism::GdbStopReason::TRAP, req, 0U), "l");
+  EXPECT_EQ(stub->HandlePacketForTest("qC", prism::GdbStopReason::TRAP, req, 0U), "QC01");
+
+  EXPECT_EQ(stub->HandlePacketForTest("T01", prism::GdbStopReason::TRAP, req, 0U), "OK");
+  EXPECT_EQ(stub->HandlePacketForTest("T2", prism::GdbStopReason::TRAP, req, 0U), "OK");
+  EXPECT_EQ(stub->HandlePacketForTest("T03", prism::GdbStopReason::TRAP, req, 0U), "OK");
+  EXPECT_EQ(stub->HandlePacketForTest("T04", prism::GdbStopReason::TRAP, req, 0U), "E01");
+  EXPECT_EQ(stub->HandlePacketForTest("T0", prism::GdbStopReason::TRAP, req, 0U), "E01");
+
+  const std::string extra_hex =
+      stub->HandlePacketForTest("qThreadExtraInfo,2", prism::GdbStopReason::TRAP, req, 0U);
+  std::vector<uint8_t> extra_bytes;
+  ASSERT_TRUE(HexToBytes(extra_hex, extra_bytes));
+  EXPECT_EQ(std::string(extra_bytes.begin(), extra_bytes.end()), "Hart 1 (S, WFI)");
+  EXPECT_EQ(stub->HandlePacketForTest("qThreadExtraInfo,9", prism::GdbStopReason::TRAP, req, 0U),
+            "E01");
+
+  // 2. Thread-tagged stop replies on multi-hart targets (including `T02thread:..;`).
+  EXPECT_EQ(stub->HandlePacketForTest("?", prism::GdbStopReason::SW_BREAK, req, 1U),
+            "T05swbreak:;thread:02;");
+  EXPECT_EQ(stub->HandlePacketForTest("?", prism::GdbStopReason::HW_BREAK, req, 2U),
+            "T05hwbreak:;thread:03;");
+  EXPECT_EQ(stub->HandlePacketForTest("?", prism::GdbStopReason::INTERRUPT, req, 2U),
+            "T02thread:03;");
+
+  // 3. `Hg<tid>` routes register & memory reads/writes independently per hart.
+  EXPECT_EQ(stub->HandlePacketForTest("Hg2", prism::GdbStopReason::TRAP, req, 1U), "OK");
+  EXPECT_EQ(stub->HandlePacketForTest("qC", prism::GdbStopReason::TRAP, req, 1U), "QC02");
+  EXPECT_EQ(stub->HandlePacketForTest("pa", prism::GdbStopReason::TRAP, req, 1U),
+            EncodeRegLe64(0x2000'0000'0000'0002ULL));
+  EXPECT_EQ(stub->HandlePacketForTest("p20", prism::GdbStopReason::TRAP, req, 1U),
+            EncodeRegLe64(0x8000'2222ULL));
+  EXPECT_EQ(stub->HandlePacketForTest("m1000,2", prism::GdbStopReason::TRAP, req, 1U), "5b5b");
+
+  // Mutating Hart 2 (`tid = 3`) leaves Hart 0 and Hart 1 untouched.
+  EXPECT_EQ(stub->HandlePacketForTest("Hg03", prism::GdbStopReason::TRAP, req, 1U), "OK");
+  EXPECT_EQ(stub->HandlePacketForTest("Pa=" + EncodeRegLe64(0xCAFE'BABEULL),
+                                      prism::GdbStopReason::TRAP, req, 1U),
+            "OK");
+  EXPECT_EQ(target.harts_[2].gpr[10], 0xCAFE'BABEULL);
+  EXPECT_EQ(target.harts_[1].gpr[10], 0x2000'0000'0000'0002ULL);
+  EXPECT_EQ(target.harts_[0].gpr[10], 0x1000'0000'0000'0001ULL);
+
+  // Wildcard `Hg0` resets general selection back to `stop_hart`; out-of-range fails.
+  EXPECT_EQ(stub->HandlePacketForTest("Hg0", prism::GdbStopReason::TRAP, req, 1U), "OK");
+  EXPECT_EQ(stub->HandlePacketForTest("qC", prism::GdbStopReason::TRAP, req, 1U), "QC02");
+  EXPECT_EQ(stub->HandlePacketForTest("Hg4", prism::GdbStopReason::TRAP, req, 1U), "E01");
+
+  // 4. `Hc<tid>` + legacy `s` and multi-clause `vCont` target selection.
+  EXPECT_EQ(stub->HandlePacketForTest("Hc3", prism::GdbStopReason::TRAP, req, 0U), "OK");
+  EXPECT_EQ(stub->HandlePacketForTest("s", prism::GdbStopReason::TRAP, req, 0U), "");
+  EXPECT_EQ(req.action, prism::GdbAction::STEP);
+  EXPECT_EQ(req.target_hart, 2U);
+
+  // GNU GDB default `stepi` on Thread 2 sends `vCont;s:2;c` -> must step Hart 1.
+  EXPECT_EQ(stub->HandlePacketForTest("vCont;s:2;c", prism::GdbStopReason::TRAP, req, 0U), "");
+  EXPECT_EQ(req.action, prism::GdbAction::STEP);
+  EXPECT_EQ(req.target_hart, 1U);
+
+  EXPECT_EQ(stub->HandlePacketForTest("vCont;c:1;s:3", prism::GdbStopReason::TRAP, req, 0U), "");
+  EXPECT_EQ(req.action, prism::GdbAction::STEP);
+  EXPECT_EQ(req.target_hart, 2U);
+
+  EXPECT_EQ(stub->HandlePacketForTest("vCont;c", prism::GdbStopReason::TRAP, req, 1U), "");
+  EXPECT_EQ(req.action, prism::GdbAction::CONTINUE);
+  EXPECT_EQ(req.target_hart, 1U);
+
+  // Reject invalid `vCont` thread IDs and malformed signal clauses.
+  EXPECT_EQ(stub->HandlePacketForTest("vCont;s:4;c", prism::GdbStopReason::TRAP, req, 0U), "E01");
+  EXPECT_EQ(stub->HandlePacketForTest("vCont;Szz:1", prism::GdbStopReason::TRAP, req, 0U), "E01");
 }
 
 }  // namespace
