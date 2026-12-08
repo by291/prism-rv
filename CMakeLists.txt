@@ -402,6 +402,9 @@ add_executable(prism_unit_tests
 target_include_directories(prism_unit_tests PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/tests
 )
+# Async VirtIO ring tests poll `used->idx` via `std::atomic_ref<uint16_t>` over
+# `uint8_t`-backed DRAM to pair cleanly with `VirtioMmioDevice` release stores.
+target_compile_options(prism_unit_tests PRIVATE -fno-strict-aliasing)
 target_link_libraries(prism_unit_tests PRIVATE
   prism_machine
   prism_debug

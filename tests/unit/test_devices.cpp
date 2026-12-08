@@ -1866,8 +1866,9 @@ TEST(VirtioBlkAsyncTest, ConcurrentReadWriteFlushBarrierSmcAndPersistence) {
   SetupVirtioV2Queue(blk, 64U, kDescPaddr, kAvailPaddr, kUsedPaddr);
 
   auto wait_used_idx = [&](uint16_t expected) -> bool {
-    return prism::test::WaitUntil(
-        [&]() { return ReadDramU16(bus, kUsedPaddr + 2ULL) == expected; });
+    return prism::test::WaitUntil([&]() {
+      return prism::test::AtomicLoadU16Acquire(bus.DramHostPtr(kUsedPaddr + 2ULL, 2U)) == expected;
+    });
   };
 
   // 1. Submit 16 concurrent sector writes followed immediately by a `FLUSH`
@@ -1999,8 +2000,9 @@ TEST(VirtioBlkAsyncTest, BackpressureRedrainWithTinyQueueDepth) {
   WriteDramU16(bus, kAvailPaddr + 2ULL, kCount);
   blk.Write(VirtioMmioDevice::kRegQueueNotify, 4, 0ULL);
 
-  ASSERT_TRUE(
-      prism::test::WaitUntil([&]() { return ReadDramU16(bus, kUsedPaddr + 2ULL) >= kCount; }));
+  ASSERT_TRUE(prism::test::WaitUntil([&]() {
+    return prism::test::AtomicLoadU16Acquire(bus.DramHostPtr(kUsedPaddr + 2ULL, 2U)) >= kCount;
+  }));
 
   ASSERT_EQ(ReadDramU16(bus, kUsedPaddr + 2ULL), kCount);
   for (uint16_t i = 0U; i < kCount; ++i) {
@@ -2079,7 +2081,9 @@ TEST(VirtioBlkAsyncTest, ResetUnderLoadDropsStaleCompletionsWithoutDeadlock) {
   WriteDramU16(bus, kAvailPaddr + 2ULL, 1U);
   blk.Write(VirtioMmioDevice::kRegQueueNotify, 4, 0ULL);
 
-  ASSERT_TRUE(prism::test::WaitUntil([&]() { return ReadDramU16(bus, kUsedPaddr + 2ULL) >= 1U; }));
+  ASSERT_TRUE(prism::test::WaitUntil([&]() {
+    return prism::test::AtomicLoadU16Acquire(bus.DramHostPtr(kUsedPaddr + 2ULL, 2U)) >= 1U;
+  }));
 
   ASSERT_EQ(ReadDramU16(bus, kUsedPaddr + 2ULL), 1U);
   EXPECT_EQ(ReadDramU8(bus, kStatusBase), kVirtioBlkSOk);

@@ -1061,8 +1061,8 @@ TEST(VirtBoardAsyncIoTest, CrossDeviceBackpressureDoesNotStallSiblingDevice) {
   uint16_t blk_used = 0U;
   uint16_t fs_used = 0U;
   ASSERT_TRUE(prism::test::WaitUntil([&]() {
-    std::memcpy(&blk_used, bus.DramHostPtr(kBlkUsed + 2ULL, 2U), 2U);
-    std::memcpy(&fs_used, bus.DramHostPtr(kFsUsed + 2ULL, 2U), 2U);
+    blk_used = prism::test::AtomicLoadU16Acquire(bus.DramHostPtr(kBlkUsed + 2ULL, 2U));
+    fs_used = prism::test::AtomicLoadU16Acquire(bus.DramHostPtr(kFsUsed + 2ULL, 2U));
     return blk_used == kN && fs_used == kN;
   }));
 

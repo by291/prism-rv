@@ -1106,8 +1106,7 @@ TEST(VirtioFsTest, AsyncConcurrentRequestsBackpressureAndResetUnderLoad) {
 
   auto wait_used = [&](uint64_t used_pa, uint16_t target) -> bool {
     return prism::test::WaitUntil([&]() {
-      uint16_t cur = 0U;
-      std::memcpy(&cur, bus.DramHostPtr(used_pa + 2ULL, 2U), 2U);
+      const uint16_t cur = prism::test::AtomicLoadU16Acquire(bus.DramHostPtr(used_pa + 2ULL, 2U));
       return cur == target;
     });
   };

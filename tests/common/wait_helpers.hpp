@@ -16,6 +16,7 @@
 // `SleepMs`.
 // =============================================================================
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <thread>
@@ -27,6 +28,14 @@ inline constexpr std::chrono::milliseconds kDefaultWaitTimeout{5000};
 
 // Default probe cadence between predicate checks inside `WaitUntil`.
 inline constexpr std::chrono::milliseconds kDefaultPollInterval{1};
+
+// Atomically loads a 2-byte aligned VirtIO ring index from guest DRAM with
+// acquire semantics, pairing with `VirtioMmioDevice`'s release `atomic_ref`
+// store on `used->idx` so TSan observes the happens-before edge cleanly.
+[[nodiscard]] inline uint16_t AtomicLoadU16Acquire(uint8_t* dram_ptr) noexcept {
+  return std::atomic_ref<uint16_t>(*reinterpret_cast<uint16_t*>(dram_ptr))
+      .load(std::memory_order_acquire);
+}
 
 // Repeatedly invokes `pred()` until it returns `true` or `timeout` elapses on
 // `std::chrono::steady_clock`. Evaluates `pred()` at least once before sleeping
