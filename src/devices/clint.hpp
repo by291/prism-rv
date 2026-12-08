@@ -22,6 +22,9 @@
 //    lock-free atomic loads.
 // 3. Writing `1` to `msip[h]` invokes `on_ipi_wake_(h)` OUTSIDE `mu_` so target
 //    harts sleeping in `WFI` wake immediately without lock inversion.
+// 4. Wall-clock mode keeps `wall_clock_epoch_ns_` immutable once configured and
+//    rebases guest `mtime` on `Reset()` via a single atomic `mtime_` store
+//    (`0ULL - WallClockTicks()`), preventing data races and torn reads.
 // =============================================================================
 
 #include <array>
@@ -58,8 +61,10 @@ class Clint final : public Device {
   // Linux `HZ`, `udelay`, and RCU grace periods see accurate wall time).
   // Must be called during machine setup before worker threads start.
   void EnableWallClock(uint64_t freq_hz = virt_map::kTimebaseHz) noexcept;
-  bool WallClockEnabled() const noexcept { return wall_clock_enabled_; }
-  uint64_t WallClockHz() const noexcept { return wall_clock_hz_; }
+  bool WallClockEnabled() const noexcept {
+    return wall_clock_enabled_.load(std::memory_order_acquire);
+  }
+  uint64_t WallClockHz() const noexcept { return wall_clock_hz_.load(std::memory_order_acquire); }
 
   // Atomically advances the shared `mtime` counter by `ticks` (no-op in wall-clock mode).
   void AdvanceTicks(uint64_t ticks) noexcept;
@@ -99,9 +104,11 @@ class Clint final : public Device {
   std::array<std::atomic<uint64_t>, kMaxHarts> mtimecmp_{};
   std::atomic<uint64_t> mtime_{0ULL};
 
-  bool wall_clock_enabled_ = false;
-  uint64_t wall_clock_hz_ = 0ULL;
-  std::chrono::steady_clock::time_point wall_clock_epoch_{};
+  // Wall-clock configuration is published atomically and `wall_clock_epoch_ns_`
+  // remains immutable once enabled; `Reset()` rebases via `mtime_` alone.
+  std::atomic<bool> wall_clock_enabled_{false};
+  std::atomic<uint64_t> wall_clock_hz_{0ULL};
+  std::atomic<int64_t> wall_clock_epoch_ns_{0LL};
 
   uint64_t WallClockTicks() const noexcept;
 };

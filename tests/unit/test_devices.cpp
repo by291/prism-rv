@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -898,6 +899,39 @@ TEST(DevicesTest, ClintWallClockModeTracksMonotonicTimebaseAndIgnoresManualAdvan
   EXPECT_GE(clint.Read(Clint::kMtimeOffset, 8), t2);
 }
 
+TEST(DevicesTest, ClintConcurrentResetAndWallClockMtimeIsRaceFree) {
+  Clint clint(/*num_harts=*/2U);
+  clint.EnableWallClock(10'000'000ULL);
+
+  std::promise<void> reader_started;
+  auto reader_started_fut = reader_started.get_future();
+  std::atomic<bool> stop_reader{false};
+
+  std::thread reader([&]() {
+    bool signaled = false;
+    while (!stop_reader.load(std::memory_order_acquire)) {
+      const uint64_t now = clint.Mtime();
+      EXPECT_LT(now, 100'000'000'000ULL);
+      EXPECT_FALSE(clint.MtipPending(0U));
+      if (!signaled) {
+        reader_started.set_value();
+        signaled = true;
+      }
+    }
+  });
+
+  ASSERT_EQ(reader_started_fut.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  for (int i = 0; i < 2000; ++i) {
+    clint.Reset();
+  }
+  stop_reader.store(true, std::memory_order_release);
+  reader.join();
+
+  EXPECT_TRUE(clint.WallClockEnabled());
+  EXPECT_EQ(clint.WallClockHz(), 10'000'000ULL);
+  EXPECT_LT(clint.Mtime(), 100'000'000'000ULL);
+}
+
 TEST(DevicesTest, Uart16550PeekDoesNotPopRxFifoOrClearThre) {
   Plic plic;
   Uart16550 uart(plic, Uart16550::kDefaultIrq);
@@ -1415,6 +1449,123 @@ TEST(DevicesTest, GoldfishRtcAtomicLatchOffsetAlarmAndReset) {
   EXPECT_EQ(rtc.CurrentTimeNs(), mock_now_ns);
 }
 
+TEST(DevicesTest, GoldfishRtcHandlesUint64MaxAlarmWithoutWrapAndCancelsStaleTimerOnDetach) {
+  static_assert(prism::GoldfishRtc::kMaxTimerDelayMs == 24ULL * 60ULL * 60ULL * 1000ULL);
+  constexpr uint64_t kMaxTimerDelayMs = prism::GoldfishRtc::kMaxTimerDelayMs;
+
+  // 1. `TIME = 0`, `ALARM = UINT64_MAX` must clamp to `kMaxTimerDelayMs` without
+  //    overflow wrapping to 1 ms, and invoking a clamped callback before
+  //    `UINT64_MAX` must re-arm rather than raising a premature IRQ.
+  {
+    Plic plic;
+    const uint32_t kRtcIrq = prism::GoldfishRtc::kDefaultIrq;
+    plic.Write(static_cast<uint64_t>(kRtcIrq) * 4ULL, 4, 1ULL);
+    plic.Write(kPlicSEnableBase, 4, 1ULL << kRtcIrq);
+    plic.Write(kPlicSThreshold, 4, 0ULL);
+
+    uint64_t mock_now_ns = 0ULL;
+    prism::GoldfishRtc rtc(plic, kRtcIrq, [&]() { return mock_now_ns; });
+
+    std::vector<uint64_t> scheduled_delays;
+    uint64_t next_tid = 1ULL;
+    std::function<void()> pending_fire;
+    rtc.SetAlarmScheduler(
+        [&](uint64_t delay_ms, std::function<void()> cb) {
+          scheduled_delays.push_back(delay_ms);
+          pending_fire = std::move(cb);
+          return next_tid++;
+        },
+        [](uint64_t /*tid*/) {});
+
+    rtc.Write(prism::GoldfishRtc::kRegIrqEnabled, 4, 1ULL);
+    rtc.Write(prism::GoldfishRtc::kRegTimeHigh, 4, 0ULL);
+    rtc.Write(prism::GoldfishRtc::kRegTimeLow, 4, 0ULL);
+    rtc.Write(prism::GoldfishRtc::kRegAlarmHigh, 4, 0xFFFF'FFFFULL);
+    rtc.Write(prism::GoldfishRtc::kRegAlarmLow, 4, 0xFFFF'FFFFULL);
+
+    ASSERT_EQ(scheduled_delays.size(), 1U);
+    EXPECT_EQ(scheduled_delays[0], kMaxTimerDelayMs);
+    EXPECT_EQ(rtc.Read(prism::GoldfishRtc::kRegAlarmStatus, 4), 1ULL);
+    EXPECT_FALSE(plic.SeipPending());
+    ASSERT_TRUE(static_cast<bool>(pending_fire));
+
+    // Clamped fire before `UINT64_MAX`: must re-arm instead of firing IRQ early.
+    mock_now_ns = kMaxTimerDelayMs * 1'000'000ULL;
+    auto first_fire = std::move(pending_fire);
+    first_fire();
+    EXPECT_FALSE(plic.SeipPending());
+    EXPECT_EQ(rtc.Read(prism::GoldfishRtc::kRegAlarmStatus, 4), 1ULL);
+    ASSERT_EQ(scheduled_delays.size(), 2U);
+    EXPECT_EQ(scheduled_delays[1], kMaxTimerDelayMs);
+
+    // Advance within 5 ms of `UINT64_MAX`, fire clamped callback -> re-arms with
+    // exact remaining 5 ms (non-clamped), whose callback raises the IRQ.
+    mock_now_ns = std::numeric_limits<uint64_t>::max() - 5'000'000ULL;
+    auto second_fire = std::move(pending_fire);
+    second_fire();
+    EXPECT_FALSE(plic.SeipPending());
+    ASSERT_EQ(scheduled_delays.size(), 3U);
+    EXPECT_EQ(scheduled_delays[2], 5ULL);
+
+    auto final_fire = std::move(pending_fire);
+    final_fire();
+    EXPECT_TRUE(plic.SeipPending());
+    EXPECT_EQ(rtc.Read(prism::GoldfishRtc::kRegAlarmStatus, 4), 0ULL);
+  }
+
+  // 2. Concurrent `SetAlarmScheduler({}, {})` while a `schedule_cb` call is
+  //    blocked in-flight must wait for `schedule_cb` and cancel the stale
+  //    newly-returned timer ID via the paired `cancel_cb` (zero leaked timers).
+  {
+    Plic plic;
+    uint64_t mock_now_ns = 0ULL;
+    prism::GoldfishRtc rtc(plic, prism::GoldfishRtc::kDefaultIrq, [&]() { return mock_now_ns; });
+
+    std::promise<void> schedule_entered;
+    std::promise<void> allow_schedule_return;
+    auto schedule_entered_fut = schedule_entered.get_future();
+    auto allow_return_fut = allow_schedule_return.get_future();
+
+    std::mutex cancel_mu;
+    std::vector<uint64_t> canceled_ids;
+
+    rtc.SetAlarmScheduler(
+        [&](uint64_t /*delay_ms*/, std::function<void()> /*cb*/) -> uint64_t {
+          schedule_entered.set_value();
+          allow_return_fut.wait();
+          return 42ULL;
+        },
+        [&](uint64_t tid) {
+          std::lock_guard<std::mutex> lock(cancel_mu);
+          canceled_ids.push_back(tid);
+        });
+
+    std::thread arm_thread([&]() {
+      rtc.Write(prism::GoldfishRtc::kRegAlarmHigh, 4, 0ULL);
+      rtc.Write(prism::GoldfishRtc::kRegAlarmLow, 4, 50'000'000ULL);
+    });
+
+    ASSERT_EQ(schedule_entered_fut.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+
+    std::atomic<bool> detach_finished{false};
+    std::thread detach_thread([&]() {
+      rtc.SetAlarmScheduler({}, {});
+      detach_finished.store(true, std::memory_order_release);
+    });
+
+    prism::test::SleepMs(20);
+    EXPECT_FALSE(detach_finished.load(std::memory_order_acquire));
+
+    allow_schedule_return.set_value();
+    arm_thread.join();
+    detach_thread.join();
+
+    EXPECT_TRUE(detach_finished.load(std::memory_order_acquire));
+    std::lock_guard<std::mutex> lock(cancel_mu);
+    EXPECT_EQ(canceled_ids, (std::vector<uint64_t>{42ULL}));
+  }
+}
+
 TEST(DevicesTest, VirtioConsoleTxRxBufferingResizeConfigIrqAndReset) {
   constexpr uint64_t kDramBase = 0x8000'0000ULL;
   AddressSpace bus(kDramBase, 128ULL * 1024ULL);
@@ -1764,6 +1915,56 @@ TEST(AsyncIoPoolTest, FifoParallelBackpressureCapacityWatcherAndIdleWake) {
   }
 }
 
+TEST(AsyncIoPoolTest, ShutdownWaitsForReservedTaskSubmissionAndCancellationWithoutDeadlock) {
+  // Case A: `Shutdown()` must wait until an already-reserved slot is submitted
+  // via `SubmitReserved()` and execute that task before returning.
+  {
+    AsyncIoPool pool(/*num_workers=*/2U, /*max_queue_depth=*/4U);
+    ASSERT_TRUE(pool.TryReserve());
+    EXPECT_TRUE(pool.HasInFlight());
+
+    std::atomic<bool> shutdown_finished{false};
+    std::atomic<bool> task_executed{false};
+    std::thread shutdown_thread([&]() {
+      pool.Shutdown();
+      shutdown_finished.store(true, std::memory_order_release);
+    });
+
+    prism::test::SleepMs(20);
+    EXPECT_FALSE(shutdown_finished.load(std::memory_order_acquire));
+
+    pool.SubmitReserved([&]() { task_executed.store(true, std::memory_order_release); });
+    shutdown_thread.join();
+
+    EXPECT_TRUE(shutdown_finished.load(std::memory_order_acquire));
+    EXPECT_TRUE(task_executed.load(std::memory_order_acquire));
+    EXPECT_FALSE(pool.HasInFlight());
+    EXPECT_FALSE(pool.TryReserve());
+  }
+
+  // Case B: `Shutdown()` must wait for an in-flight reservation and wake cleanly
+  // when `CancelReservation()` releases it without deadlocking.
+  {
+    AsyncIoPool pool(/*num_workers=*/2U, /*max_queue_depth=*/4U);
+    ASSERT_TRUE(pool.TryReserve());
+
+    std::atomic<bool> shutdown_finished{false};
+    std::thread shutdown_thread([&]() {
+      pool.Shutdown();
+      shutdown_finished.store(true, std::memory_order_release);
+    });
+
+    prism::test::SleepMs(20);
+    EXPECT_FALSE(shutdown_finished.load(std::memory_order_acquire));
+
+    pool.CancelReservation();
+    shutdown_thread.join();
+
+    EXPECT_TRUE(shutdown_finished.load(std::memory_order_acquire));
+    EXPECT_FALSE(pool.HasInFlight());
+  }
+}
+
 TEST(VirtioMmioTest, TwoPhaseResetGateBlocksGuestReinitUntilDrainCompletes) {
   class DrainBlockingBackend final : public VirtioDeviceBackend {
    public:
@@ -1823,6 +2024,108 @@ TEST(VirtioMmioTest, TwoPhaseResetGateBlocksGuestReinitUntilDrainCompletes) {
   reset_thread.join();
   EXPECT_EQ(dev.Read(VirtioMmioDevice::kRegStatus, 4), 0ULL);
   EXPECT_EQ(backend->reset_gen.load(std::memory_order_acquire), 1ULL);
+}
+
+TEST(VirtioMmioTest, RejectsNonPowerOfTwoQueueNumAndOverflowingRingAddresses) {
+  class FakeRingBackend final : public VirtioDeviceBackend {
+   public:
+    uint32_t DeviceId() const noexcept override { return 77U; }
+    uint64_t DeviceFeatures() const noexcept override { return 0ULL; }
+    std::span<const VirtqueueConfig> QueueConfigs() const noexcept override { return queues_; }
+    uint64_t ReadConfig(uint64_t, uint8_t) const override { return 0ULL; }
+    void OnQueueNotify(uint32_t queue_idx, VirtioTransportAccess& transport) override {
+      ++notify_count;
+      VirtqChain chain;
+      if (transport.PopAvail(queue_idx, chain)) {
+        ++pop_succeeded;
+      }
+      if (transport.PushUsed(queue_idx, 0U, 128U)) {
+        ++push_succeeded;
+      }
+    }
+
+    std::array<VirtqueueConfig, 2> queues_ = {{
+        VirtqueueConfig{.max_size = 65536U},
+        VirtqueueConfig{.max_size = 32U},
+    }};
+    uint32_t notify_count = 0U;
+    uint32_t pop_succeeded = 0U;
+    uint32_t push_succeeded = 0U;
+  };
+
+  // Map guest DRAM at physical address `0ULL` so 64-bit address wraparound past
+  // `UINT64_MAX` would visibly alias `[0, 64)` if unchecked.
+  AddressSpace bus(0ULL, 64ULL * 1024ULL);
+  Plic plic;
+  auto backend_ptr = std::make_unique<FakeRingBackend>();
+  FakeRingBackend* backend = backend_ptr.get();
+  VirtioMmioDevice dev(bus, plic, 1U, std::move(backend_ptr));
+
+  auto queue_size = [&](uint32_t qidx) {
+    uint32_t sz = 0U;
+    dev.WithLockedAccess([&](VirtioTransportAccess& access) { sz = access.QueueSize(qidx); });
+    return sz;
+  };
+
+  // 1. VirtIO 1.2 §2.6 power-of-two and `<= 32768` enforcement on `QueueNum`.
+  dev.Write(kVirtioQueueSel, 4, 0U);
+  for (uint32_t bad_qnum : {3U, 6U, 0U, 65536U}) {
+    dev.Write(kVirtioQueueNum, 4, bad_qnum);
+    EXPECT_EQ(queue_size(0U), 0U);
+  }
+
+  dev.Write(kVirtioQueueNum, 4, 4U);
+  EXPECT_EQ(queue_size(0U), 4U);
+
+  for (uint32_t bad_qnum : {3U, 6U, 0U, 65536U}) {
+    dev.Write(kVirtioQueueNum, 4, bad_qnum);
+    EXPECT_EQ(queue_size(0U), 4U);
+  }
+
+  dev.Write(kVirtioQueueNum, 4, 16U);
+  EXPECT_EQ(queue_size(0U), 16U);
+
+  dev.Write(kVirtioQueueSel, 4, 1U);
+  dev.Write(kVirtioQueueNum, 4, 64U);  // Exceeds queue 1 `max_size == 32`.
+  EXPECT_EQ(queue_size(1U), 0U);
+  dev.Write(kVirtioQueueNum, 4, 32U);
+  EXPECT_EQ(queue_size(1U), 32U);
+
+  // 2. Overflowing `QueueDriver` / `QueueDevice` near `UINT64_MAX` must fail
+  //    safely without wrapping into physical address 0.
+  constexpr uint64_t kNearMax1 = std::numeric_limits<uint64_t>::max() - 1ULL;
+  constexpr uint64_t kNearMax4 = std::numeric_limits<uint64_t>::max() - 4ULL;
+  constexpr uint64_t kNearMax6 = std::numeric_limits<uint64_t>::max() - 6ULL;
+
+  std::memset(bus.DramHostPtr(0ULL, 64ULL), 0xA5, 64ULL);
+  SetupVirtioV2Queue(dev, 4U, 0x1000ULL, kNearMax1, kNearMax1, /*queue_idx=*/0U);
+  dev.Write(kVirtioQueueNotify, 4, 0U);
+
+  EXPECT_EQ(backend->notify_count, 1U);
+  EXPECT_EQ(backend->pop_succeeded, 0U);
+  EXPECT_EQ(backend->push_succeeded, 0U);
+
+  dev.WithLockedAccess([&](VirtioTransportAccess& access) {
+    VirtqChain chain;
+    EXPECT_FALSE(access.PopAvail(0U, chain));
+    EXPECT_FALSE(access.PushUsed(0U, 0U, 128U));
+  });
+
+  // Also verify overflow at `+4` (`avail.ring[0]` / `used.ring[0]`) and `+4+4`.
+  SetupVirtioV2Queue(dev, 4U, 0x1000ULL, kNearMax4, kNearMax4, /*queue_idx=*/0U);
+  dev.Write(kVirtioQueueNotify, 4, 0U);
+  EXPECT_EQ(backend->pop_succeeded, 0U);
+  EXPECT_EQ(backend->push_succeeded, 0U);
+
+  SetupVirtioV2Queue(dev, 4U, 0x1000ULL, kNearMax4, kNearMax6, /*queue_idx=*/0U);
+  dev.WithLockedAccess(
+      [&](VirtioTransportAccess& access) { EXPECT_FALSE(access.PushUsed(0U, 0U, 128U)); });
+
+  const uint8_t* low_dram = bus.DramHostPtr(0ULL, 64ULL);
+  ASSERT_NE(low_dram, nullptr);
+  for (size_t i = 0U; i < 64ULL; ++i) {
+    EXPECT_EQ(low_dram[i], 0xA5U);
+  }
 }
 
 TEST(VirtioBlkAsyncTest, ConcurrentReadWriteFlushBarrierSmcAndPersistence) {

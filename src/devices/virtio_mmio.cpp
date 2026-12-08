@@ -6,9 +6,11 @@
 
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -18,6 +20,14 @@ namespace prism {
 namespace {
 
 constexpr uint64_t kDescBytes = 16ULL;
+
+bool CheckedAddU64(uint64_t base, uint64_t off, uint64_t& out) noexcept {
+  if (base > std::numeric_limits<uint64_t>::max() - off) {
+    return false;
+  }
+  out = base + off;
+  return true;
+}
 
 void SetLowU32(uint64_t& reg, uint32_t lo) noexcept {
   reg = (reg & 0xFFFF'FFFF'0000'0000ULL) | static_cast<uint64_t>(lo);
@@ -217,8 +227,13 @@ void VirtioMmioDevice::NotifyCodePagesLocked(uint64_t paddr, size_t len) const {
     return;
   }
 
+  uint64_t end_paddr = 0ULL;
+  if (!CheckedAddU64(paddr, static_cast<uint64_t>(len) - 1ULL, end_paddr)) {
+    return;
+  }
+
   uint64_t page = paddr & ~kPageMask;
-  const uint64_t last_page = (paddr + static_cast<uint64_t>(len) - 1ULL) & ~kPageMask;
+  const uint64_t last_page = end_paddr & ~kPageMask;
   while (true) {
     if (bus_.IsCodePage(page)) {
       on_code_page_write_(page);
@@ -262,11 +277,12 @@ bool VirtioMmioDevice::DmaWriteLocked(uint64_t paddr, const void* src, size_t le
 bool VirtioMmioDevice::ReadDescAt(uint64_t table_paddr, uint16_t idx, VirtqDesc& out) const {
   std::array<uint8_t, kDescBytes> raw{};
   const uint64_t offset = static_cast<uint64_t>(idx) * kDescBytes;
-  if (table_paddr > ~uint64_t{0} - offset) {
+  uint64_t desc_paddr = 0ULL;
+  if (!CheckedAddU64(table_paddr, offset, desc_paddr)) {
     return false;
   }
 
-  if (!DmaReadLocked(table_paddr + offset, raw.data(), raw.size())) {
+  if (!DmaReadLocked(desc_paddr, raw.data(), raw.size())) {
     return false;
   }
 
@@ -376,8 +392,13 @@ bool VirtioMmioDevice::PopAvailLocked(uint32_t queue_idx, VirtqChain& out_chain)
   QueueState& q = queues_[queue_idx];
 
   // `avail->idx` lives at offset +2 in the Driver Area (`QueueDriver`).
+  uint64_t avail_idx_paddr = 0ULL;
+  if (!CheckedAddU64(q.driver, 2ULL, avail_idx_paddr)) {
+    return false;
+  }
+
   uint16_t avail_idx = 0U;
-  if (!AtomicLoadRingU16Acquire(bus_, q.driver + 2ULL, avail_idx)) {
+  if (!AtomicLoadRingU16Acquire(bus_, avail_idx_paddr, avail_idx)) {
     return false;
   }
 
@@ -387,9 +408,13 @@ bool VirtioMmioDevice::PopAvailLocked(uint32_t queue_idx, VirtqChain& out_chain)
 
   const uint16_t avail_slot =
       static_cast<uint16_t>(q.last_avail_idx % static_cast<uint16_t>(q.num));
+  uint64_t avail_elem_paddr = 0ULL;
+  if (!CheckedAddU64(q.driver, 4ULL + static_cast<uint64_t>(avail_slot) * 2ULL, avail_elem_paddr)) {
+    return false;
+  }
+
   uint16_t head_idx = 0U;
-  if (!DmaReadLocked(q.driver + 4ULL + static_cast<uint64_t>(avail_slot) * 2ULL, &head_idx,
-                     sizeof(head_idx))) {
+  if (!DmaReadLocked(avail_elem_paddr, &head_idx, sizeof(head_idx))) {
     return false;
   }
   ++q.last_avail_idx;
@@ -410,27 +435,38 @@ bool VirtioMmioDevice::PushUsedLocked(uint32_t queue_idx, uint16_t head_idx,
   }
 
   const QueueState& q = queues_[queue_idx];
+  uint64_t used_idx_paddr = 0ULL;
+  if (!CheckedAddU64(q.device, 2ULL, used_idx_paddr)) {
+    return false;
+  }
+
   uint16_t used_idx = 0U;
-  if (!DmaReadLocked(q.device + 2ULL, &used_idx, sizeof(used_idx))) {
+  if (!DmaReadLocked(used_idx_paddr, &used_idx, sizeof(used_idx))) {
     return false;
   }
 
   const uint16_t used_slot = static_cast<uint16_t>(used_idx % static_cast<uint16_t>(q.num));
-  const uint64_t elem_paddr = q.device + 4ULL + static_cast<uint64_t>(used_slot) * 8ULL;
+  uint64_t elem_paddr = 0ULL;
+  uint64_t elem_len_paddr = 0ULL;
+  if (!CheckedAddU64(q.device, 4ULL + static_cast<uint64_t>(used_slot) * 8ULL, elem_paddr) ||
+      !CheckedAddU64(elem_paddr, 4ULL, elem_len_paddr)) {
+    return false;
+  }
+
   const uint32_t elem_id = static_cast<uint32_t>(head_idx);
-  if (!DmaWriteLocked(elem_paddr + 0ULL, &elem_id, sizeof(elem_id)) ||
-      !DmaWriteLocked(elem_paddr + 4ULL, &bytes_written, sizeof(bytes_written))) {
+  if (!DmaWriteLocked(elem_paddr, &elem_id, sizeof(elem_id)) ||
+      !DmaWriteLocked(elem_len_paddr, &bytes_written, sizeof(bytes_written))) {
     return false;
   }
 
   // Publish `used->idx` with release semantics so DMA payload and `used.ring`
   // writes (plus any SMC invalidations) are visible before `used->idx` advances.
   const uint16_t next_used_idx = static_cast<uint16_t>(used_idx + 1U);
-  if (!AtomicStoreRingU16Release(bus_, q.device + 2ULL, next_used_idx)) {
+  if (!AtomicStoreRingU16Release(bus_, used_idx_paddr, next_used_idx)) {
     return false;
   }
 
-  NotifyCodePagesLocked(q.device + 2ULL, sizeof(next_used_idx));
+  NotifyCodePagesLocked(used_idx_paddr, sizeof(next_used_idx));
   return true;
 }
 
@@ -575,7 +611,10 @@ void VirtioMmioDevice::Write(uint64_t offset, uint8_t size, uint64_t value) {
       return;
 
     case kRegQueueNum:
-      if (queue_sel_ < queues_.size() && val32 > 0U && val32 <= queues_[queue_sel_].max_size) {
+      // VirtIO 1.2 §2.6 requires split virtqueue sizes to be a power of 2 and
+      // at most 32768 (in addition to `QueueNumMax`).
+      if (queue_sel_ < queues_.size() && std::has_single_bit(val32) && val32 <= 32768U &&
+          val32 <= queues_[queue_sel_].max_size) {
         queues_[queue_sel_].num = val32;
       }
       return;

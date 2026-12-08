@@ -47,23 +47,30 @@ bool AsyncIoPool::TryReserve() noexcept {
 }
 
 void AsyncIoPool::CancelReservation() noexcept {
-  bool wake_worker = false;
+  bool wake_one = false;
+  bool wake_all = false;
   {
     std::lock_guard<std::mutex> lock(mu_);
     assert(reserved_ > 0U);
     --reserved_;
 
-    // If another thread observed backpressure while we held this temporary
-    // reservation, delegate watcher notification to a worker thread so this
-    // caller never re-enters `VirtioMmioDevice::mu_` inline.
-    if (had_backpressure_ && !stopping_ && (reserved_ + queue_.size() < max_queue_depth_)) {
+    // Wake every worker if `Shutdown()` is waiting for the final reserved slot
+    // to finish draining so workers can observe `stopping_ && reserved_ == 0U`.
+    // Otherwise, if another thread observed backpressure while we held this
+    // temporary reservation, delegate watcher notification to a worker thread so
+    // this caller never re-enters `VirtioMmioDevice::mu_` inline.
+    if (stopping_ && reserved_ == 0U) {
+      wake_all = true;
+    } else if (had_backpressure_ && !stopping_ && (reserved_ + queue_.size() < max_queue_depth_)) {
       had_backpressure_ = false;
       capacity_notify_pending_ = true;
-      wake_worker = true;
+      wake_one = true;
     }
   }
 
-  if (wake_worker) {
+  if (wake_all) {
+    cv_.notify_all();
+  } else if (wake_one) {
     cv_.notify_one();
   }
 
@@ -71,14 +78,22 @@ void AsyncIoPool::CancelReservation() noexcept {
 }
 
 void AsyncIoPool::SubmitReserved(std::function<void()> task) {
+  bool wake_all = false;
   {
     std::lock_guard<std::mutex> lock(mu_);
     assert(reserved_ > 0U);
     --reserved_;
     queue_.push_back(std::move(task));
+    // Wake all workers on the final post-`Shutdown()` submission so one pops
+    // the task while remaining workers exit on `stopping_ && reserved_ == 0U`.
+    wake_all = stopping_ && (reserved_ == 0U);
   }
 
-  cv_.notify_one();
+  if (wake_all) {
+    cv_.notify_all();
+  } else {
+    cv_.notify_one();
+  }
 }
 
 bool AsyncIoPool::TrySubmit(std::function<void()> task) {
@@ -180,7 +195,11 @@ void AsyncIoPool::WorkerLoop() {
 
     {
       std::unique_lock<std::mutex> lock(mu_);
-      cv_.wait(lock, [this]() { return stopping_ || !queue_.empty() || capacity_notify_pending_; });
+      // Keep workers alive while `reserved_ > 0U` even when `stopping_` is set
+      // so concurrent `SubmitReserved()` callers never enqueue into a dead pool.
+      cv_.wait(lock, [this]() {
+        return !queue_.empty() || capacity_notify_pending_ || (stopping_ && reserved_ == 0U);
+      });
 
       if (!queue_.empty()) {
         // Strict FIFO pop order ensures any barrier task (`VIRTIO_BLK_T_FLUSH`)
@@ -195,7 +214,7 @@ void AsyncIoPool::WorkerLoop() {
       } else if (capacity_notify_pending_) {
         capacity_notify_pending_ = false;
         run_watchers = !stopping_;
-      } else if (stopping_) {
+      } else if (stopping_ && reserved_ == 0U) {
         return;
       }
     }

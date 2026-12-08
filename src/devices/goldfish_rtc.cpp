@@ -5,6 +5,7 @@
 #include "devices/goldfish_rtc.hpp"
 
 #include <algorithm>
+#include <cassert>
 #include <chrono>
 #include <cstdint>
 #include <utility>
@@ -29,12 +30,18 @@ GoldfishRtc::~GoldfishRtc() {
   CancelTimerFn cancel_cb;
   uint64_t old_timer = 0ULL;
   {
-    std::lock_guard<std::mutex> lock(mu_);
+    std::unique_lock<std::mutex> lock(mu_);
     ++alarm_generation_;
     alarm_running_ = false;
+    schedule_cb_ = {};
     old_timer = active_timer_id_;
     active_timer_id_ = 0ULL;
-    cancel_cb = cancel_cb_;
+
+    // Drain any in-flight out-of-lock timer actions (and their paired stale
+    // timer cancellations) before member destruction because timer callbacks
+    // capture `this`.
+    timer_op_cv_.wait(lock, [this]() { return pending_timer_ops_ == 0U; });
+    cancel_cb = std::move(cancel_cb_);
   }
 
   if (cancel_cb && old_timer != 0ULL) {
@@ -47,10 +54,21 @@ void GoldfishRtc::SetAlarmScheduler(ScheduleTimerFn schedule_cb, CancelTimerFn c
   uint64_t old_timer = 0ULL;
 
   {
-    std::lock_guard<std::mutex> lock(mu_);
+    std::unique_lock<std::mutex> lock(mu_);
+
+    // Bump `alarm_generation_` and clear `schedule_cb_` before waiting so any
+    // concurrent `schedule_cb` sees a generation mismatch on return, cancels its
+    // stale timer via its paired `schedule_cancel_cb`, and no new schedules start
+    // on the retiring scheduler.
+    ++alarm_generation_;
     prev_cancel = std::move(cancel_cb_);
+    schedule_cb_ = {};
+    cancel_cb_ = {};
     old_timer = active_timer_id_;
     active_timer_id_ = 0ULL;
+
+    timer_op_cv_.wait(lock, [this]() { return pending_timer_ops_ == 0U; });
+
     schedule_cb_ = std::move(schedule_cb);
     cancel_cb_ = std::move(cancel_cb);
   }
@@ -93,30 +111,55 @@ void GoldfishRtc::PrepareAlarmRescheduleLocked(PendingTimerAction& action) {
   }
 
   ++alarm_generation_;
-  if (!alarm_running_) {
-    return;
+  if (alarm_running_) {
+    const uint64_t now_ns = CurrentGuestTimeNsLocked();
+    if (alarm_next_ns_ <= now_ns) {
+      // Alarm deadline already passed: fire synchronously right now.
+      alarm_running_ = false;
+      irq_pending_ = true;
+      UpdateIrqLocked();
+    } else if (schedule_cb_) {
+      const uint64_t delta_ns = alarm_next_ns_ - now_ns;
+      // Overflow-free ceiling division to milliseconds, capped at 1 day so
+      // `UINT64_MAX` alarms never wrap `delay_ms` or overflow `steady_clock`.
+      const uint64_t raw_delay_ms =
+          (delta_ns / kNsPerMs) + ((delta_ns % kNsPerMs) != 0ULL ? 1ULL : 0ULL);
+      const bool clamped = raw_delay_ms > kMaxTimerDelayMs;
+      const uint64_t delay_ms = clamped ? kMaxTimerDelayMs : std::max<uint64_t>(1ULL, raw_delay_ms);
+
+      action.schedule_cb = schedule_cb_;
+      action.schedule_cancel_cb = cancel_cb_;
+      action.schedule_delay_ms = delay_ms;
+      action.schedule_generation = alarm_generation_;
+      action.schedule_clamped = clamped;
+      action.should_schedule = true;
+    }
   }
 
-  const uint64_t now_ns = CurrentGuestTimeNsLocked();
-  if (alarm_next_ns_ <= now_ns) {
-    // Alarm deadline already passed: fire synchronously right now.
-    alarm_running_ = false;
-    irq_pending_ = true;
-    UpdateIrqLocked();
-    return;
-  }
-
-  if (schedule_cb_) {
-    const uint64_t delta_ns = alarm_next_ns_ - now_ns;
-    const uint64_t delay_ms = std::max<uint64_t>(1ULL, (delta_ns + kNsPerMs - 1ULL) / kNsPerMs);
-    action.schedule_cb = schedule_cb_;
-    action.schedule_delay_ms = delay_ms;
-    action.schedule_generation = alarm_generation_;
-    action.should_schedule = true;
+  if (action.HasWork()) {
+    ++pending_timer_ops_;
   }
 }
 
 void GoldfishRtc::ExecuteTimerActionUnlocked(const PendingTimerAction& action) {
+  if (!action.HasWork()) {
+    return;
+  }
+
+  // Signal drain barrier completion only after both the schedule/cancel calls
+  // and any stale-timer cancellation finish running outside `mu_`.
+  struct PendingOpGuard {
+    GoldfishRtc& rtc;
+    ~PendingOpGuard() {
+      std::lock_guard<std::mutex> lock(rtc.mu_);
+      assert(rtc.pending_timer_ops_ > 0U);
+      --rtc.pending_timer_ops_;
+      if (rtc.pending_timer_ops_ == 0U) {
+        rtc.timer_op_cv_.notify_all();
+      }
+    }
+  } guard{*this};
+
   if (action.cancel_cb && action.cancel_id != 0ULL) {
     action.cancel_cb(action.cancel_id);
   }
@@ -126,39 +169,52 @@ void GoldfishRtc::ExecuteTimerActionUnlocked(const PendingTimerAction& action) {
   }
 
   const uint64_t gen = action.schedule_generation;
-  const uint64_t new_id =
-      action.schedule_cb(action.schedule_delay_ms, [this, gen]() { OnAlarmTimerFired(gen); });
+  const bool clamped = action.schedule_clamped;
+  const uint64_t new_id = action.schedule_cb(
+      action.schedule_delay_ms, [this, gen, clamped]() { OnAlarmTimerFired(gen, clamped); });
   if (new_id == 0ULL) {
     return;
   }
 
-  // Record the timer ID only if this generation is still live; otherwise cancel
-  // it immediately outside `mu_` so a superseded alarm never leaks.
-  CancelTimerFn stale_cancel;
+  // Record the timer ID only if this generation is still live and a scheduler
+  // remains attached; otherwise cancel via the paired `schedule_cancel_cb` so
+  // concurrent `SetAlarmScheduler({}, {})` never leaks a newly created timer.
+  bool committed = false;
   {
     std::lock_guard<std::mutex> lock(mu_);
-    if (alarm_running_ && alarm_generation_ == gen && active_timer_id_ == 0ULL) {
+    if (alarm_running_ && alarm_generation_ == gen && active_timer_id_ == 0ULL && schedule_cb_) {
       active_timer_id_ = new_id;
-      return;
+      committed = true;
     }
-    stale_cancel = cancel_cb_;
   }
 
-  if (stale_cancel) {
-    stale_cancel(new_id);
+  if (!committed && action.schedule_cancel_cb) {
+    action.schedule_cancel_cb(new_id);
   }
 }
 
-void GoldfishRtc::OnAlarmTimerFired(uint64_t generation) {
-  std::lock_guard<std::mutex> lock(mu_);
-  if (!alarm_running_ || alarm_generation_ != generation) {
-    return;
+void GoldfishRtc::OnAlarmTimerFired(uint64_t generation, bool clamped) {
+  PendingTimerAction reschedule_action{};
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!alarm_running_ || alarm_generation_ != generation) {
+      return;
+    }
+
+    active_timer_id_ = 0ULL;
+    if (clamped && CurrentGuestTimeNsLocked() < alarm_next_ns_) {
+      // Re-arm only when the timer was clamped at `kMaxTimerDelayMs` and guest
+      // time has not yet reached `alarm_next_ns_`; non-clamped alarms complete
+      // directly so unit tests firing callbacks without advancing `now` pass.
+      PrepareAlarmRescheduleLocked(reschedule_action);
+    } else {
+      alarm_running_ = false;
+      irq_pending_ = true;
+      UpdateIrqLocked();
+    }
   }
 
-  active_timer_id_ = 0ULL;
-  alarm_running_ = false;
-  irq_pending_ = true;
-  UpdateIrqLocked();
+  ExecuteTimerActionUnlocked(reschedule_action);
 }
 
 uint64_t GoldfishRtc::Read(uint64_t offset, uint8_t size) {
