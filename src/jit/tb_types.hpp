@@ -159,7 +159,6 @@ struct CachedTb {
 
  private:
   friend class PhysTbIndex;
-  friend class SharedTbStore;
 
   static constexpr uint32_t kInvalidListIdx = ~uint32_t{0};
 

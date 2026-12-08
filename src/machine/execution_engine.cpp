@@ -978,8 +978,8 @@ class SharedJitExecutionEngine final : public ExecutionEngine {
       const bool allow_pcrel = !has_bps && (hart.cpu.priv == PrivMode::USER) &&
                                ((hart.csrs.Satp() >> csr::kSatpModeShift) != 0ULL);
       const TbSpecFlags spec = TbSpecFlags::Capture(hart.csrs, hart.cpu, pc, allow_pcrel);
-      const SharedTbKey shared_key{TbKey{tr.paddr, hart.cpu.priv, spec.ToRaw()},
-                                   straddle_paddr2.value_or(kInvalidPhysPage)};
+      const TbKey shared_key{tr.paddr, hart.cpu.priv, spec.ToRaw(),
+                             straddle_paddr2.value_or(kInvalidPhysPage)};
 
       // Fast shared hit: reuse code compiled by any hart with zero translation
       // or codegen overhead.

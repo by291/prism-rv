@@ -34,7 +34,6 @@ using prism::LocalVaddrCache;
 using prism::PreparedTb;
 using prism::PrivMode;
 using prism::RuntimeHelperTable;
-using prism::SharedTbKey;
 using prism::SharedTbStore;
 using prism::TbKey;
 
@@ -95,7 +94,7 @@ TEST(SharedTbStoreTest, EmitDeduplicationAndLookupPhys) {
   ASSERT_TRUE(prep_res.IsOk());
   const PreparedTb prep = prep_res.Value();
 
-  const SharedTbKey key{TbKey{pc0, PrivMode::SUPERVISOR, 0U}, prism::kInvalidPhysPage};
+  const TbKey key{pc0, PrivMode::SUPERVISOR, 0U};
   const uint64_t gen = fx.store->FlushGen();
   const uint64_t smc_seq = fx.store->SmcWriteSeq();
 
@@ -140,7 +139,7 @@ TEST(SharedTbStoreTest, RetryStaleOnZeroTbInvalidatePhysPageReviewFocus1) {
   EXPECT_EQ(fx.store->InvalidatePhysPage(page0), 0U);
   EXPECT_GT(fx.store->SmcWriteSeq(), seq0);
 
-  const SharedTbKey key{TbKey{page0, PrivMode::MACHINE, 0U}, prism::kInvalidPhysPage};
+  const TbKey key{page0, PrivMode::MACHINE, 0U};
   const EmitResult stale = fx.store->EmitAndInsert(key, prep_res.Value(), gen0, seq0);
   EXPECT_EQ(stale.status, EmitStatus::RETRY_STALE);
   EXPECT_EQ(stale.tb, nullptr);
@@ -166,7 +165,7 @@ TEST(SharedTbStoreTest, SharedCodePageBitSurvivesPerHartUnmarksReviewFocus2) {
 
   // Hart 0 marks its own bit before inserting into `SharedTbStore`.
   fx.bus.MarkCodePage(page0, 0U);
-  const SharedTbKey key{TbKey{page0, PrivMode::SUPERVISOR, 0U}, prism::kInvalidPhysPage};
+  const TbKey key{page0, PrivMode::SUPERVISOR, 0U};
   const EmitResult res =
       fx.store->EmitAndInsert(key, prep_res.Value(), fx.store->FlushGen(), fx.store->SmcWriteSeq());
   ASSERT_EQ(res.status, EmitStatus::INSERTED);
@@ -208,9 +207,8 @@ TEST(SharedTbStoreTest, StraddleCowPhysPage1IsolationReviewFocus3) {
   ASSERT_TRUE(prep_res.IsOk());
   const PreparedTb prep = prep_res.Value();
 
-  const TbKey base_key{straddle_pc, PrivMode::USER, 0U};
-  const SharedTbKey key_q1{base_key, page_q1};
-  const SharedTbKey key_q2{base_key, page_q2};
+  const TbKey key_q1{straddle_pc, PrivMode::USER, 0U, page_q1};
+  const TbKey key_q2{straddle_pc, PrivMode::USER, 0U, page_q2};
 
   const EmitResult r1 =
       fx.store->EmitAndInsert(key_q1, prep, fx.store->FlushGen(), fx.store->SmcWriteSeq());
@@ -257,7 +255,7 @@ TEST(SharedTbStoreTest, SamePageChainingCrossPageRejectionAndInvalidateUnchains)
     const IrBlock blk = fx.MakeDirectExitBlock(pc, target);
     auto prep_res = fx.compiler_backend->CompileToBuffer(blk);
     EXPECT_TRUE(prep_res.IsOk());
-    const SharedTbKey key{TbKey{pc, PrivMode::SUPERVISOR, 0U}, prism::kInvalidPhysPage};
+    const TbKey key{pc, PrivMode::SUPERVISOR, 0U};
     const EmitResult res = fx.store->EmitAndInsert(key, prep_res.Value(), fx.store->FlushGen(),
                                                    fx.store->SmcWriteSeq());
     EXPECT_EQ(res.status, EmitStatus::INSERTED);
@@ -284,6 +282,11 @@ TEST(SharedTbStoreTest, SamePageChainingCrossPageRejectionAndInvalidateUnchains)
   // Same-page direct chaining succeeds and patch-owner lookup resolves `(tb_a, 0)`.
   ASSERT_TRUE(fx.store->ChainSamePage(*tb_a, 0U, *tb_b, gen).IsOk());
   EXPECT_EQ(fx.store->ChainCount(), 1U);
+
+  // Re-chaining the exact same edge is a no-op and must not increment `ChainCount()`.
+  ASSERT_TRUE(fx.store->ChainSamePage(*tb_a, 0U, *tb_b, gen).IsOk());
+  EXPECT_EQ(fx.store->ChainCount(), 1U);
+
   const auto owner = fx.store->LookupPatchOwner(tb_a->code.exit_patch_addrs[0]);
   EXPECT_EQ(owner.first, tb_a);
   EXPECT_EQ(owner.second, 0U);
@@ -315,7 +318,7 @@ TEST(SharedTbStoreTest, TinyCacheExhaustionSignalsCacheFullAndFlushAllResets) {
     auto prep_res = fx.compiler_backend->CompileToBuffer(blk);
     ASSERT_TRUE(prep_res.IsOk());
 
-    const SharedTbKey key{TbKey{pc, PrivMode::MACHINE, 0U}, prism::kInvalidPhysPage};
+    const TbKey key{pc, PrivMode::MACHINE, 0U};
     const EmitResult res = fx.store->EmitAndInsert(key, prep_res.Value(), fx.store->FlushGen(),
                                                    fx.store->SmcWriteSeq());
     if (res.status == EmitStatus::CACHE_FULL) {
@@ -341,7 +344,7 @@ TEST(SharedTbStoreTest, TinyCacheExhaustionSignalsCacheFullAndFlushAllResets) {
   const IrBlock blk = fx.MakeDirectExitBlock(pc, pc + 4ULL);
   auto prep_res = fx.compiler_backend->CompileToBuffer(blk);
   ASSERT_TRUE(prep_res.IsOk());
-  const SharedTbKey key{TbKey{pc, PrivMode::MACHINE, 0U}, prism::kInvalidPhysPage};
+  const TbKey key{pc, PrivMode::MACHINE, 0U};
   const EmitResult after =
       fx.store->EmitAndInsert(key, prep_res.Value(), fx.store->FlushGen(), fx.store->SmcWriteSeq());
   EXPECT_EQ(after.status, EmitStatus::INSERTED);
@@ -369,18 +372,15 @@ TEST(SharedTbStoreTest, LocalVaddrCacheThreeBankIsolationAndInvalidatedFiltering
   // Each privilege bank maintains an independent vaddr map and inline JumpCache.
   local.SetActivePriv(PrivMode::USER);
   EXPECT_EQ(local.LookupVaddr(kSharedVa), &tb_u);
-  EXPECT_EQ(local.JumpCacheData()[prism::TbCache::JumpCacheIndex(kSharedVa)].tb_entry,
-            tb_u.code.entry);
+  EXPECT_EQ(local.JumpCacheData()[prism::JumpCacheIndex(kSharedVa)].tb_entry, tb_u.code.entry);
 
   local.SetActivePriv(PrivMode::SUPERVISOR);
   EXPECT_EQ(local.LookupVaddr(kSharedVa), &tb_s);
-  EXPECT_EQ(local.JumpCacheData()[prism::TbCache::JumpCacheIndex(kSharedVa)].tb_entry,
-            tb_s.code.entry);
+  EXPECT_EQ(local.JumpCacheData()[prism::JumpCacheIndex(kSharedVa)].tb_entry, tb_s.code.entry);
 
   local.SetActivePriv(PrivMode::MACHINE);
   EXPECT_EQ(local.LookupVaddr(kSharedVa), &tb_m);
-  EXPECT_EQ(local.JumpCacheData()[prism::TbCache::JumpCacheIndex(kSharedVa)].tb_entry,
-            tb_m.code.entry);
+  EXPECT_EQ(local.JumpCacheData()[prism::JumpCacheIndex(kSharedVa)].tb_entry, tb_m.code.entry);
 
   // Marking a shared TB invalidated immediately hides it from `LookupVaddr`
   // even before `FlushAll()` runs.
@@ -392,7 +392,7 @@ TEST(SharedTbStoreTest, LocalVaddrCacheThreeBankIsolationAndInvalidatedFiltering
   EXPECT_EQ(local.VaddrFlushCount(), 1ULL);
   local.SetActivePriv(PrivMode::USER);
   EXPECT_EQ(local.LookupVaddr(kSharedVa), nullptr);
-  EXPECT_EQ(local.JumpCacheData()[prism::TbCache::JumpCacheIndex(kSharedVa)].vaddr,
+  EXPECT_EQ(local.JumpCacheData()[prism::JumpCacheIndex(kSharedVa)].vaddr,
             prism::kInvalidJumpVaddr);
   local.SetActivePriv(PrivMode::SUPERVISOR);
   EXPECT_EQ(local.LookupVaddr(kSharedVa), nullptr);

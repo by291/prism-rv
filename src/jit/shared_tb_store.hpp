@@ -12,76 +12,50 @@
 //     Each hart runs `Translator::TranslateBlock` and `JitBackend::CompileToBuffer`
 //     outside `SharedTbStore::mu_` into its thread-private scratch buffer.
 //     `EmitAndInsert()` takes `mu_` only for sub-microsecond deduplication,
-//     `CodeCache` emission, and index registration.
+//     `CodeCache` emission, and `PhysTbIndex` registration.
 //   - Lock-Free Compile vs. SMC Race Prevention:
 //     Callers snapshot `(FlushGen(), SmcWriteSeq())` BEFORE translating guest
 //     bytes. `InvalidatePhysPage()` unconditionally increments `smc_write_seq_`
-//     under `mu_` (even when 0 TBs currently reside on that page), causing any
-//     concurrent compile to receive `EmitStatus::RETRY_STALE` instead of
-//     publishing stale pre-SMC guest instructions.
+//     with release ordering under `mu_` (even when 0 TBs currently reside on
+//     that page), causing any concurrent compile to receive
+//     `EmitStatus::RETRY_STALE` instead of publishing stale pre-SMC guest code.
 //   - Dedicated Shared Code-Page Residency Bit:
 //     `EmitAndInsert()` marks `AddressSpace::kSharedCodePageBit` (bit 31) under
-//     `mu_`, and only `InvalidatePhysPage()` / `FlushAll()` clear it under `mu_`.
-//     This guarantees `AddressSpace::IsCodePage(P)` remains true whenever any
-//     live TB resides on `P` in `SharedTbStore`, even if individual harts clear
-//     their own per-hart bits `0..7` during `DrainPendingSmc()`.
+//     `mu_` via `AddressSpace::MarkSharedCodePage()`, and only
+//     `InvalidatePhysPage()` / `FlushAll()` clear it under `mu_` via
+//     `UnmarkSharedCodePage()` / `ClearAllSharedCodePages()`. This guarantees
+//     `AddressSpace::IsCodePage(P)` remains true whenever any live TB resides
+//     on `P` in `SharedTbStore`, even if individual harts clear their own
+//     per-hart bits during `DrainPendingSmc()`.
 //   - `0x...FFE` Page-Straddle COW Isolation:
-//     `phys_table_` is keyed on `SharedTbKey{TbKey base, uint64_t phys_page1}`
+//     `phys_index_` keys on unified `TbKey` (including normalized `phys_page1`)
 //     so two processes sharing page `P` at `0x...FFE` with different second
 //     physical pages (`Q1` vs `Q2`) never collide, allowing per-hart
 //     `FlushVaddr()` to stay 100% lock-free.
 //   - Atomic Same-Page Direct Chaining Only:
-//     `ChainSamePage()` permits only `TbCache::ChainKind::SAME_PAGE` edges and
-//     patches them via `JitBackend::PatchDirectJump` (4-byte atomic store on
-//     both ARM64 and `x86_64`). Cross-page chaining is rejected so virtual
-//     address flushes never require global unpatching.
+//     `ChainSamePage()` permits only `TbChainKind::SAME_PAGE` edges and patches
+//     them via `JitBackend::PatchDirectJump` (4-byte atomic store on both ARM64
+//     and `x86_64`). Cross-page chaining is rejected so virtual-address flushes
+//     never require global unpatching.
 // =============================================================================
 
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <memory>
 #include <mutex>
-#include <unordered_map>
 #include <utility>
-#include <vector>
 
 #include "core/status.hpp"
 #include "core/types.hpp"
 #include "jit/code_cache.hpp"
 #include "jit/jit_backend.hpp"
-#include "jit/tb_cache.hpp"
+#include "jit/phys_tb_index.hpp"
+#include "jit/tb_types.hpp"
 
 namespace prism {
 
 class AddressSpace;
-
-// Physical lookup key for `SharedTbStore`. Extends `TbKey` with the normalized
-// second physical page (`kInvalidPhysPage` for non-straddling TBs) so `0x...FFE`
-// straddles spanning distinct COW physical pages never alias across processes.
-struct SharedTbKey {
-  TbKey base{};
-  uint64_t phys_page1 = kInvalidPhysPage;
-
-  bool operator==(const SharedTbKey&) const noexcept = default;
-};
-
-// Hash functor for `SharedTbKey` used by `SharedTbStore::phys_table_`.
-struct SharedTbKeyHash {
-  size_t operator()(const SharedTbKey& key) const noexcept {
-    uint64_t h = static_cast<uint64_t>(TbKeyHash{}(key.base));
-    if (key.phys_page1 != kInvalidPhysPage) {
-      h ^= key.phys_page1 * 0x9e3779b97f4a7c15ULL;
-      h ^= h >> 30;
-      h *= 0xbf58476d1ce4e5b9ULL;
-      h ^= h >> 27;
-      h *= 0x94d049bb133111ebULL;
-      h ^= h >> 31;
-    }
-    return static_cast<size_t>(h);
-  }
-};
 
 // Outcome of `SharedTbStore::EmitAndInsert()`.
 enum class EmitStatus : uint8_t {
@@ -97,6 +71,8 @@ struct EmitResult {
 };
 
 // Thread-safe shared `CodeCache` and physical Translation Block store for SMP.
+// Composes a non-locking `PhysTbIndex` guarded by `mu_` with cache-line-isolated
+// lock-free generation and diagnostic atomics.
 class SharedTbStore {
  public:
   // Default shared `CodeCache` size (`64 MiB`), matching QEMU's `ram_size / 4`
@@ -110,7 +86,8 @@ class SharedTbStore {
   SharedTbStore(const SharedTbStore&) = delete;
   SharedTbStore& operator=(const SharedTbStore&) = delete;
 
-  // Lock-free atomic sequence/generation accessors.
+  // Lock-free atomic sequence/generation accessors (acquire pairs with release
+  // increments in `InvalidatePhysPage()` and `FlushAll()`).
   uint64_t FlushGen() const noexcept { return flush_gen_.load(std::memory_order_acquire); }
   uint64_t SmcWriteSeq() const noexcept { return smc_write_seq_.load(std::memory_order_acquire); }
   uint64_t PageInvalidationGen() const noexcept {
@@ -132,7 +109,7 @@ class SharedTbStore {
 
   // Thread-safe physical TB lookup. Returns a live matching `CachedTb*` if
   // present and compatible with `(vaddr, allow_pcrel)`, or `nullptr`.
-  CachedTb* LookupPhys(const SharedTbKey& key, uint64_t vaddr, bool allow_pcrel) const;
+  CachedTb* LookupPhys(const TbKey& key, uint64_t vaddr, bool allow_pcrel) const;
 
   // Thread-safe lookup of the live `(CachedTb*, exit_slot)` owning `patch_addr`.
   // Returns `{nullptr, 0}` if absent or already invalidated.
@@ -145,14 +122,14 @@ class SharedTbStore {
   //   - Returns `CACHE_FULL` if `CodeCache` lacks capacity (caller triggers a
   //     global safepoint `FlushAll()`).
   //   - Otherwise materializes `prepared`, marks `AddressSpace::kSharedCodePageBit`
-  //     on its physical page(s), indexes it, and returns `INSERTED`.
-  EmitResult EmitAndInsert(const SharedTbKey& key, const PreparedTb& prepared,
+  //     on its physical page(s), indexes it in `phys_index_`, and returns `INSERTED`.
+  EmitResult EmitAndInsert(const TbKey& key, const PreparedTb& prepared,
                            uint64_t expected_flush_gen, uint64_t expected_smc_seq);
 
   // Atomically patches `from_tb`'s direct exit `slot` to jump to `to_tb` iff
   // `FlushGen() == expected_flush_gen`, neither TB has been invalidated, and
-  // `TbCache::ClassifyChain(from_tb, to_tb) == SAME_PAGE`. Disallowed or stale
-  // requests return `Status::Ok()` as a harmless no-op.
+  // `ClassifyTbChain(from_tb, to_tb) == TbChainKind::SAME_PAGE`. Disallowed or
+  // stale requests return `Status::Ok()` as a harmless no-op.
   Status ChainSamePage(CachedTb& from_tb, uint8_t slot, const CachedTb& to_tb,
                        uint64_t expected_flush_gen);
 
@@ -160,80 +137,32 @@ class SharedTbStore {
   // `paddr`. Unconditionally increments `SmcWriteSeq()` under `mu_` (even if
   // zero TBs currently reside on that page), atomically unchains incoming and
   // outgoing direct edges, marks victims invalidated, clears
-  // `AddressSpace::kSharedCodePageBit` on emptied pages, and leaves code bytes
-  // intact so remote harts mid-execution finish safely.
+  // `AddressSpace::kSharedCodePageBit` on `paddr`'s page and any emptied
+  // sibling pages, and leaves code bytes intact so remote harts mid-execution
+  // finish safely.
   size_t InvalidatePhysPage(uint64_t paddr);
 
-  // Resets the shared `CodeCache`, clears all TB indices and patch records,
-  // clears `AddressSpace::kSharedCodePageBit` across all pages, and increments
-  // both `FlushGen()` and `SmcWriteSeq()`.
+  // Clears `phys_index_`, resets the shared `CodeCache`, clears
+  // `AddressSpace::kSharedCodePageBit` across all pages, and increments both
+  // `FlushGen()` and `SmcWriteSeq()`.
   //
   // PRECONDITION: Must ONLY be called at a global safepoint (all sibling harts
   // parked outside JIT code) or while single-threaded (e.g., warm reboot).
   void FlushAll();
 
  private:
-  struct PhysSlot {
-    SharedTbKey key{};
-    CachedTb* tb = nullptr;
-    uint8_t state = 0;  // `0 = empty`, `1 = occupied`, `2 = tombstone`
-  };
-
-  struct PatchOwnerSlot {
-    void* patch_addr = nullptr;
-    CachedTb* tb = nullptr;
-    uint8_t slot = 0;
-    uint8_t state = 0;  // `0 = empty`, `1 = occupied`, `2 = tombstone`
-  };
-
-  struct PatchedEdge {
-    PatchBackup backup{};
-    void* target_entry = nullptr;
-    size_t incoming_idx = 0;
-  };
-
-  static SharedTbKey NormalizeKey(const SharedTbKey& key) noexcept;
-
-  CachedTb* LookupPhysLocked(const SharedTbKey& norm_key) const noexcept;
-  void PhysInsertOrReplaceLocked(const SharedTbKey& norm_key, CachedTb* tb);
-  bool PhysEraseIfMatchesLocked(const SharedTbKey& norm_key, const CachedTb* expected_tb) noexcept;
-  void RehashPhysTableLocked(size_t new_capacity);
-
-  void RegisterPatchOwnerLocked(void* patch_addr, CachedTb* tb, uint8_t slot);
-  void ErasePatchOwnerLocked(void* patch_addr, const CachedTb* expected_tb) noexcept;
-  void EraseTbPatchOwnersLocked(const CachedTb& tb) noexcept;
-  void RehashPatchOwnersLocked(size_t new_capacity);
-
-  void DetachIncomingPatchLocked(void* target_entry, void* patch_addr, size_t incoming_idx);
-  void DetachTbFromPageLocked(uint64_t page_base, CachedTb& rec);
-
   mutable std::mutex mu_;
 
+  // Protected by `mu_` (only `code_cache_.CapacityBytes()` is immutable and
+  // safe to read lock-free).
   CodeCache code_cache_;
   std::unique_ptr<JitBackend> patch_backend_;
   AddressSpace& bus_;
+  PhysTbIndex phys_index_;
 
-  // Pointer-stable TB storage (`std::deque` never invalidates element addresses
-  // across growth; only `FlushAll()` at a global safepoint clears `tbs_`).
-  std::deque<CachedTb> tbs_;
+  // Relaxed mirror of `phys_index_.LiveTbCount()` updated under `mu_` so
+  // `--stats` and tests can read live residency without contending on `mu_`.
   std::atomic<size_t> live_tb_count_{0};
-
-  // Flat 3-state open-addressed physical TB lookup table (`SharedTbKey` -> `CachedTb*`).
-  std::vector<PhysSlot> phys_table_;
-  size_t phys_count_ = 0;
-  size_t phys_tombstones_ = 0;
-
-  // Flat 3-state open-addressed patch owner map (`patch_addr` -> `(CachedTb*, slot)`).
-  std::vector<PatchOwnerSlot> patch_owner_table_;
-  size_t patch_owner_count_ = 0;
-  size_t patch_owner_tombstones_ = 0;
-
-  // Physical-page reverse index (`phys_page_base` -> live TBs spanning that page).
-  std::unordered_map<uint64_t, std::vector<CachedTb*>> page_tbs_;
-
-  // Same-page direct-branch patch tracking for atomic unchaining on SMC.
-  std::unordered_map<void*, PatchedEdge> active_patches_;
-  std::unordered_map<void*, std::vector<void*>> incoming_patches_;
 
   // Read-mostly generation counters isolated onto their own cache line so
   // concurrent `compiled_count_` / `chain_count_` updates never false-share
