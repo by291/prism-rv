@@ -26,6 +26,7 @@
 //    backends must never execute blocking host syscalls while holding `mu_`.
 // =============================================================================
 
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -133,7 +134,14 @@ class VirtioDeviceBackend {
   virtual void OnQueueNotify(uint32_t queue_idx, VirtioTransportAccess& transport) = 0;
 
   // Called under `VirtioMmioDevice::mu_` on guest `Status = 0` or `Device::Reset()`.
+  // Backends must keep this non-blocking (e.g. bump a reset generation counter
+  // and wake internal barriers); blocking waits belong in `DrainAsync()`.
   virtual void OnReset() {}
+
+  // Called AFTER `VirtioMmioDevice::mu_` is released during the second phase of
+  // a reset (`Status = 0`, `Device::Reset()`, or `~VirtioMmioDevice()`). Async
+  // backends block here until all in-flight worker tasks have exited.
+  virtual void DrainAsync() {}
 };
 
 // VirtIO-MMIO v2 (modern) transport peripheral hosting one `VirtioDeviceBackend`.
@@ -194,6 +202,7 @@ class VirtioMmioDevice final : public Device {
   VirtioMmioDevice(AddressSpace& bus, Plic& plic, uint32_t irq,
                    std::unique_ptr<VirtioDeviceBackend> backend,
                    std::function<void(uint64_t paddr)> on_code_page_write = {});
+  ~VirtioMmioDevice() override;
 
   uint32_t Irq() const noexcept { return irq_; }
   uint32_t DeviceId() const noexcept;
@@ -243,6 +252,7 @@ class VirtioMmioDevice final : public Device {
 
   uint64_t ReadLocked(uint64_t offset, uint8_t size) const;
   void ResetLocked();
+  void ResetAndDrain(std::unique_lock<std::mutex>& lock);
 
   bool ReadDescAt(uint64_t table_paddr, uint16_t idx, VirtqDesc& out) const;
   bool ExpandIndirectTable(const VirtqDesc& indirect_desc, std::vector<VirtqDesc>& out_descs) const;
@@ -266,6 +276,8 @@ class VirtioMmioDevice final : public Device {
   std::unique_ptr<VirtioDeviceBackend> backend_;
   std::function<void(uint64_t paddr)> on_code_page_write_;
   mutable std::mutex mu_;
+  std::condition_variable reset_cv_;
+  bool resetting_ = false;
 
   std::vector<QueueState> queues_;
   uint32_t status_ = 0U;

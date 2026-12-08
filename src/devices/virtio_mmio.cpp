@@ -142,6 +142,18 @@ VirtioMmioDevice::VirtioMmioDevice(AddressSpace& bus, Plic& plic, uint32_t irq,
   }
 }
 
+VirtioMmioDevice::~VirtioMmioDevice() {
+  // Phase 1 & 2: cancel and drain all async backend workers while `mu_` and
+  // `queues_` remain intact, then explicitly destroy `backend_` BEFORE `mu_`
+  // is destroyed so any backend destructor unregistering pool callbacks cannot
+  // race with `WithLockedAccess`.
+  {
+    std::unique_lock<std::mutex> lock(mu_);
+    ResetAndDrain(lock);
+  }
+  backend_.reset();
+}
+
 uint32_t VirtioMmioDevice::DeviceId() const noexcept {
   std::lock_guard<std::mutex> lock(mu_);
   return (backend_ != nullptr) ? backend_->DeviceId() : 0U;
@@ -153,8 +165,30 @@ bool VirtioMmioDevice::IsDriverOkAndQueueReady(uint32_t queue_idx) const noexcep
 }
 
 void VirtioMmioDevice::Reset() {
-  std::lock_guard<std::mutex> lock(mu_);
+  std::unique_lock<std::mutex> lock(mu_);
+  ResetAndDrain(lock);
+}
+
+void VirtioMmioDevice::ResetAndDrain(std::unique_lock<std::mutex>& lock) {
+  // Serialize concurrent resets from sibling harts or teardown paths so only
+  // one caller drives `DrainAsync()` at a time.
+  reset_cv_.wait(lock, [this]() { return !resetting_; });
+
+  resetting_ = true;
   ResetLocked();
+
+  // Release `mu_` before blocking in `DrainAsync()` so stale async workers can
+  // enter `WithLockedAccess`, observe the bumped reset generation, and exit
+  // without AB-BA deadlocking against this reset caller.
+  VirtioDeviceBackend* const backend = backend_.get();
+  lock.unlock();
+  if (backend != nullptr) {
+    backend->DrainAsync();
+  }
+  lock.lock();
+
+  resetting_ = false;
+  reset_cv_.notify_all();
 }
 
 void VirtioMmioDevice::ResetLocked() {
@@ -465,7 +499,10 @@ uint64_t VirtioMmioDevice::ReadLocked(uint64_t offset, uint8_t size) const {
       return static_cast<uint64_t>(interrupt_status_);
 
     case kRegStatus:
-      return static_cast<uint64_t>(status_);
+      // Per VirtIO 1.2 §4.2.2.1, report non-zero status until the device has
+      // finished resetting (`DrainAsync()` completed) so SMP drivers polling
+      // `Status == 0` wait cleanly before re-initializing queues.
+      return resetting_ ? 1ULL : static_cast<uint64_t>(status_);
 
     case kRegConfigGeneration:
       return static_cast<uint64_t>(config_generation_);
@@ -490,7 +527,18 @@ void VirtioMmioDevice::Write(uint64_t offset, uint8_t size, uint64_t value) {
     return;
   }
 
-  std::lock_guard<std::mutex> lock(mu_);
+  std::unique_lock<std::mutex> lock(mu_);
+
+  // Allow concurrent guest `Status = 0` writes to serialize through the two-phase
+  // reset gate; ignore all other guest MMIO writes while a reset drain is active
+  // so sibling harts cannot re-initialize queues or submit requests mid-drain.
+  if (offset == kRegStatus && size == 4U && static_cast<uint32_t>(value) == 0U) {
+    ResetAndDrain(lock);
+    return;
+  }
+  if (resetting_) {
+    return;
+  }
 
   if (offset >= kRegConfigBase) {
     if (backend_ != nullptr) {
@@ -551,10 +599,6 @@ void VirtioMmioDevice::Write(uint64_t offset, uint8_t size, uint64_t value) {
       return;
 
     case kRegStatus:
-      if (val32 == 0U) {
-        ResetLocked();
-        return;
-      }
       status_ = val32 & 0xFFU;
       return;
 

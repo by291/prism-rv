@@ -109,6 +109,7 @@ target_link_libraries(prism_fs
 
 # QEMU `virt` memory-mapped I/O peripherals (SiFive Test, CLINT, PLIC, UART, VirtIO-MMIO).
 add_library(prism_devices STATIC
+  src/devices/async_io_pool.cpp
   src/devices/clint.cpp
   src/devices/goldfish_rtc.cpp
   src/devices/plic.cpp

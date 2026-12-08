@@ -5,16 +5,21 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "core/types.hpp"
+#include "devices/async_io_pool.hpp"
 #include "devices/clint.hpp"
 #include "devices/goldfish_rtc.hpp"
 #include "devices/plic.hpp"
@@ -30,6 +35,7 @@
 namespace {
 
 using prism::AddressSpace;
+using prism::AsyncIoPool;
 using prism::Clint;
 using prism::kPageMask;
 using prism::kPageSize;
@@ -1643,6 +1649,179 @@ TEST(DevicesTest, VirtioNetConfigTxRxBufferingSmcAndReset) {
   dev.Write(kVirtioStatus, 4, 0U);
   EXPECT_EQ(mock_net.reset_calls, 0U);
   EXPECT_FALSE(dev.IsDriverOkAndQueueReady(prism::VirtioNetBackend::kQueueRx));
+}
+
+TEST(AsyncIoPoolTest, FifoParallelBackpressureCapacityWatcherAndIdleWake) {
+  EXPECT_GE(AsyncIoPool::DefaultWorkerCount(), 2U);
+  EXPECT_LE(AsyncIoPool::DefaultWorkerCount(), 4U);
+
+  // 1. Multi-worker parallelism: 2 workers must reach a shared rendezvous
+  //    simultaneously without deadlocking.
+  {
+    std::atomic<int> arrived{0};
+    std::promise<void> both_arrived;
+    auto both_arrived_future = both_arrived.get_future().share();
+    std::atomic<int> idle_wakes{0};
+
+    AsyncIoPool pool(/*num_workers=*/2U, /*max_queue_depth=*/16U,
+                     [&]() { idle_wakes.fetch_add(1, std::memory_order_relaxed); });
+    EXPECT_EQ(pool.WorkerCount(), 2U);
+    EXPECT_FALSE(pool.HasInFlight());
+
+    for (int i = 0; i < 2; ++i) {
+      ASSERT_TRUE(pool.TrySubmit([&]() {
+        if (arrived.fetch_add(1, std::memory_order_acq_rel) == 1) {
+          both_arrived.set_value();
+        }
+        both_arrived_future.wait();
+      }));
+    }
+
+    EXPECT_EQ(both_arrived_future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    pool.Shutdown();
+    pool.Shutdown();  // Must be idempotent.
+    EXPECT_FALSE(pool.HasInFlight());
+    EXPECT_GE(idle_wakes.load(std::memory_order_acquire), 1);
+  }
+
+  // 2. Bounded backpressure (`max_queue_depth = 1`, `num_workers = 1`),
+  //    capacity watcher firing when a slot frees, and `CancelReservation` idle wake.
+  {
+    std::atomic<int> idle_wakes{0};
+    std::atomic<int> watcher_calls{0};
+    std::promise<void> task1_started;
+    std::promise<void> release_task1;
+    std::promise<void> watcher_fired;
+    std::atomic<bool> watcher_signaled{false};
+    std::vector<int> order;
+    std::mutex order_mu;
+
+    AsyncIoPool pool(/*num_workers=*/1U, /*max_queue_depth=*/1U,
+                     [&]() { idle_wakes.fetch_add(1, std::memory_order_relaxed); });
+
+    const uint64_t watcher_id = pool.RegisterCapacityWatcher([&]() {
+      watcher_calls.fetch_add(1, std::memory_order_relaxed);
+      if (!watcher_signaled.exchange(true, std::memory_order_acq_rel)) {
+        watcher_fired.set_value();
+      }
+    });
+    ASSERT_NE(watcher_id, 0ULL);
+
+    // Task 1 occupies the single worker.
+    ASSERT_TRUE(pool.TrySubmit([&]() {
+      task1_started.set_value();
+      release_task1.get_future().wait();
+      std::lock_guard<std::mutex> lock(order_mu);
+      order.push_back(1);
+    }));
+    ASSERT_EQ(task1_started.get_future().wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+
+    // Task 2 fills the 1-slot queue; a third reservation must fail and arm backpressure.
+    ASSERT_TRUE(pool.TryReserve());
+    EXPECT_TRUE(pool.HasInFlight());
+    EXPECT_FALSE(pool.TryReserve());
+    pool.SubmitReserved([&]() {
+      std::lock_guard<std::mutex> lock(order_mu);
+      order.push_back(2);
+    });
+    EXPECT_FALSE(pool.TryReserve());
+
+    // Unblock Task 1 -> worker pops Task 2 -> capacity frees -> watcher fires.
+    release_task1.set_value();
+    ASSERT_EQ(watcher_fired.get_future().wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    EXPECT_GE(watcher_calls.load(std::memory_order_acquire), 1);
+
+    // Submit Task 3 after watcher signals; verify strict FIFO completion order.
+    ASSERT_TRUE(pool.TrySubmit([&]() {
+      std::lock_guard<std::mutex> lock(order_mu);
+      order.push_back(3);
+    }));
+
+    pool.UnregisterCapacityWatcher(watcher_id);
+    pool.Shutdown();
+    EXPECT_EQ(order, (std::vector<int>{1, 2, 3}));
+    EXPECT_FALSE(pool.HasInFlight());
+    EXPECT_GE(idle_wakes.load(std::memory_order_acquire), 1);
+
+    // Post-shutdown `TryReserve` must cleanly return `false`.
+    EXPECT_FALSE(pool.TryReserve());
+  }
+
+  // 3. `CancelReservation` on the sole reserved slot must clear `HasInFlight()`
+  //    and fire `on_idle_wake_` cleanly.
+  {
+    std::atomic<int> idle_wakes{0};
+    AsyncIoPool pool(/*num_workers=*/1U, /*max_queue_depth=*/1U,
+                     [&]() { idle_wakes.fetch_add(1, std::memory_order_relaxed); });
+    ASSERT_TRUE(pool.TryReserve());
+    EXPECT_TRUE(pool.HasInFlight());
+    pool.CancelReservation();
+    EXPECT_FALSE(pool.HasInFlight());
+    EXPECT_EQ(idle_wakes.load(std::memory_order_acquire), 1);
+  }
+}
+
+TEST(VirtioMmioTest, TwoPhaseResetGateBlocksGuestReinitUntilDrainCompletes) {
+  class DrainBlockingBackend final : public VirtioDeviceBackend {
+   public:
+    uint32_t DeviceId() const noexcept override { return 42U; }
+    uint64_t DeviceFeatures() const noexcept override { return 0ULL; }
+    std::span<const VirtqueueConfig> QueueConfigs() const noexcept override { return queues_; }
+    uint64_t ReadConfig(uint64_t, uint8_t) const override { return 0ULL; }
+    void OnQueueNotify(uint32_t, VirtioTransportAccess&) override {}
+
+    void OnReset() override { reset_gen.fetch_add(1U, std::memory_order_release); }
+
+    void DrainAsync() override {
+      if (drain_calls.fetch_add(1U, std::memory_order_acq_rel) == 0U) {
+        drain_entered.set_value();
+        release_drain.get_future().wait();
+      }
+    }
+
+    std::array<VirtqueueConfig, 1> queues_ = {{VirtqueueConfig{.max_size = 16U}}};
+    std::atomic<uint64_t> reset_gen{0ULL};
+    std::atomic<uint32_t> drain_calls{0U};
+    std::promise<void> drain_entered;
+    std::promise<void> release_drain;
+  };
+
+  AddressSpace bus(0x8000'0000ULL, 64ULL * 1024ULL);
+  Plic plic;
+  auto backend_ptr = std::make_unique<DrainBlockingBackend>();
+  DrainBlockingBackend* backend = backend_ptr.get();
+  VirtioMmioDevice dev(bus, plic, 1U, std::move(backend_ptr));
+
+  dev.Write(VirtioMmioDevice::kRegStatus, 4, VirtioMmioDevice::kStatusDriverOk);
+  ASSERT_EQ(dev.Read(VirtioMmioDevice::kRegStatus, 4), VirtioMmioDevice::kStatusDriverOk);
+
+  // Trigger guest `Status = 0` reset on a background thread; `DrainAsync()`
+  // blocks outside `VirtioMmioDevice::mu_`.
+  auto drain_entered_fut = backend->drain_entered.get_future();
+  std::thread reset_thread([&]() { dev.Write(VirtioMmioDevice::kRegStatus, 4, 0U); });
+  ASSERT_EQ(drain_entered_fut.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+
+  // 1. `WithLockedAccess` must NOT deadlock while `DrainAsync()` is running.
+  bool worker_locked_ok = false;
+  dev.WithLockedAccess([&](VirtioTransportAccess& /*access*/) { worker_locked_ok = true; });
+  EXPECT_TRUE(worker_locked_ok);
+
+  // 2. Per VirtIO 1.2 §4.2.2.1, `Status` must read non-zero until `DrainAsync()` finishes,
+  //    and non-reset guest MMIO writes must be ignored while `resetting_` is active.
+  EXPECT_NE(dev.Read(VirtioMmioDevice::kRegStatus, 4), 0ULL);
+  dev.Write(VirtioMmioDevice::kRegStatus, 4, VirtioMmioDevice::kStatusDriverOk);
+  dev.Write(VirtioMmioDevice::kRegQueueSel, 4, 0U);
+  dev.Write(VirtioMmioDevice::kRegQueueNum, 4, 8U);
+  dev.Write(VirtioMmioDevice::kRegQueueReady, 4, 1U);
+  EXPECT_EQ(dev.Read(VirtioMmioDevice::kRegQueueReady, 4), 0ULL);
+
+  // 3. Releasing `DrainAsync()` completes the reset and clears `Status` to `0`.
+  backend->release_drain.set_value();
+  reset_thread.join();
+  EXPECT_EQ(dev.Read(VirtioMmioDevice::kRegStatus, 4), 0ULL);
+  EXPECT_EQ(backend->reset_gen.load(std::memory_order_acquire), 1ULL);
 }
 
 }  // namespace
