@@ -3,8 +3,8 @@
 
 Covers:
 1. Full parsing and validation of the live `src/frontend/rv64_isa.def` (209 ops).
-2. Exact bit-for-bit parity against `src/frontend/decode_table.hpp` (209 entries)
-   and `src/frontend/decoded_inst.hpp` (210 `RvOpcodeName` entries).
+2. Self-contained structural invariants on `rv64_isa.def`: total count, exact
+   per-`InstGroup` and per-`IsaExt` counts, and representative known encodings.
 3. O(N^2) pairwise overlap detection with mnemonic, line number, and concrete
    witness-word verification.
 4. Rejection of malformed syntax, bit-pattern errors, major-opcode violations,
@@ -18,6 +18,7 @@ Covers:
 
 from __future__ import annotations
 
+from collections import Counter
 import os
 from pathlib import Path
 import re
@@ -30,8 +31,6 @@ import unittest
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 SCRIPTS_DIR = REPO_ROOT / "scripts"
 ISA_DEF_PATH = REPO_ROOT / "src" / "frontend" / "rv64_isa.def"
-DECODE_TABLE_HPP = REPO_ROOT / "src" / "frontend" / "decode_table.hpp"
-DECODED_INST_HPP = REPO_ROOT / "src" / "frontend" / "decoded_inst.hpp"
 GEN_SCRIPT_PATH = SCRIPTS_DIR / "gen_decoder.py"
 
 if str(SCRIPTS_DIR) not in sys.path:
@@ -69,64 +68,71 @@ class TestLiveIsaDef(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, msg=result.stderr)
 
-    def test_bit_for_bit_parity_with_decode_table_and_decoded_inst(self) -> None:
-        """Verify 100% parity with existing `decode_table.hpp` & `decoded_inst.hpp`."""
+    def test_live_def_structural_invariants_and_known_encodings(self) -> None:
+        """Verify exact group/ext counts and representative encodings in `rv64_isa.def`."""
         entries = gen_decoder.parse_isa_def(ISA_DEF_PATH)
         gen_decoder.validate_entries(entries)
 
-        # Parse all `{0xMASKU, 0xMATCHU, RvOpcode::OP, InstGroup::G, IsaExt::E, InstFormat::F}`
-        # tuples from `src/frontend/decode_table.hpp`.
-        table_src = DECODE_TABLE_HPP.read_text(encoding="utf-8")
-        entry_re = re.compile(
-            r"\{\s*(0x[0-9A-Fa-f]+)U\s*,\s*(0x[0-9A-Fa-f]+)U\s*,\s*"
-            r"RvOpcode::([A-Z0-9_]+)\s*,\s*InstGroup::([A-Z0-9_]+)\s*,\s*"
-            r"IsaExt::([A-Z0-9_]+)\s*,\s*InstFormat::([A-Z0-9_]+)\s*\}",
-            re.MULTILINE,
+        self.assertEqual(len(entries), 209)
+
+        group_counts = Counter(e.group for e in entries)
+        self.assertEqual(
+            dict(group_counts),
+            {
+                "RVI": 52,
+                "RVM": 13,
+                "RVA": 22,
+                "RVF": 30,
+                "RVD": 32,
+                "ZICSR": 6,
+                "PRIV": 11,
+                "RVB": 43,
+            },
         )
-        cpp_entries = {}
-        for match in entry_re.finditer(table_src):
-            mask = int(match.group(1), 16)
-            val = int(match.group(2), 16)
-            opcode = match.group(3)
-            group = match.group(4)
-            ext = match.group(5)
-            fmt = match.group(6)
-            self.assertNotIn(opcode, cpp_entries, f"Duplicate C++ opcode {opcode}")
-            cpp_entries[opcode] = (mask, val, group, ext, fmt)
+        self.assertEqual(sum(group_counts.values()), 209)
 
-        self.assertEqual(len(cpp_entries), 209)
+        ext_counts = Counter(e.ext for e in entries)
+        self.assertEqual(
+            dict(ext_counts),
+            {
+                "I": 56,
+                "ZICOND": 2,
+                "M": 13,
+                "A": 22,
+                "F": 30,
+                "D": 32,
+                "ZICSR": 6,
+                "ZIFENCEI": 1,
+                "ZICBOM": 3,
+                "ZICBOZ": 1,
+                "ZBA": 8,
+                "ZBB": 24,
+                "ZBC": 3,
+                "ZBS": 8,
+            },
+        )
+        self.assertEqual(sum(ext_counts.values()), 209)
 
-        def_entries = {
-            e.opcode_name: (e.mask, e.match, e.group, e.ext, e.inst_format)
-            for e in entries
+        # Spot-check representative encodings spanning every extension group.
+        by_mnemonic = {e.mnemonic: e for e in entries}
+        expected_encodings = {
+            "lui": (0x0000007F, 0x00000037, "LUI", "RVI", "I", "U"),
+            "add": (0xFE00707F, 0x00000033, "ADD", "RVI", "I", "R"),
+            "lr.w": (0xF9F0707F, 0x1000202F, "LR_W", "RVA", "A", "AMO"),
+            "fadd.s": (0xFE00007F, 0x00000053, "FADD_S", "RVF", "F", "R_RM"),
+            "fmadd.d": (0x0600007F, 0x02000043, "FMADD_D", "RVD", "D", "R4"),
+            "csrrw": (0x0000707F, 0x00001073, "CSRRW", "ZICSR", "ZICSR", "CSR"),
+            "cbo.zero": (0xFFF07FFF, 0x0040200F, "CBO_ZERO", "PRIV", "ZICBOZ", "I"),
+            "sfence.vma": (0xFE007FFF, 0x12000073, "SFENCE_VMA", "PRIV", "I", "RS1_RS2"),
+            "zext.h": (0xFFF0707F, 0x0800403B, "ZEXT_H", "RVB", "ZBB", "R"),
+            "rev8": (0xFFF0707F, 0x6B805013, "REV8", "RVB", "ZBB", "R"),
+            "czero.eqz": (0xFE00707F, 0x0E005033, "CZERO_EQZ", "RVI", "ZICOND", "R"),
         }
-        self.assertEqual(set(def_entries.keys()), set(cpp_entries.keys()))
-
-        for opcode, expected in cpp_entries.items():
-            actual = def_entries[opcode]
-            self.assertEqual(
-                actual,
-                expected,
-                msg=(
-                    f"Mismatch for RvOpcode::{opcode}: "
-                    f"def=(0x{actual[0]:08X}, 0x{actual[1]:08X}, {actual[2]}, {actual[3]}, {actual[4]}) "
-                    f"vs cpp=(0x{expected[0]:08X}, 0x{expected[1]:08X}, {expected[2]}, {expected[3]}, {expected[4]})"
-                ),
-            )
-
-        # Verify all 210 `RvOpcodeName` switch cases in `src/frontend/decoded_inst.hpp`.
-        inst_src = DECODED_INST_HPP.read_text(encoding="utf-8")
-        name_re = re.compile(
-            r'case\s+RvOpcode::([A-Z0-9_]+):\s*\n\s*return\s+"([^"]+)";'
-        )
-        cpp_names = {m.group(1): m.group(2) for m in name_re.finditer(inst_src)}
-        self.assertEqual(len(cpp_names), 210)
-
-        def_names = {"ILLEGAL": "illegal"}
-        for entry in entries:
-            def_names[entry.opcode_name] = entry.mnemonic
-
-        self.assertEqual(def_names, cpp_names)
+        for mnemonic, expected in expected_encodings.items():
+            self.assertIn(mnemonic, by_mnemonic)
+            e = by_mnemonic[mnemonic]
+            actual = (e.mask, e.match, e.opcode_name, e.group, e.ext, e.inst_format)
+            self.assertEqual(actual, expected, msg=f"Unexpected encoding for '{mnemonic}'")
 
 
 class TestOverlapDetection(unittest.TestCase):

@@ -2,8 +2,6 @@
 
 #include <array>
 #include <cstdint>
-#include <span>
-#include <vector>
 
 #include "core/isa_config.hpp"
 #include "frontend/decode_table.hpp"
@@ -863,29 +861,20 @@ TEST(DecoderTest, IsaExtensionGatingAndDisjointTables) {
 
   EXPECT_EQ(prism::RvOpcodeName(RvOpcode::ILLEGAL), "illegal");
   EXPECT_EQ(prism::RvOpcodeName(RvOpcode::SFENCE_VMA), "sfence.vma");
+  EXPECT_EQ(prism::RvOpcodeName(static_cast<RvOpcode>(9999)), "unknown");
   EXPECT_EQ(prism::InstGroupName(InstGroup::PRIV), "priv");
 
-  // Verify every entry across all 7 declarative tables is well-formed and pairwise disjoint.
-  std::vector<DecodeEntry> all_entries;
-  const auto append_table = [&all_entries](const auto& table) {
-    all_entries.insert(all_entries.end(), table.begin(), table.end());
-  };
-  append_table(prism::kRviTable);
-  append_table(prism::kRvmTable);
-  append_table(prism::kRvaTable);
-  append_table(prism::kRvfTable);
-  append_table(prism::kRvdTable);
-  append_table(prism::kZicsrTable);
-  append_table(prism::kPrivTable);
-
-  EXPECT_FALSE(all_entries.empty());
-  for (size_t i = 0; i < all_entries.size(); ++i) {
-    EXPECT_NE(all_entries[i].mask, 0U);
-    EXPECT_EQ(all_entries[i].match & all_entries[i].mask, all_entries[i].match);
-    EXPECT_EQ(all_entries[i].match & 0x3U, 0x3U);
-    for (size_t j = i + 1; j < all_entries.size(); ++j) {
-      const uint32_t common_mask = all_entries[i].mask & all_entries[j].mask;
-      EXPECT_NE((all_entries[i].match ^ all_entries[j].match) & common_mask, 0U)
+  // Verify every entry in `kAllDecodeEntries` is well-formed and pairwise disjoint.
+  EXPECT_EQ(prism::kAllDecodeEntries.size(), 209U);
+  for (size_t i = 0; i < prism::kAllDecodeEntries.size(); ++i) {
+    const DecodeEntry& lhs = prism::kAllDecodeEntries[i];
+    EXPECT_NE(lhs.mask, 0U);
+    EXPECT_EQ(lhs.match & lhs.mask, lhs.match);
+    EXPECT_EQ(lhs.match & 0x3U, 0x3U);
+    for (size_t j = i + 1; j < prism::kAllDecodeEntries.size(); ++j) {
+      const DecodeEntry& rhs = prism::kAllDecodeEntries[j];
+      const uint32_t common_mask = lhs.mask & rhs.mask;
+      EXPECT_NE((lhs.match ^ rhs.match) & common_mask, 0U)
           << "Decode table overlap at indices " << i << " and " << j;
     }
   }
@@ -1091,53 +1080,37 @@ TEST(DecoderTest, DecodeRvdAll32InstructionsAndRvcFpGating) {
 }
 
 TEST(DecoderTest, MajorOpcodeBucketsMatchEveryTableEntryAndPriority) {
-  const std::array<std::span<const DecodeEntry>, 8> all_tables = {{
-      prism::kRviTable,
-      prism::kRvmTable,
-      prism::kRvaTable,
-      prism::kRvbTable,
-      prism::kRvfTable,
-      prism::kRvdTable,
-      prism::kZicsrTable,
-      prism::kPrivTable,
-  }};
-
-  // 1. Every entry across all 7 extension tables must fix bits [6:0] with
+  // 1. Every entry in `kAllDecodeEntries` must fix bits [6:0] with
   //    `(match & 0x3) == 0x3` and resolve identically via `DecodeRv32`.
-  size_t total_entries = 0;
-  for (const auto table : all_tables) {
-    for (const DecodeEntry& entry : table) {
-      ++total_entries;
-      EXPECT_EQ(entry.mask & 0x7FU, 0x7FU);
-      EXPECT_EQ(entry.match & 0x3U, 0x3U);
+  EXPECT_EQ(prism::kAllDecodeEntries.size(), 209U);
+  for (const DecodeEntry& entry : prism::kAllDecodeEntries) {
+    EXPECT_EQ(entry.mask & 0x7FU, 0x7FU);
+    EXPECT_EQ(entry.match & 0x3U, 0x3U);
 
-      // Canonical word with all unmasked operand bits zeroed (`entry.match`)
-      // and a second word with unmasked bits set to alternating 1s must both
-      // resolve to `entry.op` (checking priority / non-overlap).
-      const DecodedInst lo = prism::DecodeRv32(entry.match);
-      EXPECT_EQ(lo.op, entry.op);
-      EXPECT_EQ(lo.group, entry.group);
-      EXPECT_EQ(lo.ext, entry.ext);
+    // Canonical word with all unmasked operand bits zeroed (`entry.match`)
+    // and a second word with unmasked bits set to alternating 1s must both
+    // resolve to `entry.op` (checking priority / non-overlap).
+    const DecodedInst lo = prism::DecodeRv32(entry.match);
+    EXPECT_EQ(lo.op, entry.op);
+    EXPECT_EQ(lo.group, entry.group);
+    EXPECT_EQ(lo.ext, entry.ext);
 
-      const uint32_t hi_word = entry.match | (~entry.mask & 0xAAAA'AAAAU);
-      const DecodedInst hi = prism::DecodeRv32(hi_word);
-      EXPECT_EQ(hi.op, entry.op);
-    }
+    const uint32_t hi_word = entry.match | (~entry.mask & 0xAAAA'AAAAU);
+    const DecodedInst hi = prism::DecodeRv32(hi_word);
+    EXPECT_EQ(hi.op, entry.op);
   }
-  EXPECT_EQ(total_entries, 209U);
 
   // 2. Illegal words across all 32 5-bit major opcodes (`(word >> 2) & 0x1F`)
-  //    must match a reference linear scan over `all_tables` (including all
-  //    completely unallocated major opcodes and reserved funct3/funct7 combos).
+  //    must match a reference linear scan over `kAllDecodeEntries` (including
+  //    all completely unallocated major opcodes and reserved funct3/funct7
+  //    combos).
   auto reference_decode = [&](uint32_t word) -> RvOpcode {
     if ((word & 0x3U) != 0x3U) {
       return RvOpcode::ILLEGAL;
     }
-    for (const auto table : all_tables) {
-      for (const DecodeEntry& entry : table) {
-        if ((word & entry.mask) == entry.match) {
-          return entry.op;
-        }
+    for (const DecodeEntry& entry : prism::kAllDecodeEntries) {
+      if ((word & entry.mask) == entry.match) {
+        return entry.op;
       }
     }
     return RvOpcode::ILLEGAL;
@@ -1184,9 +1157,16 @@ TEST(DecoderTest, DecodeRvbAll43InstructionsGatingAndRv32Rejections) {
     }
   };
 
-  // Every entry in `kRvbTable` must decode cleanly with its own sub-extension,
-  // carry `InstGroup::RVB`, and trap as `ILLEGAL` when its extension is disabled.
-  for (const DecodeEntry& entry : prism::kRvbTable) {
+  // Every `InstGroup::RVB` entry in `kAllDecodeEntries` must decode cleanly
+  // with its own sub-extension, carry `InstGroup::RVB`, and trap as `ILLEGAL`
+  // when its extension is disabled.
+  size_t rvb_count = 0;
+  for (const DecodeEntry& entry : prism::kAllDecodeEntries) {
+    if (entry.group != InstGroup::RVB) {
+      continue;
+    }
+    ++rvb_count;
+
     // Populate realistic `rd = 3`, `rs1 = 5`, plus `rs2 = 7` or shamt where unmasked.
     uint32_t word = entry.match | (3U << 7) | (5U << 15);
     if ((entry.mask & (0x1FU << 20)) == 0U) {
@@ -1211,6 +1191,7 @@ TEST(DecoderTest, DecodeRvbAll43InstructionsGatingAndRv32Rejections) {
     EXPECT_EQ(prism::DecodeInstruction(word, only_ext_isa(entry.ext)).op, entry.op);
     EXPECT_EQ(prism::DecodeInstruction(word, base_gc).op, RvOpcode::ILLEGAL);
   }
+  EXPECT_EQ(rvb_count, 43U);
 
   // RV32-only encodings MUST remain illegal on RV64 even when `Zbb` is enabled:
   //   - RV32 `zext.h` uses OP (`0x33`) instead of OP-32 (`0x3B`).

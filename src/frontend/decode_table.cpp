@@ -5,36 +5,23 @@
 #include "frontend/decode_table.hpp"
 
 #include <array>
-#include <span>
+#include <cstddef>
 
 #include "frontend/rvc_decoder.hpp"
 
 namespace prism {
 namespace {
 
-constexpr std::array<std::span<const DecodeEntry>, 8> kExtensionTables = {{
-    kRviTable,
-    kRvmTable,
-    kRvaTable,
-    kRvbTable,
-    kRvfTable,
-    kRvdTable,
-    kZicsrTable,
-    kPrivTable,
-}};
-
 constexpr size_t kNumMajorOpcodes = 32;
-constexpr size_t kTotalDecodeEntries = kRviTable.size() + kRvmTable.size() + kRvaTable.size() +
-                                       kRvbTable.size() + kRvfTable.size() + kRvdTable.size() +
-                                       kZicsrTable.size() + kPrivTable.size();
 
-// Compile-time 32-bucket major-opcode index over all declarative decode tables.
+// Compile-time 32-bucket major-opcode index over `kAllDecodeEntries`.
 // Every 32-bit RISC-V instruction fixes bits `[6:0]` (`(mask & 0x7F) == 0x7F`
-// with low two bits `0b11`), so bits `[6:2]` partition all 160 entries into
-// 32 contiguous slices while preserving exact declaration order within each
-// bucket. Copying `DecodeEntry` by value keeps each bucket L1-contiguous.
+// with low two bits `0b11`), so bits `[6:2]` partition all entries in
+// `kAllDecodeEntries` into 32 contiguous slices while preserving exact
+// declaration order from `src/frontend/rv64_isa.def` within each bucket.
+// Copying `DecodeEntry` by value keeps each bucket L1-contiguous.
 struct MajorOpBuckets {
-  std::array<DecodeEntry, kTotalDecodeEntries> entries{};
+  std::array<DecodeEntry, kAllDecodeEntries.size()> entries{};
   std::array<uint16_t, kNumMajorOpcodes> offsets{};
   std::array<uint16_t, kNumMajorOpcodes> counts{};
   bool valid = true;
@@ -44,15 +31,13 @@ constexpr MajorOpBuckets BuildMajorOpBuckets() noexcept {
   MajorOpBuckets buckets{};
 
   // Pass 1: Validate every entry fixes bits [6:0] with `0b11` and count per bucket.
-  for (const auto table : kExtensionTables) {
-    for (const DecodeEntry& entry : table) {
-      if ((entry.mask & 0x7FU) != 0x7FU || (entry.match & 0x3U) != 0x3U) {
-        buckets.valid = false;
-        return buckets;
-      }
-      const size_t major = (entry.match >> 2) & 0x1FU;
-      ++buckets.counts[major];
+  for (const DecodeEntry& entry : kAllDecodeEntries) {
+    if ((entry.mask & 0x7FU) != 0x7FU || (entry.match & 0x3U) != 0x3U) {
+      buckets.valid = false;
+      return buckets;
     }
+    const size_t major = (entry.match >> 2) & 0x1FU;
+    ++buckets.counts[major];
   }
 
   // Compute prefix-sum bucket offsets in the flat contiguous array.
@@ -64,12 +49,10 @@ constexpr MajorOpBuckets BuildMajorOpBuckets() noexcept {
     next_offset = static_cast<uint16_t>(next_offset + buckets.counts[major]);
   }
 
-  // Pass 2: Populate each bucket in exact `kExtensionTables` declaration order.
-  for (const auto table : kExtensionTables) {
-    for (const DecodeEntry& entry : table) {
-      const size_t major = (entry.match >> 2) & 0x1FU;
-      buckets.entries[cursor[major]++] = entry;
-    }
+  // Pass 2: Populate each bucket in exact `kAllDecodeEntries` declaration order.
+  for (const DecodeEntry& entry : kAllDecodeEntries) {
+    const size_t major = (entry.match >> 2) & 0x1FU;
+    buckets.entries[cursor[major]++] = entry;
   }
 
   return buckets;
