@@ -252,6 +252,7 @@ endif()
 # Target-agnostic linear-scan register allocator and JIT compilation backend.
 add_library(prism_jit STATIC
   src/jit/code_cache.cpp
+  src/jit/folding.cpp
   src/jit/jit_backend.cpp
   src/jit/jit_target.cpp
   src/jit/jit_trampoline.cpp

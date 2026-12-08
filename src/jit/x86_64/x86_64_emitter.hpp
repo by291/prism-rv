@@ -8,7 +8,7 @@
 // compilation units (`x86_64_folding.cpp`, `x86_64_lower.cpp`,
 // `x86_64_stubs.cpp`, `x86_64_backend.cpp`):
 //   - Verified `CpuState`, `SoftTlbEntry`, and `JumpCacheEntry` byte offsets.
-//   - `X86_64FoldingPlan`, `LiveFlags`, `MemSlowStub`, and per-TB `EmitCtx`.
+//   - `FoldingPlan` (`X86_64FoldingPlan`), `LiveFlags`, `MemSlowStub`, and `EmitCtx`.
 //   - Internal folding, lowering, and stub-emission helper declarations.
 //
 // Register & Stack Convention (coordinated with `X86_64Trampoline`):
@@ -41,6 +41,7 @@
 #include "core/types.hpp"
 #include "ir/ir_block.hpp"
 #include "ir/ir_op.hpp"
+#include "jit/folding.hpp"
 #include "jit/jit_abi_offsets.hpp"
 #include "jit/jit_backend.hpp"
 #include "jit/reg_alloc.hpp"
@@ -50,6 +51,10 @@
 namespace prism::x86_64_detail {
 
 using namespace prism::jit_abi;
+using prism::FoldingPlan;
+using prism::FoldSlot;
+using prism::ShiftedAddFusion;
+using X86_64FoldingPlan = FoldingPlan;
 
 // x86_64 physical register encodings matching `MakeX86_64TargetRegInfo()`.
 inline constexpr PhysReg kRaxId = 0;
@@ -60,41 +65,12 @@ inline Status MakeAsmError(asmjit::Error err, const char* step) {
   return MakeJitAsmError("X86_64Backend", err, step);
 }
 
-// Which operand slot (if any) of an IR instruction is folded into an inline
-// x86_64 signed-imm32 / shift-imm8 operand instead of materializing `CONST_I64`.
-enum class FoldSlot : uint8_t {
-  NONE = 0,  // Neither operand is folded; emit register-register form.
-  SRC1 = 1,  // `inst.src1` is folded as an immediate (commutative ops / swapped cmp).
-  SRC2 = 2,  // `inst.src2` is folded as an immediate.
-};
-
-// Descriptor for an adjacent `ADD(SHL(x, 1..3), y)` fused into a single x86_64
-// `lea d, [base + scaled * (1 << shift)]` instruction.
-struct ShiftedAddFusion {
-  IrTemp base = kInvalidTemp;
-  IrTemp scaled = kInvalidTemp;
-  uint8_t shift = 0;  // `1..3` when active; `0` when unused.
-};
-
 // Runtime-probed optional x86_64 Bitmanip host CPU capabilities.
 struct X86_64BitmanipCaps {
   bool has_bmi1 = false;
   bool has_lzcnt = false;
   bool has_popcnt = false;
   bool has_pclmulqdq = false;
-};
-
-// Backend-internal immediate-folding and branch-target plan for one `IrBlock`.
-struct X86_64FoldingPlan {
-  std::vector<uint8_t> elided_temps;  // Non-zero iff `CONST_I64` needs no reg/materialization.
-  std::vector<uint8_t> is_const;      // Non-zero iff temp is a `CONST_I64` definition.
-  std::vector<uint64_t> const_val;    // Constant value for `CONST_I64` temps.
-  std::vector<FoldSlot> fold_slot;    // Per-instruction immediate-folding choice.
-  std::vector<uint8_t> elided_shl;    // Non-zero iff `SHL` is fused into the next `ADD`.
-  std::vector<ShiftedAddFusion> shifted_add;  // Per-instruction shifted-add fusion metadata.
-  std::vector<uint8_t> is_branch_target;      // Non-zero iff any `BRANCH_COND` targets this inst.
-  std::vector<uint32_t> use_count;            // Reusable scratch: per-temp use counts.
-  std::vector<uint32_t> folded_use_count;     // Reusable scratch: per-temp folded use counts.
 };
 
 // Tracks whether x86_64 EFLAGS currently reflect the comparison of a prior
