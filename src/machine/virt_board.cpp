@@ -12,6 +12,13 @@
 #include <utility>
 
 #include "core/csr.hpp"
+#include "devices/async_io_pool.hpp"
+#include "devices/virtio_blk.hpp"
+#include "devices/virtio_console.hpp"
+#include "devices/virtio_fs.hpp"
+#include "devices/virtio_mmio.hpp"
+#include "devices/virtio_net.hpp"
+#include "devices/virtio_rng.hpp"
 #include "loader/boot_loader.hpp"
 #include "loader/elf_loader.hpp"
 #include "machine/host_console.hpp"
@@ -54,6 +61,11 @@ VirtBoard::VirtBoard(AddressSpace bus, const VirtBoardConfig& cfg)
       initrd_path_(cfg.initrd_path),
       cmdline_(cfg.cmdline),
       dtb_dump_path_(cfg.dtb_dump_path) {}
+
+// Defined out-of-line so `std::unique_ptr<AsyncIoPool>` and
+// `std::unique_ptr<VirtioMmioDevice>` destroy complete types in reverse member
+// declaration order (VirtIO slots drain before `io_pool_` joins workers).
+VirtBoard::~VirtBoard() = default;
 
 Status VirtBoard::AttachVirtioDevice(uint32_t slot, std::unique_ptr<VirtioDeviceBackend> backend) {
   if (slot >= virt_map::kVirtioSlotCount) {

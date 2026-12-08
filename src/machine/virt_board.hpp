@@ -32,24 +32,27 @@
 #include "core/status.hpp"
 #include "core/types.hpp"
 #include "core/virt_map.hpp"
-#include "devices/async_io_pool.hpp"
 #include "devices/clint.hpp"
 #include "devices/goldfish_rtc.hpp"
 #include "devices/plic.hpp"
 #include "devices/sifive_test.hpp"
 #include "devices/uart16550.hpp"
-#include "devices/virtio_blk.hpp"
-#include "devices/virtio_console.hpp"
-#include "devices/virtio_fs.hpp"
-#include "devices/virtio_mmio.hpp"
-#include "devices/virtio_net.hpp"
-#include "devices/virtio_rng.hpp"
 #include "fs/share_config.hpp"
 #include "mmu/address_space.hpp"
 
 namespace prism {
 
+// Forward-declared to keep heavy VirtIO device headers and `AsyncIoPool` out of
+// `virt_board.hpp`; only the 5 fixed QEMU `virt` peripherals + `AddressSpace`
+// are stored inline by value, while optional VirtIO slots live behind pointers.
+class AsyncIoPool;
 class CsrBank;
+class NetBackend;
+class VirtioBlkBackend;
+class VirtioConsoleBackend;
+class VirtioDeviceBackend;
+class VirtioMmioDevice;
+class VirtioNetBackend;
 
 // Configuration parameters consumed by `VirtBoard::Create`.
 struct VirtBoardConfig {
@@ -89,6 +92,11 @@ class VirtBoard {
   // Builds a complete QEMU `virt` board, attaches optional VirtIO disk storage,
   // and loads the configured ELF64 or OpenSBI + Linux boot images into DRAM.
   static Result<std::unique_ptr<VirtBoard>> Create(const VirtBoardConfig& cfg);
+
+  // Out-of-line destructor required because `io_pool_` (`AsyncIoPool`) and
+  // `virtio_slots_` (`VirtioMmioDevice`) hold `std::unique_ptr` to forward-
+  // declared types whose complete definitions live in `virt_board.cpp`.
+  ~VirtBoard();
 
   VirtBoard(const VirtBoard&) = delete;
   VirtBoard& operator=(const VirtBoard&) = delete;

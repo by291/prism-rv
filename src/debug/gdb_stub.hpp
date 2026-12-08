@@ -26,11 +26,16 @@
 #include <string_view>
 #include <unordered_map>
 
-#include <spdlog/logger.h>
-
 #include "core/status.hpp"
 #include "debug/gdb_rsp.hpp"
 #include "debug/gdb_target.hpp"
+
+// Forward-declared so `prism_debug` keeps `spdlog::spdlog` strictly PRIVATE
+// without exposing spdlog headers to downstream targets. `Create(...)`, the
+// constructor, and `~GdbStub()` are all defined out-of-line in `gdb_stub.cpp`.
+namespace spdlog {
+class logger;
+}  // namespace spdlog
 
 namespace prism {
 

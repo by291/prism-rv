@@ -25,6 +25,7 @@
 #include <vector>
 
 #include <fmt/format.h>
+#include <spdlog/logger.h>
 
 namespace prism {
 namespace {

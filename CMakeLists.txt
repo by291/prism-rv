@@ -94,7 +94,6 @@ target_include_directories(prism_core PUBLIC
 target_link_libraries(prism_core
   PUBLIC
     fmt::fmt
-    spdlog::spdlog
     Threads::Threads
   PRIVATE
     prism_warnings
@@ -266,11 +265,11 @@ add_library(prism_jit STATIC
 target_compile_definitions(prism_jit PUBLIC ${PRISM_HOST_ARCH_DEFINE})
 target_link_libraries(prism_jit
   PUBLIC
-    asmjit::asmjit
     prism_core
     prism_ir
     unordered_dense::unordered_dense
   PRIVATE
+    asmjit::asmjit
     prism_mmu
     prism_warnings
     ${PRISM_JIT_EXTRA_LIBS}
@@ -291,6 +290,7 @@ target_link_libraries(prism_debug
   PRIVATE
     capstone::capstone
     prism_warnings
+    spdlog::spdlog
 )
 
 # RV64 ELF64 / raw firmware binary loader and `libfdt`-backed FDT v17 builder.
@@ -361,6 +361,7 @@ target_link_libraries(prism_machine
     prism_mmu
     prism_runtime
     prism_warnings
+    spdlog::spdlog
 )
 # HTIF `tohost` polling uses `std::atomic_ref<uint64_t>` over `uint8_t`-backed DRAM.
 target_compile_options(prism_machine PRIVATE -fno-strict-aliasing)
@@ -419,6 +420,7 @@ target_link_libraries(prism_unit_tests PRIVATE
   prism_net
   prism_runtime
   prism_warnings
+  asmjit::asmjit
   elfio::elfio
   GTest::gtest_main
 )
