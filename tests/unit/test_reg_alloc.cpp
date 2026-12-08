@@ -59,16 +59,20 @@ uint64_t PhysRegBit(prism::PhysReg reg) {
 //      and 16-byte-aligned `max_mem_slow_save_bytes`.
 void VerifyAllocationInvariants(const prism::IrBlock& block, const prism::TargetRegInfo& target,
                                 const prism::RegAllocResult& res,
-                                const std::vector<uint8_t>* elided_temps = nullptr) {
+                                const prism::RegAllocHints* hints) {
   ASSERT_EQ(res.locations.size(), block.temp_count);
   EXPECT_EQ(res.spill_bytes_needed % 16U, 0U);
   EXPECT_EQ(res.max_mem_slow_save_bytes % 16U, 0U);
 
   const uint32_t slot_bytes = target.spill_slot_bytes == 0 ? 8U : target.spill_slot_bytes;
   const size_t n = block.insts.size();
+  const prism::RegAllocHints effective_hints = (hints != nullptr) ? *hints : prism::RegAllocHints{};
 
   auto is_elided = [&](prism::IrTemp t) -> bool {
-    return elided_temps != nullptr && t < elided_temps->size() && (*elided_temps)[t] != 0U;
+    return t < effective_hints.elided_temps.size() && effective_hints.elided_temps[t] != 0U;
+  };
+  auto is_elided_shl = [&](size_t idx) -> bool {
+    return idx < effective_hints.elided_shl.size() && effective_hints.elided_shl[idx] != 0U;
   };
 
   struct ExpectedInterval {
@@ -100,6 +104,10 @@ void VerifyAllocationInvariants(const prism::IrBlock& block, const prism::Target
   };
 
   for (size_t i = 0; i < n; ++i) {
+    if (is_elided_shl(i)) {
+      continue;
+    }
+
     const prism::IrInst& inst = block.insts[i];
     const prism::OpRegConstraint& constraint = target.op_constraints[static_cast<size_t>(inst.op)];
 
@@ -114,15 +122,19 @@ void VerifyAllocationInvariants(const prism::IrBlock& block, const prism::Target
       }
     }
 
+    const prism::FoldSlot fold = (i < effective_hints.fold_slot.size())
+                                     ? effective_hints.fold_slot[i]
+                                     : prism::FoldSlot::NONE;
     const bool skip_shift_clobber =
-        IsShiftOp(inst.op) && inst.src2 != prism::kInvalidTemp && is_elided(inst.src2);
+        IsShiftOp(inst.op) && (fold == prism::FoldSlot::SRC2 ||
+                               (inst.src2 != prism::kInvalidTemp && is_elided(inst.src2)));
     if (constraint.clobber_mask != 0ULL && !skip_shift_clobber) {
       clobber_sites.push_back(ExpectedClobber{i, constraint.clobber_mask});
     }
 
-    // Record source uses per opcode via the centralized `ForEachIrUse` helper.
-    prism::ForEachIrUse(inst, [&](prism::IrTemp src) {
-      if (src != prism::kInvalidTemp && src < block.temp_count && !is_elided(src)) {
+    // Record effective source uses after applying folding and fusion hints.
+    prism::ForEachEffectiveUse(inst, i, effective_hints, [&](prism::IrTemp src) {
+      if (src < block.temp_count) {
         ++intervals[src].read_count;
         touch(src, i);
       }
@@ -212,16 +224,20 @@ void VerifyAllocationInvariants(const prism::IrBlock& block, const prism::Target
       }
     }
 
-    // Verify `early_clobber_dst` prevents `dst` from reusing any unspilled source's reg.
+    // Verify `early_clobber_dst` prevents `dst` from reusing any unspilled
+    // effective source's register (including fused `f.base` and `f.scaled`).
+    if (is_elided_shl(idx)) {
+      continue;
+    }
     const prism::IrInst& inst = block.insts[idx];
     const prism::OpRegConstraint& constraint = target.op_constraints[static_cast<size_t>(inst.op)];
     if (constraint.early_clobber_dst && inst.dst != prism::kInvalidTemp &&
         inst.dst < block.temp_count && !res.locations[inst.dst].IsUnused() &&
         !res.locations[inst.dst].is_spilled) {
       const prism::PhysReg dst_reg = res.locations[inst.dst].reg;
-      prism::ForEachIrUse(inst, [&](prism::IrTemp src) {
-        if (src != prism::kInvalidTemp && src < block.temp_count &&
-            !res.locations[src].IsUnused() && !res.locations[src].is_spilled) {
+      prism::ForEachEffectiveUse(inst, idx, effective_hints, [&](prism::IrTemp src) {
+        if (src < block.temp_count && !res.locations[src].IsUnused() &&
+            !res.locations[src].is_spilled) {
           EXPECT_NE(dst_reg, res.locations[src].reg)
               << "early_clobber_dst violated at inst " << idx << " between dst t" << inst.dst
               << " and src t" << src;
@@ -264,6 +280,16 @@ void VerifyAllocationInvariants(const prism::IrBlock& block, const prism::Target
         (max_regs == 0U) ? 0U : ((max_regs * slot_bytes + 15U) & ~15U);
     EXPECT_EQ(res.max_mem_slow_save_bytes, expected_save_bytes);
   }
+}
+
+void VerifyAllocationInvariants(const prism::IrBlock& block, const prism::TargetRegInfo& target,
+                                const prism::RegAllocResult& res,
+                                const std::vector<uint8_t>* elided_temps = nullptr) {
+  prism::RegAllocHints hints{};
+  if (elided_temps != nullptr) {
+    hints.elided_temps = *elided_temps;
+  }
+  VerifyAllocationInvariants(block, target, res, &hints);
 }
 
 TEST(RegAllocTest, EmptyBlockAndUnusedTemps) {
@@ -1218,6 +1244,452 @@ TEST(RegAllocTest, CboZeroTracksMemSlowLiveCallerMasksAndCzeroCoalesces) {
     const prism::RegAllocResult res = prism::AllocateRegisters(b.Block(), x64);
     VerifyAllocationInvariants(b.Block(), x64, res);
     EXPECT_EQ(res.locations[t_r].reg, res.locations[t_a].reg);
+  }
+}
+
+TEST(RegAllocTest, ShiftedAddFusionElidesPhantomShlAndExtendsScaledOperand) {
+  const prism::TargetRegInfo arm64_base = prism::MakeArm64TargetRegInfo();
+  const prism::TargetRegInfo x64_base = prism::MakeX86_64TargetRegInfo();
+
+  for (const prism::TargetRegInfo& base_target : {arm64_base, x64_base}) {
+    // Part 1: Phantom `t_s = SHL(t_x, 2)` elision avoids spurious register
+    // pressure and eviction on a tight 2-register pool `{0, 1}`.
+    //   - `t_x` stays live past `ADD` (used at idx 6), holding reg 0.
+    //   - `t_base` dies at `ADD` (idx 4), holding reg 1.
+    // Without `elided_shl` handling, `t_s` would become a 3rd simultaneously
+    // live temp at idx 3 and force a phantom spill.
+    {
+      prism::TargetRegInfo two_reg = base_target;
+      two_reg.caller_saved = {0, 1};
+      two_reg.callee_saved = {};
+
+      prism::IrBuilder b(0x8000'0000ULL);
+      const prism::IrTemp t_x = b.EmitReadGpr(10);     // idx 0 -> reg 0
+      const prism::IrTemp t_base = b.EmitReadGpr(11);  // idx 1 -> reg 1
+      const prism::IrTemp t_shamt = b.EmitConst(2);    // idx 2 (elided)
+      const size_t shl_idx = b.NextInstIndex();        // idx 3
+      const prism::IrTemp t_s = b.EmitAlu(prism::IrOp::SHL, t_x, t_shamt);
+      const size_t add_idx = b.NextInstIndex();        // idx 4
+      const prism::IrTemp t_res = b.EmitAlu(prism::IrOp::ADD, t_s, t_base);
+      b.EmitWriteGpr(12, t_res);                       // idx 5
+      b.EmitWriteGpr(13, t_x);                         // idx 6
+      b.EmitExitDirect(0, 0x8000'0008ULL, 2);
+
+      std::string err;
+      ASSERT_TRUE(prism::VerifyIr(b.Block(), &err)) << err;
+
+      prism::FoldingPlan plan{};
+      plan.elided_temps.assign(b.Block().temp_count, 0U);
+      plan.elided_temps[t_shamt] = 1U;
+      plan.fold_slot.assign(b.Block().insts.size(), prism::FoldSlot::NONE);
+      plan.fold_slot[shl_idx] = prism::FoldSlot::SRC2;
+      plan.elided_shl.assign(b.Block().insts.size(), 0U);
+      plan.elided_shl[shl_idx] = 1U;
+      plan.shifted_add.assign(b.Block().insts.size(), prism::ShiftedAddFusion{});
+      plan.shifted_add[add_idx] = prism::ShiftedAddFusion{
+          .base = t_base,
+          .scaled = t_x,
+          .shift = 2,
+      };
+
+      const prism::RegAllocHints hints = prism::RegAllocHints::FromFoldingPlan(plan);
+      const prism::RegAllocResult res = prism::AllocateRegisters(b.Block(), two_reg, hints);
+      VerifyAllocationInvariants(b.Block(), two_reg, res, &hints);
+
+      EXPECT_EQ(res.spill_bytes_needed, 0U);
+      EXPECT_TRUE(res.locations[t_shamt].IsUnused());
+      EXPECT_TRUE(res.locations[t_s].IsUnused());
+      EXPECT_FALSE(res.locations[t_x].is_spilled);
+      EXPECT_FALSE(res.locations[t_base].is_spilled);
+      EXPECT_FALSE(res.locations[t_res].is_spilled);
+      EXPECT_NE(res.locations[t_x].reg, res.locations[t_res].reg);
+    }
+
+    // Part 2: `t_x` (`f.scaled`) extends to `add_idx`, and `early_clobber_dst`
+    // on `add_idx` forbids `t_res` from aliasing EITHER `f.base` OR `f.scaled`.
+    // When `t_x` has no uses after `shl_idx`, failing to extend `t_x` to
+    // `add_idx` or failing to consult `ForEachEffectiveUse` in `early_clobber`
+    // would let `t_res` illegally clobber `t_x`'s register.
+    {
+      prism::TargetRegInfo three_reg = base_target;
+      three_reg.caller_saved = {0, 1, 2};
+      three_reg.callee_saved = {};
+      three_reg.op_constraints[static_cast<size_t>(prism::IrOp::ADD)].early_clobber_dst = true;
+
+      prism::IrBuilder b(0x8000'0000ULL);
+      const prism::IrTemp t_x = b.EmitReadGpr(10);     // idx 0 -> reg 0 (only read via fusion)
+      const prism::IrTemp t_base = b.EmitReadGpr(11);  // idx 1 -> reg 1
+      const prism::IrTemp t_shamt = b.EmitConst(3);    // idx 2 (elided)
+      const size_t shl_idx = b.NextInstIndex();        // idx 3
+      const prism::IrTemp t_s = b.EmitAlu(prism::IrOp::SHL, t_x, t_shamt);
+      const size_t add_idx = b.NextInstIndex();        // idx 4
+      const prism::IrTemp t_res = b.EmitAlu(prism::IrOp::ADD, t_s, t_base);
+      b.EmitWriteGpr(12, t_res);                       // idx 5
+      b.EmitExitDirect(0, 0x8000'0008ULL, 2);
+
+      prism::FoldingPlan plan{};
+      plan.elided_temps.assign(b.Block().temp_count, 0U);
+      plan.elided_temps[t_shamt] = 1U;
+      plan.fold_slot.assign(b.Block().insts.size(), prism::FoldSlot::NONE);
+      plan.fold_slot[shl_idx] = prism::FoldSlot::SRC2;
+      plan.elided_shl.assign(b.Block().insts.size(), 0U);
+      plan.elided_shl[shl_idx] = 1U;
+      plan.shifted_add.assign(b.Block().insts.size(), prism::ShiftedAddFusion{});
+      plan.shifted_add[add_idx] = prism::ShiftedAddFusion{
+          .base = t_base,
+          .scaled = t_x,
+          .shift = 3,
+      };
+
+      const prism::RegAllocHints hints = prism::RegAllocHints::FromFoldingPlan(plan);
+      const prism::RegAllocResult res = prism::AllocateRegisters(b.Block(), three_reg, hints);
+      VerifyAllocationInvariants(b.Block(), three_reg, res, &hints);
+
+      EXPECT_EQ(res.spill_bytes_needed, 0U);
+      EXPECT_TRUE(res.locations[t_s].IsUnused());
+      EXPECT_FALSE(res.locations[t_x].is_spilled);
+      EXPECT_FALSE(res.locations[t_base].is_spilled);
+      EXPECT_FALSE(res.locations[t_res].is_spilled);
+      EXPECT_NE(res.locations[t_res].reg, res.locations[t_x].reg);
+      EXPECT_NE(res.locations[t_res].reg, res.locations[t_base].reg);
+
+      // With only 2 registers `{0, 1}` held by `t_x` and `t_base`,
+      // `early_clobber_dst` on fused `ADD` must force `t_res` to spill.
+      prism::TargetRegInfo two_reg_ec = three_reg;
+      two_reg_ec.caller_saved = {0, 1};
+      const prism::RegAllocResult res_ec = prism::AllocateRegisters(b.Block(), two_reg_ec, hints);
+      VerifyAllocationInvariants(b.Block(), two_reg_ec, res_ec, &hints);
+      EXPECT_TRUE(res_ec.locations[t_s].IsUnused());
+      EXPECT_FALSE(res_ec.locations[t_x].is_spilled);
+      EXPECT_FALSE(res_ec.locations[t_base].is_spilled);
+      EXPECT_TRUE(res_ec.locations[t_res].is_spilled);
+    }
+  }
+}
+
+TEST(RegAllocTest, SharedShiftConstantFoldSkipsSpuriousRcxClobber) {
+  const prism::TargetRegInfo x64 = prism::MakeX86_64TargetRegInfo();
+  constexpr prism::PhysReg kRax = 0;
+  constexpr prism::PhysReg kRcx = 1;
+  constexpr prism::PhysReg kRdx = 2;
+  constexpr prism::PhysReg kRbx = 3;
+
+  // Part 1: `t_c = CONST(3)` is folded at `SHL(t_x, t_c)` (`fold_slot == SRC2`)
+  // AND also passed non-folded to a later `CALL_HELPER` (`elided_temps[t_c] == 0`).
+  // On a 3-register pool `{RCX, RAX}` caller + `{RBX}` callee, 3 temps
+  // (`t_live`, `t_c`, `t_x`) are live across/at `SHL`. Because `SHL` folds
+  // `src2`, it must NOT inject an `RCX` clobber, letting `t_live` hold `RCX`
+  // with zero spills.
+  {
+    prism::TargetRegInfo tight_x64 = x64;
+    tight_x64.caller_saved = {kRcx, kRax};
+    tight_x64.callee_saved = {kRbx};
+
+    prism::IrBuilder b(0x8000'0000ULL);
+    const prism::IrTemp t_live = b.EmitReadGpr(9);  // idx 0 -> takes RCX (crosses SHL)
+    const prism::IrTemp t_c = b.EmitConst(3);       // idx 1 -> NOT elided (used in CALL_HELPER)
+    const prism::IrTemp t_x = b.EmitReadGpr(10);    // idx 2 -> takes RBX
+    const size_t shl_idx = b.NextInstIndex();       // idx 3
+    const prism::IrTemp t_sh = b.EmitAlu(prism::IrOp::SHL, t_x, t_c);
+    b.EmitWriteGpr(11, t_sh);                       // idx 4
+    b.EmitWriteGpr(12, t_live);                     // idx 5
+    b.EmitCallHelper(reinterpret_cast<void*>(&DummyHelper), {t_c}, /*has_ret=*/false);
+    b.EmitExitDirect(0, 0x8000'0008ULL, 2);
+
+    std::string err;
+    ASSERT_TRUE(prism::VerifyIr(b.Block(), &err)) << err;
+
+    std::vector<prism::FoldSlot> fold_slot(b.Block().insts.size(), prism::FoldSlot::NONE);
+    fold_slot[shl_idx] = prism::FoldSlot::SRC2;
+    const prism::RegAllocHints hints{.fold_slot = fold_slot};
+
+    const prism::RegAllocResult res = prism::AllocateRegisters(b.Block(), tight_x64, hints);
+    VerifyAllocationInvariants(b.Block(), tight_x64, res, &hints);
+
+    EXPECT_EQ(res.spill_bytes_needed, 0U);
+    EXPECT_FALSE(res.locations[t_live].is_spilled);
+    EXPECT_EQ(res.locations[t_live].reg, kRcx);
+    EXPECT_FALSE(res.locations[t_c].is_spilled);
+  }
+
+  // Part 2: When `t_c` is folded at `SHL` and used non-folded at `CALL_HELPER`,
+  // `SHL` must NOT attach a spurious `fixed_src2 = RCX` hint to `t_c` (so `t_c`
+  // takes `caller_saved[0] = RAX` instead of jumping to `RCX`).
+  {
+    prism::TargetRegInfo ordered_x64 = x64;
+    ordered_x64.caller_saved = {kRax, kRcx, kRdx};
+    ordered_x64.callee_saved = {kRbx};
+
+    prism::IrBuilder b(0x8000'0000ULL);
+    const prism::IrTemp t_c = b.EmitConst(3);     // idx 0 -> should take RAX, NOT RCX
+    const prism::IrTemp t_x = b.EmitReadGpr(10);  // idx 1 -> takes RCX
+    const size_t shl_idx = b.NextInstIndex();     // idx 2
+    const prism::IrTemp t_sh = b.EmitAlu(prism::IrOp::SHL, t_x, t_c);
+    b.EmitWriteGpr(11, t_sh);                     // idx 3
+    b.EmitCallHelper(reinterpret_cast<void*>(&DummyHelper), {t_c}, /*has_ret=*/false);
+    b.EmitExitDirect(0, 0x8000'0008ULL, 2);
+
+    std::vector<prism::FoldSlot> fold_slot(b.Block().insts.size(), prism::FoldSlot::NONE);
+    fold_slot[shl_idx] = prism::FoldSlot::SRC2;
+    const prism::RegAllocHints hints{.fold_slot = fold_slot};
+
+    const prism::RegAllocResult res = prism::AllocateRegisters(b.Block(), ordered_x64, hints);
+    VerifyAllocationInvariants(b.Block(), ordered_x64, res, &hints);
+
+    EXPECT_EQ(res.spill_bytes_needed, 0U);
+    EXPECT_FALSE(res.locations[t_c].is_spilled);
+    EXPECT_EQ(res.locations[t_c].reg, kRax);
+  }
+
+  // Part 3: Per-instruction folded immediate skips reading the folded slot
+  // without dropping self-operand non-folded reads (`ADD(t_c, t_c)` with
+  // `fold_slot == SRC2` MUST keep `t_c` live for `src1`), while a shared
+  // constant whose last real use precedes a later folded use ends early.
+  {
+    prism::IrBuilder b(0x8000'0000ULL);
+    const prism::IrTemp t_c = b.EmitConst(7);
+    const size_t add_idx = b.NextInstIndex();
+    const prism::IrTemp t_sum = b.EmitAlu(prism::IrOp::ADD, t_c, t_c);
+    b.EmitWriteGpr(10, t_sum);
+    b.EmitExitDirect(0, 0x8000'0004ULL, 1);
+
+    std::vector<prism::FoldSlot> fold_slot(b.Block().insts.size(), prism::FoldSlot::NONE);
+    fold_slot[add_idx] = prism::FoldSlot::SRC2;
+    const prism::RegAllocHints hints{.fold_slot = fold_slot};
+
+    const prism::RegAllocResult res = prism::AllocateRegisters(b.Block(), x64, hints);
+    VerifyAllocationInvariants(b.Block(), x64, res, &hints);
+
+    EXPECT_FALSE(res.locations[t_c].IsUnused());
+    EXPECT_FALSE(res.locations[t_c].is_spilled);
+    EXPECT_EQ(res.locations[t_sum].reg, res.locations[t_c].reg);
+  }
+
+  {
+    prism::TargetRegInfo one_reg_x64 = x64;
+    one_reg_x64.caller_saved = {kRax};
+    one_reg_x64.callee_saved = {};
+
+    prism::IrBuilder b(0x8000'0000ULL);
+    const prism::IrTemp t_c = b.EmitConst(7);     // idx 0
+    b.EmitWriteGpr(10, t_c);                      // idx 1: last non-folded use of `t_c`
+    const prism::IrTemp t_a = b.EmitReadGpr(11);  // idx 2: reuses `RAX` if `t_c` ended at 1
+    const size_t add_idx = b.NextInstIndex();     // idx 3: `t_c` folded into `src2`
+    const prism::IrTemp t_sum = b.EmitAlu(prism::IrOp::ADD, t_a, t_c);
+    b.EmitWriteGpr(12, t_sum);                    // idx 4
+    b.EmitExitDirect(0, 0x8000'0008ULL, 2);
+
+    std::vector<prism::FoldSlot> fold_slot(b.Block().insts.size(), prism::FoldSlot::NONE);
+    fold_slot[add_idx] = prism::FoldSlot::SRC2;
+    const prism::RegAllocHints hints{.fold_slot = fold_slot};
+
+    const prism::RegAllocResult res = prism::AllocateRegisters(b.Block(), one_reg_x64, hints);
+    VerifyAllocationInvariants(b.Block(), one_reg_x64, res, &hints);
+
+    EXPECT_EQ(res.spill_bytes_needed, 0U);
+    EXPECT_EQ(res.locations[t_c].reg, kRax);
+    EXPECT_EQ(res.locations[t_a].reg, kRax);
+    EXPECT_EQ(res.locations[t_sum].reg, kRax);
+  }
+}
+
+TEST(RegAllocTest, NonCallCrossingTempPrefersEvictingCallerSavedOverCalleeSaved) {
+  const prism::TargetRegInfo x64_base = prism::MakeX86_64TargetRegInfo();
+  const prism::TargetRegInfo arm64_base = prism::MakeArm64TargetRegInfo();
+
+  for (const prism::TargetRegInfo& base : {x64_base, arm64_base}) {
+    prism::TargetRegInfo target = base;
+    target.caller_saved = {base.caller_saved[0], base.caller_saved[1]};
+    target.callee_saved = {base.callee_saved[0]};
+
+    const prism::PhysReg kCaller0 = target.caller_saved[0];
+    const prism::PhysReg kCaller1 = target.caller_saved[1];
+    const prism::PhysReg kCallee0 = target.callee_saved[0];
+
+    // Part 1: Active set at idx 3 has:
+    //   - `t_call` (`callee_saved`, crosses call at idx 7, ends at idx 8)
+    //   - `t_c1` (`caller_saved`, ends at idx 5)
+    //   - `t_c2` (`caller_saved`, ends at idx 6)
+    // New short `!crosses_call` temp `t_short` (ends at idx 4) must evict the
+    // furthest-ending `caller_saved` victim (`t_c2`, end=6), preserving `t_call`
+    // unspilled in `callee_saved` even though `t_call` ends later (end=8).
+    {
+      prism::IrBuilder b(0x8000'0000ULL);
+      const prism::IrTemp t_call = b.EmitReadGpr(10);   // idx 0 -> callee0, ends @ 8
+      const prism::IrTemp t_c1 = b.EmitReadGpr(11);     // idx 1 -> caller0, ends @ 5
+      const prism::IrTemp t_c2 = b.EmitReadGpr(12);     // idx 2 -> caller1, ends @ 6
+      const prism::IrTemp t_short = b.EmitReadGpr(13);  // idx 3 -> evicts t_c2, ends @ 4
+      b.EmitWriteGpr(14, t_short);                      // idx 4
+      b.EmitWriteGpr(15, t_c1);                         // idx 5
+      b.EmitWriteGpr(16, t_c2);                         // idx 6
+      b.EmitCallHelper(reinterpret_cast<void*>(&DummyHelper), {}, /*has_ret=*/false);  // idx 7
+      b.EmitWriteGpr(17, t_call);                                                      // idx 8
+      b.EmitExitDirect(0, 0x8000'0010ULL, 4);
+
+      std::string err;
+      ASSERT_TRUE(prism::VerifyIr(b.Block(), &err)) << err;
+
+      const prism::RegAllocResult res = prism::AllocateRegisters(b.Block(), target);
+      VerifyAllocationInvariants(b.Block(), target, res);
+
+      EXPECT_FALSE(res.locations[t_call].is_spilled);
+      EXPECT_EQ(res.locations[t_call].reg, kCallee0);
+      EXPECT_FALSE(res.locations[t_c1].is_spilled);
+      EXPECT_EQ(res.locations[t_c1].reg, kCaller0);
+      EXPECT_TRUE(res.locations[t_c2].is_spilled);
+      EXPECT_FALSE(res.locations[t_short].is_spilled);
+      EXPECT_EQ(res.locations[t_short].reg, kCaller1);
+    }
+
+    // Part 2: Fallback when NO eligible `caller_saved` victim ends later than
+    // `t_short` (`t_c1`/`t_c2` end at 4/5 while `t_short` ends at 6 and
+    // `t_call` ends at 8): `FindEvictionVictim` falls back to evicting `t_call`
+    // so `t_short` receives `kCallee0` cleanly.
+    {
+      prism::IrBuilder b(0x8000'0000ULL);
+      const prism::IrTemp t_call = b.EmitReadGpr(10);   // idx 0 -> callee0, ends @ 8
+      const prism::IrTemp t_c1 = b.EmitReadGpr(11);     // idx 1 -> caller0, ends @ 4
+      const prism::IrTemp t_c2 = b.EmitReadGpr(12);     // idx 2 -> caller1, ends @ 5
+      const prism::IrTemp t_short = b.EmitReadGpr(13);  // idx 3 -> ends @ 6 (> 5, < 8)
+      b.EmitWriteGpr(14, t_c1);                         // idx 4
+      b.EmitWriteGpr(15, t_c2);                         // idx 5
+      b.EmitWriteGpr(16, t_short);                      // idx 6
+      b.EmitCallHelper(reinterpret_cast<void*>(&DummyHelper), {}, /*has_ret=*/false);  // idx 7
+      b.EmitWriteGpr(17, t_call);                                                      // idx 8
+      b.EmitExitDirect(0, 0x8000'0010ULL, 4);
+
+      const prism::RegAllocResult res = prism::AllocateRegisters(b.Block(), target);
+      VerifyAllocationInvariants(b.Block(), target, res);
+
+      EXPECT_TRUE(res.locations[t_call].is_spilled);
+      EXPECT_FALSE(res.locations[t_c1].is_spilled);
+      EXPECT_FALSE(res.locations[t_c2].is_spilled);
+      EXPECT_FALSE(res.locations[t_short].is_spilled);
+      EXPECT_EQ(res.locations[t_short].reg, kCallee0);
+    }
+  }
+}
+
+TEST(RegAllocTest, X86_64CommutativeOpsCoalesceDyingSrc2WhenSrc1FoldedOrLive) {
+  const prism::TargetRegInfo x64 = prism::MakeX86_64TargetRegInfo();
+  constexpr prism::PhysReg kRax = 0;
+  constexpr prism::PhysReg kRcx = 1;
+  constexpr prism::PhysReg kRdx = 2;
+  constexpr prism::PhysReg kRbx = 3;
+  constexpr prism::PhysReg kR15 = 15;
+
+  const prism::IrOp kCommutativeOps[] = {
+      prism::IrOp::ADD, prism::IrOp::MUL,   prism::IrOp::AND,   prism::IrOp::OR,
+      prism::IrOp::XOR, prism::IrOp::ADD_W, prism::IrOp::MUL_W, prism::IrOp::XNOR,
+  };
+  const prism::IrOp kNonCommutative2AddrOps[] = {
+      prism::IrOp::SUB,   prism::IrOp::SUB_W, prism::IrOp::MIN,
+      prism::IrOp::MIN_U, prism::IrOp::MAX,   prism::IrOp::MAX_U,
+  };
+
+  // Verify the exact 8 ops (and NOT `MIN*`/`MAX*`/`SUB*`) set `commutative_2addr`.
+  for (const prism::IrOp op : kCommutativeOps) {
+    EXPECT_TRUE(x64.op_constraints[static_cast<size_t>(op)].commutative_2addr)
+        << "expected commutative_2addr on " << prism::IrOpName(op);
+  }
+  for (const prism::IrOp op : kNonCommutative2AddrOps) {
+    EXPECT_FALSE(x64.op_constraints[static_cast<size_t>(op)].commutative_2addr)
+        << "unexpected commutative_2addr on " << prism::IrOpName(op);
+  }
+
+  // Case 1: `src1` remains live (`RCX`), `src2` dies (`RDX`), and `RAX` is free.
+  // All 8 commutative ops must coalesce `dst` into dying `src2` (`RDX`).
+  for (const prism::IrOp op : kCommutativeOps) {
+    prism::IrBuilder b(0x8000'0000ULL);
+    const prism::IrTemp t_free = b.EmitReadGpr(9);   // takes RAX, dies before `op`
+    const prism::IrTemp t_src1 = b.EmitReadGpr(10);  // takes RCX, stays live past `op`
+    const prism::IrTemp t_src2 = b.EmitReadGpr(11);  // takes RDX, dies at `op`
+    b.EmitWriteGpr(12, t_free);                      // frees RAX
+    const prism::IrTemp t_dst = b.EmitAlu(op, t_src1, t_src2);
+    b.EmitWriteGpr(13, t_dst);
+    b.EmitWriteGpr(14, t_src1);
+    b.EmitExitDirect(0, 0x8000'0008ULL, 2);
+
+    const prism::RegAllocResult res = prism::AllocateRegisters(b.Block(), x64);
+    VerifyAllocationInvariants(b.Block(), x64, res);
+    EXPECT_EQ(res.locations[t_src1].reg, kRcx);
+    EXPECT_EQ(res.locations[t_src2].reg, kRdx);
+    EXPECT_EQ(res.locations[t_dst].reg, kRdx) << "op " << prism::IrOpName(op);
+  }
+
+  // Case 2: Non-commutative 2-address ops (`SUB`, `SUB_W`, `MIN`, `MIN_U`,
+  // `MAX`, `MAX_U`) must NOT coalesce into dying `src2` (`RDX`); with `RAX`
+  // free and `src1` live in `RCX`, they must allocate `RAX`.
+  for (const prism::IrOp op : kNonCommutative2AddrOps) {
+    prism::IrBuilder b(0x8000'0000ULL);
+    const prism::IrTemp t_free = b.EmitReadGpr(9);   // takes RAX, dies before `op`
+    const prism::IrTemp t_src1 = b.EmitReadGpr(10);  // takes RCX, stays live past `op`
+    const prism::IrTemp t_src2 = b.EmitReadGpr(11);  // takes RDX, dies at `op`
+    b.EmitWriteGpr(12, t_free);                      // frees RAX
+    const prism::IrTemp t_dst = b.EmitAlu(op, t_src1, t_src2);
+    b.EmitWriteGpr(13, t_dst);
+    b.EmitWriteGpr(14, t_src1);
+    b.EmitExitDirect(0, 0x8000'0008ULL, 2);
+
+    const prism::RegAllocResult res = prism::AllocateRegisters(b.Block(), x64);
+    VerifyAllocationInvariants(b.Block(), x64, res);
+    EXPECT_EQ(res.locations[t_src2].reg, kRdx);
+    EXPECT_EQ(res.locations[t_dst].reg, kRax) << "op " << prism::IrOpName(op);
+  }
+
+  // Case 3: Folded `src1` (`fold_slot == SRC1`) coalesces into dying `src2`
+  // (`RDX`) even when `RAX` is free.
+  for (const prism::IrOp op : {prism::IrOp::ADD, prism::IrOp::AND, prism::IrOp::OR,
+                               prism::IrOp::XOR, prism::IrOp::ADD_W}) {
+    prism::IrBuilder b(0x8000'0000ULL);
+    const prism::IrTemp t_free = b.EmitReadGpr(9);   // takes RAX, dies before `op`
+    const prism::IrTemp t_hold = b.EmitReadGpr(10);  // takes RCX, stays live
+    const prism::IrTemp t_c = b.EmitConst(42);       // elided folded immediate
+    const prism::IrTemp t_src2 = b.EmitReadGpr(11);  // takes RDX, dies at `op`
+    b.EmitWriteGpr(12, t_free);                      // frees RAX
+    const size_t op_idx = b.NextInstIndex();
+    const prism::IrTemp t_dst = b.EmitAlu(op, t_c, t_src2);
+    b.EmitWriteGpr(13, t_dst);
+    b.EmitWriteGpr(14, t_hold);
+    b.EmitExitDirect(0, 0x8000'0008ULL, 2);
+
+    std::vector<uint8_t> elided(b.Block().temp_count, 0U);
+    elided[t_c] = 1U;
+    std::vector<prism::FoldSlot> fold_slot(b.Block().insts.size(), prism::FoldSlot::NONE);
+    fold_slot[op_idx] = prism::FoldSlot::SRC1;
+    const prism::RegAllocHints hints{.elided_temps = elided, .fold_slot = fold_slot};
+
+    const prism::RegAllocResult res = prism::AllocateRegisters(b.Block(), x64, hints);
+    VerifyAllocationInvariants(b.Block(), x64, res, &hints);
+    EXPECT_TRUE(res.locations[t_c].IsUnused());
+    EXPECT_EQ(res.locations[t_src2].reg, kRdx);
+    EXPECT_EQ(res.locations[t_dst].reg, kRdx) << "op " << prism::IrOpName(op);
+  }
+
+  // Case 4: Pool-legality fallback on a call-crossing commutative op.
+  // `t_src1` dies in caller-saved `RAX`, while `t_src2` dies in callee-saved
+  // `R15` (and callee-saved `RBX` is free). Because `t_dst` crosses a later
+  // `CALL_HELPER`, `try_tie_operand` must reject caller-saved `t_src1` and
+  // coalesce `t_dst` into callee-saved `t_src2` (`R15`) instead of taking `RBX`.
+  {
+    prism::IrBuilder b(0x8000'0000ULL);
+    const prism::IrTemp t_hold_rbx = b.EmitReadGpr(8);  // crosses call #1 -> RBX, dies before ADD
+    const prism::IrTemp t_src2 = b.EmitReadGpr(10);     // crosses call #1 -> R15, dies at ADD
+    b.EmitCallHelper(reinterpret_cast<void*>(&DummyHelper), {}, /*has_ret=*/false);
+    b.EmitWriteGpr(11, t_hold_rbx);                     // frees RBX before ADD
+    const prism::IrTemp t_src1 = b.EmitReadGpr(9);      // !crosses_call -> RAX, dies at ADD
+    const prism::IrTemp t_dst = b.EmitAlu(prism::IrOp::ADD, t_src1, t_src2);
+    b.EmitCallHelper(reinterpret_cast<void*>(&DummyHelper), {}, /*has_ret=*/false);
+    b.EmitWriteGpr(12, t_dst);
+    b.EmitExitDirect(0, 0x8000'0010ULL, 3);
+
+    const prism::RegAllocResult res = prism::AllocateRegisters(b.Block(), x64);
+    VerifyAllocationInvariants(b.Block(), x64, res);
+    EXPECT_EQ(res.locations[t_hold_rbx].reg, kRbx);
+    EXPECT_EQ(res.locations[t_src1].reg, kRax);
+    EXPECT_EQ(res.locations[t_src2].reg, kR15);
+    EXPECT_FALSE(res.locations[t_dst].is_spilled);
+    EXPECT_EQ(res.locations[t_dst].reg, kR15);
   }
 }
 

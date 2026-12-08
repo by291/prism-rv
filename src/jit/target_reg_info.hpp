@@ -56,6 +56,10 @@ struct OpRegConstraint {
   // Prefer allocating `inst.dst` to a dying `inst.src1`'s register (x86_64 2-address ops).
   bool tie_dst_to_src1 = false;
 
+  // True when a 2-address `tie_dst_to_src1` op can also coalesce `inst.dst`
+  // into a dying `inst.src2` register without extra moves (symmetric lowering).
+  bool commutative_2addr = false;
+
   // Forbid `inst.dst` from reusing any dying source operand's register at this instruction.
   bool early_clobber_dst = false;
 };
@@ -131,6 +135,14 @@ inline TargetRegInfo MakeX86_64TargetRegInfo() {
         IrOp::SUB_W, IrOp::MUL_W, IrOp::ANDN, IrOp::ORN, IrOp::XNOR, IrOp::MIN, IrOp::MIN_U,
         IrOp::MAX, IrOp::MAX_U, IrOp::CZERO_EQZ, IrOp::CZERO_NEZ}) {
     ops[static_cast<size_t>(op)].tie_dst_to_src1 = true;
+  }
+
+  // Exact subset of x86_64 2-address ops whose lowering swaps operands to emit
+  // a single `op d, a1` when `d == a2` (`MIN*`/`MAX*` are intentionally excluded
+  // because `x86_64_lower.cpp` stages `d == a2` through scratch `r10` instead).
+  for (IrOp op : {IrOp::ADD, IrOp::MUL, IrOp::AND, IrOp::OR, IrOp::XOR, IrOp::ADD_W, IrOp::MUL_W,
+                  IrOp::XNOR}) {
+    ops[static_cast<size_t>(op)].commutative_2addr = true;
   }
 
   // Variable shifts and rotates require count in `CL` (`RCX`); `RegAlloc` skips

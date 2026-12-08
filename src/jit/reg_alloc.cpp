@@ -4,9 +4,15 @@
 //
 // Implements Poletto & Sarkar linear-scan register allocation with:
 //   - Dead-destination omission (`read_count == 0` -> `TempLocation::IsUnused()`).
+//   - Folding & fusion-aware liveness via `RegAllocHints` and
+//     `ForEachEffectiveUse` (skipping elided `SHL`, extending fused `f.scaled`
+//     to `i + 1`, skipping per-instruction folded immediate reads & spurious
+//     shift-count `RCX` clobbers).
 //   - Half-open `[start, end)` expiration with `early_clobber_dst` protection.
-//   - Per-op `clobber_mask` exclusion and `fixed_dst` / `tie_dst_to_src1` /
-//     `fixed_src*` preferred-register hints.
+//   - Per-op `clobber_mask` exclusion and `fixed_dst` / `tie_dst_to_src1` (with
+//     `commutative_2addr` fallback to dying `src2`) / `fixed_src*` hints.
+//   - Two-tier caller-saved-first victim selection for `!crosses_call` temps
+//     to protect scarce callee-saved registers while keeping farthest-end order.
 //   - Hot (`CALL_HELPER`) vs cold (`GUEST_LOAD`/`GUEST_STORE`) call-site
 //     separation with exact per-instruction `mem_slow_live_caller_masks`.
 // =============================================================================
@@ -50,7 +56,7 @@ constexpr bool IsRegForbidden(uint64_t forbidden_mask, PhysReg reg) noexcept {
 // Computes live intervals, hot call crossings, cold memory-slow sites, per-op
 // clobber exclusions, and fixed-register hints for all non-elided live temps.
 void BuildLiveIntervals(const IrBlock& block, const TargetRegInfo& target,
-                        const std::vector<uint8_t>* elided_temps, RegAllocScratch& s) {
+                        const RegAllocHints& hints, RegAllocScratch& s) {
   s.intervals.clear();
   s.call_sites.clear();
   s.mem_slow_sites.clear();
@@ -66,12 +72,18 @@ void BuildLiveIntervals(const IrBlock& block, const TargetRegInfo& target,
   s.temp_pref_hint.assign(block.temp_count, kNoPhysReg);
   s.temp_to_interval.assign(block.temp_count, kNoIntervalIdx);
 
-  auto is_elided = [&](IrTemp temp) noexcept -> bool {
-    return elided_temps != nullptr && temp < elided_temps->size() && (*elided_temps)[temp] != 0U;
+  auto is_elided_temp = [&](IrTemp temp) noexcept -> bool {
+    return temp < hints.elided_temps.size() && hints.elided_temps[temp] != 0U;
+  };
+  auto is_elided_shl = [&](size_t idx) noexcept -> bool {
+    return idx < hints.elided_shl.size() && hints.elided_shl[idx] != 0U;
+  };
+  auto has_shifted_add = [&](size_t idx) noexcept -> bool {
+    return idx < hints.shifted_add.size() && hints.shifted_add[idx].shift != 0U;
   };
 
   auto touch = [&](IrTemp temp, size_t idx) noexcept {
-    if (temp == kInvalidTemp || temp >= block.temp_count || is_elided(temp)) {
+    if (temp == kInvalidTemp || temp >= block.temp_count || is_elided_temp(temp)) {
       return;
     }
 
@@ -96,6 +108,15 @@ void BuildLiveIntervals(const IrBlock& block, const TargetRegInfo& target,
   // sites, and fixed-register preference hints in one linear scan over `block`.
   const size_t inst_count = block.insts.size();
   for (size_t i = 0; i < inst_count; ++i) {
+    // An elided `SHL(x, 1..3)` fused into `shifted_add[i + 1]` emits zero
+    // machine instructions: skip it completely so its phantom destination
+    // (`shl.dst`) stays `TempLocation::IsUnused()`, `x` (`f.scaled`) is
+    // extended to `i + 1` via `ForEachEffectiveUse`, and no `RCX` clobber or
+    // `fixed_src2` hint is recorded.
+    if (is_elided_shl(i)) {
+      continue;
+    }
+
     const IrInst& inst = block.insts[i];
     const OpRegConstraint& constraint = target.op_constraints[static_cast<size_t>(inst.op)];
 
@@ -110,31 +131,40 @@ void BuildLiveIntervals(const IrBlock& block, const TargetRegInfo& target,
       }
     }
 
-    // Immediate shifts whose shift-count temp (`src2`) is elided do not need
-    // `RCX` on x86_64, so skip recording a shift-count clobber for them.
+    const FoldSlot fold = (i < hints.fold_slot.size()) ? hints.fold_slot[i] : FoldSlot::NONE;
+
+    // Immediate shifts whose shift count (`src2`) is folded at this instruction
+    // (`fold == FoldSlot::SRC2`) or globally elided emit an immediate shift
+    // without touching `CL`/`RCX` on x86_64, so skip recording a clobber even
+    // when a shared constant is still materialized for another instruction.
     const bool skip_shift_clobber =
-        IsShiftOp(inst.op) && inst.src2 != kInvalidTemp && is_elided(inst.src2);
+        IsShiftOp(inst.op) &&
+        (fold == FoldSlot::SRC2 || (inst.src2 != kInvalidTemp && is_elided_temp(inst.src2)));
     if (constraint.clobber_mask != 0ULL && !skip_shift_clobber) {
       s.clobber_sites.push_back(ClobberSite{i, constraint.clobber_mask});
     }
 
-    ForEachIrUse(inst, [&](IrTemp src) {
-      if (src != kInvalidTemp && src < block.temp_count && !is_elided(src)) {
+    ForEachEffectiveUse(inst, i, hints, [&](IrTemp src) {
+      if (src < block.temp_count) {
         ++s.read_counts[src];
         touch(src, i);
       }
     });
 
-    if (inst.dst != kInvalidTemp && inst.dst < block.temp_count && !is_elided(inst.dst)) {
+    if (inst.dst != kInvalidTemp && inst.dst < block.temp_count && !is_elided_temp(inst.dst)) {
       touch(inst.dst, i);
       record_pref(inst.dst, constraint.fixed_dst);
     }
 
-    if (constraint.fixed_src1 != kNoPhysReg) {
-      record_pref(inst.src1, constraint.fixed_src1);
-    }
-    if (constraint.fixed_src2 != kNoPhysReg && !skip_shift_clobber) {
-      record_pref(inst.src2, constraint.fixed_src2);
+    if (!has_shifted_add(i)) {
+      if (constraint.fixed_src1 != kNoPhysReg && fold != FoldSlot::SRC1 &&
+          inst.src1 != kInvalidTemp && !is_elided_temp(inst.src1)) {
+        record_pref(inst.src1, constraint.fixed_src1);
+      }
+      if (constraint.fixed_src2 != kNoPhysReg && !skip_shift_clobber && fold != FoldSlot::SRC2 &&
+          inst.src2 != kInvalidTemp && !is_elided_temp(inst.src2)) {
+        record_pref(inst.src2, constraint.fixed_src2);
+      }
     }
   }
 
@@ -269,7 +299,8 @@ class LinearScanState {
 
   void SpillOrEvict(const LiveInterval& current, uint64_t effective_forbidden, size_t current_idx,
                     std::vector<IntervalAssignment>& assignments) {
-    const auto victim_it = FindEvictionVictim(current.crosses_call, effective_forbidden);
+    const auto victim_it =
+        FindEvictionVictim(current.crosses_call, effective_forbidden, current.end);
     if (victim_it == active_.end() || victim_it->end <= current.end) {
       assignments[current_idx] = IntervalAssignment{.is_spilled = true};
       return;
@@ -385,18 +416,46 @@ class LinearScanState {
   }
 
   std::vector<ActiveEntry>::iterator FindEvictionVictim(bool require_callee_pool,
-                                                        uint64_t forbidden_mask) {
+                                                        uint64_t forbidden_mask,
+                                                        size_t current_end) {
+    if (require_callee_pool) {
+      for (auto it = active_.end(); it != active_.begin();) {
+        --it;
+        if (it->end <= current_end) {
+          break;
+        }
+        if (!it->is_callee_pool || IsRegForbidden(forbidden_mask, it->reg)) {
+          continue;
+        }
+        return it;
+      }
+      return active_.end();
+    }
+
+    // Two-tier pool preference for `!crosses_call` temporaries: prefer the
+    // furthest-ending eligible `caller_saved` victim (`end > current_end`) so
+    // short non-call-crossing temps do not evict call-crossing temps out of
+    // scarce `callee_saved` registers (e.g., only 2 on SysV x86_64). Only if
+    // no eligible `caller_saved` victim ends strictly later, fall back to the
+    // furthest-ending eligible `callee_saved` victim. Strict farthest-end
+    // ordering is preserved inside each tier.
+    auto callee_fallback = active_.end();
     for (auto it = active_.end(); it != active_.begin();) {
       --it;
-      if (require_callee_pool && !it->is_callee_pool) {
-        continue;
+      if (it->end <= current_end) {
+        break;
       }
       if (IsRegForbidden(forbidden_mask, it->reg)) {
         continue;
       }
-      return it;
+      if (!it->is_callee_pool) {
+        return it;
+      }
+      if (callee_fallback == active_.end()) {
+        callee_fallback = it;
+      }
     }
-    return active_.end();
+    return callee_fallback;
   }
 
   const TargetRegInfo& target_;
@@ -451,14 +510,14 @@ uint32_t AssignSpillSlots(const std::vector<LiveInterval>& intervals,
 }  // namespace
 
 void AllocateRegisters(const IrBlock& block, const TargetRegInfo& target,
-                       const std::vector<uint8_t>* elided_temps, RegAllocScratch& scratch,
+                       const RegAllocHints& hints, RegAllocScratch& scratch,
                        RegAllocResult& out_result) {
   out_result.locations.assign(block.temp_count, TempLocation{});
   out_result.spill_bytes_needed = 0U;
   out_result.mem_slow_live_caller_masks.clear();
   out_result.max_mem_slow_save_bytes = 0U;
 
-  BuildLiveIntervals(block, target, elided_temps, scratch);
+  BuildLiveIntervals(block, target, hints, scratch);
   const std::vector<LiveInterval>& intervals = scratch.intervals;
   if (intervals.empty()) {
     return;
@@ -476,14 +535,17 @@ void AllocateRegisters(const IrBlock& block, const TargetRegInfo& target,
     PhysReg secondary_preferred = kNoPhysReg;
 
     // Apply definition-site `early_clobber_dst` and 2-address `tie_dst_to_src1`
-    // rules using the already-assigned registers of `inst`'s dying sources.
+    // (plus `commutative_2addr` fallback to dying `src2`) rules using the
+    // already-assigned registers of `inst`'s effective dying sources.
     if (iv.start < block.insts.size()) {
       const IrInst& def_inst = block.insts[iv.start];
       if (def_inst.dst == iv.temp) {
         const OpRegConstraint& constraint = target.op_constraints[static_cast<size_t>(def_inst.op)];
+        const bool is_shifted_add =
+            iv.start < hints.shifted_add.size() && hints.shifted_add[iv.start].shift != 0U;
 
         if (constraint.early_clobber_dst) {
-          ForEachIrUse(def_inst, [&](IrTemp src) {
+          ForEachEffectiveUse(def_inst, iv.start, hints, [&](IrTemp src) {
             if (src < scratch.temp_to_interval.size()) {
               const size_t src_iv_idx = scratch.temp_to_interval[src];
               if (src_iv_idx < i && !scratch.assignments[src_iv_idx].is_spilled) {
@@ -491,18 +553,47 @@ void AllocateRegisters(const IrBlock& block, const TargetRegInfo& target,
               }
             }
           });
-        } else if (constraint.tie_dst_to_src1 && def_inst.src1 != kInvalidTemp &&
-                   def_inst.src1 < scratch.temp_to_interval.size()) {
-          const size_t src1_iv_idx = scratch.temp_to_interval[def_inst.src1];
-          if (src1_iv_idx < i && intervals[src1_iv_idx].end == iv.start &&
-              !scratch.assignments[src1_iv_idx].is_spilled) {
-            const PhysReg candidate = scratch.assignments[src1_iv_idx].reg;
-            if (!IsRegForbidden(effective_forbidden, candidate)) {
-              if (effective_preferred == kNoPhysReg) {
-                effective_preferred = candidate;
-              } else if (candidate != effective_preferred) {
-                secondary_preferred = candidate;
-              }
+        } else if (constraint.tie_dst_to_src1 && !is_shifted_add) {
+          const FoldSlot fold =
+              (iv.start < hints.fold_slot.size()) ? hints.fold_slot[iv.start] : FoldSlot::NONE;
+
+          // Returns a dying operand's physical register iff it is legal for
+          // `iv` (non-spilled, not forbidden, and in the callee-saved pool
+          // when `iv.crosses_call` is true). Checking pool legality here lets
+          // a call-crossing commutative op fall back cleanly from an
+          // ineligible caller-saved dying `src1` to a legal callee-saved `src2`.
+          auto try_tie_operand = [&](IrTemp cand) noexcept -> PhysReg {
+            if (cand == kInvalidTemp || cand >= scratch.temp_to_interval.size()) {
+              return kNoPhysReg;
+            }
+            const size_t cand_iv_idx = scratch.temp_to_interval[cand];
+            if (cand_iv_idx >= i || intervals[cand_iv_idx].end != iv.start) {
+              return kNoPhysReg;
+            }
+            const IntervalAssignment& cand_asgn = scratch.assignments[cand_iv_idx];
+            if (cand_asgn.is_spilled || cand_asgn.reg == kNoPhysReg ||
+                IsRegForbidden(effective_forbidden, cand_asgn.reg)) {
+              return kNoPhysReg;
+            }
+            if (iv.crosses_call && !cand_asgn.is_callee_pool) {
+              return kNoPhysReg;
+            }
+            return cand_asgn.reg;
+          };
+
+          PhysReg tie_hint = kNoPhysReg;
+          if (fold != FoldSlot::SRC1) {
+            tie_hint = try_tie_operand(def_inst.src1);
+          }
+          if (tie_hint == kNoPhysReg && constraint.commutative_2addr && fold != FoldSlot::SRC2) {
+            tie_hint = try_tie_operand(def_inst.src2);
+          }
+
+          if (tie_hint != kNoPhysReg) {
+            if (effective_preferred == kNoPhysReg) {
+              effective_preferred = tie_hint;
+            } else if (tie_hint != effective_preferred) {
+              secondary_preferred = tie_hint;
             }
           }
         }
@@ -573,6 +664,24 @@ void AllocateRegisters(const IrBlock& block, const TargetRegInfo& target,
       out_result.max_mem_slow_save_bytes = (raw_save_bytes + 15U) & ~15U;
     }
   }
+}
+
+RegAllocResult AllocateRegisters(const IrBlock& block, const TargetRegInfo& target,
+                                 const RegAllocHints& hints) {
+  RegAllocScratch scratch{};
+  RegAllocResult result{};
+  AllocateRegisters(block, target, hints, scratch, result);
+  return result;
+}
+
+void AllocateRegisters(const IrBlock& block, const TargetRegInfo& target,
+                       const std::vector<uint8_t>* elided_temps, RegAllocScratch& scratch,
+                       RegAllocResult& out_result) {
+  RegAllocHints hints{};
+  if (elided_temps != nullptr) {
+    hints.elided_temps = *elided_temps;
+  }
+  AllocateRegisters(block, target, hints, scratch, out_result);
 }
 
 RegAllocResult AllocateRegisters(const IrBlock& block, const TargetRegInfo& target,

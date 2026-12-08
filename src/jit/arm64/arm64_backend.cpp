@@ -84,8 +84,8 @@ Result<PreparedTb> Arm64Backend::CompileToBuffer(const IrBlock& block) {
   // into reusable per-backend scratch buffers.
   CompileScratch& s = *scratch_;
   AnalyzeArm64Folding(block, s.folding);
-  AllocateRegisters(block, s.target_reg_info, &s.folding.elided_temps, s.regalloc_scratch,
-                    s.regalloc_result);
+  AllocateRegisters(block, s.target_reg_info, RegAllocHints::FromFoldingPlan(s.folding),
+                    s.regalloc_scratch, s.regalloc_result);
 
   // Compute the combined 16-byte-aligned stack frame size covering both regular
   // spill slots `[sp, #0..#spill-8]` and out-of-line `MemSlowStub` live
