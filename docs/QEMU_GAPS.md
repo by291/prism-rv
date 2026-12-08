@@ -33,11 +33,12 @@ Living gap tracker comparing `prism-rv` against `qemu-system-riscv64` across per
 
 ## 2. ISA & Architectural Gaps
 
-- [x] **MMU modes beyond Sv39 (`Sv48` / `Sv57`):** 4-level `Sv48` (512 GiB superpages) and 5-level `Sv57` (256 TiB superpages) virtual memory with canonical VA checks, hardware `A`/`D` updates, `satp.MODE` WARL support, and FDT `mmu-type = "riscv,sv57"`. (`Svpbmt` / `Svnapot` remain open.)
+- [x] **MMU modes & extensions beyond Sv39 (`Sv48` / `Sv57` / `Svpbmt` / `Svnapot`):** 4-level `Sv48` (512 GiB superpages) and 5-level `Sv57` (256 TiB superpages) virtual memory with canonical VA checks, hardware `A`/`D` updates, `satp.MODE` WARL support, `Svpbmt` (`menvcfg.PBMTE` + leaf `PTE[62:61]`), `Svnapot` (64 KiB contiguous level-0 leaf `PTE[63]` + 16-slot `sfence.vma` invalidation), and FDT `mmu-type = "riscv,sv57"`.
+- [x] **Hardware Physical Memory Protection (PMP):** 16-region RV64 PMP enforcement (`pmpcfg0`/`pmpcfg2`, `pmpaddr0..15`, `OFF`/`TOR`/`NA4`/`NAPOT`, `L`-bit locking, `R=0 && W=1` WARL legalization, QEMU 0-rule passthrough with strict default-deny once active) with `TlbBank::MACHINE` isolation, zero-overhead 4 KiB page-uniformity `SoftTlb` gating, sub-page data & executable PMP slow-path fallback, and implicit PTE read/write PMP validation.
 - [x] **Bit-manipulation extensions:** `Zba` / `Zbb` / `Zbc` / `Zbs` (all 43 ratified RV64 instructions, `B` shorthand / `misa.B`, and native ARM64 / `x86_64` lowering with shifted-add fusion, hardware `pmull`/`pclmulqdq`/`bmi1`/`lzcnt`/`popcnt` probing, and inline fallbacks).
-- [x] **Conditional & Cache-Block extensions (`Zicond` / `Zicboz` / `Zicbom`):** `czero.eqz`/`czero.nez` (native ARM64 `cmp+csel` & `x86_64` `test+cmov`), `cbo.zero` (64B cache block, `TbSpecFlags` Bit 6 specialization, inline SoftTLB fast path with 4× `stp xzr, xzr` / 4× `movups xmm0` + `MemSlowStub` fallback), `cbo.clean`/`flush`/`inval`, `menvcfg`/`senvcfg` `CBZE`/`CBCFE`/`CBIE` privilege gating, and FDT 64B block-size properties (default `--isa rv64gc_zba_zbb_zbc_zbs_zicond_zicboz_zicbom_zicntr_sstc`).
-- [ ] **Vector & Crypto extensions:** `RVV 1.0` (`V`), scalar crypto (`Zkn*` / `Zks*`), `Svpbmt` / `Svnapot`.
-- [ ] **PMP & Debug Triggers:** Hardware PMP enforcement (`pmpcfg*`/`pmpaddr*` currently minimal stubs) and Sdtrig hardware watchpoints/triggers.
+- [x] **Conditional & Cache-Block extensions (`Zicond` / `Zicboz` / `Zicbom`):** `czero.eqz`/`czero.nez` (native ARM64 `cmp+csel` & `x86_64` `test+cmov`), `cbo.zero` (64B cache block, `TbSpecFlags` Bit 6 specialization, inline SoftTLB fast path with 4× `stp xzr, xzr` / 4× `movups xmm0` + `MemSlowStub` fallback), `cbo.clean`/`flush`/`inval`, `menvcfg`/`senvcfg` `CBZE`/`CBCFE`/`CBIE` privilege gating, and FDT 64B block-size properties (default `--isa rv64gc_zba_zbb_zbc_zbs_zicond_zicboz_zicbom_zicntr_sstc_svnapot_svpbmt`).
+- [ ] **Vector & Crypto extensions:** `RVV 1.0` (`V`), scalar crypto (`Zkn*` / `Zks*`).
+- [ ] **Debug Triggers (`Sdtrig`):** Hardware watchpoints and breakpoints (`tselect`/`tdata1..3` currently zero-trigger stubs).
 - [ ] **Privileged / Hypervisor extensions:** `H` extension (virtualization), full `HPM` performance counters (`mhpmcounter*`).
 
 ---
