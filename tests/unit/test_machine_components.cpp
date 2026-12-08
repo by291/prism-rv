@@ -695,6 +695,85 @@ TEST(MachineComponentsTest, ExecutionEngineIrAndJitStepAndBreakpoints) {
   }
 }
 
+TEST(MachineComponentsTest, IrInterpRunSliceHonorsSliceBudget) {
+  const prism::IsaConfig isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+  const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
+
+  prism::VirtBoardConfig bcfg{};
+  bcfg.ram_mb = 4;
+  bcfg.num_harts = 1U;
+  bcfg.isa = isa;
+  auto board_res = prism::VirtBoard::Create(bcfg);
+  ASSERT_TRUE(board_res.IsOk()) << board_res.GetStatus().Message();
+  prism::VirtBoard& board = *board_res.Value();
+
+  // Place a 10-instruction linear RV64 sequence in DRAM:
+  //   9x `addi x10, x10, 1` (`0x00150513`) followed by `jal x0, 0` (`0x0000006f`)
+  // so an unlimited single-TB run terminates cleanly after all 10 instructions.
+  constexpr uint32_t kAddiX10One = 0x00150513U;
+  constexpr uint32_t kJalSelf = 0x0000006fU;
+  const std::array<uint32_t, 10> insns = {
+      kAddiX10One, kAddiX10One, kAddiX10One, kAddiX10One, kAddiX10One,
+      kAddiX10One, kAddiX10One, kAddiX10One, kAddiX10One, kJalSelf,
+  };
+  uint8_t* dram = board.Bus().DramHostPtr(prism::virt_map::kDramBase, sizeof(insns));
+  ASSERT_NE(dram, nullptr);
+  std::memcpy(dram, insns.data(), sizeof(insns));
+
+  prism::HartContext hart(0U, isa, helpers, board.Bus(), nullptr, /*smp_mode=*/false);
+  hart.cpu.pc = prism::virt_map::kDramBase;
+  hart.cpu.priv = prism::PrivMode::MACHINE;
+  hart.cpu.tlb_ptr = hart.tlb.Data();
+  hart.cpu.machine_ptr = &hart.env;
+  hart.env.csrs = &hart.csrs;
+  hart.env.mmu = &hart.mmu;
+  hart.env.tlb = &hart.tlb;
+  hart.env.bus = &board.Bus();
+  hart.env.stats = &hart.stats;
+
+  prism::ExecutionOptions opts{};
+  hart.engine = prism::CreateIrInterpExecutionEngine(opts);
+
+  // 1. Bounded `slice_budget = 2` clamps single-block translation to exact 2 insns.
+  auto slice1 = hart.engine->RunSlice(hart, /*slice_budget=*/2ULL, nullptr);
+  ASSERT_TRUE(slice1.IsOk()) << slice1.GetStatus().Message();
+  EXPECT_EQ(slice1.Value().max_expected_insns, 2U);
+  EXPECT_EQ(hart.cpu.instret, 2ULL);
+  EXPECT_EQ(hart.cpu.gpr[10], 2ULL);
+  EXPECT_EQ(hart.cpu.pc, prism::virt_map::kDramBase + 8ULL);
+
+  // 2. Armed `Sdtrig` `execute=1` trigger on the same 4 KiB page overrides a
+  //    larger `slice_budget` down to 1 instruction per slice.
+  ASSERT_TRUE(hart.csrs.WriteWithEffects(prism::csr::kTselect, hart.cpu, 0ULL).ok);
+  const uint64_t exec_mctrl =
+      prism::csr::kMcontrol6Type | prism::csr::kMcontrol6M | prism::csr::kMcontrol6Execute;
+  ASSERT_TRUE(hart.csrs.WriteWithEffects(prism::csr::kTdata1, hart.cpu, exec_mctrl).ok);
+  ASSERT_TRUE(
+      hart.csrs
+          .WriteWithEffects(prism::csr::kTdata2, hart.cpu, prism::virt_map::kDramBase + 0x100ULL)
+          .ok);
+  ASSERT_TRUE(hart.csrs.HasExecTriggerOnPage(hart.cpu.pc, hart.cpu.priv));
+
+  auto slice2 = hart.engine->RunSlice(hart, /*slice_budget=*/4ULL, nullptr);
+  ASSERT_TRUE(slice2.IsOk()) << slice2.GetStatus().Message();
+  EXPECT_EQ(slice2.Value().max_expected_insns, 1U);
+  EXPECT_EQ(hart.cpu.instret, 3ULL);
+  EXPECT_EQ(hart.cpu.gpr[10], 3ULL);
+  EXPECT_EQ(hart.cpu.pc, prism::virt_map::kDramBase + 12ULL);
+
+  // Disarm the execute trigger and retire the remaining 7 instructions cleanly
+  // with `slice_budget = 0` (unlimited, up to `MaxTbInsns()`).
+  ASSERT_TRUE(hart.csrs.WriteWithEffects(prism::csr::kTdata1, hart.cpu, 0ULL).ok);
+  ASSERT_FALSE(hart.csrs.HasExecTriggerOnPage(hart.cpu.pc, hart.cpu.priv));
+
+  auto slice3 = hart.engine->RunSlice(hart, /*slice_budget=*/0ULL, nullptr);
+  ASSERT_TRUE(slice3.IsOk()) << slice3.GetStatus().Message();
+  EXPECT_EQ(slice3.Value().max_expected_insns, hart.translator.MaxTbInsns());
+  EXPECT_EQ(hart.cpu.instret, 10ULL);
+  EXPECT_EQ(hart.cpu.gpr[10], 9ULL);
+  EXPECT_EQ(hart.cpu.pc, prism::virt_map::kDramBase + 36ULL);
+}
+
 TEST(MachineComponentsTest, VirtBoardMultiSlotVirtioRegistryAndResetDevices) {
   class DummyRngBackend final : public prism::VirtioDeviceBackend {
    public:
