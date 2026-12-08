@@ -10,6 +10,7 @@
 #include <memory>
 #include <vector>
 
+#include "common/rv64_asm.hpp"
 #include "core/cpu_state.hpp"
 #include "core/csr.hpp"
 #include "core/isa_config.hpp"
@@ -36,6 +37,8 @@
 #include "mmu/soft_tlb.hpp"
 
 namespace {
+
+using namespace prism::test_asm;
 
 using prism::AccessType;
 using prism::Addr;
@@ -90,66 +93,6 @@ constexpr uint64_t MakePte(uint64_t paddr, uint64_t flags) noexcept {
 constexpr uint64_t MakeSv39Satp(uint64_t root_pt_paddr, uint16_t asid = 0) noexcept {
   return (prism::csr::kSatpModeSv39 << prism::csr::kSatpModeShift) |
          (static_cast<uint64_t>(asid) << 44) | (root_pt_paddr >> 12);
-}
-
-constexpr uint32_t EncodeR(uint32_t funct7, RegIdx rs2, RegIdx rs1, uint32_t funct3, RegIdx rd,
-                           uint32_t opcode) {
-  return ((funct7 & 0x7FU) << 25) | (uint32_t{rs2 & 0x1FU} << 20) | (uint32_t{rs1 & 0x1FU} << 15) |
-         ((funct3 & 0x7U) << 12) | (uint32_t{rd & 0x1FU} << 7) | (opcode & 0x7FU);
-}
-
-constexpr uint32_t EncodeI(int32_t imm12, RegIdx rs1, uint32_t funct3, RegIdx rd, uint32_t opcode) {
-  return ((static_cast<uint32_t>(imm12) & 0xFFFU) << 20) | (uint32_t{rs1 & 0x1FU} << 15) |
-         ((funct3 & 0x7U) << 12) | (uint32_t{rd & 0x1FU} << 7) | (opcode & 0x7FU);
-}
-
-constexpr uint32_t EncodeS(int32_t imm12, RegIdx rs2, RegIdx rs1, uint32_t funct3,
-                           uint32_t opcode) {
-  const uint32_t u = static_cast<uint32_t>(imm12);
-  return (((u >> 5) & 0x7FU) << 25) | (uint32_t{rs2 & 0x1FU} << 20) |
-         (uint32_t{rs1 & 0x1FU} << 15) | ((funct3 & 0x7U) << 12) | ((u & 0x1FU) << 7) |
-         (opcode & 0x7FU);
-}
-
-constexpr uint32_t EncodeB(int32_t imm13, RegIdx rs2, RegIdx rs1, uint32_t funct3,
-                           uint32_t opcode) {
-  const uint32_t u = static_cast<uint32_t>(imm13);
-  return (((u >> 12) & 1U) << 31) | (((u >> 5) & 0x3FU) << 25) | (uint32_t{rs2 & 0x1FU} << 20) |
-         (uint32_t{rs1 & 0x1FU} << 15) | ((funct3 & 0x7U) << 12) | (((u >> 1) & 0xFU) << 8) |
-         (((u >> 11) & 1U) << 7) | (opcode & 0x7FU);
-}
-
-constexpr uint32_t EncodeJ(int32_t imm21, RegIdx rd, uint32_t opcode) {
-  const uint32_t u = static_cast<uint32_t>(imm21);
-  return (((u >> 20) & 1U) << 31) | (((u >> 1) & 0x3FFU) << 21) | (((u >> 11) & 1U) << 20) |
-         (((u >> 12) & 0xFFU) << 12) | (uint32_t{rd & 0x1FU} << 7) | (opcode & 0x7FU);
-}
-
-constexpr uint32_t EncodeU(int32_t imm20_shifted, RegIdx rd, uint32_t opcode) {
-  return (static_cast<uint32_t>(imm20_shifted) & 0xFFFFF000U) | (uint32_t{rd & 0x1FU} << 7) |
-         (opcode & 0x7FU);
-}
-
-constexpr uint32_t EncodeEbreak() {
-  return 0x00100073U;
-}
-
-constexpr uint16_t EncodeCAddi(RegIdx rd, int imm6) {
-  const uint32_t u = static_cast<uint32_t>(imm6);
-  return static_cast<uint16_t>((0b000U << 13) | (((u >> 5) & 1U) << 12) |
-                               ((uint32_t{rd} & 0x1FU) << 7) | ((u & 0x1FU) << 2) | 0b01U);
-}
-
-constexpr uint32_t EncodeSfenceVma(RegIdx rs1, RegIdx rs2) {
-  return EncodeR(0x09U, rs2, rs1, 0U, 0, 0x73U);
-}
-
-constexpr uint32_t EncodeFenceI() {
-  return EncodeI(0, 0, 1U, 0, 0x0FU);
-}
-
-constexpr uint32_t EncodeEcall() {
-  return 0x00000073U;
 }
 
 void PushU16(std::vector<uint8_t>& out, uint16_t v) {
@@ -343,7 +286,7 @@ TEST(ChainingTest, DirectBlockChainingLoopAndBudgetPreemptionReviewFocus5) {
   PushU32(prog_a, EncodeI(1, 10, 0U, 10, 0x13U));
   PushU32(prog_a, EncodeI(-1, 11, 0U, 11, 0x13U));
   PushU32(prog_a, EncodeB(0xF8, 0, 11, 1U, 0x63U));
-  PushU32(prog_a, EncodeEcall());
+  PushU32(prog_a, Ecall());
   h.WriteBytes(kDramBase, prog_a);
 
   // TB_B (0x8000_0100, 2 insns):
@@ -428,7 +371,7 @@ TEST(ChainingTest, InlineJumpCacheHitsAndSerializingBudgetCheck) {
   PushU32(caller, EncodeB(12, 0, 11, 0U, 0x63U));
   PushU32(caller, EncodeJ(0xF8, 1, 0x6FU));
   PushU32(caller, EncodeJ(-12, 0, 0x6FU));
-  PushU32(caller, EncodeEcall());
+  PushU32(caller, Ecall());
   h.WriteBytes(kDramBase, caller);
 
   std::vector<uint8_t> callee;
@@ -471,9 +414,9 @@ TEST(ChainingTest, InlineJumpCacheHitsAndSerializingBudgetCheck) {
   // 3. Serializing `fence.i` sets `exec_budget = 0` inside helper and emits `ExitIndirect`:
   //    even if `next_pc` is warm in `JumpCache`, it MUST exit to C++ without jumping!
   std::vector<uint8_t> fence_prog;
-  PushU32(fence_prog, EncodeFenceI());
+  PushU32(fence_prog, FenceI());
   PushU32(fence_prog, EncodeI(123, 0, 0U, 15, 0x13U));
-  PushU32(fence_prog, EncodeEcall());
+  PushU32(fence_prog, Ecall());
   h.WriteBytes(kDramBase + 0x200ULL, fence_prog);
 
   // Warm `0x8000_0204` in `JumpCache` before running `fence.i` at `0x8000_0200`.
@@ -497,9 +440,9 @@ TEST(ChainingTest, InlineJumpCacheHitsAndSerializingBudgetCheck) {
   // 4. Serializing `sfence.vma` also clears `JumpCache` and sets `exec_budget = 0`:
   //    even if `next_pc` was warm before `sfence.vma`, execution MUST return to C++.
   std::vector<uint8_t> sfence_prog;
-  PushU32(sfence_prog, EncodeSfenceVma(0, 0));
+  PushU32(sfence_prog, SfenceVma(0, 0));
   PushU32(sfence_prog, EncodeI(77, 0, 0U, 15, 0x13U));
-  PushU32(sfence_prog, EncodeEcall());
+  PushU32(sfence_prog, Ecall());
   h.WriteBytes(kDramBase + 0x300ULL, sfence_prog);
 
   CachedTb* after_sfence_tb = h.ResolveTb(kDramBase + 0x304ULL);
@@ -563,13 +506,13 @@ TEST(ChainingTest, JumpCacheDistinguishesCompressedBit1AndCollisions) {
   // +0x20: addi x10, x10, 5; ecall
   std::vector<uint8_t> stub_20;
   PushU32(stub_20, EncodeI(5, 10, 0U, 10, 0x13U));
-  PushU32(stub_20, EncodeEcall());
+  PushU32(stub_20, Ecall());
   h.WriteBytes(kDramBase + 0x20ULL, stub_20);
 
   // +0x1002: c.addi x10, 11; ecall (collides in JumpCache with 0x8000_0002!)
   std::vector<uint8_t> stub_1002;
   PushU16(stub_1002, EncodeCAddi(10, 11));
-  PushU32(stub_1002, EncodeEcall());
+  PushU32(stub_1002, Ecall());
   h.WriteBytes(kDramBase + 0x1002ULL, stub_1002);
 
   // Dispatcher TB at +0x300: `jalr x0, x1, 0`
@@ -665,17 +608,17 @@ TEST(ChainingTest, CrossPageDirectChainsUnchainedOnFlushVaddrCache) {
 
   std::vector<uint8_t> code_same;
   PushU32(code_same, EncodeI(55, 0, 0U, 10, 0x13U));
-  PushU32(code_same, EncodeEcall());
+  PushU32(code_same, Ecall());
   h.WriteBytes(pa_from + 0x100ULL, code_same);
 
   std::vector<uint8_t> code_next_1;
   PushU32(code_next_1, EncodeI(111, 0, 0U, 10, 0x13U));
-  PushU32(code_next_1, EncodeEcall());
+  PushU32(code_next_1, Ecall());
   h.WriteBytes(pa_next_1, code_next_1);
 
   std::vector<uint8_t> code_next_2;
   PushU32(code_next_2, EncodeI(222, 0, 0U, 10, 0x13U));
-  PushU32(code_next_2, EncodeEcall());
+  PushU32(code_next_2, Ecall());
   h.WriteBytes(pa_next_2, code_next_2);
 
   bool changed = false;
@@ -746,12 +689,12 @@ TEST(ChainingTest, CrossPageDirectChainsUnchainedOnFlushVaddrCache) {
 
   std::vector<uint8_t> upper_1;
   PushU16(upper_1, static_cast<uint16_t>(insn_333 >> 16));
-  PushU32(upper_1, EncodeEcall());
+  PushU32(upper_1, Ecall());
   h.WriteBytes(pa_next_1, upper_1);
 
   std::vector<uint8_t> upper_2;
   PushU16(upper_2, static_cast<uint16_t>(insn_444 >> 16));
-  PushU32(upper_2, EncodeEcall());
+  PushU32(upper_2, Ecall());
   h.WriteBytes(pa_next_2, upper_2);
 
   const uint64_t va_straddle_caller = 0x10FFAULL;
@@ -795,7 +738,7 @@ TEST(ChainingTest, SmcAndFenceIInvalidateChainedTbsReviewFocus2) {
 
   std::vector<uint8_t> target;
   PushU32(target, EncodeI(11, 0, 0U, 10, 0x13U));
-  PushU32(target, EncodeEcall());
+  PushU32(target, Ecall());
   h.WriteBytes(kDramBase + 0x1000ULL, target);
 
   // Execute twice so `0x8000_0000 -> 0x8000_1000` is compiled and direct-chained.
@@ -835,7 +778,7 @@ TEST(ChainingTest, SmcAndFenceIInvalidateChainedTbsReviewFocus2) {
   //   0x8000_2008: jal x0, -0x1008   (jumps to `0x8000_1000`)
   std::vector<uint8_t> smc_prog;
   PushU32(smc_prog, EncodeS(0, 12, 13, 2U, 0x23U));
-  PushU32(smc_prog, EncodeFenceI());
+  PushU32(smc_prog, FenceI());
   PushU32(smc_prog, EncodeJ(-0x1008, 0, 0x6FU));
   h.WriteBytes(kDramBase + 0x2000ULL, smc_prog);
 
@@ -894,7 +837,7 @@ TEST(ChainingTest, ExitIndirectWithSpilledTargetProbesJumpCacheCleanly) {
   // Target TB at `0x8000_1000`: `addi x10, x10, 42; ecall`.
   std::vector<uint8_t> target;
   PushU32(target, EncodeI(42, 10, 0U, 10, 0x13U));
-  PushU32(target, EncodeEcall());
+  PushU32(target, Ecall());
   h.WriteBytes(kDramBase + 0x1000ULL, target);
   CachedTb* target_tb = h.ResolveTb(kDramBase + 0x1000ULL);
   ASSERT_NE(target_tb, nullptr);
@@ -1055,7 +998,7 @@ TEST(ChainingTest, PageGranularInvalidationPreservesOtherPagesAndUnchainsIncomin
 
   std::vector<uint8_t> tb_b_code;
   PushU32(tb_b_code, EncodeI(11, 0, 0U, 10, 0x13U));
-  PushU32(tb_b_code, EncodeEcall());
+  PushU32(tb_b_code, Ecall());
   h.WriteBytes(p1, tb_b_code);
 
   // Page P2 (`0x8000_2000`): TB_C jumps to TB_D on the same page P2 (`0x8000_2010`).
@@ -1065,7 +1008,7 @@ TEST(ChainingTest, PageGranularInvalidationPreservesOtherPagesAndUnchainsIncomin
 
   std::vector<uint8_t> tb_d_code;
   PushU32(tb_d_code, EncodeI(42, 0, 0U, 11, 0x13U));
-  PushU32(tb_d_code, EncodeEcall());
+  PushU32(tb_d_code, Ecall());
   h.WriteBytes(p2 + 0x10ULL, tb_d_code);
 
   // Compile and direct-chain both `TB_A -> TB_B` and `TB_C -> TB_D`.
@@ -1147,7 +1090,7 @@ TEST(ChainingTest, PageGranularInvalidationHandlesStraddleTbReviewFocus2) {
 
   std::vector<uint8_t> hi_bytes;
   PushU16(hi_bytes, static_cast<uint16_t>(insn_77 >> 16));
-  PushU32(hi_bytes, EncodeEcall());
+  PushU32(hi_bytes, Ecall());
   h.WriteBytes(p1, hi_bytes);
 
   const IrBlock ir = h.translator.TranslateBlock(h.cpu, h.csrs, h.mmu, straddle_pc);
@@ -1184,7 +1127,7 @@ TEST(ChainingTest, SelfModifyingTbInvalidatesOnlyOwnPageReviewFocus1) {
   // Populate an unrelated TB on P2 to prove it survives P0's self-modification.
   std::vector<uint8_t> p2_code;
   PushU32(p2_code, EncodeI(55, 0, 0U, 11, 0x13U));
-  PushU32(p2_code, EncodeEcall());
+  PushU32(p2_code, Ecall());
   h.WriteBytes(p2, p2_code);
 
   const IrBlock p2_ir = h.translator.TranslateBlock(h.cpu, h.csrs, pg_mmu, p2);
@@ -1204,7 +1147,7 @@ TEST(ChainingTest, SelfModifyingTbInvalidatesOnlyOwnPageReviewFocus1) {
   PushU32(p0_code, EncodeS(0, 12, 13, 2U, 0x23U));
   PushU32(p0_code, EncodeJ(4, 0, 0x6FU));
   PushU32(p0_code, EncodeI(11, 0, 0U, 10, 0x13U));
-  PushU32(p0_code, EncodeEcall());
+  PushU32(p0_code, Ecall());
   h.WriteBytes(p0, p0_code);
 
   // Pre-compile `p0+0x08` (`addi x10, x0, 11`) so the stale translation exists in cache!
@@ -1443,8 +1386,8 @@ TEST(ChainingTest, PcRelUserTbsReuseCodeAndSamePageChainsAcrossAslrVirtualAddres
   //   +0x84: ecall
   //   +0xC0: ebreak                  -> breakpoint trap at VA + 0xC0 (`tval == VA + 0xC0`)
   std::vector<uint8_t> tb0;
-  PushU32(tb0, EncodeU(0x3000, 5, 0x17U));  // auipc x5, 0x3000
-  PushU32(tb0, EncodeJ(0x3C, 6, 0x6FU));    // jal x6, +0x3C (-> +0x40)
+  PushU32(tb0, Auipc(5, 0x3U));           // auipc x5, 0x3000
+  PushU32(tb0, EncodeJ(0x3C, 6, 0x6FU));  // jal x6, +0x3C (-> +0x40)
   h.WriteBytes(pa_p0 + 0x00ULL, tb0);
 
   std::vector<uint8_t> tb1;
@@ -1455,18 +1398,18 @@ TEST(ChainingTest, PcRelUserTbsReuseCodeAndSamePageChainsAcrossAslrVirtualAddres
 
   std::vector<uint8_t> tb_fault;
   PushU32(tb_fault, EncodeI(0, 13, 3U, 12, 0x03U));  // ld x12, 0(x13)
-  PushU32(tb_fault, EncodeEcall());
+  PushU32(tb_fault, Ecall());
   h.WriteBytes(pa_p0 + 0x80ULL, tb_fault);
 
   std::vector<uint8_t> tb_ebreak;
-  PushU32(tb_ebreak, EncodeEbreak());
+  PushU32(tb_ebreak, Ebreak());
   h.WriteBytes(pa_p0 + 0xC0ULL, tb_ebreak);
 
   // Page 1 (`pa_p1`):
   //   +0x00: auipc x10, 0x5000       -> x10 = (VA + 0x1000) + 0x5000 = VA + 0x6000
   //   +0x04: jalr  x11, x9, 0x34     -> x11 = VA + 0x1008, indirect jump back to VA + 0x80!
   std::vector<uint8_t> p1_code;
-  PushU32(p1_code, EncodeU(0x5000, 10, 0x17U));       // auipc x10, 0x5000
+  PushU32(p1_code, Auipc(10, 0x5U));                  // auipc x10, 0x5000
   PushU32(p1_code, EncodeI(0x34, 9, 0U, 11, 0x67U));  // jalr x11, x9, 0x34 (-> VA + 0x80)
   h.WriteBytes(pa_p1 + 0x00ULL, p1_code);
 
@@ -1779,7 +1722,7 @@ TEST(ChainingTest, PatchOwnerTombstonesLiveTbCountMultiVaAndClassifyChain) {
     // Emit one stable target TB and three source TBs on distinct pages all chaining into it.
     std::vector<uint8_t> nop_prog;
     PushU32(nop_prog, EncodeI(1, 10, 0U, 10, 0x13U));
-    PushU32(nop_prog, EncodeEcall());
+    PushU32(nop_prog, Ecall());
     h.WriteBytes(target_pa, nop_prog);
     CachedTb* const target_tb = h.ResolveTb(target_pa);
     ASSERT_NE(target_tb, nullptr);

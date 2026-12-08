@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "common/rv64_asm.hpp"
 #include "core/cpu_state.hpp"
 #include "core/csr.hpp"
 #include "core/isa_config.hpp"
@@ -27,6 +28,8 @@
 #include "ir/ir_verifier.hpp"
 
 namespace {
+
+using namespace prism::test_asm;
 
 using prism::Addr;
 using prism::AmoOp;
@@ -47,55 +50,6 @@ using prism::RuntimeHelperTable;
 using prism::RvOpcode;
 using prism::TransContext;
 using prism::TransStatus;
-
-// -----------------------------------------------------------------------------
-// Compact RISC-V Instruction Encoders for End-to-End Decode -> Translate Tests
-// -----------------------------------------------------------------------------
-
-constexpr uint32_t EncodeR(uint32_t funct7, RegIdx rs2, RegIdx rs1, uint32_t funct3, RegIdx rd,
-                           uint32_t opcode) {
-  return ((funct7 & 0x7FU) << 25) | (uint32_t{rs2 & 0x1FU} << 20) | (uint32_t{rs1 & 0x1FU} << 15) |
-         ((funct3 & 0x7U) << 12) | (uint32_t{rd & 0x1FU} << 7) | (opcode & 0x7FU);
-}
-
-constexpr uint32_t EncodeI(int32_t imm12, RegIdx rs1, uint32_t funct3, RegIdx rd, uint32_t opcode) {
-  return ((static_cast<uint32_t>(imm12) & 0xFFFU) << 20) | (uint32_t{rs1 & 0x1FU} << 15) |
-         ((funct3 & 0x7U) << 12) | (uint32_t{rd & 0x1FU} << 7) | (opcode & 0x7FU);
-}
-
-constexpr uint32_t EncodeS(int32_t imm12, RegIdx rs2, RegIdx rs1, uint32_t funct3,
-                           uint32_t opcode) {
-  const uint32_t u = static_cast<uint32_t>(imm12);
-  return (((u >> 5) & 0x7FU) << 25) | (uint32_t{rs2 & 0x1FU} << 20) |
-         (uint32_t{rs1 & 0x1FU} << 15) | ((funct3 & 0x7U) << 12) | ((u & 0x1FU) << 7) |
-         (opcode & 0x7FU);
-}
-
-constexpr uint32_t EncodeB(int32_t imm13, RegIdx rs2, RegIdx rs1, uint32_t funct3,
-                           uint32_t opcode) {
-  const uint32_t u = static_cast<uint32_t>(imm13);
-  return (((u >> 12) & 1U) << 31) | (((u >> 5) & 0x3FU) << 25) | (uint32_t{rs2 & 0x1FU} << 20) |
-         (uint32_t{rs1 & 0x1FU} << 15) | ((funct3 & 0x7U) << 12) | (((u >> 1) & 0xFU) << 8) |
-         (((u >> 11) & 1U) << 7) | (opcode & 0x7FU);
-}
-
-constexpr uint32_t EncodeU(uint32_t imm20, RegIdx rd, uint32_t opcode) {
-  return ((imm20 & 0xFFFFFU) << 12) | (uint32_t{rd & 0x1FU} << 7) | (opcode & 0x7FU);
-}
-
-constexpr uint32_t EncodeJ(int32_t imm21, RegIdx rd, uint32_t opcode) {
-  const uint32_t u = static_cast<uint32_t>(imm21);
-  return (((u >> 20) & 1U) << 31) | (((u >> 1) & 0x3FFU) << 21) | (((u >> 11) & 1U) << 20) |
-         (((u >> 12) & 0xFFU) << 12) | (uint32_t{rd & 0x1FU} << 7) | (opcode & 0x7FU);
-}
-
-constexpr uint32_t EncodeAmo(uint32_t funct5, bool aq, bool rl, RegIdx rs2, RegIdx rs1,
-                             uint32_t funct3, RegIdx rd) {
-  return ((funct5 & 0x1FU) << 27) | (uint32_t{aq ? 1U : 0U} << 26) |
-         (uint32_t{rl ? 1U : 0U} << 25) | (uint32_t{rs2 & 0x1FU} << 20) |
-         (uint32_t{rs1 & 0x1FU} << 15) | ((funct3 & 0x7U) << 12) | (uint32_t{rd & 0x1FU} << 7) |
-         0x2FU;
-}
 
 // -----------------------------------------------------------------------------
 // Recording C-ABI Stubs for Helper-Based Instruction Tests
@@ -1448,82 +1402,63 @@ TEST(TranslatorExtTest, Rv64BitmanipAll43InstructionsAndRdZeroElision) {
     return cpu.gpr[3];
   };
 
-  const auto enc_r = [](uint32_t match, uint32_t rd, uint32_t rs1, uint32_t rs2) -> uint32_t {
-    return match | (rd << 7) | (rs1 << 15) | (rs2 << 20);
-  };
-  const auto enc_u = [](uint32_t match, uint32_t rd, uint32_t rs1) -> uint32_t {
-    return match | (rd << 7) | (rs1 << 15);
-  };
-  const auto enc_sh = [](uint32_t match, uint32_t rd, uint32_t rs1, uint32_t shamt) -> uint32_t {
-    return match | (rd << 7) | (rs1 << 15) | (shamt << 20);
-  };
-
   // Zba (8 instructions).
-  EXPECT_EQ(exec_one(enc_r(0x0800003BU, 3, 1, 2), 0xFFFF'FFFF'0000'0010ULL, 5ULL), 0x15ULL);
-  EXPECT_EQ(exec_one(enc_r(0x20002033U, 3, 1, 2), 7ULL, 10ULL), 24ULL);
-  EXPECT_EQ(exec_one(enc_r(0x2000203BU, 3, 1, 2), 0xFFFF'FFFF'0000'0007ULL, 10ULL), 24ULL);
-  EXPECT_EQ(exec_one(enc_r(0x20004033U, 3, 1, 2), 7ULL, 10ULL), 38ULL);
-  EXPECT_EQ(exec_one(enc_r(0x2000403BU, 3, 1, 2), 0xFFFF'FFFF'0000'0007ULL, 10ULL), 38ULL);
-  EXPECT_EQ(exec_one(enc_r(0x20006033U, 3, 1, 2), 7ULL, 10ULL), 66ULL);
-  EXPECT_EQ(exec_one(enc_r(0x2000603BU, 3, 1, 2), 0xFFFF'FFFF'0000'0007ULL, 10ULL), 66ULL);
-  EXPECT_EQ(exec_one(enc_sh(0x0800101BU, 3, 1, 35U), 0xFFFF'FFFF'0000'0003ULL, 0ULL), 3ULL << 35);
+  EXPECT_EQ(exec_one(AddUw(3, 1, 2), 0xFFFF'FFFF'0000'0010ULL, 5ULL), 0x15ULL);
+  EXPECT_EQ(exec_one(Sh1add(3, 1, 2), 7ULL, 10ULL), 24ULL);
+  EXPECT_EQ(exec_one(Sh1addUw(3, 1, 2), 0xFFFF'FFFF'0000'0007ULL, 10ULL), 24ULL);
+  EXPECT_EQ(exec_one(Sh2add(3, 1, 2), 7ULL, 10ULL), 38ULL);
+  EXPECT_EQ(exec_one(Sh2addUw(3, 1, 2), 0xFFFF'FFFF'0000'0007ULL, 10ULL), 38ULL);
+  EXPECT_EQ(exec_one(Sh3add(3, 1, 2), 7ULL, 10ULL), 66ULL);
+  EXPECT_EQ(exec_one(Sh3addUw(3, 1, 2), 0xFFFF'FFFF'0000'0007ULL, 10ULL), 66ULL);
+  EXPECT_EQ(exec_one(SlliUw(3, 1, 35U), 0xFFFF'FFFF'0000'0003ULL, 0ULL), 3ULL << 35);
 
   // Zbb (24 instructions).
-  EXPECT_EQ(exec_one(enc_r(0x40007033U, 3, 1, 2), 0xFF00ULL, 0x0FF0ULL), 0xF000ULL);
-  EXPECT_EQ(exec_one(enc_r(0x40006033U, 3, 1, 2), 0x00FFULL, ~0xFF00ULL), 0xFFFFULL);
-  EXPECT_EQ(exec_one(enc_r(0x40004033U, 3, 1, 2), 0xF0F0ULL, 0x0FF0ULL), ~0xFF00ULL);
-  EXPECT_EQ(exec_one(enc_u(0x60001013U, 3, 1), 0x0000'0010'0000'0000ULL, 0ULL), 27ULL);
-  EXPECT_EQ(exec_one(enc_u(0x60101013U, 3, 1), 0x0000'0010'0000'0000ULL, 0ULL), 36ULL);
-  EXPECT_EQ(exec_one(enc_u(0x60201013U, 3, 1), 0xF00F'0000'0000'0003ULL, 0ULL), 10ULL);
-  EXPECT_EQ(exec_one(enc_u(0x6000101BU, 3, 1), 0xFFFF'FFFF'0010'0000ULL, 0ULL), 11ULL);
-  EXPECT_EQ(exec_one(enc_u(0x6010101BU, 3, 1), 0xFFFF'FFFF'0010'0000ULL, 0ULL), 20ULL);
-  EXPECT_EQ(exec_one(enc_u(0x6020101BU, 3, 1), 0xFFFF'FFFF'0000'000FULL, 0ULL), 4ULL);
-  EXPECT_EQ(exec_one(enc_r(0x0A004033U, 3, 1, 2), static_cast<uint64_t>(-10), 2ULL),
-            static_cast<uint64_t>(-10));
-  EXPECT_EQ(exec_one(enc_r(0x0A005033U, 3, 1, 2), static_cast<uint64_t>(-10), 2ULL), 2ULL);
-  EXPECT_EQ(exec_one(enc_r(0x0A006033U, 3, 1, 2), static_cast<uint64_t>(-10), 2ULL), 2ULL);
-  EXPECT_EQ(exec_one(enc_r(0x0A007033U, 3, 1, 2), static_cast<uint64_t>(-10), 2ULL),
-            static_cast<uint64_t>(-10));
-  EXPECT_EQ(exec_one(enc_u(0x60401013U, 3, 1), 0x0000'0081ULL, 0ULL), 0xFFFF'FFFF'FFFF'FF81ULL);
-  EXPECT_EQ(exec_one(enc_u(0x60501013U, 3, 1), 0x0000'8001ULL, 0ULL), 0xFFFF'FFFF'FFFF'8001ULL);
-  EXPECT_EQ(exec_one(enc_u(0x0800403BU, 3, 1), 0xFFFF'FFFF'FFFF'8001ULL, 0ULL), 0x8001ULL);
-  EXPECT_EQ(exec_one(enc_r(0x60001033U, 3, 1, 2), 0x8000'0000'0000'0001ULL, 1ULL), 3ULL);
-  EXPECT_EQ(exec_one(enc_r(0x60005033U, 3, 1, 2), 0x8000'0000'0000'0001ULL, 1ULL),
-            0xC000'0000'0000'0000ULL);
-  EXPECT_EQ(exec_one(enc_sh(0x60005013U, 3, 1, 4U), 0x0000'0000'0000'000FULL, 0ULL),
-            0xF000'0000'0000'0000ULL);
-  EXPECT_EQ(exec_one(enc_r(0x6000103BU, 3, 1, 2), 0x0000'0000'4000'0001ULL, 1ULL),
-            0xFFFF'FFFF'8000'0002ULL);
-  EXPECT_EQ(exec_one(enc_r(0x6000503BU, 3, 1, 2), 0x0000'0000'0000'0001ULL, 1ULL),
-            0xFFFF'FFFF'8000'0000ULL);
-  EXPECT_EQ(exec_one(enc_sh(0x6000501BU, 3, 1, 1U), 0x0000'0000'0000'0001ULL, 0ULL),
-            0xFFFF'FFFF'8000'0000ULL);
-  EXPECT_EQ(exec_one(enc_u(0x28705013U, 3, 1), 0x0001'0000'8000'00FFULL, 0ULL),
-            0x00FF'0000'FF00'00FFULL);
-  EXPECT_EQ(exec_one(enc_u(0x6B805013U, 3, 1), 0x0102'0304'0506'0708ULL, 0ULL),
-            0x0807'0605'0403'0201ULL);
+  EXPECT_EQ(exec_one(Andn(3, 1, 2), 0xFF00ULL, 0x0FF0ULL), 0xF000ULL);
+  EXPECT_EQ(exec_one(Orn(3, 1, 2), 0x00FFULL, ~0xFF00ULL), 0xFFFFULL);
+  EXPECT_EQ(exec_one(Xnor(3, 1, 2), 0xF0F0ULL, 0x0FF0ULL), ~0xFF00ULL);
+  EXPECT_EQ(exec_one(Clz(3, 1), 0x0000'0010'0000'0000ULL, 0ULL), 27ULL);
+  EXPECT_EQ(exec_one(Ctz(3, 1), 0x0000'0010'0000'0000ULL, 0ULL), 36ULL);
+  EXPECT_EQ(exec_one(Cpop(3, 1), 0xF00F'0000'0000'0003ULL, 0ULL), 10ULL);
+  EXPECT_EQ(exec_one(Clzw(3, 1), 0xFFFF'FFFF'0010'0000ULL, 0ULL), 11ULL);
+  EXPECT_EQ(exec_one(Ctzw(3, 1), 0xFFFF'FFFF'0010'0000ULL, 0ULL), 20ULL);
+  EXPECT_EQ(exec_one(Cpopw(3, 1), 0xFFFF'FFFF'0000'000FULL, 0ULL), 4ULL);
+  EXPECT_EQ(exec_one(Min(3, 1, 2), static_cast<uint64_t>(-10), 2ULL), static_cast<uint64_t>(-10));
+  EXPECT_EQ(exec_one(Minu(3, 1, 2), static_cast<uint64_t>(-10), 2ULL), 2ULL);
+  EXPECT_EQ(exec_one(Max(3, 1, 2), static_cast<uint64_t>(-10), 2ULL), 2ULL);
+  EXPECT_EQ(exec_one(Maxu(3, 1, 2), static_cast<uint64_t>(-10), 2ULL), static_cast<uint64_t>(-10));
+  EXPECT_EQ(exec_one(SextB(3, 1), 0x0000'0081ULL, 0ULL), 0xFFFF'FFFF'FFFF'FF81ULL);
+  EXPECT_EQ(exec_one(SextH(3, 1), 0x0000'8001ULL, 0ULL), 0xFFFF'FFFF'FFFF'8001ULL);
+  EXPECT_EQ(exec_one(ZextH(3, 1), 0xFFFF'FFFF'FFFF'8001ULL, 0ULL), 0x8001ULL);
+  EXPECT_EQ(exec_one(Rol(3, 1, 2), 0x8000'0000'0000'0001ULL, 1ULL), 3ULL);
+  EXPECT_EQ(exec_one(Ror(3, 1, 2), 0x8000'0000'0000'0001ULL, 1ULL), 0xC000'0000'0000'0000ULL);
+  EXPECT_EQ(exec_one(Rori(3, 1, 4U), 0x0000'0000'0000'000FULL, 0ULL), 0xF000'0000'0000'0000ULL);
+  EXPECT_EQ(exec_one(Rolw(3, 1, 2), 0x0000'0000'4000'0001ULL, 1ULL), 0xFFFF'FFFF'8000'0002ULL);
+  EXPECT_EQ(exec_one(Rorw(3, 1, 2), 0x0000'0000'0000'0001ULL, 1ULL), 0xFFFF'FFFF'8000'0000ULL);
+  EXPECT_EQ(exec_one(Roriw(3, 1, 1U), 0x0000'0000'0000'0001ULL, 0ULL), 0xFFFF'FFFF'8000'0000ULL);
+  EXPECT_EQ(exec_one(OrcB(3, 1), 0x0001'0000'8000'00FFULL, 0ULL), 0x00FF'0000'FF00'00FFULL);
+  EXPECT_EQ(exec_one(Rev8(3, 1), 0x0102'0304'0506'0708ULL, 0ULL), 0x0807'0605'0403'0201ULL);
 
   // Zbc (3 instructions).
-  const uint64_t clm = exec_one(enc_r(0x0A001033U, 3, 1, 2), 0x8000'0000'0000'0005ULL, 0x3ULL);
-  const uint64_t clmh = exec_one(enc_r(0x0A003033U, 3, 1, 2), 0x8000'0000'0000'0005ULL, 0x3ULL);
-  const uint64_t clmr = exec_one(enc_r(0x0A002033U, 3, 1, 2), 0x8000'0000'0000'0005ULL, 0x3ULL);
+  const uint64_t clm = exec_one(Clmul(3, 1, 2), 0x8000'0000'0000'0005ULL, 0x3ULL);
+  const uint64_t clmh = exec_one(Clmulh(3, 1, 2), 0x8000'0000'0000'0005ULL, 0x3ULL);
+  const uint64_t clmr = exec_one(Clmulr(3, 1, 2), 0x8000'0000'0000'0005ULL, 0x3ULL);
   EXPECT_EQ(clm, 0x8000'0000'0000'000FULL);
   EXPECT_EQ(clmh, 1ULL);
   EXPECT_EQ(clmr, (clmh << 1) | (clm >> 63));
 
   // Zbs (8 instructions).
-  EXPECT_EQ(exec_one(enc_r(0x28001033U, 3, 1, 2), 0x10ULL, 64ULL + 3ULL), 0x18ULL);
-  EXPECT_EQ(exec_one(enc_sh(0x28001013U, 3, 1, 40U), 0x10ULL, 0ULL), (1ULL << 40) | 0x10ULL);
-  EXPECT_EQ(exec_one(enc_r(0x48001033U, 3, 1, 2), 0x18ULL, 3ULL), 0x10ULL);
-  EXPECT_EQ(exec_one(enc_sh(0x48001013U, 3, 1, 40U), (1ULL << 40) | 0x10ULL, 0ULL), 0x10ULL);
-  EXPECT_EQ(exec_one(enc_r(0x68001033U, 3, 1, 2), 0x18ULL, 3ULL), 0x10ULL);
-  EXPECT_EQ(exec_one(enc_sh(0x68001013U, 3, 1, 40U), 0x10ULL, 0ULL), (1ULL << 40) | 0x10ULL);
-  EXPECT_EQ(exec_one(enc_r(0x48005033U, 3, 1, 2), 0x18ULL, 3ULL), 1ULL);
-  EXPECT_EQ(exec_one(enc_sh(0x48005013U, 3, 1, 40U), (1ULL << 40), 0ULL), 1ULL);
+  EXPECT_EQ(exec_one(Bset(3, 1, 2), 0x10ULL, 64ULL + 3ULL), 0x18ULL);
+  EXPECT_EQ(exec_one(Bseti(3, 1, 40U), 0x10ULL, 0ULL), (1ULL << 40) | 0x10ULL);
+  EXPECT_EQ(exec_one(Bclr(3, 1, 2), 0x18ULL, 3ULL), 0x10ULL);
+  EXPECT_EQ(exec_one(Bclri(3, 1, 40U), (1ULL << 40) | 0x10ULL, 0ULL), 0x10ULL);
+  EXPECT_EQ(exec_one(Binv(3, 1, 2), 0x18ULL, 3ULL), 0x10ULL);
+  EXPECT_EQ(exec_one(Binvi(3, 1, 40U), 0x10ULL, 0ULL), (1ULL << 40) | 0x10ULL);
+  EXPECT_EQ(exec_one(Bext(3, 1, 2), 0x18ULL, 3ULL), 1ULL);
+  EXPECT_EQ(exec_one(Bexti(3, 1, 40U), (1ULL << 40), 0ULL), 1ULL);
 
   // `rd == x0` must elide all IR ops cleanly (0 instructions emitted before exit).
   {
-    const DecodedInst rd0 = prism::DecodeInstruction(enc_u(0x60001013U, 0, 1), b_isa);
+    const DecodedInst rd0 = prism::DecodeInstruction(Clz(0, 1), b_isa);
     prism::IrBuilder ir(0x8000'0000ULL);
     prism::TransContext ctx{ir, helpers, 0x8000'0000ULL, 0U};
     EXPECT_EQ(prism::TranslateInstruction(ctx, rd0), prism::TransStatus::CONTINUE);
@@ -1551,16 +1486,14 @@ TEST(TranslatorExtTest, ZicondAndCmoTranslateAndSpecializeCboz) {
     return cpu.gpr[3];
   };
 
-  const uint32_t czero_eqz = 0x0E005033U | (3U << 7) | (1U << 15) | (2U << 20);
-  const uint32_t czero_nez = 0x0E007033U | (3U << 7) | (1U << 15) | (2U << 20);
-  EXPECT_EQ(run_zicond(czero_eqz, 0x1234'5678ULL, 0ULL), 0ULL);
-  EXPECT_EQ(run_zicond(czero_eqz, 0x1234'5678ULL, 99ULL), 0x1234'5678ULL);
-  EXPECT_EQ(run_zicond(czero_nez, 0x1234'5678ULL, 0ULL), 0x1234'5678ULL);
-  EXPECT_EQ(run_zicond(czero_nez, 0x1234'5678ULL, 99ULL), 0ULL);
+  EXPECT_EQ(run_zicond(CzeroEqz(3, 1, 2), 0x1234'5678ULL, 0ULL), 0ULL);
+  EXPECT_EQ(run_zicond(CzeroEqz(3, 1, 2), 0x1234'5678ULL, 99ULL), 0x1234'5678ULL);
+  EXPECT_EQ(run_zicond(CzeroNez(3, 1, 2), 0x1234'5678ULL, 0ULL), 0x1234'5678ULL);
+  EXPECT_EQ(run_zicond(CzeroNez(3, 1, 2), 0x1234'5678ULL, 99ULL), 0ULL);
 
   // 2. `cbo.zero`: `cboz_enabled == false` emits `EXIT_TRAP` (IllegalInstruction),
   //    whereas `cboz_enabled == true` emits `IrOp::CBO_ZERO` and continues TB.
-  const DecodedInst cbo_zero = prism::DecodeInstruction(0x0040200FU | (5U << 15), isa);
+  const DecodedInst cbo_zero = prism::DecodeInstruction(CboZero(5), isa);
   ASSERT_EQ(cbo_zero.op, RvOpcode::CBO_ZERO);
   {
     prism::IrBuilder ir(0x8000'0000ULL);
@@ -1597,8 +1530,7 @@ TEST(TranslatorExtTest, ZicondAndCmoTranslateAndSpecializeCboz) {
   }
 
   // 3. `cbo.inval` / `cbo.clean` / `cbo.flush` emit `CALL_HELPER(cbo_m, PRESERVES_GPR)`.
-  for (const uint32_t word :
-       {0x0000200FU | (5U << 15), 0x0010200FU | (5U << 15), 0x0020200FU | (5U << 15)}) {
+  for (const uint32_t word : {CboInval(5), CboClean(5), CboFlush(5)}) {
     const DecodedInst cbo_m = prism::DecodeInstruction(word, isa);
     prism::IrBuilder ir(0x8000'0000ULL);
     prism::TransContext ctx{ir, helpers, 0x8000'0000ULL, 0U};

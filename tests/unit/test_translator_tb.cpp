@@ -11,6 +11,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "common/rv64_asm.hpp"
 #include "core/cpu_state.hpp"
 #include "core/csr.hpp"
 #include "core/isa_config.hpp"
@@ -28,6 +29,8 @@
 #include "mmu/soft_tlb.hpp"
 
 namespace {
+
+using namespace prism::test_asm;
 
 using prism::AddressSpace;
 using prism::CpuState;
@@ -71,100 +74,6 @@ constexpr uint64_t MakeSv39Satp(uint64_t root_pt_paddr, uint16_t asid = 0) noexc
 
 IsaConfig MakePhase1Isa() {
   return IsaConfig::Parse("rv64imac_zicsr_zifencei_zicntr_sstc").Value();
-}
-
-// -----------------------------------------------------------------------------
-// Compact RV64IMAC / Zicsr / Privileged Instruction Encoders
-// -----------------------------------------------------------------------------
-
-constexpr uint32_t EncodeR(uint32_t funct7, RegIdx rs2, RegIdx rs1, uint32_t funct3, RegIdx rd,
-                           uint32_t opcode) {
-  return ((funct7 & 0x7FU) << 25) | (uint32_t{rs2 & 0x1FU} << 20) | (uint32_t{rs1 & 0x1FU} << 15) |
-         ((funct3 & 0x7U) << 12) | (uint32_t{rd & 0x1FU} << 7) | (opcode & 0x7FU);
-}
-
-constexpr uint32_t EncodeI(int32_t imm12, RegIdx rs1, uint32_t funct3, RegIdx rd, uint32_t opcode) {
-  return ((static_cast<uint32_t>(imm12) & 0xFFFU) << 20) | (uint32_t{rs1 & 0x1FU} << 15) |
-         ((funct3 & 0x7U) << 12) | (uint32_t{rd & 0x1FU} << 7) | (opcode & 0x7FU);
-}
-
-constexpr uint32_t EncodeS(int32_t imm12, RegIdx rs2, RegIdx rs1, uint32_t funct3,
-                           uint32_t opcode) {
-  const uint32_t u = static_cast<uint32_t>(imm12);
-  return (((u >> 5) & 0x7FU) << 25) | (uint32_t{rs2 & 0x1FU} << 20) |
-         (uint32_t{rs1 & 0x1FU} << 15) | ((funct3 & 0x7U) << 12) | ((u & 0x1FU) << 7) |
-         (opcode & 0x7FU);
-}
-
-constexpr uint32_t EncodeB(int32_t imm13, RegIdx rs2, RegIdx rs1, uint32_t funct3,
-                           uint32_t opcode) {
-  const uint32_t u = static_cast<uint32_t>(imm13);
-  return (((u >> 12) & 1U) << 31) | (((u >> 5) & 0x3FU) << 25) | (uint32_t{rs2 & 0x1FU} << 20) |
-         (uint32_t{rs1 & 0x1FU} << 15) | ((funct3 & 0x7U) << 12) | (((u >> 1) & 0xFU) << 8) |
-         (((u >> 11) & 1U) << 7) | (opcode & 0x7FU);
-}
-
-constexpr uint32_t EncodeJ(int32_t imm21, RegIdx rd, uint32_t opcode) {
-  const uint32_t u = static_cast<uint32_t>(imm21);
-  return (((u >> 20) & 1U) << 31) | (((u >> 1) & 0x3FFU) << 21) | (((u >> 11) & 1U) << 20) |
-         (((u >> 12) & 0xFFU) << 12) | (uint32_t{rd & 0x1FU} << 7) | (opcode & 0x7FU);
-}
-
-constexpr uint32_t EncodeAmo(uint32_t funct5, bool aq, bool rl, RegIdx rs2, RegIdx rs1,
-                             uint32_t funct3, RegIdx rd) {
-  return ((funct5 & 0x1FU) << 27) | (uint32_t{aq ? 1U : 0U} << 26) |
-         (uint32_t{rl ? 1U : 0U} << 25) | (uint32_t{rs2 & 0x1FU} << 20) |
-         (uint32_t{rs1 & 0x1FU} << 15) | ((funct3 & 0x7U) << 12) | (uint32_t{rd & 0x1FU} << 7) |
-         0x2FU;
-}
-
-constexpr uint16_t EncodeCLi(RegIdx rd, int imm6) {
-  const uint32_t u = static_cast<uint32_t>(imm6);
-  return static_cast<uint16_t>((0b010U << 13) | (((u >> 5) & 1U) << 12) |
-                               ((uint32_t{rd} & 0x1FU) << 7) | ((u & 0x1FU) << 2) | 0b01U);
-}
-
-constexpr uint16_t EncodeCAddi(RegIdx rd, int imm6) {
-  const uint32_t u = static_cast<uint32_t>(imm6);
-  return static_cast<uint16_t>((0b000U << 13) | (((u >> 5) & 1U) << 12) |
-                               ((uint32_t{rd} & 0x1FU) << 7) | ((u & 0x1FU) << 2) | 0b01U);
-}
-
-constexpr uint16_t EncodeCAdd(RegIdx rd, RegIdx rs2) {
-  return static_cast<uint16_t>((0b100U << 13) | (1U << 12) | ((uint32_t{rd} & 0x1FU) << 7) |
-                               ((uint32_t{rs2} & 0x1FU) << 2) | 0b10U);
-}
-
-constexpr uint16_t EncodeCBnez(RegIdx rs1, int offset) {
-  const uint16_t u = static_cast<uint16_t>(offset);
-  const uint16_t rs1p = static_cast<uint16_t>((rs1 - 8U) & 0x7U);
-  return static_cast<uint16_t>((0b111U << 13) | (((u >> 8) & 1U) << 12) |
-                               (((u >> 3) & 0x3U) << 10) | (rs1p << 7) | (((u >> 6) & 0x3U) << 5) |
-                               (((u >> 1) & 0x3U) << 3) | (((u >> 5) & 1U) << 2) | 0b01U);
-}
-
-constexpr uint16_t EncodeCJ(int offset) {
-  const uint16_t u = static_cast<uint16_t>(offset);
-  return static_cast<uint16_t>((0b101U << 13) | (((u >> 11) & 1U) << 12) | (((u >> 4) & 1U) << 11) |
-                               (((u >> 8) & 0x3U) << 9) | (((u >> 10) & 1U) << 8) |
-                               (((u >> 6) & 1U) << 7) | (((u >> 7) & 1U) << 6) |
-                               (((u >> 1) & 0x7U) << 3) | (((u >> 5) & 1U) << 2) | 0b01U);
-}
-
-constexpr uint32_t EncodeCsrrw(RegIdx rd, uint16_t csr, RegIdx rs1) {
-  return EncodeI(static_cast<int32_t>(csr), rs1, 1U, rd, 0x73U);
-}
-
-constexpr uint32_t EncodeCsrrs(RegIdx rd, uint16_t csr, RegIdx rs1) {
-  return EncodeI(static_cast<int32_t>(csr), rs1, 2U, rd, 0x73U);
-}
-
-constexpr uint32_t EncodeCsrrwi(RegIdx rd, uint16_t csr, uint8_t zimm) {
-  return EncodeI(static_cast<int32_t>(csr), zimm, 5U, rd, 0x73U);
-}
-
-constexpr uint32_t EncodeSfenceVma(RegIdx rs1, RegIdx rs2) {
-  return EncodeR(0x09U, rs2, rs1, 0U, 0, 0x73U);
 }
 
 class CodeStreamWriter {
@@ -524,9 +433,9 @@ TEST(TranslatorTbTest, Rv64aLrScSuccessFailureAndAmoExecution) {
 
     // Trap handler at +0x300: mepc += 4, mret.
     CodeStreamWriter handler(h.bus, kDramBase + 0x300ULL);
-    handler.Emit32(EncodeCsrrs(5, prism::csr::kMepc, 0));
+    handler.Emit32(Csrrs(5, prism::csr::kMepc, 0));
     handler.Emit32(EncodeI(4, 5, 0U, 5, 0x13U));
-    handler.Emit32(EncodeCsrrw(0, prism::csr::kMepc, 5));
+    handler.Emit32(Csrrw(0, prism::csr::kMepc, 5));
     handler.Emit32(0x30200073U);  // mret
 
     bool ctx_changed = false;
@@ -639,28 +548,28 @@ TEST(TranslatorTbTest, ZicsrAndPrivilegedHelpersEndToEnd) {
   // Build M-mode -> S-mode -> U-mode privilege transitions + CSR/SFENCE/FENCE.I/WFI sequence.
   CodeStreamWriter code(h.bus, s_code_va);
   // 0x8000_0000: csrrw x10, mscratch, x11 (writes 0x1234, returns old 0 -> ends TB)
-  code.Emit32(EncodeCsrrw(10, prism::csr::kMscratch, 11));
+  code.Emit32(Csrrw(10, prism::csr::kMscratch, 11));
   // 0x8000_0004: csrrw x0, satp, x12 (context change -> flushes SoftTLB/vaddr cache, budget=0)
-  code.Emit32(EncodeCsrrw(0, prism::csr::kSatp, 12));
+  code.Emit32(Csrrw(0, prism::csr::kSatp, 12));
   // 0x8000_0008: csrrw x0, mepc, x13
-  code.Emit32(EncodeCsrrw(0, prism::csr::kMepc, 13));
+  code.Emit32(Csrrw(0, prism::csr::kMepc, 13));
   // 0x8000_000c: csrrs x0, mstatus, x14 (set MPP = Supervisor, MPIE = 1)
-  code.Emit32(EncodeCsrrs(0, prism::csr::kMstatus, 14));
+  code.Emit32(Csrrs(0, prism::csr::kMstatus, 14));
   // 0x8000_0010: mret (drops to S-mode at 0x8000_0014)
   code.Emit32(0x30200073U);
   // 0x8000_0014 (in S-mode): sfence.vma x15, x0 (vaddr flush)
-  code.Emit32(EncodeSfenceVma(15, 0));
+  code.Emit32(SfenceVma(15, 0));
   // 0x8000_0018 (in S-mode): fence.i
   code.Emit32(0x0000100FU);
   // 0x8000_001c (in S-mode): wfi
   code.Emit32(0x10500073U);
   // 0x8000_0020 (in S-mode): csrrw x0, sepc, x16
-  code.Emit32(EncodeCsrrw(0, prism::csr::kSepc, 16));
+  code.Emit32(Csrrw(0, prism::csr::kSepc, 16));
   // 0x8000_0024 (in S-mode): sret (drops to U-mode at 0x8000_1000 since SPP == 0)
   code.Emit32(0x10200073U);
 
   // 0x8000_1000 (in U-mode): sfence.vma x0, x0 (illegal in U-mode!)
-  const uint32_t sfence_all = EncodeSfenceVma(0, 0);
+  const uint32_t sfence_all = SfenceVma(0, 0);
   ASSERT_TRUE(h.bus.WritePhys(u_code_va, 4, sfence_all));
 
   h.cpu.pc = kDramBase;
@@ -779,7 +688,7 @@ TEST(TranslatorTbTest, ZicsrAndPrivilegedHelpersEndToEnd) {
   // raw`.
   h.cpu.trap_pending = false;
   h.cpu.priv = PrivMode::MACHINE;
-  const uint32_t ro_csr_write = EncodeCsrrw(10, prism::csr::kMhartid, 11);
+  const uint32_t ro_csr_write = Csrrw(10, prism::csr::kMhartid, 11);
   ASSERT_TRUE(h.bus.WritePhys(kDramBase + 0x10CULL, 4, ro_csr_write));
   h.cpu.pc = kDramBase + 0x10CULL;
   prism::RunIrBlock(h.translator.TranslateBlock(h.cpu, h.csrs, h.mmu, h.cpu.pc), h.cpu, h.ir_hooks);
@@ -827,10 +736,10 @@ TEST(TranslatorTbTest, SlowMemoryHelpersAndMmioPrecision) {
 TEST(TranslatorTbTest, InstretCsrReadsAccurateMidBlock) {
   TestHarness h;
   CodeStreamWriter code(h.bus, kDramBase);
-  code.Emit16(EncodeCLi(10, 1));                           // +0 (insns=0)
-  code.Emit16(EncodeCLi(11, 2));                           // +2 (insns=1)
-  code.Emit32(EncodeCsrrs(12, prism::csr::kInstret, 0));   // +4 (insns=2) -> should read 12
-  code.Emit32(EncodeCsrrwi(0, prism::csr::kMinstret, 7));  // +8 (insns=3) -> sets minstret=7
+  code.Emit16(EncodeCLi(10, 1));                     // +0 (insns=0)
+  code.Emit16(EncodeCLi(11, 2));                     // +2 (insns=1)
+  code.Emit32(Csrrs(12, prism::csr::kInstret, 0));   // +4 (insns=2) -> should read 12
+  code.Emit32(Csrrwi(0, prism::csr::kMinstret, 7));  // +8 (insns=3) -> sets minstret=7
 
   h.cpu.pc = kDramBase;
   h.cpu.instret = 10ULL;
@@ -918,7 +827,7 @@ TEST(TranslatorTbTest, MaxTbInsnsLimitNonFirstFetchFaultAndReadOnlyAmoTrap) {
     CodeStreamWriter code(h.bus, code_va);
     code.Emit32(EncodeAmo(0x00U, false, false, 12, 11, 3U, 10));  // amoadd.d x10, x12, (x11)
     code.Emit32(0x30200073U);                                     // mret (illegal in S-mode)
-    code.Emit32(EncodeCsrrs(0, prism::csr::kMie, 13));            // mie write (IRQ recheck)
+    code.Emit32(Csrrs(0, prism::csr::kMie, 13));                  // mie write (IRQ recheck)
 
     h.cpu.priv = PrivMode::SUPERVISOR;
     h.cpu.pc = code_va;
@@ -975,7 +884,7 @@ TEST(TranslatorTbTest, SstatusSieToggleAndSamePrivSretPreserveTlbAndVaddrCache) 
   CodeStreamWriter code(h.bus, kDramBase);
   code.Emit32(EncodeI(static_cast<int32_t>(prism::csr::kSstatus), 2, 7U, 0, 0x73U));  // csrrci
   code.Emit32(EncodeI(static_cast<int32_t>(prism::csr::kSstatus), 2, 6U, 0, 0x73U));  // csrrsi
-  code.Emit32(EncodeCsrrs(0, prism::csr::kSstatus, 10));                              // csrrs SUM
+  code.Emit32(Csrrs(0, prism::csr::kSstatus, 10));                                    // csrrs SUM
   code.Emit32(0x10200073U);                                                           // sret
 
   bool changed = false;

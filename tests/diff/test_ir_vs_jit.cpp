@@ -26,6 +26,7 @@
 #include <string>
 #include <vector>
 
+#include "common/rv64_asm.hpp"
 #include "core/cpu_state.hpp"
 #include "core/csr.hpp"
 #include "core/isa_config.hpp"
@@ -59,6 +60,8 @@
 #include "mmu/soft_tlb.hpp"
 
 namespace {
+
+using namespace prism::test_asm;
 
 using prism::Addr;
 using prism::AddressSpace;
@@ -127,150 +130,6 @@ constexpr uint64_t MakeSv39Satp(uint64_t root_pt_paddr, uint16_t asid = 0) noexc
 
 IsaConfig MakePhase1Isa() {
   return IsaConfig::Parse("rv64imac_zicsr_zifencei_zicntr_sstc").Value();
-}
-
-// -----------------------------------------------------------------------------
-// Compact RV64IMAC / Zicsr / Privileged Instruction Encoders
-// -----------------------------------------------------------------------------
-
-constexpr uint32_t EncodeR(uint32_t funct7, RegIdx rs2, RegIdx rs1, uint32_t funct3, RegIdx rd,
-                           uint32_t opcode) {
-  return ((funct7 & 0x7FU) << 25) | (uint32_t{rs2 & 0x1FU} << 20) | (uint32_t{rs1 & 0x1FU} << 15) |
-         ((funct3 & 0x7U) << 12) | (uint32_t{rd & 0x1FU} << 7) | (opcode & 0x7FU);
-}
-
-constexpr uint32_t EncodeI(int32_t imm12, RegIdx rs1, uint32_t funct3, RegIdx rd, uint32_t opcode) {
-  return ((static_cast<uint32_t>(imm12) & 0xFFFU) << 20) | (uint32_t{rs1 & 0x1FU} << 15) |
-         ((funct3 & 0x7U) << 12) | (uint32_t{rd & 0x1FU} << 7) | (opcode & 0x7FU);
-}
-
-constexpr uint32_t EncodeS(int32_t imm12, RegIdx rs2, RegIdx rs1, uint32_t funct3,
-                           uint32_t opcode) {
-  const uint32_t u = static_cast<uint32_t>(imm12);
-  return (((u >> 5) & 0x7FU) << 25) | (uint32_t{rs2 & 0x1FU} << 20) |
-         (uint32_t{rs1 & 0x1FU} << 15) | ((funct3 & 0x7U) << 12) | ((u & 0x1FU) << 7) |
-         (opcode & 0x7FU);
-}
-
-constexpr uint32_t EncodeB(int32_t imm13, RegIdx rs2, RegIdx rs1, uint32_t funct3,
-                           uint32_t opcode) {
-  const uint32_t u = static_cast<uint32_t>(imm13);
-  return (((u >> 12) & 1U) << 31) | (((u >> 5) & 0x3FU) << 25) | (uint32_t{rs2 & 0x1FU} << 20) |
-         (uint32_t{rs1 & 0x1FU} << 15) | ((funct3 & 0x7U) << 12) | (((u >> 1) & 0xFU) << 8) |
-         (((u >> 11) & 1U) << 7) | (opcode & 0x7FU);
-}
-
-constexpr uint32_t EncodeU(uint32_t imm20, RegIdx rd, uint32_t opcode) {
-  return ((imm20 & 0xFFFFFU) << 12) | (uint32_t{rd & 0x1FU} << 7) | (opcode & 0x7FU);
-}
-
-constexpr uint32_t EncodeJ(int32_t imm21, RegIdx rd, uint32_t opcode) {
-  const uint32_t u = static_cast<uint32_t>(imm21);
-  return (((u >> 20) & 1U) << 31) | (((u >> 1) & 0x3FFU) << 21) | (((u >> 11) & 1U) << 20) |
-         (((u >> 12) & 0xFFU) << 12) | (uint32_t{rd & 0x1FU} << 7) | (opcode & 0x7FU);
-}
-
-constexpr uint32_t EncodeAmo(uint32_t funct5, bool aq, bool rl, RegIdx rs2, RegIdx rs1,
-                             uint32_t funct3, RegIdx rd) {
-  return ((funct5 & 0x1FU) << 27) | (uint32_t{aq ? 1U : 0U} << 26) |
-         (uint32_t{rl ? 1U : 0U} << 25) | (uint32_t{rs2 & 0x1FU} << 20) |
-         (uint32_t{rs1 & 0x1FU} << 15) | ((funct3 & 0x7U) << 12) | (uint32_t{rd & 0x1FU} << 7) |
-         0x2FU;
-}
-
-constexpr uint32_t EncodeCsrrw(RegIdx rd, uint16_t csr, RegIdx rs1) {
-  return EncodeI(static_cast<int32_t>(csr), rs1, 1U, rd, 0x73U);
-}
-
-constexpr uint32_t EncodeCsrrs(RegIdx rd, uint16_t csr, RegIdx rs1) {
-  return EncodeI(static_cast<int32_t>(csr), rs1, 2U, rd, 0x73U);
-}
-
-constexpr uint32_t EncodeCsrrwi(RegIdx rd, uint16_t csr, uint8_t zimm) {
-  return EncodeI(static_cast<int32_t>(csr), zimm, 5U, rd, 0x73U);
-}
-
-constexpr uint32_t EncodeSfenceVma(RegIdx rs1, RegIdx rs2) {
-  return EncodeR(0x09U, rs2, rs1, 0U, 0, 0x73U);
-}
-
-// Compact RVC encoders.
-constexpr uint16_t EncodeCNop() {
-  return 0x0001U;
-}
-
-constexpr uint16_t EncodeCLi(RegIdx rd, int imm6) {
-  const uint32_t u = static_cast<uint32_t>(imm6);
-  return static_cast<uint16_t>((0b010U << 13) | (((u >> 5) & 1U) << 12) |
-                               ((uint32_t{rd} & 0x1FU) << 7) | ((u & 0x1FU) << 2) | 0b01U);
-}
-
-constexpr uint16_t EncodeCAddi(RegIdx rd, int imm6) {
-  const uint32_t u = static_cast<uint32_t>(imm6);
-  return static_cast<uint16_t>((0b000U << 13) | (((u >> 5) & 1U) << 12) |
-                               ((uint32_t{rd} & 0x1FU) << 7) | ((u & 0x1FU) << 2) | 0b01U);
-}
-
-constexpr uint16_t EncodeCAddi16sp(int nzimm) {
-  const uint32_t u = static_cast<uint32_t>(nzimm);
-  return static_cast<uint16_t>((0b011U << 13) | (((u >> 9) & 1U) << 12) | (2U << 7) |
-                               (((u >> 4) & 1U) << 6) | (((u >> 6) & 1U) << 5) |
-                               (((u >> 7) & 0x3U) << 3) | (((u >> 5) & 1U) << 2) | 0b01U);
-}
-
-constexpr uint16_t EncodeCMv(RegIdx rd, RegIdx rs2) {
-  return static_cast<uint16_t>((0b100U << 13) | (0U << 12) | ((uint32_t{rd} & 0x1FU) << 7) |
-                               ((uint32_t{rs2} & 0x1FU) << 2) | 0b10U);
-}
-
-constexpr uint16_t EncodeCAdd(RegIdx rd, RegIdx rs2) {
-  return static_cast<uint16_t>((0b100U << 13) | (1U << 12) | ((uint32_t{rd} & 0x1FU) << 7) |
-                               ((uint32_t{rs2} & 0x1FU) << 2) | 0b10U);
-}
-
-constexpr uint16_t EncodeCSub(RegIdx rd, RegIdx rs2) {
-  const uint16_t rdp = static_cast<uint16_t>((rd - 8U) & 0x7U);
-  const uint16_t rs2p = static_cast<uint16_t>((rs2 - 8U) & 0x7U);
-  return static_cast<uint16_t>((0b100U << 13) | (0U << 12) | (0b11U << 10) | (rdp << 7) |
-                               (0b00U << 5) | (rs2p << 2) | 0b01U);
-}
-
-constexpr uint16_t EncodeCLdsp(RegIdx rd, uint32_t uimm) {
-  return static_cast<uint16_t>((0b011U << 13) | (((uimm >> 5) & 1U) << 12) |
-                               ((uint32_t{rd} & 0x1FU) << 7) | (((uimm >> 3) & 0x3U) << 5) |
-                               (((uimm >> 6) & 0x7U) << 2) | 0b10U);
-}
-
-constexpr uint16_t EncodeCSdsp(RegIdx rs2, uint32_t uimm) {
-  return static_cast<uint16_t>((0b111U << 13) | (((uimm >> 3) & 0x7U) << 10) |
-                               (((uimm >> 6) & 0x7U) << 7) | ((uint32_t{rs2} & 0x1FU) << 2) |
-                               0b10U);
-}
-
-constexpr uint16_t EncodeCBnez(RegIdx rs1, int offset) {
-  const uint16_t u = static_cast<uint16_t>(offset);
-  const uint16_t rs1p = static_cast<uint16_t>((rs1 - 8U) & 0x7U);
-  return static_cast<uint16_t>((0b111U << 13) | (((u >> 8) & 1U) << 12) |
-                               (((u >> 3) & 0x3U) << 10) | (rs1p << 7) | (((u >> 6) & 0x3U) << 5) |
-                               (((u >> 1) & 0x3U) << 3) | (((u >> 5) & 1U) << 2) | 0b01U);
-}
-
-constexpr uint16_t EncodeCJ(int offset) {
-  const uint16_t u = static_cast<uint16_t>(offset);
-  return static_cast<uint16_t>((0b101U << 13) | (((u >> 11) & 1U) << 12) | (((u >> 4) & 1U) << 11) |
-                               (((u >> 8) & 0x3U) << 9) | (((u >> 10) & 1U) << 8) |
-                               (((u >> 6) & 1U) << 7) | (((u >> 7) & 1U) << 6) |
-                               (((u >> 1) & 0x7U) << 3) | (((u >> 5) & 1U) << 2) | 0b01U);
-}
-
-constexpr uint16_t EncodeCJr(RegIdx rs1) {
-  return static_cast<uint16_t>((0b100U << 13) | (0U << 12) | ((uint32_t{rs1} & 0x1FU) << 7) |
-                               0b10U);
-}
-
-constexpr uint16_t EncodeCJalr(RegIdx rs1) {
-  return static_cast<uint16_t>((0b100U << 13) | (1U << 12) | ((uint32_t{rs1} & 0x1FU) << 7) |
-                               0b10U);
 }
 
 void PushU16(std::vector<uint8_t>& out, uint16_t v) {
@@ -1126,21 +985,21 @@ TEST(IrVsJitDiffTest, TbBudgetExhaustionPatchDirectJumpAndLrScStoreInvalidation)
 TEST(IrVsJitDiffTest, CsrAndPrivilegedHelpersCompareWithIrInterpreter) {
   std::vector<uint8_t> prog;
   // +0:  csrrwi x5, mscratch, 9
-  PushU32(prog, EncodeCsrrwi(5, prism::csr::kMscratch, 9));
+  PushU32(prog, Csrrwi(5, prism::csr::kMscratch, 9));
   // +4:  csrrs x6, instret, x0
-  PushU32(prog, EncodeCsrrs(6, prism::csr::kInstret, 0));
+  PushU32(prog, Csrrs(6, prism::csr::kInstret, 0));
   // +8:  csrrwi x0, minstret, 42
-  PushU32(prog, EncodeCsrrwi(0, prism::csr::kMinstret, 21));
+  PushU32(prog, Csrrwi(0, prism::csr::kMinstret, 21));
   // +12: csrrs x7, instret, x0
-  PushU32(prog, EncodeCsrrs(7, prism::csr::kInstret, 0));
+  PushU32(prog, Csrrs(7, prism::csr::kInstret, 0));
   // +16: csrrw x0, mepc, x10
-  PushU32(prog, EncodeCsrrw(0, prism::csr::kMepc, 10));
+  PushU32(prog, Csrrw(0, prism::csr::kMepc, 10));
   // +20: csrrs x0, mstatus, x11 (MPP=S)
-  PushU32(prog, EncodeCsrrs(0, prism::csr::kMstatus, 11));
+  PushU32(prog, Csrrs(0, prism::csr::kMstatus, 11));
   // +24: mret
   PushU32(prog, 0x30200073U);
   // +28: sfence.vma x0, x0
-  PushU32(prog, EncodeSfenceVma(0, 0));
+  PushU32(prog, SfenceVma(0, 0));
   // +32: wfi
   PushU32(prog, 0x10500073U);
   // +36: ecall
@@ -1366,7 +1225,7 @@ TEST(IrVsJitDiffTest, MidTbFaultingStoreAndHelperCallPrecision) {
   //    +0x108: addi x10, x0, 0x88       <-- MUST NOT run
   std::vector<uint8_t> helper_fault_prog;
   PushU32(helper_fault_prog, EncodeI(0x77, 0, 0U, 10, 0x13U));
-  PushU32(helper_fault_prog, EncodeCsrrw(13, prism::csr::kMhartid, 11));
+  PushU32(helper_fault_prog, Csrrw(13, prism::csr::kMhartid, 11));
   PushU32(helper_fault_prog, EncodeI(0x88, 0, 0U, 10, 0x13U));
 
   auto setup = [&](ExecEnv& e) {
@@ -1710,10 +1569,10 @@ TEST(IrVsJitDiffTest, LazyInstretOvershootNullTlbFallbackAndInlineStatsConfig) {
     PushU32(prog, EncodeR(0x00U, 6, 5, 0U, 7, 0x33U));
     PushU32(prog, EncodeJ(4, 0, 0x6FU));
     PushU32(prog, EncodeI(3, 0, 0U, 8, 0x13U));
-    PushU32(prog, EncodeCsrrs(10, prism::csr::kMinstret, 0));
-    PushU32(prog, EncodeCsrrwi(0, prism::csr::kMinstret, 17));
+    PushU32(prog, Csrrs(10, prism::csr::kMinstret, 0));
+    PushU32(prog, Csrrwi(0, prism::csr::kMinstret, 17));
     PushU32(prog, EncodeI(9, 0, 0U, 9, 0x13U));
-    PushU32(prog, EncodeCsrrs(11, prism::csr::kMinstret, 0));
+    PushU32(prog, Csrrs(11, prism::csr::kMinstret, 0));
     PushU32(prog, EncodeI(0, 13, 3U, 12, 0x03U));
 
     ExecEnv ir_env;
@@ -1894,12 +1753,6 @@ TEST(IrVsJitDiffTest, Rv64dAndRvcFpArithmeticFmaMinMaxCmpCvtParity) {
   const IsaConfig gc_isa = IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
   constexpr Addr kDataAddr = kDramBase + 0x4000ULL;
 
-  auto encode_r4 = [](uint32_t rs3, uint32_t fmt, uint32_t rs2, uint32_t rs1, uint32_t rm,
-                      uint32_t rd, uint32_t opcode) -> uint32_t {
-    return ((rs3 & 0x1FU) << 27) | ((fmt & 0x3U) << 25) | ((rs2 & 0x1FU) << 20) |
-           ((rs1 & 0x1FU) << 15) | ((rm & 0x7U) << 12) | ((rd & 0x1FU) << 7) | (opcode & 0x7FU);
-  };
-
   std::vector<uint8_t> prog;
   // Enable `mstatus.FS = Initial`.
   PushU32(prog, EncodeU(2U, 5, 0x37U));
@@ -1916,10 +1769,10 @@ TEST(IrVsJitDiffTest, Rv64dAndRvcFpArithmeticFmaMinMaxCmpCvtParity) {
   PushU32(prog, EncodeR(0x09U, 8, 0, 2U, 3, 0x53U));     // fmul.d   f3, f0, f8 (RDN)
   PushU32(prog, EncodeR(0x0DU, 8, 0, 3U, 4, 0x53U));     // fdiv.d   f4, f0, f8 (RUP)
   PushU32(prog, EncodeR(0x2DU, 0, 1, 4U, 5, 0x53U));     // fsqrt.d  f5, f1     (RMM)
-  PushU32(prog, encode_r4(8, 1U, 1, 0, 0U, 6, 0x43U));   // fmadd.d  f6, f0, f1, f8
-  PushU32(prog, encode_r4(8, 1U, 1, 0, 0U, 7, 0x47U));   // fmsub.d  f7, f0, f1, f8
-  PushU32(prog, encode_r4(8, 1U, 1, 0, 0U, 9, 0x4BU));   // fnmsub.d f9, f0, f1, f8
-  PushU32(prog, encode_r4(8, 1U, 1, 0, 0U, 10, 0x4FU));  // fnmadd.d f10, f0, f1, f8
+  PushU32(prog, FmaddD(6, 0, 1, 8, 0U));                 // fmadd.d  f6, f0, f1, f8
+  PushU32(prog, FmsubD(7, 0, 1, 8, 0U));                 // fmsub.d  f7, f0, f1, f8
+  PushU32(prog, FnmsubD(9, 0, 1, 8, 0U));                // fnmsub.d f9, f0, f1, f8
+  PushU32(prog, FnmaddD(10, 0, 1, 8, 0U));               // fnmadd.d f10, f0, f1, f8
   PushU32(prog, EncodeR(0x15U, 12, 11, 0U, 13, 0x53U));  // fmin.d   f13, -0.0, +0.0
   PushU32(prog, EncodeR(0x15U, 12, 11, 1U, 14, 0x53U));  // fmax.d   f14, -0.0, +0.0
   PushU32(prog, EncodeR(0x11U, 11, 0, 2U, 15, 0x53U));   // fsgnjx.d f15, f0, -0.0
@@ -1988,16 +1841,6 @@ TEST(IrVsJitDiffTest, Rv64fdFsLifecycleFaultingLoadAndDynamicFrmTrapParity) {
 TEST(IrVsJitDiffTest, Rv64BitmanipAll43InstructionsEdgeCasesAliasingAndSpills) {
   const IsaConfig b_isa = IsaConfig::Parse("rv64gc_zba_zbb_zbc_zbs_zicntr_sstc").Value();
 
-  auto enc_r = [](uint32_t match, uint32_t rd, uint32_t rs1, uint32_t rs2) -> uint32_t {
-    return match | (rd << 7) | (rs1 << 15) | (rs2 << 20);
-  };
-  auto enc_u = [](uint32_t match, uint32_t rd, uint32_t rs1) -> uint32_t {
-    return match | (rd << 7) | (rs1 << 15);
-  };
-  auto enc_sh = [](uint32_t match, uint32_t rd, uint32_t rs1, uint32_t shamt) -> uint32_t {
-    return match | (rd << 7) | (rs1 << 15) | (shamt << 20);
-  };
-
   // Block 1: Exercise all 43 instructions across diverse edge inputs (`0`, `-1`,
   // `INT64_MIN`, `INT32_MIN`, mixed zero/non-zero bytes, high-bit shifts) and
   // verify bit-identical GPR state between `IrInterpreter` and host JIT.
@@ -2012,58 +1855,58 @@ TEST(IrVsJitDiffTest, Rv64BitmanipAll43InstructionsEdgeCasesAliasingAndSpills) {
 
   std::vector<uint8_t> prog;
   // Zba (8 instructions): x3..x10 (also exercises adjacent `SHL` + `ADD` fusion).
-  PushU32(prog, enc_r(0x0800003BU, 3, 1, 2));     // add.uw
-  PushU32(prog, enc_r(0x20002033U, 4, 1, 2));     // sh1add
-  PushU32(prog, enc_r(0x2000203BU, 5, 1, 2));     // sh1add.uw
-  PushU32(prog, enc_r(0x20004033U, 6, 1, 2));     // sh2add
-  PushU32(prog, enc_r(0x2000403BU, 7, 1, 2));     // sh2add.uw
-  PushU32(prog, enc_r(0x20006033U, 8, 1, 2));     // sh3add
-  PushU32(prog, enc_r(0x2000603BU, 9, 1, 2));     // sh3add.uw
-  PushU32(prog, enc_sh(0x0800101BU, 10, 1, 37));  // slli.uw #37
+  PushU32(prog, AddUw(3, 1, 2));
+  PushU32(prog, Sh1add(4, 1, 2));
+  PushU32(prog, Sh1addUw(5, 1, 2));
+  PushU32(prog, Sh2add(6, 1, 2));
+  PushU32(prog, Sh2addUw(7, 1, 2));
+  PushU32(prog, Sh3add(8, 1, 2));
+  PushU32(prog, Sh3addUw(9, 1, 2));
+  PushU32(prog, SlliUw(10, 1, 37U));
 
   // Zbb (24 instructions): fold into x11..x25 across multiple ops.
-  PushU32(prog, enc_r(0x40007033U, 11, 1, 2));    // andn
-  PushU32(prog, enc_r(0x40006033U, 12, 1, 2));    // orn
-  PushU32(prog, enc_r(0x40004033U, 13, 1, 2));    // xnor
-  PushU32(prog, enc_u(0x60001013U, 14, 1));       // clz
-  PushU32(prog, enc_u(0x60101013U, 15, 1));       // ctz
-  PushU32(prog, enc_u(0x60201013U, 16, 1));       // cpop
-  PushU32(prog, enc_u(0x6000101BU, 17, 1));       // clzw
-  PushU32(prog, enc_u(0x6010101BU, 18, 1));       // ctzw
-  PushU32(prog, enc_u(0x6020101BU, 19, 1));       // cpopw
-  PushU32(prog, enc_r(0x0A004033U, 20, 1, 2));    // min
-  PushU32(prog, enc_r(0x0A005033U, 21, 1, 2));    // minu
-  PushU32(prog, enc_r(0x0A006033U, 22, 1, 2));    // max
-  PushU32(prog, enc_r(0x0A007033U, 23, 1, 2));    // maxu
-  PushU32(prog, enc_u(0x60401013U, 24, 1));       // sext.b
-  PushU32(prog, enc_u(0x60501013U, 25, 1));       // sext.h
-  PushU32(prog, enc_u(0x0800403BU, 26, 1));       // zext.h
-  PushU32(prog, enc_r(0x60001033U, 27, 1, 2));    // rol
-  PushU32(prog, enc_r(0x60005033U, 28, 1, 2));    // ror
-  PushU32(prog, enc_sh(0x60005013U, 29, 1, 19));  // rori #19
-  PushU32(prog, enc_r(0x6000103BU, 30, 1, 2));    // rolw
-  PushU32(prog, enc_r(0x6000503BU, 31, 1, 2));    // rorw
+  PushU32(prog, Andn(11, 1, 2));
+  PushU32(prog, Orn(12, 1, 2));
+  PushU32(prog, Xnor(13, 1, 2));
+  PushU32(prog, Clz(14, 1));
+  PushU32(prog, Ctz(15, 1));
+  PushU32(prog, Cpop(16, 1));
+  PushU32(prog, Clzw(17, 1));
+  PushU32(prog, Ctzw(18, 1));
+  PushU32(prog, Cpopw(19, 1));
+  PushU32(prog, Min(20, 1, 2));
+  PushU32(prog, Minu(21, 1, 2));
+  PushU32(prog, Max(22, 1, 2));
+  PushU32(prog, Maxu(23, 1, 2));
+  PushU32(prog, SextB(24, 1));
+  PushU32(prog, SextH(25, 1));
+  PushU32(prog, ZextH(26, 1));
+  PushU32(prog, Rol(27, 1, 2));
+  PushU32(prog, Ror(28, 1, 2));
+  PushU32(prog, Rori(29, 1, 19U));
+  PushU32(prog, Rolw(30, 1, 2));
+  PushU32(prog, Rorw(31, 1, 2));
   // Mix remaining Zbb/Zbc/Zbs ops into live registers (forcing spills + aliasing).
-  PushU32(prog, enc_sh(0x6000501BU, 3, 3, 13));    // roriw #13 (rd == rs1)
-  PushU32(prog, enc_u(0x28705013U, 4, 1));         // orc.b
-  PushU32(prog, enc_u(0x6B805013U, 5, 1));         // rev8
-  PushU32(prog, enc_r(0x0A001033U, 6, 1, 2));      // clmul
-  PushU32(prog, enc_r(0x0A002033U, 7, 1, 2));      // clmulr
-  PushU32(prog, enc_r(0x0A003033U, 8, 1, 2));      // clmulh
-  PushU32(prog, enc_r(0x28001033U, 9, 1, 2));      // bset
-  PushU32(prog, enc_sh(0x28001013U, 10, 1, 41));   // bseti #41
-  PushU32(prog, enc_r(0x48001033U, 11, 11, 2));    // bclr (rd == rs1)
-  PushU32(prog, enc_sh(0x48001013U, 12, 12, 63));  // bclri #63
-  PushU32(prog, enc_r(0x68001033U, 13, 1, 13));    // binv (rd == rs2)
-  PushU32(prog, enc_sh(0x68001013U, 14, 14, 0));   // binvi #0
-  PushU32(prog, enc_r(0x48005033U, 15, 1, 2));     // bext
-  PushU32(prog, enc_sh(0x48005013U, 16, 1, 63));   // bexti #63
+  PushU32(prog, Roriw(3, 3, 13U));  // rd == rs1
+  PushU32(prog, OrcB(4, 1));
+  PushU32(prog, Rev8(5, 1));
+  PushU32(prog, Clmul(6, 1, 2));
+  PushU32(prog, Clmulr(7, 1, 2));
+  PushU32(prog, Clmulh(8, 1, 2));
+  PushU32(prog, Bset(9, 1, 2));
+  PushU32(prog, Bseti(10, 1, 41U));
+  PushU32(prog, Bclr(11, 11, 2));  // rd == rs1
+  PushU32(prog, Bclri(12, 12, 63U));
+  PushU32(prog, Binv(13, 1, 13));  // rd == rs2
+  PushU32(prog, Binvi(14, 14, 0U));
+  PushU32(prog, Bext(15, 1, 2));
+  PushU32(prog, Bexti(16, 1, 63U));
   // Also test `rs1 == rs2` aliasing on `min`/`max`/`clmul`/`rol`/`sh2add` and `rori #0`.
-  PushU32(prog, enc_r(0x0A006033U, 17, 20, 20));  // max x17, x20, x20
-  PushU32(prog, enc_r(0x0A001033U, 18, 21, 21));  // clmul x18, x21, x21
-  PushU32(prog, enc_r(0x20004033U, 19, 22, 22));  // sh2add x19, x22, x22
-  PushU32(prog, enc_sh(0x60005013U, 20, 20, 0));  // rori #0
-  PushU32(prog, enc_sh(0x6000501BU, 21, 21, 0));  // roriw #0
+  PushU32(prog, Max(17, 20, 20));
+  PushU32(prog, Clmul(18, 21, 21));
+  PushU32(prog, Sh2add(19, 22, 22));
+  PushU32(prog, Rori(20, 20, 0U));
+  PushU32(prog, Roriw(21, 21, 0U));
 
   for (const auto& [v1, v2] : input_pairs) {
     CpuState init{};
@@ -2090,17 +1933,13 @@ TEST(IrVsJitDiffTest, Rv64BitmanipScalarFallbackParity) {
       prism::Arm64BackendConfig{
           .enable_inline_stats = false, .verify_ir = true, .force_scalar_clmul = true});
 
-  auto enc_r = [](uint32_t match, uint32_t rd, uint32_t rs1, uint32_t rs2) -> uint32_t {
-    return match | (rd << 7) | (rs1 << 15) | (rs2 << 20);
-  };
-
   std::vector<uint8_t> prog;
-  PushU32(prog, enc_r(0x0A001033U, 3, 1, 2));  // clmul  x3, x1, x2
-  PushU32(prog, enc_r(0x0A003033U, 4, 1, 2));  // clmulh x4, x1, x2
-  PushU32(prog, enc_r(0x0A002033U, 5, 1, 2));  // clmulr x5, x1, x2
-  PushU32(prog, enc_r(0x0A001033U, 1, 1, 2));  // clmul  x1, x1, x2 (rd == rs1)
-  PushU32(prog, enc_r(0x0A003033U, 2, 1, 2));  // clmulh x2, x1, x2 (rd == rs2)
-  PushU32(prog, enc_r(0x0A002033U, 6, 2, 2));  // clmulr x6, x2, x2 (rs1 == rs2)
+  PushU32(prog, Clmul(3, 1, 2));   // clmul  x3, x1, x2
+  PushU32(prog, Clmulh(4, 1, 2));  // clmulh x4, x1, x2
+  PushU32(prog, Clmulr(5, 1, 2));  // clmulr x5, x1, x2
+  PushU32(prog, Clmul(1, 1, 2));   // clmul  x1, x1, x2 (rd == rs1)
+  PushU32(prog, Clmulh(2, 1, 2));  // clmulh x2, x1, x2 (rd == rs2)
+  PushU32(prog, Clmulr(6, 2, 2));  // clmulr x6, x2, x2 (rs1 == rs2)
 
   ExecEnv env(b_isa);
   for (size_t i = 0; i < prog.size(); ++i) {
@@ -2156,28 +1995,21 @@ TEST(IrVsJitDiffTest, Rv64BitmanipScalarFallbackParity) {
       prism::X86_64BackendConfig{
           .enable_inline_stats = false, .verify_ir = true, .force_baseline_bitmanip = true});
 
-  auto enc_r = [](uint32_t match, uint32_t rd, uint32_t rs1, uint32_t rs2) -> uint32_t {
-    return match | (rd << 7) | (rs1 << 15) | (rs2 << 20);
-  };
-  auto enc_u = [](uint32_t match, uint32_t rd, uint32_t rs1) -> uint32_t {
-    return match | (rd << 7) | (rs1 << 15);
-  };
-
   std::vector<uint8_t> prog;
-  PushU32(prog, enc_r(0x40007033U, 3, 1, 2));   // andn
-  PushU32(prog, enc_u(0x60001013U, 4, 1));      // clz
-  PushU32(prog, enc_u(0x6000101BU, 5, 1));      // clzw
-  PushU32(prog, enc_u(0x60101013U, 6, 1));      // ctz
-  PushU32(prog, enc_u(0x6010101BU, 7, 1));      // ctzw
-  PushU32(prog, enc_u(0x60201013U, 8, 1));      // cpop
-  PushU32(prog, enc_u(0x6020101BU, 9, 1));      // cpopw
-  PushU32(prog, enc_r(0x0A001033U, 10, 1, 2));  // clmul
-  PushU32(prog, enc_r(0x0A003033U, 11, 1, 2));  // clmulh
-  PushU32(prog, enc_r(0x0A002033U, 12, 1, 2));  // clmulr
+  PushU32(prog, Andn(3, 1, 2));
+  PushU32(prog, Clz(4, 1));
+  PushU32(prog, Clzw(5, 1));
+  PushU32(prog, Ctz(6, 1));
+  PushU32(prog, Ctzw(7, 1));
+  PushU32(prog, Cpop(8, 1));
+  PushU32(prog, Cpopw(9, 1));
+  PushU32(prog, Clmul(10, 1, 2));
+  PushU32(prog, Clmulh(11, 1, 2));
+  PushU32(prog, Clmulr(12, 1, 2));
   // Force high register pressure (spilled destinations on SWAR `cpop` & scalar `clmul`).
-  PushU32(prog, enc_u(0x60201013U, 13, 3));  // cpop
-  PushU32(prog, enc_r(0x0A001033U, 14, 10, 11));
-  PushU32(prog, enc_r(0x0A002033U, 15, 11, 12));
+  PushU32(prog, Cpop(13, 3));
+  PushU32(prog, Clmul(14, 10, 11));
+  PushU32(prog, Clmulr(15, 11, 12));
 
   ExecEnv env(b_isa);
   for (size_t i = 0; i < prog.size(); ++i) {
@@ -2223,30 +2055,22 @@ TEST(IrVsJitDiffTest, Rv64BitmanipScalarFallbackParity) {
 TEST(IrVsJitDiffTest, Rv64ZicondAndCmoInlineFastPathSlowPathSmcLrScAndTraps) {
   const IsaConfig isa =
       IsaConfig::Parse("rv64gc_zba_zbb_zbc_zbs_zicond_zicboz_zicbom_zicntr_sstc").Value();
-  auto enc_r = [](uint32_t base, uint32_t rd, uint32_t rs1, uint32_t rs2) -> uint32_t {
-    return base | (rd << 7) | (rs1 << 15) | (rs2 << 20);
-  };
-  auto enc_cbo = [](uint32_t base, uint32_t rs1) -> uint32_t { return base | (rs1 << 15); };
-  constexpr uint32_t kCzeroEqz = 0x0E005033U;
-  constexpr uint32_t kCzeroNez = 0x0E007033U;
-  constexpr uint32_t kCboInval = 0x0000200FU;
-  constexpr uint32_t kCboClean = 0x0010200FU;
-  constexpr uint32_t kCboFlush = 0x0020200FU;
-  constexpr uint32_t kCboZero = 0x0040200FU;
 
   // 1. `Zicond` (`czero.eqz` / `czero.nez`): edge inputs, aliasing (`rd == rs1`,
   //    `rd == rs2`, `rs1 == rs2`), and spilled operands under register pressure.
   {
     std::vector<uint8_t> prog;
-    PushU32(prog, enc_r(kCzeroEqz, 3, 1, 2));  // Distinct regs
-    PushU32(prog, enc_r(kCzeroNez, 4, 1, 2));  // Distinct regs
-    PushU32(prog, enc_r(kCzeroEqz, 5, 5, 2));  // `rd == rs1`
-    PushU32(prog, enc_r(kCzeroNez, 6, 1, 6));  // `rd == rs2`
-    PushU32(prog, enc_r(kCzeroEqz, 7, 7, 7));  // `rd == rs1 == rs2`
-    PushU32(prog, enc_r(kCzeroNez, 8, 8, 8));  // `rd == rs1 == rs2`
+    PushU32(prog, CzeroEqz(3, 1, 2));  // Distinct regs
+    PushU32(prog, CzeroNez(4, 1, 2));  // Distinct regs
+    PushU32(prog, CzeroEqz(5, 5, 2));  // `rd == rs1`
+    PushU32(prog, CzeroNez(6, 1, 6));  // `rd == rs2`
+    PushU32(prog, CzeroEqz(7, 7, 7));  // `rd == rs1 == rs2`
+    PushU32(prog, CzeroNez(8, 8, 8));  // `rd == rs1 == rs2`
     // Live chain creating register pressure across 22 temps.
-    for (uint32_t r = 10; r <= 28; ++r) {
-      PushU32(prog, enc_r((r % 2U == 0U) ? kCzeroEqz : kCzeroNez, r, r - 9U, (r % 3U) + 1U));
+    for (RegIdx r = 10; r <= 28; ++r) {
+      const RegIdx rs1 = static_cast<RegIdx>(r - 9U);
+      const RegIdx rs2 = static_cast<RegIdx>((r % 3U) + 1U);
+      PushU32(prog, (r % 2U == 0U) ? CzeroEqz(r, rs1, rs2) : CzeroNez(r, rs1, rs2));
     }
 
     const std::array<std::pair<uint64_t, uint64_t>, 5> cases = {{
@@ -2281,11 +2105,11 @@ TEST(IrVsJitDiffTest, Rv64ZicondAndCmoInlineFastPathSlowPathSmcLrScAndTraps) {
     // `cbo.zero (x11)` (warm inline SoftTLB hit on same page, clears [buf_pa+0x80..0xC0)),
     // `lr.d x12, (x13)`, `cbo.zero (x13)` (must invalidate reservation), `sc.d x14, x15, (x13)`.
     std::vector<uint8_t> prog;
-    PushU32(prog, enc_cbo(kCboZero, 10));
-    PushU32(prog, enc_cbo(kCboZero, 11));
-    PushU32(prog, 0x1000302FU | (12U << 7) | (13U << 15));                // lr.d x12, (x13)
-    PushU32(prog, enc_cbo(kCboZero, 13));                                 // cbo.zero (x13)
-    PushU32(prog, 0x1800302FU | (14U << 7) | (13U << 15) | (15U << 20));  // sc.d x14, x15, (x13)
+    PushU32(prog, CboZero(10));
+    PushU32(prog, CboZero(11));
+    PushU32(prog, LrD(12, 13));      // lr.d x12, (x13)
+    PushU32(prog, CboZero(13));      // cbo.zero (x13)
+    PushU32(prog, ScD(14, 13, 15));  // sc.d x14, x15, (x13)
 
     ExecEnv ir(isa);
     ExecEnv jit(isa);
@@ -2364,9 +2188,9 @@ TEST(IrVsJitDiffTest, Rv64ZicondAndCmoInlineFastPathSlowPathSmcLrScAndTraps) {
     // 3a. Prior dirty GPR (`addi x5, x0, 77`) + faulting `cbo.zero (x10)` on RO page in U-mode
     // `pcrel`.
     std::vector<uint8_t> fault_prog;
-    PushU32(fault_prog, 0x04D00293U);            // addi x5, x0, 77
-    PushU32(fault_prog, enc_cbo(kCboZero, 10));  // cbo.zero (x10) -> STORE_AMO_PAGE_FAULT
-    PushU32(fault_prog, 0x00100313U);            // addi x6, x0, 1 (must NOT run)
+    PushU32(fault_prog, Addi(5, 0, 77));  // addi x5, x0, 77
+    PushU32(fault_prog, CboZero(10));     // cbo.zero (x10) -> STORE_AMO_PAGE_FAULT
+    PushU32(fault_prog, Addi(6, 0, 1));   // addi x6, x0, 1 (must NOT run)
 
     ExecEnv ir_f(isa);
     ExecEnv jit_f(isa);
@@ -2397,16 +2221,16 @@ TEST(IrVsJitDiffTest, Rv64ZicondAndCmoInlineFastPathSlowPathSmcLrScAndTraps) {
     EXPECT_TRUE(jit_ill.cpu.trap_pending);
     EXPECT_EQ(jit_ill.cpu.pending_trap.code,
               static_cast<uint64_t>(prism::ExceptionCode::ILLEGAL_INSTRUCTION));
-    EXPECT_EQ(jit_ill.cpu.pending_trap.tval, enc_cbo(kCboZero, 10));
+    EXPECT_EQ(jit_ill.cpu.pending_trap.tval, CboZero(10));
 
     // 3c. `Zicbom`: `cbo.clean`, `cbo.flush`, and `cbo.inval` with `CBIE=01` succeed on RO page,
     //     while `cbo.inval` with `CBIE=11` faults with `STORE_AMO_PAGE_FAULT` (`tval == rs1`).
     std::vector<uint8_t> cbom_prog;
-    PushU32(cbom_prog, enc_cbo(kCboClean, 10));
-    PushU32(cbom_prog, enc_cbo(kCboFlush, 10));
-    PushU32(cbom_prog, enc_cbo(kCboInval, 10));
-    PushU32(cbom_prog, 0x02A00293U);  // addi x5, x0, 42
-    PushU32(cbom_prog, 0x0000006FU);  // jal x0, 0 (terminates TB cleanly)
+    PushU32(cbom_prog, CboClean(10));
+    PushU32(cbom_prog, CboFlush(10));
+    PushU32(cbom_prog, CboInval(10));
+    PushU32(cbom_prog, Addi(5, 0, 42));  // addi x5, x0, 42
+    PushU32(cbom_prog, Jal(0, 0));       // jal x0, 0 (terminates TB cleanly)
 
     const uint64_t cbie_flush =
         prism::csr::kEnvcfgCbcfe | (prism::csr::kEnvcfgCbieFlush << prism::csr::kEnvcfgCbieShift);
