@@ -15,6 +15,7 @@
 #include "core/runtime_helpers.hpp"
 #include "core/trap.hpp"
 #include "core/types.hpp"
+#include "core/watchpoint.hpp"
 #include "mmu/soft_tlb.hpp"
 
 namespace {
@@ -177,7 +178,8 @@ TEST(CsrTrapTest, ZeroDebugTriggerAndMinimalPmpStubs) {
   cpu.priv = PrivMode::MACHINE;
   bool context_changed = false;
 
-  // `tselect` and `tdata1` report zero hardware triggers and absorb writes without trapping.
+  // `tselect` and `tdata1` legalize unsupported trigger type (`type = 15` from `~0`)
+  // to disabled `mcontrol6` (`type = 6`, all enable bits cleared) without trapping.
   EXPECT_TRUE(csrs.Write(prism::csr::kTselect, cpu, 0ULL, context_changed));
   EXPECT_TRUE(csrs.Write(prism::csr::kTdata1, cpu, ~uint64_t{0}, context_changed));
   const auto tselect = csrs.Read(prism::csr::kTselect, cpu);
@@ -185,7 +187,7 @@ TEST(CsrTrapTest, ZeroDebugTriggerAndMinimalPmpStubs) {
   ASSERT_TRUE(tselect.ok);
   ASSERT_TRUE(tdata1.ok);
   EXPECT_EQ(tselect.value, 0ULL);
-  EXPECT_EQ(tdata1.value, 0ULL);
+  EXPECT_EQ(tdata1.value, prism::csr::kMcontrol6Type);
 
   // `pmpcfg0` and `pmpaddr0` store and read back cleanly in M-mode (`xv6` startup pattern),
   // reporting `context_changed == true` on mutation and `false` on a no-op repeat write.
@@ -1205,6 +1207,134 @@ TEST(CsrTrapTest, PmpWarlRuleDecodingPriorityAndWriteEffects) {
   EXPECT_TRUE(csrs.CheckPmpRange(0x8004'0000ULL, 8ULL, PrivMode::SUPERVISOR, prism::csr::kPmpW));
   EXPECT_TRUE(csrs.CheckPmpPageUniform(0x8004'0000ULL, PrivMode::SUPERVISOR, prism::csr::kPmpX));
   EXPECT_FALSE(csrs.CheckPmpPageUniform(0x8003'F000ULL, PrivMode::SUPERVISOR, prism::csr::kPmpR));
+}
+
+TEST(CsrTrapTest, SdtrigMcontrol6DiscoveryWarlNapotAndReentrancyGating) {
+  CsrBank csrs(MakePhase1Isa());
+  CpuState cpu{};
+  cpu.priv = PrivMode::MACHINE;
+
+  // 1. Standard probe loop discovers `kNumTriggers` (4) slots; `>= 4` is ignored.
+  for (uint64_t i = 0; i < prism::csr::kNumTriggers; ++i) {
+    const auto wr = csrs.WriteWithEffects(prism::csr::kTselect, cpu, i);
+    ASSERT_TRUE(wr.ok);
+    EXPECT_EQ(wr.effects, prism::csr_effect::kNone);
+    EXPECT_EQ(csrs.Read(prism::csr::kTselect, cpu).value, i);
+    EXPECT_EQ(csrs.Read(prism::csr::kTdata1, cpu).value, prism::csr::kMcontrol6Type);
+    EXPECT_EQ(csrs.Read(prism::csr::kTinfo, cpu).value, prism::csr::kTinfoValue);
+  }
+  ASSERT_TRUE(csrs.WriteWithEffects(prism::csr::kTselect, cpu, prism::csr::kNumTriggers).ok);
+  EXPECT_EQ(csrs.Read(prism::csr::kTselect, cpu).value, prism::csr::kNumTriggers - 1ULL);
+
+  // `tinfo` is read-only and S/U accesses to trigger CSRs trap as illegal.
+  EXPECT_FALSE(csrs.WriteWithEffects(prism::csr::kTinfo, cpu, 0ULL).ok);
+  cpu.priv = PrivMode::SUPERVISOR;
+  EXPECT_FALSE(csrs.Read(prism::csr::kTselect, cpu).ok);
+  EXPECT_FALSE(csrs.Read(prism::csr::kTdata1, cpu).ok);
+  EXPECT_FALSE(csrs.Read(prism::csr::kTinfo, cpu).ok);
+  cpu.priv = PrivMode::MACHINE;
+
+  // 2. WARL legalization: `dmode`, `select`, `timing`, `action`, `chain`,
+  //    unsupported `match=2`, and `tdata3` are legalized to zero.
+  ASSERT_TRUE(csrs.WriteWithEffects(prism::csr::kTselect, cpu, 0ULL).ok);
+  const uint64_t raw_mctrl = prism::csr::kMcontrol6Type | (1ULL << 59) | (1ULL << 21) |
+                             (1ULL << 20) | (1ULL << 12) | (1ULL << 11) | (2ULL << 7) |
+                             prism::csr::kMcontrol6M | prism::csr::kMcontrol6S |
+                             prism::csr::kMcontrol6U | prism::csr::kMcontrol6Execute;
+  const auto wr_t1 = csrs.WriteWithEffects(prism::csr::kTdata1, cpu, raw_mctrl);
+  ASSERT_TRUE(wr_t1.ok);
+  EXPECT_EQ(wr_t1.effects, prism::csr_effect::kFlushAllTlb | prism::csr_effect::kFlushVaddr |
+                               prism::csr_effect::kExitSlice);
+  EXPECT_EQ(csrs.Read(prism::csr::kTdata1, cpu).value,
+            prism::csr::kMcontrol6Type | prism::csr::kMcontrol6M | prism::csr::kMcontrol6S |
+                prism::csr::kMcontrol6U | prism::csr::kMcontrol6Execute);
+
+  ASSERT_TRUE(csrs.WriteWithEffects(prism::csr::kTdata3, cpu, ~uint64_t{0}).ok);
+  EXPECT_EQ(csrs.Read(prism::csr::kTdata3, cpu).value, 0ULL);
+
+  // 3. Exact execute trigger on `0x8000'1008` + `action=0` MIE/SIE re-entrancy gating.
+  ASSERT_TRUE(csrs.WriteWithEffects(prism::csr::kTdata2, cpu, 0x8000'1008ULL).ok);
+  EXPECT_TRUE(csrs.HasExecTriggerOnPage(0x8000'1000ULL, PrivMode::MACHINE));
+  EXPECT_FALSE(csrs.HasExecTriggerOnPage(0x8000'2000ULL, PrivMode::MACHINE));
+
+  // M-mode with `MIE == 0` suppresses `action=0` firing while page gate stays armed.
+  prism::Addr tval = 0;
+  EXPECT_FALSE(csrs.MatchExecTrigger(0x8000'1008ULL, PrivMode::MACHINE, tval));
+
+  // Enabling `MIE == 1` fires immediately and latches `hit0`.
+  ASSERT_TRUE(csrs.WriteWithEffects(prism::csr::kMstatus, cpu, prism::csr::kMstatusMie).ok);
+  EXPECT_TRUE(csrs.MatchExecTrigger(0x8000'1008ULL, PrivMode::MACHINE, tval));
+  EXPECT_EQ(tval, 0x8000'1008ULL);
+  EXPECT_NE(csrs.Read(prism::csr::kTdata1, cpu).value & prism::csr::kMcontrol6Hit0, 0ULL);
+
+  // S-mode with `medeleg[3] == 1` suppresses when `SIE == 0` and fires when `SIE == 1`.
+  ASSERT_TRUE(csrs.WriteWithEffects(prism::csr::kMedeleg, cpu, uint64_t{1} << 3).ok);
+  EXPECT_FALSE(csrs.MatchExecTrigger(0x8000'1008ULL, PrivMode::SUPERVISOR, tval));
+  ASSERT_TRUE(csrs.WriteWithEffects(prism::csr::kMstatus, cpu,
+                                    prism::csr::kMstatusMie | prism::csr::kMstatusSie)
+                  .ok);
+  EXPECT_TRUE(csrs.MatchExecTrigger(0x8000'1008ULL, PrivMode::SUPERVISOR, tval));
+
+  // 4. NAPOT data store trigger (`0x8000'2003` -> 8-byte range `[0x8000'2000..0x8000'2007]`).
+  ASSERT_TRUE(csrs.WriteWithEffects(prism::csr::kTselect, cpu, 1ULL).ok);
+  ASSERT_TRUE(csrs.WriteWithEffects(prism::csr::kTdata2, cpu, 0x8000'2003ULL).ok);
+  ASSERT_TRUE(csrs.WriteWithEffects(prism::csr::kTdata1, cpu,
+                                    prism::csr::kMcontrol6Type | prism::csr::kMcontrol6MatchNapot |
+                                        prism::csr::kMcontrol6M | prism::csr::kMcontrol6Store)
+                  .ok);
+
+  EXPECT_TRUE(csrs.HasDataTriggerOnPage(0x8000'2000ULL, PrivMode::MACHINE, /*is_write=*/true));
+  EXPECT_FALSE(csrs.HasDataTriggerOnPage(0x8000'2000ULL, PrivMode::MACHINE, /*is_write=*/false));
+  EXPECT_FALSE(csrs.MatchDataTrigger(0x8000'2000ULL, 8ULL, PrivMode::MACHINE, PrivMode::MACHINE,
+                                     /*is_read=*/true, /*is_write=*/false, tval));
+  EXPECT_TRUE(csrs.MatchDataTrigger(0x8000'1FFCULL, 8ULL, PrivMode::MACHINE, PrivMode::MACHINE,
+                                    /*is_read=*/false, /*is_write=*/true, tval));
+  EXPECT_EQ(tval, 0x8000'2000ULL);
+  EXPECT_FALSE(csrs.MatchDataTrigger(0x8000'2008ULL, 4ULL, PrivMode::MACHINE, PrivMode::MACHINE,
+                                     /*is_read=*/false, /*is_write=*/true, tval));
+
+  // 5. `Reset()` restores `tselect = 0`, disabled `mcontrol6`, and clears active masks.
+  csrs.Reset();
+  EXPECT_EQ(csrs.Read(prism::csr::kTselect, cpu).value, 0ULL);
+  EXPECT_EQ(csrs.Read(prism::csr::kTdata1, cpu).value, prism::csr::kMcontrol6Type);
+  EXPECT_FALSE(csrs.HasExecTriggerOnPage(0x8000'1000ULL, PrivMode::MACHINE));
+  EXPECT_FALSE(csrs.HasDataTriggerOnPage(0x8000'2000ULL, PrivMode::MACHINE, /*is_write=*/true));
+}
+
+TEST(CsrTrapTest, WatchpointRangeAndPageMatchingEdgeCases) {
+  const std::vector<prism::Watchpoint> wps = {
+      {.addr = 0x8000'1FFCULL, .len = 8ULL, .type = prism::WatchpointType::WRITE},
+      {.addr = 0x8000'3010ULL, .len = 4ULL, .type = prism::WatchpointType::READ},
+      {.addr = 0xFFFF'FFFF'FFFF'FFFCULL, .len = 8ULL, .type = prism::WatchpointType::ACCESS},
+  };
+
+  // Cross-page write watchpoint covers both `0x8000'1000` and `0x8000'2000` for writes only.
+  EXPECT_TRUE(prism::WatchpointsCoverPage(wps, 0x8000'1000ULL, /*is_write=*/true));
+  EXPECT_TRUE(prism::WatchpointsCoverPage(wps, 0x8000'2000ULL, /*is_write=*/true));
+  EXPECT_FALSE(prism::WatchpointsCoverPage(wps, 0x8000'1000ULL, /*is_write=*/false));
+  EXPECT_FALSE(prism::WatchpointsCoverPage(wps, 0x8000'2000ULL, /*is_write=*/false));
+
+  // Read-only watchpoint covers `0x8000'3000` for reads only.
+  EXPECT_TRUE(prism::WatchpointsCoverPage(wps, 0x8000'3000ULL, /*is_write=*/false));
+  EXPECT_FALSE(prism::WatchpointsCoverPage(wps, 0x8000'3000ULL, /*is_write=*/true));
+
+  // Top-of-64-bit-space saturating range does not wrap onto page 0.
+  EXPECT_TRUE(prism::WatchpointsCoverPage(wps, 0xFFFF'FFFF'FFFF'F000ULL, /*is_write=*/true));
+  EXPECT_TRUE(prism::WatchpointsCoverPage(wps, 0xFFFF'FFFF'FFFF'F000ULL, /*is_write=*/false));
+  EXPECT_FALSE(prism::WatchpointsCoverPage(wps, 0x0ULL, /*is_write=*/true));
+
+  prism::WatchpointHit hit{};
+  EXPECT_TRUE(prism::MatchWatchpoint(wps, 0x8000'1FF8ULL, 8ULL, /*is_read=*/false,
+                                     /*is_write=*/true, hit));
+  EXPECT_EQ(hit.type, prism::WatchpointType::WRITE);
+  EXPECT_EQ(hit.addr, 0x8000'1FFCULL);
+
+  EXPECT_FALSE(prism::MatchWatchpoint(wps, 0x8000'3010ULL, 4ULL, /*is_read=*/false,
+                                      /*is_write=*/true, hit));
+  EXPECT_TRUE(prism::MatchWatchpoint(wps, 0x8000'3012ULL, 2ULL, /*is_read=*/true,
+                                     /*is_write=*/false, hit));
+  EXPECT_EQ(hit.type, prism::WatchpointType::READ);
+  EXPECT_EQ(hit.addr, 0x8000'3012ULL);
 }
 
 }  // namespace

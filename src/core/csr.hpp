@@ -101,11 +101,13 @@ inline constexpr uint16_t kPmpcfg0 = 0x3A0;
 inline constexpr uint16_t kPmpcfg2 = 0x3A2;
 inline constexpr uint16_t kPmpaddr0 = 0x3B0;
 
-// Debug / Trace Trigger stubs (zero hardware triggers).
+// Architectural `Sdtrig` Debug / Trace Trigger CSRs (`kNumTriggers = 4`,
+// `mcontrol6` `type = 6`).
 inline constexpr uint16_t kTselect = 0x7A0;
 inline constexpr uint16_t kTdata1 = 0x7A1;
 inline constexpr uint16_t kTdata2 = 0x7A2;
 inline constexpr uint16_t kTdata3 = 0x7A3;
+inline constexpr uint16_t kTinfo = 0x7A4;
 
 // Machine-mode performance counters.
 inline constexpr uint16_t kMcycle = 0xB00;
@@ -192,6 +194,25 @@ inline constexpr uint8_t kPmpL = 0x80U;
 // Architectural cache-block geometry advertised for `Zicboz` and `Zicbom` (64 B).
 inline constexpr uint64_t kCacheBlockSize = 64ULL;
 inline constexpr uint64_t kCacheBlockMask = kCacheBlockSize - 1ULL;
+
+// Architectural `Sdtrig` Debug Trigger constants (RISC-V Debug Spec v1.0 §5.7).
+inline constexpr std::size_t kNumTriggers = 4;
+inline constexpr uint64_t kMcontrol6TypeShift = 60;
+inline constexpr uint64_t kMcontrol6TypeMask = uint64_t{0xF} << kMcontrol6TypeShift;
+inline constexpr uint64_t kMcontrol6Type = uint64_t{6} << kMcontrol6TypeShift;
+inline constexpr uint64_t kMcontrol6Hit0 = uint64_t{1} << 22;
+inline constexpr uint64_t kMcontrol6MatchShift = 7;
+inline constexpr uint64_t kMcontrol6MatchMask = uint64_t{0xF} << kMcontrol6MatchShift;
+inline constexpr uint64_t kMcontrol6MatchExact = uint64_t{0} << kMcontrol6MatchShift;
+inline constexpr uint64_t kMcontrol6MatchNapot = uint64_t{1} << kMcontrol6MatchShift;
+inline constexpr uint64_t kMcontrol6M = uint64_t{1} << 6;
+inline constexpr uint64_t kMcontrol6S = uint64_t{1} << 4;
+inline constexpr uint64_t kMcontrol6U = uint64_t{1} << 3;
+inline constexpr uint64_t kMcontrol6Execute = uint64_t{1} << 2;
+inline constexpr uint64_t kMcontrol6Store = uint64_t{1} << 1;
+inline constexpr uint64_t kMcontrol6Load = uint64_t{1} << 0;
+// `tinfo`: `version[31:24] = 1` (Sdtrig v1.0) | bit 6 (`mcontrol6` supported).
+inline constexpr uint64_t kTinfoValue = (uint64_t{1} << 24) | (uint64_t{1} << 6);
 
 inline constexpr uint64_t kCounterenCy = uint64_t{1} << 0;
 inline constexpr uint64_t kCounterenTm = uint64_t{1} << 1;
@@ -413,7 +434,62 @@ class CsrBank {
     return CheckPmpRangeSlow(page_base, page_end, priv, req_perm, /*any_perm=*/false);
   }
 
+  // Returns `true` if any armed `Sdtrig` `execute=1` trigger enabled for `priv`
+  // overlaps the 4 KiB virtual page containing `vaddr`. Conservatively ignores
+  // `MIE`/`SIE` re-entrancy gating so toggling interrupt enables never flushes
+  // `TbCache` or `JumpCache`.
+  [[nodiscard]] bool HasExecTriggerOnPage(Addr vaddr, PrivMode priv) const noexcept {
+    const uint8_t priv_bit = static_cast<uint8_t>(1U << static_cast<uint8_t>(priv));
+    if ((trigger_exec_priv_mask_ & priv_bit) == 0U) {
+      return false;
+    }
+    return HasTriggerOnPageSlow(vaddr, priv, /*is_exec=*/true, /*is_write=*/false);
+  }
+
+  // Returns `true` if any armed `Sdtrig` `load=1` (`!is_write`) or `store=1`
+  // (`is_write`) trigger enabled for `eff_priv` overlaps the 4 KiB virtual page
+  // containing `page_vaddr`. Conservatively ignores `MIE`/`SIE` gating so
+  // `SoftTlb` skips tag installation strictly on triggered pages.
+  [[nodiscard]] bool HasDataTriggerOnPage(Addr page_vaddr, PrivMode eff_priv,
+                                          bool is_write) const noexcept {
+    const uint8_t priv_bit = static_cast<uint8_t>(1U << static_cast<uint8_t>(eff_priv));
+    const uint8_t mask = is_write ? trigger_store_priv_mask_ : trigger_load_priv_mask_;
+    if ((mask & priv_bit) == 0U) {
+      return false;
+    }
+    return HasTriggerOnPageSlow(page_vaddr, eff_priv, /*is_exec=*/false, is_write);
+  }
+
+  // Checks whether fetching/executing at `pc` in `priv` matches an active
+  // `Sdtrig` `execute=1` trigger, enforcing RISC-V Debug Spec §5.2.3
+  // `action=0` `MIE`/`SIE` trap-handler re-entrancy gating. On match, latches
+  // `hit0` on all matching triggers, writes `pc` to `matched_tval`, and returns
+  // `true`.
+  [[nodiscard]] bool MatchExecTrigger(Addr pc, PrivMode priv, Addr& matched_tval) noexcept;
+
+  // Checks whether a data access `[vaddr, vaddr + len)` executing at `cur_priv`
+  // with effective privilege `eff_priv` (honoring `mstatus.MPRV`/`MPP`) matches
+  // an active `Sdtrig` `load=1` and/or `store=1` trigger, enforcing `action=0`
+  // `MIE`/`SIE` re-entrancy gating. On match, latches `hit0`, writes the first
+  // overlapped byte address (`max(vaddr, trigger.base)`) to `matched_tval`, and
+  // returns `true`.
+  [[nodiscard]] bool MatchDataTrigger(Addr vaddr, uint64_t len, PrivMode cur_priv,
+                                      PrivMode eff_priv, bool is_read, bool is_write,
+                                      Addr& matched_tval) noexcept;
+
  private:
+  // Precomputed `Sdtrig` `mcontrol6` trigger slot (`0..kNumTriggers-1`).
+  struct DebugTrigger {
+    uint64_t tdata1 = csr::kMcontrol6Type;  // Legalized `mcontrol6` register value.
+    uint64_t tdata2 = 0;                    // Match address or NAPOT pattern.
+    Addr range_base = 0;                    // Inclusive decoded match start address.
+    Addr range_end = 0;                     // Inclusive decoded match end address.
+    uint8_t priv_mask = 0;                  // Bitmask indexed by `static_cast<uint8_t>(PrivMode)`.
+    bool exec = false;                      // `mcontrol6.execute`
+    bool load = false;                      // `mcontrol6.load`
+    bool store = false;                     // `mcontrol6.store`
+  };
+
   // Precomputed inclusive physical range for one RV64 PMP entry (`0..15`),
   // rebuilt only on `pmpcfg*`/`pmpaddr*` mutations or `Reset()`.
   struct PmpRule {
@@ -433,6 +509,9 @@ class CsrBank {
   uint64_t ReadMtime() const;
   bool SstcTimerActive() const noexcept;
   void RebuildPmpRules() noexcept;
+  void RebuildTriggerCache() noexcept;
+  bool IsNativeTriggerSuppressed(PrivMode cur_priv) const noexcept;
+  bool HasTriggerOnPageSlow(Addr vaddr, PrivMode priv, bool is_exec, bool is_write) const noexcept;
   bool CheckPmpRangeSlow(uint64_t req_start, uint64_t req_end, PrivMode priv, uint8_t req_perm,
                          bool any_perm) const noexcept;
   bool CheckPmpRangeFrom(uint64_t req_start, uint64_t req_end, PrivMode priv, uint8_t req_perm,
@@ -495,6 +574,14 @@ class CsrBank {
   uint64_t pmp_fast_rwx_end_ = 0ULL;
   uint8_t pmp_active_count_ = 0;
   bool pmp_has_locked_ = false;
+
+  // Per-hart architectural `Sdtrig` debug triggers (`tselect`, `tdata1..3`,
+  // `tinfo`) and cached per-privilege active bitmasks for O(1) fast-path skip.
+  uint64_t tselect_ = 0;
+  std::array<DebugTrigger, csr::kNumTriggers> triggers_{};
+  uint8_t trigger_exec_priv_mask_ = 0;
+  uint8_t trigger_load_priv_mask_ = 0;
+  uint8_t trigger_store_priv_mask_ = 0;
 };
 
 }  // namespace prism
