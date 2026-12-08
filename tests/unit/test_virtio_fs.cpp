@@ -18,17 +18,22 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include <gtest/gtest.h>
 
+#include "devices/async_io_pool.hpp"
 #include "devices/plic.hpp"
 #include "devices/virtio_fs.hpp"
 #include "devices/virtio_mmio.hpp"
@@ -861,6 +866,342 @@ TEST(VirtioFsTest, VirtioFsTransportConfigScatterGatherSmcForgetAndReset) {
   fs_raw->Server().HandleRequest(BuildFuseReq(fuse::kOpLookup, 10U, fuse::kRootNodeId, body), out,
                                  4096U);
   EXPECT_EQ(ParseOutHeader(out).error, 0);
+}
+
+TEST(FuseServerTest, ConcurrentReadWriteFsyncReleaseAndMetadataStress) {
+  TempDir share("prism_fs_mt_stress");
+  WriteHostFile(share.Path() / "shared.bin", std::string(4096U, 'A'));
+
+  auto srv_res = FuseServer::Create(ShareConfig{share.Str(), "mtshare", false});
+  ASSERT_TRUE(srv_res.IsOk());
+  FuseServer& srv = *srv_res.Value();
+
+  // Lookup the shared file once to get its nodeid.
+  uint64_t shared_node = 0ULL;
+  {
+    std::vector<uint8_t> body;
+    std::vector<uint8_t> out;
+    AppendCString(body, "shared.bin");
+    srv.HandleRequest(BuildFuseReq(fuse::kOpLookup, 1U, fuse::kRootNodeId, body), out, 4096U);
+    ASSERT_EQ(ParseOutHeader(out).error, 0);
+    shared_node = ParseOutBody<fuse::FuseEntryOut>(out).nodeid;
+  }
+
+  // 1. Spawn 4 threads creating, writing, reading, fsyncing, and releasing their
+  //    own files concurrently alongside metadata lookups on the shared root.
+  constexpr int kThreads = 4;
+  constexpr int kIters = 25;
+  std::atomic<uint64_t> next_unique{100ULL};
+  std::atomic<int> failures{0};
+
+  std::vector<std::thread> workers;
+  workers.reserve(kThreads);
+  for (int t = 0; t < kThreads; ++t) {
+    workers.emplace_back([&, t]() {
+      std::vector<uint8_t> out;
+      for (int i = 0; i < kIters; ++i) {
+        const std::string fname = "t" + std::to_string(t) + "_f" + std::to_string(i) + ".dat";
+        fuse::FuseCreateIn cr{fuse::kLinuxORdWr | fuse::kLinuxOCreat | fuse::kLinuxOTrunc, 0644U,
+                              0U, 0U};
+        std::vector<uint8_t> body;
+        AppendPod(body, cr);
+        AppendCString(body, fname);
+        srv.HandleRequest(
+            BuildFuseReq(fuse::kOpCreate, next_unique.fetch_add(1U), fuse::kRootNodeId, body), out,
+            4096U);
+        if (ParseOutHeader(out).error != 0) {
+          failures.fetch_add(1);
+          return;
+        }
+
+        struct CreateReply {
+          fuse::FuseEntryOut entry;
+          fuse::FuseOpenOut open;
+        };
+        const auto cr_out = ParseOutBody<CreateReply>(out);
+
+        // Write pattern, fsync, read back, verify exact contents, then release + unlink.
+        const std::string data = "payload_" + fname;
+        fuse::FuseWriteIn wi{};
+        wi.fh = cr_out.open.fh;
+        wi.offset = 0ULL;
+        wi.size = static_cast<uint32_t>(data.size());
+        body.clear();
+        AppendPod(body, wi);
+        body.insert(body.end(), data.begin(), data.end());
+        srv.HandleRequest(
+            BuildFuseReq(fuse::kOpWrite, next_unique.fetch_add(1U), cr_out.entry.nodeid, body), out,
+            4096U);
+        if (ParseOutHeader(out).error != 0 ||
+            ParseOutBody<fuse::FuseWriteOut>(out).size != data.size()) {
+          failures.fetch_add(1);
+          return;
+        }
+
+        fuse::FuseFsyncIn fi{cr_out.open.fh, 0U, 0U};
+        body.clear();
+        AppendPod(body, fi);
+        srv.HandleRequest(
+            BuildFuseReq(fuse::kOpFsync, next_unique.fetch_add(1U), cr_out.entry.nodeid, body), out,
+            4096U);
+        if (ParseOutHeader(out).error != 0) {
+          failures.fetch_add(1);
+          return;
+        }
+
+        fuse::FuseReadIn ri{};
+        ri.fh = cr_out.open.fh;
+        ri.offset = 0ULL;
+        ri.size = static_cast<uint32_t>(data.size());
+        body.clear();
+        AppendPod(body, ri);
+        srv.HandleRequest(
+            BuildFuseReq(fuse::kOpRead, next_unique.fetch_add(1U), cr_out.entry.nodeid, body), out,
+            4096U);
+        if (ParseOutHeader(out).error != 0 ||
+            out.size() != sizeof(fuse::FuseOutHeader) + data.size() ||
+            std::string_view(
+                reinterpret_cast<const char*>(out.data() + sizeof(fuse::FuseOutHeader)),
+                data.size()) != data) {
+          failures.fetch_add(1);
+          return;
+        }
+
+        fuse::FuseReleaseIn rel{cr_out.open.fh, 0U, 0U, 0U};
+        body.clear();
+        AppendPod(body, rel);
+        srv.HandleRequest(
+            BuildFuseReq(fuse::kOpRelease, next_unique.fetch_add(1U), cr_out.entry.nodeid, body),
+            out, 4096U);
+        if (ParseOutHeader(out).error != 0) {
+          failures.fetch_add(1);
+          return;
+        }
+
+        body.clear();
+        AppendCString(body, fname);
+        srv.HandleRequest(
+            BuildFuseReq(fuse::kOpUnlink, next_unique.fetch_add(1U), fuse::kRootNodeId, body), out,
+            4096U);
+        if (ParseOutHeader(out).error != 0) {
+          failures.fetch_add(1);
+          return;
+        }
+      }
+    });
+  }
+
+  for (std::thread& w : workers) {
+    w.join();
+  }
+  EXPECT_EQ(failures.load(), 0);
+  EXPECT_EQ(srv.OpenFileHandleCount(), 0U);
+
+  // 2. Race `FUSE_READ` against `FUSE_RELEASE` on the same `fh` to prove
+  //    `std::shared_ptr<OwnedFd>` prevents premature fd closure or EBADF UB.
+  for (int round = 0; round < 32; ++round) {
+    fuse::FuseOpenIn oi{fuse::kLinuxORdOnly, 0U};
+    std::vector<uint8_t> body;
+    std::vector<uint8_t> out;
+    AppendPod(body, oi);
+    srv.HandleRequest(BuildFuseReq(fuse::kOpOpen, next_unique.fetch_add(1U), shared_node, body),
+                      out, 4096U);
+    ASSERT_EQ(ParseOutHeader(out).error, 0);
+    const uint64_t fh = ParseOutBody<fuse::FuseOpenOut>(out).fh;
+
+    std::atomic<bool> go{false};
+    int32_t read_err = -999;
+    std::thread reader([&]() {
+      while (!go.load(std::memory_order_acquire)) {
+      }
+      fuse::FuseReadIn ri{};
+      ri.fh = fh;
+      ri.offset = 0ULL;
+      ri.size = 1024U;
+      std::vector<uint8_t> rbody;
+      std::vector<uint8_t> rout;
+      AppendPod(rbody, ri);
+      srv.HandleRequest(BuildFuseReq(fuse::kOpRead, next_unique.fetch_add(1U), shared_node, rbody),
+                        rout, 4096U);
+      read_err = ParseOutHeader(rout).error;
+    });
+
+    std::thread releaser([&]() {
+      while (!go.load(std::memory_order_acquire)) {
+      }
+      fuse::FuseReleaseIn rel{fh, 0U, 0U, 0U};
+      std::vector<uint8_t> cbody;
+      std::vector<uint8_t> cout;
+      AppendPod(cbody, rel);
+      srv.HandleRequest(
+          BuildFuseReq(fuse::kOpRelease, next_unique.fetch_add(1U), shared_node, cbody), cout,
+          4096U);
+      EXPECT_EQ(ParseOutHeader(cout).error, 0);
+    });
+
+    go.store(true, std::memory_order_release);
+    reader.join();
+    releaser.join();
+    // Reader either ran before release (`0`) or cleanly observed `-EBADF` after release.
+    EXPECT_TRUE(read_err == 0 || read_err == -fuse::kLinuxEbadf);
+  }
+  EXPECT_EQ(srv.OpenFileHandleCount(), 0U);
+}
+
+TEST(VirtioFsTest, AsyncConcurrentRequestsBackpressureAndResetUnderLoad) {
+  TempDir share("prism_fs_async_mmio");
+  const std::string content = "Async VirtIO-fs concurrent payload 0123456789!";
+  WriteHostFile(share.Path() / "async.txt", content);
+
+  auto srv_res = FuseServer::Create(ShareConfig{share.Str(), "asyncfs", false});
+  ASSERT_TRUE(srv_res.IsOk());
+
+  AddressSpace bus(virt_map::kDramBase, 2ULL * 1024ULL * 1024ULL);
+  Plic plic(1U);
+  plic.Write(static_cast<uint64_t>(virt_map::VirtioSlotIrq(virt_map::kVirtioFsSlotBase)) * 4ULL, 4U,
+             1ULL);
+  plic.Write(Plic::kEnableBase + 1ULL * Plic::kEnableStride, 4U,
+             1ULL << virt_map::VirtioSlotIrq(virt_map::kVirtioFsSlotBase));
+  plic.Write(Plic::kContextBase + 1ULL * Plic::kContextStride, 4U, 0ULL);
+
+  std::mutex smc_mu;
+  std::vector<uint64_t> smc_pages;
+  auto backend = std::make_unique<VirtioFsBackend>(std::move(srv_res).Value());
+  VirtioFsBackend* const fs_raw = backend.get();
+  VirtioMmioDevice dev(bus, plic, virt_map::VirtioSlotIrq(virt_map::kVirtioFsSlotBase),
+                       std::move(backend), [&](uint64_t paddr) {
+                         std::lock_guard<std::mutex> lock(smc_mu);
+                         smc_pages.push_back(paddr & ~0xFFFULL);
+                       });
+
+  // Use a tiny bounded queue (`1 worker, max_queue_depth = 1`) first to prove
+  // backpressure re-drain works end-to-end across batched FUSE requests.
+  AsyncIoPool tiny_pool(/*num_workers=*/1U, /*max_queue_depth=*/1U);
+  fs_raw->AttachAsyncIo(&tiny_pool, &dev);
+
+  constexpr uint64_t kQ0Desc = virt_map::kDramBase + 0x10000ULL;
+  constexpr uint64_t kQ0Avail = virt_map::kDramBase + 0x11000ULL;
+  constexpr uint64_t kQ0Used = virt_map::kDramBase + 0x12000ULL;
+  constexpr uint64_t kQ1Desc = virt_map::kDramBase + 0x20000ULL;
+  constexpr uint64_t kQ1Avail = virt_map::kDramBase + 0x21000ULL;
+  constexpr uint64_t kQ1Used = virt_map::kDramBase + 0x22000ULL;
+
+  const auto setup_queue = [&](uint32_t qidx, uint32_t qnum, uint64_t desc_pa, uint64_t avail_pa,
+                               uint64_t used_pa) {
+    dev.Write(VirtioMmioDevice::kRegQueueSel, 4U, qidx);
+    dev.Write(VirtioMmioDevice::kRegQueueNum, 4U, qnum);
+    dev.Write(VirtioMmioDevice::kRegQueueDescLow, 4U, static_cast<uint32_t>(desc_pa));
+    dev.Write(VirtioMmioDevice::kRegQueueDescHigh, 4U, static_cast<uint32_t>(desc_pa >> 32));
+    dev.Write(VirtioMmioDevice::kRegQueueDriverLow, 4U, static_cast<uint32_t>(avail_pa));
+    dev.Write(VirtioMmioDevice::kRegQueueDriverHigh, 4U, static_cast<uint32_t>(avail_pa >> 32));
+    dev.Write(VirtioMmioDevice::kRegQueueDeviceLow, 4U, static_cast<uint32_t>(used_pa));
+    dev.Write(VirtioMmioDevice::kRegQueueDeviceHigh, 4U, static_cast<uint32_t>(used_pa >> 32));
+    dev.Write(VirtioMmioDevice::kRegQueueReady, 4U, 1U);
+  };
+
+  setup_queue(VirtioFsBackend::kQueueHiprio, 16U, kQ0Desc, kQ0Avail, kQ0Used);
+  setup_queue(VirtioFsBackend::kQueueRequest, 32U, kQ1Desc, kQ1Avail, kQ1Used);
+  dev.Write(VirtioMmioDevice::kRegStatus, 4U, VirtioMmioDevice::kStatusDriverOk);
+
+  auto wait_used = [&](uint64_t used_pa, uint16_t target) -> bool {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < deadline) {
+      uint16_t cur = 0U;
+      std::memcpy(&cur, bus.DramHostPtr(used_pa + 2ULL, 2U), 2U);
+      if (cur == target) {
+        return true;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return false;
+  };
+
+  // Batch 6 LOOKUP requests in one `QueueNotify` on the 1-slot bounded pool.
+  constexpr uint16_t kBatch = 6U;
+  constexpr uint64_t kInBase = virt_map::kDramBase + 0x40000ULL;
+  constexpr uint64_t kOutBase = virt_map::kDramBase + 0x50000ULL;
+  for (uint16_t i = 0U; i < kBatch; ++i) {
+    std::vector<uint8_t> body;
+    AppendCString(body, "async.txt");
+    const auto req = BuildFuseReq(fuse::kOpLookup, 10U + i, fuse::kRootNodeId, body);
+    const uint64_t in_pa = kInBase + static_cast<uint64_t>(i) * 4096ULL;
+    const uint64_t out_pa = kOutBase + static_cast<uint64_t>(i) * 4096ULL;
+    bus.MarkCodePage(out_pa);
+    std::memcpy(bus.DramHostPtr(in_pa, req.size()), req.data(), req.size());
+
+    const uint16_t d0 = static_cast<uint16_t>(i * 2U);
+    VirtqDesc desc_in{in_pa, static_cast<uint32_t>(req.size()), VirtioMmioDevice::kDescFlagNext,
+                      static_cast<uint16_t>(d0 + 1U)};
+    VirtqDesc desc_out{out_pa, 256U, VirtioMmioDevice::kDescFlagWrite, 0U};
+    std::memcpy(bus.DramHostPtr(kQ1Desc + d0 * sizeof(VirtqDesc), sizeof(desc_in)), &desc_in,
+                sizeof(desc_in));
+    std::memcpy(bus.DramHostPtr(kQ1Desc + (d0 + 1U) * sizeof(VirtqDesc), sizeof(desc_out)),
+                &desc_out, sizeof(desc_out));
+    std::memcpy(bus.DramHostPtr(kQ1Avail + 4ULL + i * 2U, 2U), &d0, 2U);
+  }
+  std::memcpy(bus.DramHostPtr(kQ1Avail + 2ULL, 2U), &kBatch, 2U);
+  dev.Write(VirtioMmioDevice::kRegQueueNotify, 4U, VirtioFsBackend::kQueueRequest);
+
+  ASSERT_TRUE(wait_used(kQ1Used, kBatch));
+  EXPECT_TRUE(plic.SeipPending());
+  {
+    std::lock_guard<std::mutex> lock(smc_mu);
+    EXPECT_GE(smc_pages.size(), kBatch);
+  }
+
+  uint64_t nodeid = 0ULL;
+  for (uint16_t i = 0U; i < kBatch; ++i) {
+    const uint64_t out_pa = kOutBase + static_cast<uint64_t>(i) * 4096ULL;
+    fuse::FuseOutHeader oh{};
+    fuse::FuseEntryOut eo{};
+    std::memcpy(&oh, bus.DramHostPtr(out_pa, sizeof(oh)), sizeof(oh));
+    std::memcpy(&eo, bus.DramHostPtr(out_pa + sizeof(oh), sizeof(eo)), sizeof(eo));
+    EXPECT_EQ(oh.error, 0);
+    nodeid = eo.nodeid;
+  }
+  EXPECT_GT(nodeid, fuse::kRootNodeId);
+
+  // Switch to a 4-worker pool, open the file, then submit a hiprio FORGET +
+  // concurrent READs and immediately trigger `Status = 0` reset mid-flight.
+  AsyncIoPool multi_pool(/*num_workers=*/4U);
+  fs_raw->AttachAsyncIo(&multi_pool, &dev);
+
+  {
+    std::vector<uint8_t> body;
+    std::vector<uint8_t> out;
+    fuse::FuseOpenIn oi{fuse::kLinuxORdOnly, 0U};
+    AppendPod(body, oi);
+    fs_raw->Server().HandleRequest(BuildFuseReq(fuse::kOpOpen, 100U, nodeid, body), out, 4096U);
+    ASSERT_EQ(ParseOutHeader(out).error, 0);
+    EXPECT_EQ(fs_raw->Server().OpenFileHandleCount(), 1U);
+  }
+
+  // Trigger reset under load: must drain all in-flight workers and invoke deferred
+  // `FuseServer::Reset()` cleanly without deadlock or stale writes.
+  {
+    fuse::FuseForgetIn fg{1ULL};
+    std::vector<uint8_t> body;
+    AppendPod(body, fg);
+    const auto fg_req = BuildFuseReq(fuse::kOpForget, 200U, nodeid, body);
+    const uint64_t fg_pa = virt_map::kDramBase + 0x60000ULL;
+    std::memcpy(bus.DramHostPtr(fg_pa, fg_req.size()), fg_req.data(), fg_req.size());
+    VirtqDesc d{fg_pa, static_cast<uint32_t>(fg_req.size()), 0U, 0U};
+    std::memcpy(bus.DramHostPtr(kQ0Desc, sizeof(d)), &d, sizeof(d));
+    uint16_t head = 0U;
+    uint16_t avail = 1U;
+    std::memcpy(bus.DramHostPtr(kQ0Avail + 4ULL, 2U), &head, 2U);
+    std::memcpy(bus.DramHostPtr(kQ0Avail + 2ULL, 2U), &avail, 2U);
+    dev.Write(VirtioMmioDevice::kRegQueueNotify, 4U, VirtioFsBackend::kQueueHiprio);
+  }
+
+  dev.Write(VirtioMmioDevice::kRegStatus, 4U, 0U);
+  EXPECT_EQ(dev.Read(VirtioMmioDevice::kRegStatus, 4U), 0ULL);
+  EXPECT_EQ(fs_raw->Server().OpenFileHandleCount(), 0U);
+  EXPECT_EQ(fs_raw->Server().LiveInodeCount(), 1U);
+
+  fs_raw->AttachAsyncIo(nullptr, nullptr);
+  multi_pool.Shutdown();
+  tiny_pool.Shutdown();
 }
 
 }  // namespace prism

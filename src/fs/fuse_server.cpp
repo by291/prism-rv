@@ -105,6 +105,13 @@ Result<std::unique_ptr<FuseServer>> FuseServer::Create(ShareConfig cfg) {
   return std::unique_ptr<FuseServer>(new FuseServer(std::move(cfg), root_fd, root_key));
 }
 
+FuseServer::OwnedFd::~OwnedFd() {
+  if (fd >= 0) {
+    ::close(fd);
+    fd = -1;
+  }
+}
+
 FuseServer::FuseServer(ShareConfig cfg, int root_fd, HostInoKey root_key)
     : cfg_(std::move(cfg)), root_fd_(root_fd), root_key_(root_key) {
   Reset();
@@ -120,20 +127,14 @@ FuseServer::~FuseServer() {
 }
 
 void FuseServer::Reset() {
-  for (auto& [fh, handle] : file_handles_) {
-    (void)fh;
-    if (handle.fd >= 0) {
-      ::close(handle.fd);
-    }
-  }
-  file_handles_.clear();
+  std::lock_guard<std::mutex> lock(state_mu_);
+  ResetLocked();
+}
 
-  for (auto& [fh, handle] : dir_handles_) {
-    (void)fh;
-    if (handle.dir_fd >= 0) {
-      ::close(handle.dir_fd);
-    }
-  }
+void FuseServer::ResetLocked() {
+  // Clearing the handle tables drops the server's `OwnedFd` references; any
+  // fd still held by an active lock-free syscall closes safely when that call exits.
+  file_handles_.clear();
   dir_handles_.clear();
 
   for (auto& [nodeid, entry] : inodes_) {
@@ -157,6 +158,26 @@ void FuseServer::Reset() {
   initialized_ = false;
   next_nodeid_ = 2ULL;
   next_fh_ = 1ULL;
+}
+
+bool FuseServer::IsInitialized() const noexcept {
+  std::lock_guard<std::mutex> lock(state_mu_);
+  return initialized_;
+}
+
+size_t FuseServer::LiveInodeCount() const noexcept {
+  std::lock_guard<std::mutex> lock(state_mu_);
+  return inodes_.size();
+}
+
+size_t FuseServer::OpenFileHandleCount() const noexcept {
+  std::lock_guard<std::mutex> lock(state_mu_);
+  return file_handles_.size();
+}
+
+size_t FuseServer::OpenDirHandleCount() const noexcept {
+  std::lock_guard<std::mutex> lock(state_mu_);
+  return dir_handles_.size();
 }
 
 bool FuseServer::IsValidSingleComponent(std::string_view name) noexcept {
@@ -211,8 +232,9 @@ bool FuseServer::ResolveNonDirAnchor(const InodeEntry& inode, int& out_parent_fd
 int FuseServer::FindOpenFdForNode(uint64_t nodeid) const noexcept {
   for (const auto& [fh, handle] : file_handles_) {
     (void)fh;
-    if (handle.nodeid == nodeid && handle.fd >= 0) {
-      return handle.fd;
+    const int raw_fd = handle.RawFd();
+    if (handle.nodeid == nodeid && raw_fd >= 0) {
+      return raw_fd;
     }
   }
 
@@ -224,8 +246,9 @@ int32_t FuseServer::StatInode(const InodeEntry& inode, uint64_t fh, bool use_fh,
   // Prefer an explicit open file handle (preserves open-then-unlink semantics).
   if (use_fh) {
     const auto fh_it = file_handles_.find(fh);
-    if (fh_it != file_handles_.end() && fh_it->second.fd >= 0) {
-      if (::fstat(fh_it->second.fd, &out_st) == 0) {
+    const int raw_fd = (fh_it != file_handles_.end()) ? fh_it->second.RawFd() : -1;
+    if (raw_fd >= 0) {
+      if (::fstat(raw_fd, &out_st) == 0) {
         return 0;
       }
       return fuse::HostErrnoToLinux(errno);
@@ -474,11 +497,13 @@ void FuseServer::HandleRequest(std::span<const uint8_t> in_bytes, std::vector<ui
 
   // No-reply opcodes (`FORGET` / `BATCH_FORGET`) must leave `out_buf` empty.
   if (hdr.opcode == fuse::kOpForget) {
+    std::lock_guard<std::mutex> lock(state_mu_);
     HandleForget(hdr, body);
     return;
   }
 
   if (hdr.opcode == fuse::kOpBatchForget) {
+    std::lock_guard<std::mutex> lock(state_mu_);
     HandleBatchForget(body);
     return;
   }
@@ -487,104 +512,114 @@ void FuseServer::HandleRequest(std::span<const uint8_t> in_bytes, std::vector<ui
     return;
   }
 
+  // Concurrent data-path fast path: `READ`, `WRITE`, `FSYNC`, `FSYNCDIR`, and
+  // `SYNCFS` manage `state_mu_` internally (holding it only to copy a
+  // `std::shared_ptr<OwnedFd>` and releasing it before blocking host syscalls).
   switch (hdr.opcode) {
-    case fuse::kOpInit:
-      HandleInit(hdr, body, out_buf);
-      break;
-    case fuse::kOpDestroy:
-      Reset();
-      WriteErrorReply(out_buf, hdr.unique, 0);
-      break;
-    case fuse::kOpLookup:
-      HandleLookup(hdr, body, out_buf);
-      break;
-    case fuse::kOpGetattr:
-      HandleGetattr(hdr, body, out_buf);
-      break;
-    case fuse::kOpSetattr:
-      HandleSetattr(hdr, body, out_buf);
-      break;
-    case fuse::kOpReadlink:
-      HandleReadlink(hdr, out_buf, max_out_bytes);
-      break;
-    case fuse::kOpSymlink:
-      HandleSymlink(hdr, body, out_buf);
-      break;
-    case fuse::kOpMknod:
-      HandleMknod(hdr, body, out_buf);
-      break;
-    case fuse::kOpMkdir:
-      HandleMkdir(hdr, body, out_buf);
-      break;
-    case fuse::kOpUnlink:
-      HandleUnlink(hdr, body, out_buf, /*is_rmdir=*/false);
-      break;
-    case fuse::kOpRmdir:
-      HandleUnlink(hdr, body, out_buf, /*is_rmdir=*/true);
-      break;
-    case fuse::kOpRename:
-      HandleRename(hdr, body, out_buf, /*is_rename2=*/false);
-      break;
-    case fuse::kOpRename2:
-      HandleRename(hdr, body, out_buf, /*is_rename2=*/true);
-      break;
-    case fuse::kOpLink:
-      HandleLink(hdr, body, out_buf);
-      break;
-    case fuse::kOpOpen:
-      HandleOpen(hdr, body, out_buf);
-      break;
-    case fuse::kOpCreate:
-      HandleCreate(hdr, body, out_buf);
-      break;
     case fuse::kOpRead:
       HandleRead(hdr, body, out_buf, max_out_bytes);
       break;
     case fuse::kOpWrite:
       HandleWrite(hdr, body, out_buf);
       break;
-    case fuse::kOpFlush:
-      HandleFlush(hdr, body, out_buf);
-      break;
-    case fuse::kOpRelease:
-      HandleRelease(hdr, body, out_buf);
-      break;
     case fuse::kOpFsync:
       HandleFsync(hdr, body, out_buf, /*is_dir=*/false);
-      break;
-    case fuse::kOpOpendir:
-      HandleOpendir(hdr, out_buf);
-      break;
-    case fuse::kOpReaddir:
-      HandleReaddir(hdr, body, out_buf, max_out_bytes, /*plus=*/false);
-      break;
-    case fuse::kOpReaddirplus:
-      HandleReaddir(hdr, body, out_buf, max_out_bytes, /*plus=*/true);
-      break;
-    case fuse::kOpReleasedir:
-      HandleReleasedir(hdr, body, out_buf);
       break;
     case fuse::kOpFsyncdir:
       HandleFsync(hdr, body, out_buf, /*is_dir=*/true);
       break;
-    case fuse::kOpStatfs:
-      HandleStatfs(hdr, out_buf);
-      break;
-    case fuse::kOpAccess:
-      HandleAccess(hdr, body, out_buf);
-      break;
     case fuse::kOpSyncfs:
-      ::fsync(root_fd_);
+      while (::fsync(root_fd_) != 0 && errno == EINTR) {
+      }
       WriteErrorReply(out_buf, hdr.unique, 0);
       break;
     case fuse::kOpInterrupt:
       WriteErrorReply(out_buf, hdr.unique, 0);
       break;
-    default:
-      // Unsupported opcodes (xattrs, POSIX locks, DAX mappings, etc.) cleanly
-      // return `-ENOSYS` so the Linux FUSE client disables them permanently.
-      WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEnosys);
+    default: {
+      std::lock_guard<std::mutex> lock(state_mu_);
+      switch (hdr.opcode) {
+        case fuse::kOpInit:
+          HandleInit(hdr, body, out_buf);
+          break;
+        case fuse::kOpDestroy:
+          ResetLocked();
+          WriteErrorReply(out_buf, hdr.unique, 0);
+          break;
+        case fuse::kOpLookup:
+          HandleLookup(hdr, body, out_buf);
+          break;
+        case fuse::kOpGetattr:
+          HandleGetattr(hdr, body, out_buf);
+          break;
+        case fuse::kOpSetattr:
+          HandleSetattr(hdr, body, out_buf);
+          break;
+        case fuse::kOpReadlink:
+          HandleReadlink(hdr, out_buf, max_out_bytes);
+          break;
+        case fuse::kOpSymlink:
+          HandleSymlink(hdr, body, out_buf);
+          break;
+        case fuse::kOpMknod:
+          HandleMknod(hdr, body, out_buf);
+          break;
+        case fuse::kOpMkdir:
+          HandleMkdir(hdr, body, out_buf);
+          break;
+        case fuse::kOpUnlink:
+          HandleUnlink(hdr, body, out_buf, /*is_rmdir=*/false);
+          break;
+        case fuse::kOpRmdir:
+          HandleUnlink(hdr, body, out_buf, /*is_rmdir=*/true);
+          break;
+        case fuse::kOpRename:
+          HandleRename(hdr, body, out_buf, /*is_rename2=*/false);
+          break;
+        case fuse::kOpRename2:
+          HandleRename(hdr, body, out_buf, /*is_rename2=*/true);
+          break;
+        case fuse::kOpLink:
+          HandleLink(hdr, body, out_buf);
+          break;
+        case fuse::kOpOpen:
+          HandleOpen(hdr, body, out_buf);
+          break;
+        case fuse::kOpCreate:
+          HandleCreate(hdr, body, out_buf);
+          break;
+        case fuse::kOpFlush:
+          HandleFlush(hdr, body, out_buf);
+          break;
+        case fuse::kOpRelease:
+          HandleRelease(hdr, body, out_buf);
+          break;
+        case fuse::kOpOpendir:
+          HandleOpendir(hdr, out_buf);
+          break;
+        case fuse::kOpReaddir:
+          HandleReaddir(hdr, body, out_buf, max_out_bytes, /*plus=*/false);
+          break;
+        case fuse::kOpReaddirplus:
+          HandleReaddir(hdr, body, out_buf, max_out_bytes, /*plus=*/true);
+          break;
+        case fuse::kOpReleasedir:
+          HandleReleasedir(hdr, body, out_buf);
+          break;
+        case fuse::kOpStatfs:
+          HandleStatfs(hdr, out_buf);
+          break;
+        case fuse::kOpAccess:
+          HandleAccess(hdr, body, out_buf);
+          break;
+        default:
+          // Unsupported opcodes (xattrs, POSIX locks, DAX mappings, etc.) cleanly
+          // return `-ENOSYS` so the Linux FUSE client disables them permanently.
+          WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEnosys);
+          break;
+      }
       break;
+    }
   }
 
   // Defensive guard: never exceed caller's writable virtqueue buffer capacity.
@@ -725,7 +760,7 @@ void FuseServer::HandleSetattr(const fuse::FuseInHeader& hdr, std::span<const ui
   if (has_fh) {
     const auto it = file_handles_.find(in.fh);
     if (it != file_handles_.end()) {
-      fh_fd = it->second.fd;
+      fh_fd = it->second.RawFd();
     }
   }
 
@@ -1271,7 +1306,7 @@ void FuseServer::HandleOpen(const fuse::FuseInHeader& hdr, std::span<const uint8
   }
 
   const uint64_t fh = next_fh_++;
-  file_handles_.emplace(fh, FileHandle{fd, inode->nodeid});
+  file_handles_.emplace(fh, FileHandle{std::make_shared<OwnedFd>(fd), inode->nodeid});
 
   fuse::FuseOpenOut out{};
   out.fh = fh;
@@ -1330,7 +1365,7 @@ void FuseServer::HandleCreate(const fuse::FuseInHeader& hdr, std::span<const uin
   }
 
   const uint64_t fh = next_fh_++;
-  file_handles_.emplace(fh, FileHandle{fd, entry.nodeid});
+  file_handles_.emplace(fh, FileHandle{std::make_shared<OwnedFd>(fd), entry.nodeid});
 
   struct CreateReply {
     fuse::FuseEntryOut entry{};
@@ -1353,8 +1388,19 @@ void FuseServer::HandleRead(const fuse::FuseInHeader& hdr, std::span<const uint8
     return;
   }
 
-  const auto it = file_handles_.find(in.fh);
-  if (it == file_handles_.end() || it->second.fd < 0) {
+  // Acquire `state_mu_` only long enough to pin a reference to `OwnedFd`, then
+  // run blocking `::pread` outside the lock so concurrent workers run in parallel
+  // while `FUSE_RELEASE` cannot close the fd underneath us.
+  std::shared_ptr<OwnedFd> owned_fd;
+  {
+    std::lock_guard<std::mutex> lock(state_mu_);
+    const auto it = file_handles_.find(in.fh);
+    if (it != file_handles_.end()) {
+      owned_fd = it->second.fd;
+    }
+  }
+
+  if (owned_fd == nullptr || owned_fd->fd < 0) {
     WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEbadf);
     return;
   }
@@ -1367,8 +1413,8 @@ void FuseServer::HandleRead(const fuse::FuseInHeader& hdr, std::span<const uint8
 
   size_t total = 0U;
   while (total < req_size) {
-    const ssize_t n = ::pread(it->second.fd, dst + total, req_size - total,
-                              static_cast<off_t>(in.offset + total));
+    const ssize_t n =
+        ::pread(owned_fd->fd, dst + total, req_size - total, static_cast<off_t>(in.offset + total));
     if (n < 0) {
       if (errno == EINTR) {
         continue;
@@ -1408,8 +1454,17 @@ void FuseServer::HandleWrite(const fuse::FuseInHeader& hdr, std::span<const uint
     return;
   }
 
-  const auto it = file_handles_.find(in.fh);
-  if (it == file_handles_.end() || it->second.fd < 0) {
+  // Acquire `state_mu_` solely to retain `OwnedFd`, releasing it before `::pwrite`.
+  std::shared_ptr<OwnedFd> owned_fd;
+  {
+    std::lock_guard<std::mutex> lock(state_mu_);
+    const auto it = file_handles_.find(in.fh);
+    if (it != file_handles_.end()) {
+      owned_fd = it->second.fd;
+    }
+  }
+
+  if (owned_fd == nullptr || owned_fd->fd < 0) {
     WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEbadf);
     return;
   }
@@ -1417,8 +1472,8 @@ void FuseServer::HandleWrite(const fuse::FuseInHeader& hdr, std::span<const uint
   const uint8_t* const src = body.data() + sizeof(fuse::FuseWriteIn);
   size_t total = 0U;
   while (total < in.size) {
-    const ssize_t n = ::pwrite(it->second.fd, src + total, in.size - total,
-                               static_cast<off_t>(in.offset + total));
+    const ssize_t n =
+        ::pwrite(owned_fd->fd, src + total, in.size - total, static_cast<off_t>(in.offset + total));
     if (n < 0) {
       if (errno == EINTR) {
         continue;
@@ -1458,14 +1513,10 @@ void FuseServer::HandleRelease(const fuse::FuseInHeader& hdr, std::span<const ui
     return;
   }
 
-  const auto it = file_handles_.find(in.fh);
-  if (it != file_handles_.end()) {
-    if (it->second.fd >= 0) {
-      ::close(it->second.fd);
-    }
-    file_handles_.erase(it);
-  }
-
+  // Erasing the map entry drops the server's reference to `OwnedFd`; the POSIX
+  // fd closes automatically as soon as any concurrent `READ`/`WRITE`/`FSYNC`
+  // releases its own `shared_ptr`.
+  file_handles_.erase(in.fh);
   WriteErrorReply(out_buf, hdr.unique, 0);
 }
 
@@ -1477,25 +1528,31 @@ void FuseServer::HandleFsync(const fuse::FuseInHeader& hdr, std::span<const uint
     return;
   }
 
-  int fd = -1;
-  if (is_dir) {
-    const auto it = dir_handles_.find(in.fh);
-    if (it != dir_handles_.end()) {
-      fd = it->second.dir_fd;
-    }
-  } else {
-    const auto it = file_handles_.find(in.fh);
-    if (it != file_handles_.end()) {
-      fd = it->second.fd;
+  std::shared_ptr<OwnedFd> owned_fd;
+  {
+    std::lock_guard<std::mutex> lock(state_mu_);
+    if (is_dir) {
+      const auto it = dir_handles_.find(in.fh);
+      if (it != dir_handles_.end()) {
+        owned_fd = it->second.dir_fd;
+      }
+    } else {
+      const auto it = file_handles_.find(in.fh);
+      if (it != file_handles_.end()) {
+        owned_fd = it->second.fd;
+      }
     }
   }
 
-  if (fd < 0) {
+  if (owned_fd == nullptr || owned_fd->fd < 0) {
     WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEbadf);
     return;
   }
 
-  if (::fsync(fd) != 0) {
+  while (::fsync(owned_fd->fd) != 0) {
+    if (errno == EINTR) {
+      continue;
+    }
     WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
     return;
   }
@@ -1543,7 +1600,7 @@ void FuseServer::HandleOpendir(const fuse::FuseInHeader& hdr, std::vector<uint8_
   }
 
   DirHandle handle{};
-  handle.dir_fd = keep_fd;
+  handle.dir_fd = std::make_shared<OwnedFd>(keep_fd);
   handle.nodeid = inode->nodeid;
 
   while (true) {
@@ -1656,14 +1713,7 @@ void FuseServer::HandleReleasedir(const fuse::FuseInHeader& hdr, std::span<const
     return;
   }
 
-  const auto it = dir_handles_.find(in.fh);
-  if (it != dir_handles_.end()) {
-    if (it->second.dir_fd >= 0) {
-      ::close(it->second.dir_fd);
-    }
-    dir_handles_.erase(it);
-  }
-
+  dir_handles_.erase(in.fh);
   WriteErrorReply(out_buf, hdr.unique, 0);
 }
 

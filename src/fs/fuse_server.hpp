@@ -31,6 +31,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -69,14 +70,26 @@ class FuseServer {
   void Reset();
 
   const ShareConfig& Config() const noexcept { return cfg_; }
-  bool IsInitialized() const noexcept { return initialized_; }
+  bool IsInitialized() const noexcept;
 
-  // Inspection helpers for deterministic unit testing.
-  size_t LiveInodeCount() const noexcept { return inodes_.size(); }
-  size_t OpenFileHandleCount() const noexcept { return file_handles_.size(); }
-  size_t OpenDirHandleCount() const noexcept { return dir_handles_.size(); }
+  // Inspection helpers for deterministic unit testing (thread-safe).
+  size_t LiveInodeCount() const noexcept;
+  size_t OpenFileHandleCount() const noexcept;
+  size_t OpenDirHandleCount() const noexcept;
 
  private:
+  // Reference-counted POSIX file descriptor closed automatically when the last
+  // handle-table reference and every in-flight lock-free `READ`/`WRITE`/`FSYNC`
+  // operation finish with it.
+  struct OwnedFd {
+    int fd = -1;
+
+    explicit OwnedFd(int f) noexcept : fd(f) {}
+    ~OwnedFd();
+
+    OwnedFd(const OwnedFd&) = delete;
+    OwnedFd& operator=(const OwnedFd&) = delete;
+  };
   struct HostInoKey {
     dev_t dev = 0;
     ino_t ino = 0;
@@ -109,8 +122,10 @@ class FuseServer {
   };
 
   struct FileHandle {
-    int fd = -1;
+    std::shared_ptr<OwnedFd> fd;
     uint64_t nodeid = 0ULL;
+
+    int RawFd() const noexcept { return (fd != nullptr) ? fd->fd : -1; }
   };
 
   struct DirSnapEntry {
@@ -120,12 +135,15 @@ class FuseServer {
   };
 
   struct DirHandle {
-    int dir_fd = -1;  // Duplicated dir fd used for `FUSE_FSYNCDIR`.
+    std::shared_ptr<OwnedFd> dir_fd;  // Duplicated dir fd used for `FUSE_FSYNCDIR`.
     uint64_t nodeid = 0ULL;
     std::vector<DirSnapEntry> entries;
+
+    int RawFd() const noexcept { return (dir_fd != nullptr) ? dir_fd->fd : -1; }
   };
 
   FuseServer(ShareConfig cfg, int root_fd, HostInoKey root_key);
+  void ResetLocked();
 
   // Path & lookup helpers.
   static bool IsValidSingleComponent(std::string_view name) noexcept;
@@ -200,6 +218,12 @@ class FuseServer {
   ShareConfig cfg_;
   int root_fd_ = -1;
   HostInoKey root_key_{};
+
+  // Protects inode/handle tables and metadata state. Data-path opcodes (`READ`,
+  // `WRITE`, `FSYNC`, `FSYNCDIR`) acquire `state_mu_` solely to fetch a
+  // `std::shared_ptr<OwnedFd>` and then release it before invoking blocking
+  // POSIX I/O syscalls so multiple `AsyncIoPool` workers run in parallel.
+  mutable std::mutex state_mu_;
   bool initialized_ = false;
   uint64_t next_nodeid_ = 2ULL;
   uint64_t next_fh_ = 1ULL;
