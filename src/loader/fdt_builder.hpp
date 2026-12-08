@@ -47,7 +47,7 @@
 
 #include "core/isa_config.hpp"
 #include "core/status.hpp"
-#include "devices/virt_map.hpp"
+#include "core/virt_map.hpp"
 
 namespace prism {
 

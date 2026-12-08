@@ -35,7 +35,7 @@
 #include "core/stats.hpp"
 #include "core/status.hpp"
 #include "core/types.hpp"
-#include "devices/virt_map.hpp"
+#include "core/virt_map.hpp"
 #include "fs/share_config.hpp"
 #include "net/net_config.hpp"
 

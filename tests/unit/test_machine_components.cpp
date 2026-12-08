@@ -30,7 +30,7 @@
 #include "core/csr.hpp"
 #include "core/isa_config.hpp"
 #include "core/runtime_helpers.hpp"
-#include "devices/virt_map.hpp"
+#include "core/virt_map.hpp"
 #include "fs/fuse_protocol.hpp"
 #include "fs/fuse_server.hpp"
 #include "io/io_event_loop.hpp"

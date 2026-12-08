@@ -29,7 +29,7 @@
 #include "core/isa_config.hpp"
 #include "core/status.hpp"
 #include "core/types.hpp"
-#include "devices/virt_map.hpp"
+#include "core/virt_map.hpp"
 #include "mmu/address_space.hpp"
 
 namespace prism {

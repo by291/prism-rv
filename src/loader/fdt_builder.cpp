@@ -17,7 +17,7 @@
 #include <fmt/format.h>
 
 #include "core/host_entropy.hpp"
-#include "devices/virt_map.hpp"
+#include "core/virt_map.hpp"
 
 namespace prism {
 namespace {

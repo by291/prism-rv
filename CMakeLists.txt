@@ -195,15 +195,14 @@ target_link_libraries(prism_frontend
 
 # C-ABI runtime helpers bridging core state, MMU, SoftTLB, SoftFloat-3, and stats.
 add_library(prism_runtime STATIC
-  src/core/fp_helpers.cpp
-  src/core/runtime_helpers.cpp
+  src/runtime/fp_helpers.cpp
+  src/runtime/runtime_helpers.cpp
 )
 target_link_libraries(prism_runtime
   PUBLIC
     prism_core
   PRIVATE
     berkeley-softfloat-riscv::softfloat
-    prism_ir
     prism_mmu
     prism_warnings
 )

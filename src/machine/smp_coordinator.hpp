@@ -27,7 +27,7 @@
 
 #include "core/status.hpp"
 #include "core/types.hpp"
-#include "devices/virt_map.hpp"
+#include "core/virt_map.hpp"
 
 namespace spdlog {
 class logger;

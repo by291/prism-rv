@@ -6,19 +6,21 @@
 //
 // Defines the shared C-ABI runtime helper table (`RuntimeHelperTable`) and the
 // bit-packed argument codecs shared between the frontend IR translators
-// (`src/frontend/trans_*.cpp`), the ARM64 SoftTLB slow paths, and the runtime
-// helper implementations (`src/core/runtime_helpers.cpp`, `src/core/fp_helpers.cpp`).
+// (`src/frontend/trans_*.cpp`), JIT SoftTLB slow paths, and the runtime helper
+// implementations (`src/runtime/runtime_helpers.cpp`, `src/runtime/fp_helpers.cpp`).
 //
 // ARCHITECTURAL & ABI INVARIANTS:
 // 1. Every runtime helper invoked via `IrOp::CallHelper` or an inline JIT
 //    slow-path stub shares one identical 5-parameter C-ABI signature:
 //      `uint64_t fn(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)`
-//    matching AAPCS64 (`x0` = `CpuState*`, `x1..x4` = `a0..a3`, `x0` = result)
+//    matching AAPCS64 (`x0` = `CpuState*`, `x1..x4` = `a0..a3`, `x0` = result),
+//    System V AMD64 (`rdi` = `CpuState*`, `rsi..r8` = `a0..a3`, `rax` = result),
 //    and `IrInterpreter`'s `IrHelperFn` dispatch with zero type-punning UB.
 // 2. All bit-packing and unpacking helpers live here as `constexpr` functions
 //    so emitters and runtime implementations never duplicate bit offsets.
-// 3. HEADER HYGIENE: forward-declares `CpuState` and `MemWidth` so `prism_core`
-//    remains strictly decoupled from `ir/`.
+// 3. HEADER HYGIENE: remains in `src/core/` (Layer 0) and pulls `MemWidth` from
+//    `core/types.hpp`, keeping `prism_core` and `prism_runtime` strictly
+//    decoupled from `ir/`.
 // =============================================================================
 
 #include <atomic>
@@ -38,7 +40,6 @@ class CsrBank;
 class Mmu;
 class SoftTlb;
 struct ExecStats;
-enum class MemWidth : uint8_t;
 
 // Runtime execution environment bound to `CpuState::machine_ptr`, providing
 // C-ABI helpers uniform access to CSRs, Sv39 MMU, SoftTLB, shared physical bus,
@@ -377,8 +378,8 @@ struct RuntimeHelperTable {
   HelperFn fp_mark_dirty = nullptr;
 };
 
-// Default C-ABI runtime helper functions (implemented in `runtime_helpers.cpp`
-// and `fp_helpers.cpp`).
+// Default C-ABI runtime helper functions (implemented in
+// `src/runtime/runtime_helpers.cpp` and `src/runtime/fp_helpers.cpp`).
 extern "C" {
 uint64_t HelperLoadSlow(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
 uint64_t HelperStoreSlow(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);

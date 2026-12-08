@@ -20,8 +20,8 @@
 #include <cstdint>
 #include <functional>
 
-#include "devices/device.hpp"
-#include "devices/virt_map.hpp"
+#include "core/mmio_device.hpp"
+#include "core/virt_map.hpp"
 
 namespace prism {
 

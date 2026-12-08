@@ -1,20 +1,20 @@
 #pragma once
 
 // =============================================================================
-// devices/virt_map.hpp — Single Source of Truth for the QEMU `virt` Board Map
+// core/virt_map.hpp — Single Source of Truth for the QEMU `virt` Board Map
 // =============================================================================
 //
 // Centralizes every QEMU `virt`-compatible physical address, MMIO window size,
 // PLIC interrupt line, clock frequency, hart cap, and SiFive finisher magic
 // value shared across:
-//   - Peripheral device models (`Clint`, `Plic`, `SifiveTest`, `Uart16550`,
-//     `VirtioBlk`).
-//   - Board assembly (`VirtBoard` / `Machine`).
+//   - Peripheral device models (`Clint`, `GoldfishRtc`, `Plic`, `SifiveTest`,
+//     `Uart16550`, `VirtioMmioDevice`).
+//   - Board assembly (`VirtBoard` / `Machine` / `SmpCoordinator`).
 //   - Flattened Device Tree generation (`FdtBuilder` / `BuildVirtFdt`).
 //
-// Keeping these definitions in one header-only module guarantees that guest-
-// visible DTB nodes (`reg`, `interrupts`, `riscv,ndev`, `timebase-frequency`)
-// can never silently drift from the hardware apertures registered on the bus.
+// Lives in `src/core/` (Layer 0) as a pure `<cstdint>` contract so `src/loader/`
+// and `src/devices/` share one authoritative physical address map without
+// creating cross-layer dependencies.
 // =============================================================================
 
 #include <cstdint>

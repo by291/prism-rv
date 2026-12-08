@@ -1,16 +1,20 @@
 #pragma once
 
 // =============================================================================
-// devices/device.hpp — Abstract Memory-Mapped I/O (MMIO) Device Interface
+// core/mmio_device.hpp — Abstract Memory-Mapped I/O (MMIO) Device Interface
 // =============================================================================
 //
-// Defines the uniform `Device` contract implemented by all Phase 1 platform
-// peripherals (CLINT, PLIC, 16550 UART, VirtIO-blk, and test finishers) and
+// Defines the uniform `Device` contract implemented by all platform peripherals
+// (CLINT, PLIC, Goldfish RTC, 16550 UART, VirtIO-MMIO, and test finishers) and
 // dispatched by physical `AddressSpace`:
-//   - `read(offset, size)`: performs an `8`/`16`/`32`/`64`-bit MMIO register
+//   - `Read(offset, size)`: performs an `8`/`16`/`32`/`64`-bit MMIO register
 //     read relative to the device's registered base address.
-//   - `write(offset, size, value)`: performs a width-qualified MMIO register
+//   - `Write(offset, size, value)`: performs a width-qualified MMIO register
 //     write relative to the device's registered base address.
+//
+// Lives in `src/core/` (Layer 0) as a pure `<cstdint>` interface so `src/mmu/`
+// (Layer 1) dispatches MMIO devices without depending back on `src/devices/`
+// (Layer 2).
 // =============================================================================
 
 #include <cstdint>

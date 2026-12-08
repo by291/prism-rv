@@ -35,9 +35,9 @@
 #include <span>
 #include <vector>
 
-#include "devices/device.hpp"
+#include "core/mmio_device.hpp"
+#include "core/virt_map.hpp"
 #include "devices/plic.hpp"
-#include "devices/virt_map.hpp"
 #include "mmu/address_space.hpp"
 
 namespace prism {

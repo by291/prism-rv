@@ -1,5 +1,5 @@
 // =============================================================================
-// core/fp_helpers.cpp — Berkeley SoftFloat-3 RV64F/D C-ABI Runtime Helpers
+// runtime/fp_helpers.cpp — Berkeley SoftFloat-3 RV64F/D C-ABI Runtime Helpers
 // =============================================================================
 //
 // Implements all 5 RV64F/D floating-point C-ABI runtime helpers shared
@@ -42,7 +42,7 @@ extern "C" {
 
 #include "core/cpu_state.hpp"
 #include "core/csr.hpp"
-#include "ir/ir_op.hpp"
+#include "core/types.hpp"
 
 namespace prism {
 namespace {

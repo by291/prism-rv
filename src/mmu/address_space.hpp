@@ -44,9 +44,9 @@
 #include <utility>
 #include <vector>
 
+#include "core/mmio_device.hpp"
 #include "core/status.hpp"
 #include "core/types.hpp"
-#include "devices/device.hpp"
 
 namespace prism {
 

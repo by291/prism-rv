@@ -1,5 +1,5 @@
 // =============================================================================
-// core/runtime_helpers.cpp — Unified 4-Arg C-ABI Runtime Helper Implementations
+// runtime/runtime_helpers.cpp — Unified 4-Arg C-ABI Runtime Helper Implementations
 // =============================================================================
 //
 // Implements the core integer, CSR, atomic, and privileged `extern "C"` runtime
@@ -32,7 +32,6 @@
 #include "core/stats.hpp"
 #include "core/trap.hpp"
 #include "core/types.hpp"
-#include "ir/ir_op.hpp"
 #include "mmu/address_space.hpp"
 #include "mmu/mmu.hpp"
 #include "mmu/soft_tlb.hpp"
