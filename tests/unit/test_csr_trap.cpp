@@ -119,7 +119,10 @@ TEST(CsrTrapTest, SstcTimerAndZicntrCounterenGating) {
   // Before `menvcfg.STCE = 1`, `STIP` (bit 5) must NOT be asserted by `mtime >= stimecmp`.
   cpu.priv = PrivMode::MACHINE;
   ASSERT_TRUE(csrs.Write(prism::csr::kStimecmp, cpu, 100ULL, context_changed));
-  EXPECT_TRUE(context_changed);
+  EXPECT_FALSE(context_changed);
+  const auto stimecmp_res = csrs.WriteWithEffects(prism::csr::kStimecmp, cpu, 100ULL);
+  ASSERT_TRUE(stimecmp_res.ok);
+  EXPECT_EQ(stimecmp_res.effects, prism::csr_effect::kExitSlice);
   EXPECT_EQ(csrs.EffectiveMip() & prism::csr::kIrqStip, 0ULL);
 
   // S-mode cannot access `stimecmp` or `time` until `menvcfg.STCE = 1` and `mcounteren.TM = 1`.
@@ -131,7 +134,7 @@ TEST(CsrTrapTest, SstcTimerAndZicntrCounterenGating) {
   cpu.priv = PrivMode::MACHINE;
   context_changed = false;
   ASSERT_TRUE(csrs.Write(prism::csr::kMenvcfg, cpu, prism::csr::kMenvcfgStce, context_changed));
-  EXPECT_TRUE(context_changed);
+  EXPECT_FALSE(context_changed);
   EXPECT_NE(csrs.EffectiveMip() & prism::csr::kIrqStip, 0ULL);
 
   // Advancing `stimecmp` past `mtime` de-asserts `STIP`.
@@ -980,12 +983,13 @@ TEST(CsrTrapTest, MenvcfgAndSenvcfgCmoWarlAndPrivilegeGating) {
   ASSERT_TRUE(m_cbie_only.ok);
   EXPECT_EQ(m_cbie_only.effects, prism::csr_effect::kNone);
 
-  // Toggling `menvcfg.STCE` requests vaddr flush + slice exit; repeating the same value is a no-op.
+  // Toggling `menvcfg.STCE` requests slice exit only (no vaddr flush); repeating the same value
+  // is a no-op.
   const uint64_t menvcfg_full = prism::csr::kMenvcfgStce | prism::csr::kEnvcfgCbze |
                                 prism::csr::kEnvcfgCbcfe | prism::csr::kEnvcfgCbieMask;
   const auto m_stce_on = csrs.WriteWithEffects(prism::csr::kMenvcfg, cpu, menvcfg_full);
   ASSERT_TRUE(m_stce_on.ok);
-  EXPECT_EQ(m_stce_on.effects, prism::csr_effect::kFlushVaddr | prism::csr_effect::kExitSlice);
+  EXPECT_EQ(m_stce_on.effects, prism::csr_effect::kExitSlice);
 
   const auto m_noop = csrs.WriteWithEffects(prism::csr::kMenvcfg, cpu, menvcfg_full);
   ASSERT_TRUE(m_noop.ok);
@@ -1335,6 +1339,125 @@ TEST(CsrTrapTest, WatchpointRangeAndPageMatchingEdgeCases) {
                                      /*is_write=*/false, hit));
   EXPECT_EQ(hit.type, prism::WatchpointType::READ);
   EXPECT_EQ(hit.addr, 0x8000'3012ULL);
+}
+
+TEST(CsrTrapTest, DecodeMppAndEffectiveDataPrivRespectIsaAndMprv) {
+  auto encode_mpp = [](uint64_t mpp_val) { return mpp_val << prism::csr::kMstatusMppShift; };
+
+  // 1. M-only ISA (`!HasUser() && !HasSupervisor()`): reset `MPP` is `MACHINE` (3),
+  //    and both `DecodeMpp` and `EffectiveDataPriv` clamp all `MPP` encodings to `MACHINE`.
+  {
+    IsaConfig m_only = IsaConfig::Parse("rv64imac_zicsr").Value();
+    m_only.SetSupervisor(false);
+    m_only.SetUser(false);
+
+    CsrBank csrs(m_only);
+    EXPECT_EQ((csrs.Mstatus() & prism::csr::kMstatusMppMask) >> prism::csr::kMstatusMppShift,
+              static_cast<uint64_t>(PrivMode::MACHINE));
+
+    EXPECT_EQ(prism::DecodeMpp(0ULL, m_only), PrivMode::MACHINE);
+    EXPECT_EQ(prism::DecodeMpp(encode_mpp(1ULL), m_only), PrivMode::MACHINE);
+    EXPECT_EQ(prism::DecodeMpp(encode_mpp(2ULL), m_only), PrivMode::MACHINE);
+    EXPECT_EQ(prism::DecodeMpp(encode_mpp(3ULL), m_only), PrivMode::MACHINE);
+
+    CpuState cpu{};
+    cpu.priv = PrivMode::MACHINE;
+    bool context_changed = false;
+    // Set `MPRV=1` (`MPP` stays `MACHINE` on write because `!HasUser()`).
+    ASSERT_TRUE(csrs.Write(prism::csr::kMstatus, cpu, prism::csr::kMstatusMprv, context_changed));
+    EXPECT_EQ(prism::EffectiveDataPriv(cpu, csrs), PrivMode::MACHINE);
+
+    // Also verify `DecodeMpp` clamps raw `MPRV=1, MPP=0` to `MACHINE`.
+    EXPECT_EQ(prism::DecodeMpp(prism::csr::kMstatusMprv, m_only), PrivMode::MACHINE);
+
+    // Verify `Sdtrig` `MatchDataTrigger` honors M-only `EffectiveDataPriv` under `MPRV=1`.
+    ASSERT_TRUE(csrs.WriteWithEffects(prism::csr::kTselect, cpu, 0ULL).ok);
+    ASSERT_TRUE(csrs.WriteWithEffects(prism::csr::kTdata2, cpu, 0x8000'1000ULL).ok);
+    ASSERT_TRUE(csrs.WriteWithEffects(prism::csr::kTdata1, cpu,
+                                      prism::csr::kMcontrol6Type | prism::csr::kMcontrol6M |
+                                          prism::csr::kMcontrol6Load)
+                    .ok);
+    ASSERT_TRUE(csrs.WriteWithEffects(prism::csr::kMstatus, cpu,
+                                      prism::csr::kMstatusMie | prism::csr::kMstatusMprv)
+                    .ok);
+    prism::Addr tval = 0;
+    EXPECT_TRUE(csrs.MatchDataTrigger(0x8000'1000ULL, 4ULL, cpu.priv,
+                                      prism::EffectiveDataPriv(cpu, csrs), /*is_read=*/true,
+                                      /*is_write=*/false, tval));
+  }
+
+  // 2. M+U ISA (`HasUser() && !HasSupervisor()`): `MPP=1` (S) is unimplemented and maps to `USER`,
+  //    reserved `MPP=2` maps to `USER`, `MPP=0` -> `USER`, `MPP=3` -> `MACHINE`.
+  {
+    IsaConfig mu_isa = IsaConfig::Parse("rv64imac_zicsr").Value();
+    mu_isa.SetSupervisor(false);
+    mu_isa.SetUser(true);
+
+    EXPECT_EQ(prism::DecodeMpp(encode_mpp(0ULL), mu_isa), PrivMode::USER);
+    EXPECT_EQ(prism::DecodeMpp(encode_mpp(1ULL), mu_isa), PrivMode::USER);
+    EXPECT_EQ(prism::DecodeMpp(encode_mpp(2ULL), mu_isa), PrivMode::USER);
+    EXPECT_EQ(prism::DecodeMpp(encode_mpp(3ULL), mu_isa), PrivMode::MACHINE);
+
+    CsrBank csrs(mu_isa);
+    CpuState cpu{};
+    cpu.priv = PrivMode::MACHINE;
+    bool context_changed = false;
+
+    ASSERT_TRUE(csrs.Write(prism::csr::kMstatus, cpu, prism::csr::kMstatusMprv | encode_mpp(0ULL),
+                           context_changed));
+    EXPECT_EQ(prism::EffectiveDataPriv(cpu, csrs), PrivMode::USER);
+
+    ASSERT_TRUE(csrs.Write(prism::csr::kMstatus, cpu, prism::csr::kMstatusMprv | encode_mpp(3ULL),
+                           context_changed));
+    EXPECT_EQ(prism::EffectiveDataPriv(cpu, csrs), PrivMode::MACHINE);
+
+    // `MPRV=0` returns `cpu.priv`.
+    ASSERT_TRUE(csrs.Write(prism::csr::kMstatus, cpu, encode_mpp(0ULL), context_changed));
+    EXPECT_EQ(prism::EffectiveDataPriv(cpu, csrs), PrivMode::MACHINE);
+
+    // `cpu.priv != MACHINE` returns `cpu.priv` even if `MPRV=1`.
+    ASSERT_TRUE(csrs.Write(prism::csr::kMstatus, cpu, prism::csr::kMstatusMprv | encode_mpp(3ULL),
+                           context_changed));
+    cpu.priv = PrivMode::USER;
+    EXPECT_EQ(prism::EffectiveDataPriv(cpu, csrs), PrivMode::USER);
+  }
+
+  // 3. M+S+U ISA (`HasUser() && HasSupervisor()`): `MPP={0,1,2,3}` map to
+  //    `{USER, SUPERVISOR, USER, MACHINE}` when `MPRV=1`.
+  {
+    const IsaConfig msu_isa = MakePhase1Isa();
+    EXPECT_EQ(prism::DecodeMpp(encode_mpp(0ULL), msu_isa), PrivMode::USER);
+    EXPECT_EQ(prism::DecodeMpp(encode_mpp(1ULL), msu_isa), PrivMode::SUPERVISOR);
+    EXPECT_EQ(prism::DecodeMpp(encode_mpp(2ULL), msu_isa), PrivMode::USER);
+    EXPECT_EQ(prism::DecodeMpp(encode_mpp(3ULL), msu_isa), PrivMode::MACHINE);
+
+    CsrBank csrs(msu_isa);
+    CpuState cpu{};
+    cpu.priv = PrivMode::MACHINE;
+    bool context_changed = false;
+
+    ASSERT_TRUE(csrs.Write(prism::csr::kMstatus, cpu, prism::csr::kMstatusMprv | encode_mpp(0ULL),
+                           context_changed));
+    EXPECT_EQ(prism::EffectiveDataPriv(cpu, csrs), PrivMode::USER);
+
+    ASSERT_TRUE(csrs.Write(prism::csr::kMstatus, cpu, prism::csr::kMstatusMprv | encode_mpp(1ULL),
+                           context_changed));
+    EXPECT_EQ(prism::EffectiveDataPriv(cpu, csrs), PrivMode::SUPERVISOR);
+
+    ASSERT_TRUE(csrs.Write(prism::csr::kMstatus, cpu, prism::csr::kMstatusMprv | encode_mpp(3ULL),
+                           context_changed));
+    EXPECT_EQ(prism::EffectiveDataPriv(cpu, csrs), PrivMode::MACHINE);
+
+    // `MPRV=0` returns `cpu.priv`.
+    ASSERT_TRUE(csrs.Write(prism::csr::kMstatus, cpu, encode_mpp(1ULL), context_changed));
+    EXPECT_EQ(prism::EffectiveDataPriv(cpu, csrs), PrivMode::MACHINE);
+
+    // `cpu.priv == SUPERVISOR` ignores `MPRV=1` and returns `SUPERVISOR`.
+    ASSERT_TRUE(csrs.Write(prism::csr::kMstatus, cpu, prism::csr::kMstatusMprv | encode_mpp(3ULL),
+                           context_changed));
+    cpu.priv = PrivMode::SUPERVISOR;
+    EXPECT_EQ(prism::EffectiveDataPriv(cpu, csrs), PrivMode::SUPERVISOR);
+  }
 }
 
 }  // namespace

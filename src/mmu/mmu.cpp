@@ -168,23 +168,11 @@ void SetTrap(CpuState& cpu, const TrapCause& fault) noexcept {
 PrivMode ResolveEffectivePriv(const CpuState& cpu, const CsrBank& csrs, AccessType type) noexcept {
   // `mstatus.MPRV` affects explicit loads/stores from M-mode only; instruction
   // fetches ALWAYS execute under `cpu.priv`.
-  if (type == AccessType::FETCH || cpu.priv != PrivMode::MACHINE) {
+  if (type == AccessType::FETCH) {
     return cpu.priv;
   }
 
-  const uint64_t mstatus = csrs.Mstatus();
-  if ((mstatus & csr::kMstatusMprv) == 0ULL) {
-    return PrivMode::MACHINE;
-  }
-
-  const uint64_t mpp = (mstatus & csr::kMstatusMppMask) >> csr::kMstatusMppShift;
-  if (mpp == static_cast<uint64_t>(PrivMode::MACHINE)) {
-    return PrivMode::MACHINE;
-  }
-  if (mpp == static_cast<uint64_t>(PrivMode::SUPERVISOR) && csrs.Isa().HasSupervisor()) {
-    return PrivMode::SUPERVISOR;
-  }
-  return csrs.Isa().HasUser() ? PrivMode::USER : PrivMode::MACHINE;
+  return EffectiveDataPriv(cpu, csrs);
 }
 
 // Atomically reads an 8-byte Sv39/Sv48/Sv57 PTE from DRAM so concurrent

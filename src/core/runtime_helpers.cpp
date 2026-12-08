@@ -59,22 +59,6 @@ uint64_t RaiseTrap(CpuState* cpu, const TrapCause& trap, uint64_t pc,
   return 0;
 }
 
-// Resolves the effective data-access privilege mode (`mstatus.MPRV`/`MPP` when
-// in M-mode, else `cpu.priv`), matching `Mmu`'s translation privilege rules.
-PrivMode EffectiveDataPriv(const CpuState& cpu, const CsrBank& csrs) noexcept {
-  if (cpu.priv == PrivMode::MACHINE && (csrs.Mstatus() & csr::kMstatusMprv) != 0ULL) {
-    const uint64_t mpp = (csrs.Mstatus() & csr::kMstatusMppMask) >> csr::kMstatusMppShift;
-    if (mpp == 0ULL) {
-      return PrivMode::USER;
-    }
-    if (mpp == 1ULL && csrs.Isa().HasSupervisor()) {
-      return PrivMode::SUPERVISOR;
-    }
-  }
-
-  return cpu.priv;
-}
-
 // Checks host GDB watchpoints (`Z2`/`Z3`/`Z4`) and architectural `Sdtrig` data
 // triggers (`load`/`store`) BEFORE a memory access commits.
 //
@@ -256,7 +240,7 @@ void ApplyCsrWriteEffects(uint8_t effects, CpuState& cpu, const CsrBank& csrs, M
   }
 
   // 3. Virtual-address TB & JumpCache invalidation (`satp`, `FS`, `frm_invalid`,
-  //    `menvcfg`, `stimecmp`).
+  //    `menvcfg.PBMTE`/`CBZE`, `senvcfg.CBZE`, `PMP`, `Sdtrig`).
   if ((effects & csr_effect::kFlushVaddr) != 0U && on_flush_vaddr_cache) {
     on_flush_vaddr_cache();
   }

@@ -109,18 +109,7 @@ bool ExecMret(CpuState& cpu, CsrBank& csrs) {
   }
 
   uint64_t mstatus = csrs.mstatus_;
-  const uint64_t mpp_raw = (mstatus & csr::kMstatusMppMask) >> csr::kMstatusMppShift;
-
-  PrivMode next_priv = PrivMode::USER;
-  if (mpp_raw == static_cast<uint64_t>(PrivMode::MACHINE)) {
-    next_priv = PrivMode::MACHINE;
-  } else if (mpp_raw == static_cast<uint64_t>(PrivMode::SUPERVISOR) && csrs.Isa().HasSupervisor()) {
-    next_priv = PrivMode::SUPERVISOR;
-  } else if (mpp_raw == static_cast<uint64_t>(PrivMode::USER) && csrs.Isa().HasUser()) {
-    next_priv = PrivMode::USER;
-  } else {
-    next_priv = csrs.Isa().HasUser() ? PrivMode::USER : PrivMode::MACHINE;
-  }
+  const PrivMode next_priv = DecodeMpp(mstatus, csrs.Isa());
 
   // Restore `MIE = MPIE`, set `MPIE = 1`, and reset `MPP` to lowest supported mode.
   SetBit(mstatus, csr::kMstatusMie, (mstatus & csr::kMstatusMpie) != 0);

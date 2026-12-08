@@ -82,6 +82,8 @@ class IsaConfig {
 
   bool HasSupervisor() const noexcept { return has_supervisor_; }
   bool HasUser() const noexcept { return has_user_; }
+  void SetSupervisor(bool enabled) noexcept { has_supervisor_ = enabled; }
+  void SetUser(bool enabled) noexcept { has_user_ = enabled; }
   uint64_t ExtensionMask() const noexcept { return ext_mask_; }
 
   // Architectural instruction-address alignment mask (`IALIGN = 16` with `C`,

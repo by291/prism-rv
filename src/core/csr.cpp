@@ -285,6 +285,10 @@ void CsrBank::Reset() noexcept {
   mstatus_ = 0ULL;
   if (isa_.HasUser()) {
     mstatus_ |= uint64_t{2} << csr::kMstatusUxlShift;
+  } else {
+    // On M-only configurations (`!HasUser()`), `MPP = 0` is illegal; initialize
+    // `MPP` to the lowest (and only) implemented privilege mode (`MACHINE`).
+    mstatus_ |= static_cast<uint64_t>(PrivMode::MACHINE) << csr::kMstatusMppShift;
   }
   if (isa_.HasSupervisor()) {
     mstatus_ |= uint64_t{2} << csr::kMstatusSxlShift;
@@ -1201,7 +1205,7 @@ void CsrBank::RegisterSupervisorCsrs() {
             }
             return true;
           },
-      .write_effects = csr_effect::kFlushVaddr | csr_effect::kExitSlice,
+      .write_effects = csr_effect::kExitSlice,
   });
 
   // Supervisor Address Translation and Protection (`Bare` / `Sv39` / `Sv48` / `Sv57` WARL):
@@ -1366,7 +1370,8 @@ void CsrBank::RegisterMachineCsrs() {
   // Machine Configuration (`menvcfg`): exposes `Sstc` (`STCE`), `Svpbmt`
   // (`PBMTE`), `Zicboz` (`CBZE`), and `Zicbom` (`CBCFE`, `CBIE`).
   //   - Toggling `PBMTE` alters legal leaf PTE encodings -> flush Sv39/48/57 TLB + vaddr.
-  //   - Toggling `CBZE` or `STCE` alters TB specialization / timer IRQ ownership -> flush vaddr.
+  //   - Toggling `CBZE` alters TB specialization (`TbSpecFlags`) -> flush vaddr + exit slice.
+  //   - Toggling `STCE` alters timer IRQ ownership (`STIP`) -> exit slice to re-evaluate IRQs.
   RegisterCsrUnchecked(CsrDescriptor{
       .addr = csr::kMenvcfg,
       .min_priv = PrivMode::MACHINE,
@@ -1408,8 +1413,11 @@ void CsrBank::RegisterMachineCsrs() {
               effects |= static_cast<uint8_t>(csr_effect::kFlushSv39Tlb | csr_effect::kFlushVaddr |
                                               csr_effect::kExitSlice);
             }
-            if ((diff & (csr::kEnvcfgCbze | csr::kMenvcfgStce)) != 0ULL) {
+            if ((diff & csr::kEnvcfgCbze) != 0ULL) {
               effects |= static_cast<uint8_t>(csr_effect::kFlushVaddr | csr_effect::kExitSlice);
+            }
+            if ((diff & csr::kMenvcfgStce) != 0ULL) {
+              effects |= csr_effect::kExitSlice;
             }
             return effects;
           },

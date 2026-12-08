@@ -584,4 +584,30 @@ class CsrBank {
   uint8_t trigger_store_priv_mask_ = 0;
 };
 
+// Decodes architectural `mstatus.MPP` against implemented privilege modes in
+// `isa`: returns `MACHINE` (3), `SUPERVISOR` (1 iff `isa.HasSupervisor()`), or
+// falls back to the lowest implemented privilege mode (`USER` if
+// `isa.HasUser()`, else `MACHINE`) for `U` (0), reserved `2`, or unimplemented
+// `S` (1).
+[[nodiscard]] constexpr PrivMode DecodeMpp(uint64_t mstatus, const IsaConfig& isa) noexcept {
+  const uint64_t mpp = (mstatus & csr::kMstatusMppMask) >> csr::kMstatusMppShift;
+  if (mpp == static_cast<uint64_t>(PrivMode::MACHINE)) {
+    return PrivMode::MACHINE;
+  }
+  if (mpp == static_cast<uint64_t>(PrivMode::SUPERVISOR) && isa.HasSupervisor()) {
+    return PrivMode::SUPERVISOR;
+  }
+  return isa.HasUser() ? PrivMode::USER : PrivMode::MACHINE;
+}
+
+// Resolves the effective data-access privilege mode (`mstatus.MPRV`/`MPP` when
+// executing in M-mode with `MPRV=1`, otherwise `cpu.priv`), shared identically
+// by the MMU, runtime helpers, and `Sdtrig` data triggers.
+[[nodiscard]] inline PrivMode EffectiveDataPriv(const CpuState& cpu, const CsrBank& csrs) noexcept {
+  if (cpu.priv == PrivMode::MACHINE && (csrs.Mstatus() & csr::kMstatusMprv) != 0ULL) {
+    return DecodeMpp(csrs.Mstatus(), csrs.Isa());
+  }
+  return cpu.priv;
+}
+
 }  // namespace prism
