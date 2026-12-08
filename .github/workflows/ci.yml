@@ -3,13 +3,14 @@
 # =============================================================================
 #
 # Validates `prism-rv` across all supported host platforms using the unified
-# `CMakePresets.json` (`default` / `debug` / `asan-ubsan`) and `vcpkg` manifest:
+# `CMakePresets.json` (`default` / `debug` / `asan-ubsan` / `tsan`) and pinned
+# `vcpkg` manifest with `-DPRISM_WARNINGS_AS_ERRORS=ON`:
 #   - `format`       : Enforces `.clang-format` across `src/` and `tests/`.
-#   - `macos-arm64`  : Apple Silicon Release + Debug + ASan/UBSan CTest (MAP_JIT).
+#   - `macos-arm64`  : Apple Silicon Release + Debug + ASan/UBSan + TSan CTest.
 #   - `linux-arm64`  : Ubuntu ARM64 GCC Release + Debug & Clang ASan/UBSan CTest
 #                      (dual-mapped `memfd_create` ARM64 JIT + `prism_diff_tests`).
-#   - `linux-x86_64` : Ubuntu x86_64 GCC Release + Debug & Clang ASan/UBSan CTest
-#                      (dual-mapped `memfd_create` x86_64 JIT + `prism_diff_tests`).
+#   - `linux-x86_64` : Ubuntu x86_64 GCC Release + Debug & Clang ASan/UBSan + TSan
+#                      CTest (dual-mapped `memfd_create` x86_64 JIT + diff tests).
 # =============================================================================
 
 name: CI
@@ -42,7 +43,7 @@ jobs:
             | xargs -0 clang-format --dry-run --Werror
 
   macos-arm64:
-    name: macOS ARM64 (Release + Debug + ASan/UBSan)
+    name: macOS ARM64 (Release + Debug + ASan/UBSan + TSan)
     runs-on: macos-15
     steps:
       - name: Checkout repository
@@ -50,58 +51,42 @@ jobs:
 
       - name: Install build & test tools
         run: |
-          brew install ninja dtc
+          brew install ninja dtc pkg-config
 
-      - name: Ensure writable vcpkg is available
-        run: |
-          VCPKG_CACHE_DIR="$RUNNER_TEMP/vcpkg-cache"
-          mkdir -p "$VCPKG_CACHE_DIR"
-          if [ -n "${VCPKG_INSTALLATION_ROOT:-}" ] \
-            && [ -x "$VCPKG_INSTALLATION_ROOT/vcpkg" ] \
-            && [ -w "$VCPKG_INSTALLATION_ROOT" ]; then
-            VCPKG_DIR="$VCPKG_INSTALLATION_ROOT"
-          else
-            VCPKG_DIR="$HOME/vcpkg"
-            git clone --depth=1 https://github.com/microsoft/vcpkg.git "$VCPKG_DIR"
-            "$VCPKG_DIR/bootstrap-vcpkg.sh" -disableMetrics
-          fi
-          VCPKG_SHA="$(git -C "$VCPKG_DIR" rev-parse HEAD 2>/dev/null || echo unknown)"
-          echo "VCPKG_DEFAULT_BINARY_CACHE=$VCPKG_CACHE_DIR" >> "$GITHUB_ENV"
-          echo "VCPKG_ROOT=$VCPKG_DIR" >> "$GITHUB_ENV"
-          echo "VCPKG_COMMIT=$VCPKG_SHA" >> "$GITHUB_ENV"
-
-      - name: Restore vcpkg binary cache
-        uses: actions/cache@v4
+      - name: Setup pinned vcpkg and binary cache
+        uses: ./.github/actions/setup-vcpkg
         with:
-          path: ${{ runner.temp }}/vcpkg-cache
-          key: vcpkg-${{ runner.os }}-${{ runner.arch }}-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json', 'cmake/vcpkg-ports/**') }}
-          restore-keys: |
-            vcpkg-${{ runner.os }}-${{ runner.arch }}-${{ env.VCPKG_COMMIT }}-
-            vcpkg-${{ runner.os }}-${{ runner.arch }}-
+          cache-prefix: vcpkg
 
       - name: Configure, build, and test (Release)
         run: |
-          cmake --preset default
+          cmake --preset default -DPRISM_WARNINGS_AS_ERRORS=ON
           cmake --build --preset default --parallel
-          ctest --preset default --output-on-failure -j "$(sysctl -n hw.ncpu)"
+          ctest --preset default --output-on-failure --timeout 120 -j "$(sysctl -n hw.ncpu)"
 
       - name: Configure, build, and test (Debug)
         run: |
-          cmake --preset debug
+          cmake --preset debug -DPRISM_WARNINGS_AS_ERRORS=ON
           cmake --build --preset debug --parallel
-          ctest --preset debug --output-on-failure -j "$(sysctl -n hw.ncpu)"
+          ctest --preset debug --output-on-failure --timeout 120 -j "$(sysctl -n hw.ncpu)"
 
       - name: Configure, build, and test (ASan + UBSan)
         run: |
-          cmake --preset asan-ubsan
+          cmake --preset asan-ubsan -DPRISM_WARNINGS_AS_ERRORS=ON
           cmake --build --preset asan-ubsan --parallel
-          ctest --preset asan-ubsan --output-on-failure -j "$(sysctl -n hw.ncpu)"
+          ctest --preset asan-ubsan --output-on-failure --timeout 120 -j "$(sysctl -n hw.ncpu)"
+
+      - name: Configure, build, and test (TSan)
+        run: |
+          cmake --preset tsan -DPRISM_WARNINGS_AS_ERRORS=ON
+          cmake --build --preset tsan --parallel
+          ctest --preset tsan --output-on-failure --timeout 120 -j "$(sysctl -n hw.ncpu)"
 
   linux-arm64:
     name: Linux ARM64 (GCC Release/Debug + Clang ASan/UBSan)
     runs-on: ubuntu-26.04-arm
     env:
-      # On Linux ARM64 runners, use system CMake/Ninja instead of x86_64 prebuilts.
+      # On Linux ARM64 runners, use system CMake/Ninja/Meson instead of x86_64 prebuilts.
       VCPKG_FORCE_SYSTEM_BINARIES: "1"
     steps:
       - name: Checkout repository
@@ -111,60 +96,37 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential clang cmake ninja-build pkg-config \
+            build-essential clang cmake meson ninja-build pkg-config \
             curl zip unzip tar git device-tree-compiler
 
-      - name: Ensure writable vcpkg is available
-        run: |
-          VCPKG_CACHE_DIR="$RUNNER_TEMP/vcpkg-cache"
-          mkdir -p "$VCPKG_CACHE_DIR"
-          if [ -n "${VCPKG_INSTALLATION_ROOT:-}" ] \
-            && [ -x "$VCPKG_INSTALLATION_ROOT/vcpkg" ] \
-            && [ -w "$VCPKG_INSTALLATION_ROOT" ]; then
-            VCPKG_DIR="$VCPKG_INSTALLATION_ROOT"
-          else
-            VCPKG_DIR="$HOME/vcpkg"
-            git clone --depth=1 https://github.com/microsoft/vcpkg.git "$VCPKG_DIR"
-            "$VCPKG_DIR/bootstrap-vcpkg.sh" -disableMetrics
-          fi
-          VCPKG_SHA="$(git -C "$VCPKG_DIR" rev-parse HEAD 2>/dev/null || echo unknown)"
-          echo "VCPKG_DEFAULT_BINARY_CACHE=$VCPKG_CACHE_DIR" >> "$GITHUB_ENV"
-          echo "VCPKG_ROOT=$VCPKG_DIR" >> "$GITHUB_ENV"
-          echo "VCPKG_COMMIT=$VCPKG_SHA" >> "$GITHUB_ENV"
-
-      - name: Restore vcpkg binary cache
-        uses: actions/cache@v4
+      - name: Setup pinned vcpkg and binary cache
+        uses: ./.github/actions/setup-vcpkg
         with:
-          path: ${{ runner.temp }}/vcpkg-cache
-          key: vcpkg-gcc-clang-${{ runner.os }}-${{ runner.arch }}-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json', 'cmake/vcpkg-ports/**') }}
-          restore-keys: |
-            vcpkg-gcc-clang-${{ runner.os }}-${{ runner.arch }}-${{ env.VCPKG_COMMIT }}-
-            vcpkg-${{ runner.os }}-${{ runner.arch }}-${{ env.VCPKG_COMMIT }}-
-            vcpkg-${{ runner.os }}-${{ runner.arch }}-
+          cache-prefix: vcpkg-gcc-clang
 
       - name: Configure, build, and test (Release)
         run: |
-          cmake --preset default
+          cmake --preset default -DPRISM_WARNINGS_AS_ERRORS=ON
           cmake --build --preset default --parallel
-          ctest --preset default --output-on-failure -j "$(nproc)"
+          ctest --preset default --output-on-failure --timeout 120 -j "$(nproc)"
 
       - name: Configure, build, and test (Debug)
         run: |
-          cmake --preset debug
+          cmake --preset debug -DPRISM_WARNINGS_AS_ERRORS=ON
           cmake --build --preset debug --parallel
-          ctest --preset debug --output-on-failure -j "$(nproc)"
+          ctest --preset debug --output-on-failure --timeout 120 -j "$(nproc)"
 
       - name: Configure, build, and test (ASan + UBSan, Clang)
         env:
           CC: clang
           CXX: clang++
         run: |
-          cmake --preset asan-ubsan
+          cmake --preset asan-ubsan -DPRISM_WARNINGS_AS_ERRORS=ON
           cmake --build --preset asan-ubsan --parallel
-          ctest --preset asan-ubsan --output-on-failure -j "$(nproc)"
+          ctest --preset asan-ubsan --output-on-failure --timeout 120 -j "$(nproc)"
 
   linux-x86_64:
-    name: Linux x86_64 (GCC Release/Debug + Clang ASan/UBSan)
+    name: Linux x86_64 (GCC Release/Debug + Clang ASan/UBSan + TSan)
     runs-on: ubuntu-26.04
     steps:
       - name: Checkout repository
@@ -174,54 +136,40 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential clang cmake ninja-build pkg-config \
+            build-essential clang cmake meson ninja-build pkg-config \
             curl zip unzip tar git device-tree-compiler
 
-      - name: Ensure writable vcpkg is available
-        run: |
-          VCPKG_CACHE_DIR="$RUNNER_TEMP/vcpkg-cache"
-          mkdir -p "$VCPKG_CACHE_DIR"
-          if [ -n "${VCPKG_INSTALLATION_ROOT:-}" ] \
-            && [ -x "$VCPKG_INSTALLATION_ROOT/vcpkg" ] \
-            && [ -w "$VCPKG_INSTALLATION_ROOT" ]; then
-            VCPKG_DIR="$VCPKG_INSTALLATION_ROOT"
-          else
-            VCPKG_DIR="$HOME/vcpkg"
-            git clone --depth=1 https://github.com/microsoft/vcpkg.git "$VCPKG_DIR"
-            "$VCPKG_DIR/bootstrap-vcpkg.sh" -disableMetrics
-          fi
-          VCPKG_SHA="$(git -C "$VCPKG_DIR" rev-parse HEAD 2>/dev/null || echo unknown)"
-          echo "VCPKG_DEFAULT_BINARY_CACHE=$VCPKG_CACHE_DIR" >> "$GITHUB_ENV"
-          echo "VCPKG_ROOT=$VCPKG_DIR" >> "$GITHUB_ENV"
-          echo "VCPKG_COMMIT=$VCPKG_SHA" >> "$GITHUB_ENV"
-
-      - name: Restore vcpkg binary cache
-        uses: actions/cache@v4
+      - name: Setup pinned vcpkg and binary cache
+        uses: ./.github/actions/setup-vcpkg
         with:
-          path: ${{ runner.temp }}/vcpkg-cache
-          key: vcpkg-gcc-clang-${{ runner.os }}-${{ runner.arch }}-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json', 'cmake/vcpkg-ports/**') }}
-          restore-keys: |
-            vcpkg-gcc-clang-${{ runner.os }}-${{ runner.arch }}-${{ env.VCPKG_COMMIT }}-
-            vcpkg-${{ runner.os }}-${{ runner.arch }}-${{ env.VCPKG_COMMIT }}-
-            vcpkg-${{ runner.os }}-${{ runner.arch }}-
+          cache-prefix: vcpkg-gcc-clang
 
       - name: Configure, build, and test (Release)
         run: |
-          cmake --preset default
+          cmake --preset default -DPRISM_WARNINGS_AS_ERRORS=ON
           cmake --build --preset default --parallel
-          ctest --preset default --output-on-failure -j "$(nproc)"
+          ctest --preset default --output-on-failure --timeout 120 -j "$(nproc)"
 
       - name: Configure, build, and test (Debug)
         run: |
-          cmake --preset debug
+          cmake --preset debug -DPRISM_WARNINGS_AS_ERRORS=ON
           cmake --build --preset debug --parallel
-          ctest --preset debug --output-on-failure -j "$(nproc)"
+          ctest --preset debug --output-on-failure --timeout 120 -j "$(nproc)"
 
       - name: Configure, build, and test (ASan + UBSan, Clang)
         env:
           CC: clang
           CXX: clang++
         run: |
-          cmake --preset asan-ubsan
+          cmake --preset asan-ubsan -DPRISM_WARNINGS_AS_ERRORS=ON
           cmake --build --preset asan-ubsan --parallel
-          ctest --preset asan-ubsan --output-on-failure -j "$(nproc)"
+          ctest --preset asan-ubsan --output-on-failure --timeout 120 -j "$(nproc)"
+
+      - name: Configure, build, and test (TSan, Clang)
+        env:
+          CC: clang
+          CXX: clang++
+        run: |
+          cmake --preset tsan -DPRISM_WARNINGS_AS_ERRORS=ON
+          cmake --build --preset tsan --parallel
+          ctest --preset tsan --output-on-failure --timeout 120 -j "$(nproc)"

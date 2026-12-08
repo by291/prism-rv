@@ -1,0 +1,68 @@
+# =============================================================================
+# .github/actions/setup-vcpkg/action.yml — Pinned vcpkg Bootstrap & Binary Cache
+# =============================================================================
+#
+# Reused by all platform CI jobs so `vcpkg` checkout, `builtin-baseline`
+# pinning, and binary-cache keying stay identical across macOS and Linux.
+# =============================================================================
+
+name: Setup vcpkg
+description: Provision a writable vcpkg checkout pinned to vcpkg.json builtin-baseline and restore its binary cache
+
+inputs:
+  cache-prefix:
+    description: Prefix for the actions/cache key (e.g. vcpkg or vcpkg-gcc-clang)
+    required: false
+    default: vcpkg
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve baseline and prepare writable vcpkg checkout
+      id: vcpkg
+      shell: bash
+      run: |
+        set -euo pipefail
+
+        # Read the exact pinned baseline commit from vcpkg.json so every CI job
+        # builds the identical port set and shares deterministic cache keys.
+        BASELINE="$(python3 -c "import json; print(json.load(open('vcpkg.json'))['builtin-baseline'])")"
+        if [ -z "$BASELINE" ]; then
+          echo "::error::vcpkg.json is missing a non-empty builtin-baseline"
+          exit 1
+        fi
+
+        VCPKG_CACHE_DIR="$RUNNER_TEMP/vcpkg-cache"
+        mkdir -p "$VCPKG_CACHE_DIR"
+
+        # Reuse the runner's preinstalled vcpkg only when it is writable AND
+        # already contains the pinned baseline commit in its git object store.
+        if [ -n "${VCPKG_INSTALLATION_ROOT:-}" ] \
+          && [ -x "$VCPKG_INSTALLATION_ROOT/vcpkg" ] \
+          && [ -w "$VCPKG_INSTALLATION_ROOT" ] \
+          && git -C "$VCPKG_INSTALLATION_ROOT" cat-file -e "${BASELINE}^{commit}" 2>/dev/null; then
+          VCPKG_DIR="$VCPKG_INSTALLATION_ROOT"
+        else
+          # Use a full commit history clone (no --depth=1) so vcpkg manifest
+          # versioning can resolve historical port git-trees from baseline.json.
+          VCPKG_DIR="$HOME/vcpkg"
+          rm -rf "$VCPKG_DIR"
+          git clone --no-checkout https://github.com/microsoft/vcpkg.git "$VCPKG_DIR"
+          git -C "$VCPKG_DIR" checkout --detach "$BASELINE"
+          "$VCPKG_DIR/bootstrap-vcpkg.sh" -disableMetrics
+        fi
+
+        echo "commit=$BASELINE" >> "$GITHUB_OUTPUT"
+        echo "VCPKG_DEFAULT_BINARY_CACHE=$VCPKG_CACHE_DIR" >> "$GITHUB_ENV"
+        echo "VCPKG_ROOT=$VCPKG_DIR" >> "$GITHUB_ENV"
+        echo "VCPKG_COMMIT=$BASELINE" >> "$GITHUB_ENV"
+
+    - name: Restore vcpkg binary cache
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/vcpkg-cache
+        key: ${{ inputs.cache-prefix }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.vcpkg.outputs.commit }}-${{ hashFiles('vcpkg.json', 'cmake/vcpkg-ports/**') }}
+        restore-keys: |
+          ${{ inputs.cache-prefix }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.vcpkg.outputs.commit }}-
+          vcpkg-${{ runner.os }}-${{ runner.arch }}-${{ steps.vcpkg.outputs.commit }}-
+          vcpkg-${{ runner.os }}-${{ runner.arch }}-

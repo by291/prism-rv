@@ -1,0 +1,24 @@
+# =============================================================================
+# .clang-tidy — Baseline Static Analysis Configuration for prism-rv
+# =============================================================================
+#
+# Focuses on high-signal correctness, concurrency, and performance checks for
+# first-party code under `src/` while suppressing checks that produce high
+# false-positive rates on bit-level ISA decoding, JIT lowering, and MMU code.
+# =============================================================================
+
+Checks: >-
+  -*,
+  bugprone-*,
+  concurrency-*,
+  performance-*,
+  -bugprone-branch-clone,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-implicit-widening-of-multiplication-result,
+  -bugprone-narrowing-conversions,
+  -bugprone-signed-char-misuse,
+  -bugprone-unchecked-optional-access,
+  -performance-enum-size
+
+HeaderFilterRegex: '^src/'
+WarningsAsErrors: ''
