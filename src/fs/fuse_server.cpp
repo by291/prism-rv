@@ -2,11 +2,18 @@
 // fs/fuse_server.cpp — Sandboxed Cross-Platform FUSE v7.31 Filesystem Server
 // =============================================================================
 
+// Ensure Linux glibc/musl expose `O_PATH` under strict `-std=c++20`
+// (`CMAKE_CXX_EXTENSIONS OFF`) before any standard or POSIX header includes
+// `<features.h>`.
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 #include "fs/fuse_server.hpp"
 
 #include <dirent.h>
 #include <fcntl.h>
-#include <stdio.h>
+#include <stdio.h>  // `renameat` (POSIX) and `renameatx_np` / `RENAME_EXCL` (macOS)
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
