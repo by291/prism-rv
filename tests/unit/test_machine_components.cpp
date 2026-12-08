@@ -8,12 +8,15 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
@@ -22,6 +25,8 @@
 #include "core/isa_config.hpp"
 #include "core/runtime_helpers.hpp"
 #include "devices/virt_map.hpp"
+#include "fs/fuse_protocol.hpp"
+#include "fs/fuse_server.hpp"
 #include "ir/ir_op.hpp"
 #include "jit/jit_target.hpp"
 #include "machine/execution_engine.hpp"
@@ -708,6 +713,306 @@ TEST(MachineComponentsTest, SmpWfiHonorsShortTimerWhenSiblingActive) {
   EXPECT_FALSE(harts[1]->env.wfi_requested);
   EXPECT_GE(board.ClintDev().Mtime(), deadline_ticks);
   EXPECT_TRUE(board.ClintDev().MtipPending(1U));
+}
+
+TEST(VirtBoardAsyncIoTest, SharedPoolAttachedAndDrainsCleanlyOnResetAndShutdown) {
+  std::string share_dir =
+      (std::filesystem::temp_directory_path() / "prism_vb_async_XXXXXX").string();
+  ASSERT_NE(::mkdtemp(share_dir.data()), nullptr);
+  const auto disk_path = std::filesystem::temp_directory_path() / "prism_vb_async_disk_test.img";
+
+  struct Cleanup {
+    std::string dir;
+    std::filesystem::path disk;
+    ~Cleanup() {
+      std::error_code ec;
+      std::filesystem::remove_all(dir, ec);
+      std::filesystem::remove(disk, ec);
+    }
+  } cleanup{share_dir, disk_path};
+
+  {
+    std::ofstream out(disk_path, std::ios::binary | std::ios::trunc);
+    std::vector<uint8_t> zeros(4096U, 0U);
+    out.write(reinterpret_cast<const char*>(zeros.data()),
+              static_cast<std::streamsize>(zeros.size()));
+  }
+  {
+    std::ofstream f(std::filesystem::path(share_dir) / "probe.txt", std::ios::binary);
+    f << "hello-async-board";
+  }
+
+  std::atomic<int> wake_count{0};
+  prism::VirtBoardConfig cfg{};
+  cfg.ram_mb = 4;
+  cfg.num_harts = 1U;
+  cfg.isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+  cfg.disk_path = disk_path.string();
+  cfg.shares = {prism::ShareConfig{share_dir, "shared", false}};
+  cfg.on_irq_wake = [&]() { wake_count.fetch_add(1, std::memory_order_relaxed); };
+
+  auto board_res = prism::VirtBoard::Create(cfg);
+  ASSERT_TRUE(board_res.IsOk()) << board_res.GetStatus().Message();
+  prism::VirtBoard& board = *board_res.Value();
+
+  EXPECT_FALSE(board.HasInFlightAsyncIo());
+
+  auto setup_queue = [](prism::VirtioMmioDevice& dev, uint32_t qidx, uint32_t qnum,
+                        uint64_t desc_pa, uint64_t avail_pa, uint64_t used_pa) {
+    dev.Write(prism::VirtioMmioDevice::kRegQueueSel, 4U, qidx);
+    dev.Write(prism::VirtioMmioDevice::kRegQueueNum, 4U, qnum);
+    dev.Write(prism::VirtioMmioDevice::kRegQueueDescLow, 4U, static_cast<uint32_t>(desc_pa));
+    dev.Write(prism::VirtioMmioDevice::kRegQueueDescHigh, 4U, static_cast<uint32_t>(desc_pa >> 32));
+    dev.Write(prism::VirtioMmioDevice::kRegQueueDriverLow, 4U, static_cast<uint32_t>(avail_pa));
+    dev.Write(prism::VirtioMmioDevice::kRegQueueDriverHigh, 4U,
+              static_cast<uint32_t>(avail_pa >> 32));
+    dev.Write(prism::VirtioMmioDevice::kRegQueueDeviceLow, 4U, static_cast<uint32_t>(used_pa));
+    dev.Write(prism::VirtioMmioDevice::kRegQueueDeviceHigh, 4U,
+              static_cast<uint32_t>(used_pa >> 32));
+    dev.Write(prism::VirtioMmioDevice::kRegQueueReady, 4U, 1U);
+    dev.Write(prism::VirtioMmioDevice::kRegStatus, 4U, prism::VirtioMmioDevice::kStatusDriverOk);
+  };
+
+  constexpr uint64_t kDram = prism::virt_map::kDramBase;
+  prism::AddressSpace& bus = board.Bus();
+
+  // 1. Submit an async VirtIO-blk write + FLUSH on Slot 0.
+  prism::VirtioMmioDevice& blk = board.VirtioBlkDev();
+  constexpr uint64_t kBlkDesc = kDram + 0x10000ULL;
+  constexpr uint64_t kBlkAvail = kDram + 0x11000ULL;
+  constexpr uint64_t kBlkUsed = kDram + 0x12000ULL;
+  constexpr uint64_t kBlkReq = kDram + 0x13000ULL;
+  constexpr uint64_t kBlkData = kDram + 0x14000ULL;
+  constexpr uint64_t kBlkStatus = kDram + 0x15000ULL;
+  setup_queue(blk, 0U, 16U, kBlkDesc, kBlkAvail, kBlkUsed);
+
+  struct BlkReq {
+    uint32_t type;
+    uint32_t reserved;
+    uint64_t sector;
+  };
+  const BlkReq write_req{prism::VirtioBlkBackend::kReqOut, 0U, 2ULL};
+  const BlkReq flush_req{prism::VirtioBlkBackend::kReqFlush, 0U, 0ULL};
+  std::memcpy(bus.DramHostPtr(kBlkReq, sizeof(write_req)), &write_req, sizeof(write_req));
+  std::memcpy(bus.DramHostPtr(kBlkReq + 32ULL, sizeof(flush_req)), &flush_req, sizeof(flush_req));
+  std::memset(bus.DramHostPtr(kBlkData, 512U), 0x7E, 512U);
+  std::memset(bus.DramHostPtr(kBlkStatus, 16U), 0xFF, 16U);
+
+  const std::array<prism::VirtqDesc, 5> blk_descs = {{
+      {kBlkReq, 16U, prism::VirtioMmioDevice::kDescFlagNext, 1U},
+      {kBlkData, 512U, prism::VirtioMmioDevice::kDescFlagNext, 2U},
+      {kBlkStatus, 1U, prism::VirtioMmioDevice::kDescFlagWrite, 0U},
+      {kBlkReq + 32ULL, 16U, prism::VirtioMmioDevice::kDescFlagNext, 4U},
+      {kBlkStatus + 8ULL, 1U, prism::VirtioMmioDevice::kDescFlagWrite, 0U},
+  }};
+  std::memcpy(bus.DramHostPtr(kBlkDesc, sizeof(blk_descs)), blk_descs.data(), sizeof(blk_descs));
+  const uint16_t blk_ring[2] = {0U, 3U};
+  const uint16_t blk_avail_idx = 2U;
+  std::memcpy(bus.DramHostPtr(kBlkAvail + 4ULL, sizeof(blk_ring)), blk_ring, sizeof(blk_ring));
+  std::memcpy(bus.DramHostPtr(kBlkAvail + 2ULL, sizeof(blk_avail_idx)), &blk_avail_idx,
+              sizeof(blk_avail_idx));
+
+  // 2. Submit an async VirtIO-fs `FUSE_LOOKUP` on Slot 4 simultaneously.
+  prism::VirtioMmioDevice* fs_dev = board.VirtioSlot(prism::virt_map::kVirtioFsSlotBase);
+  ASSERT_NE(fs_dev, nullptr);
+  constexpr uint64_t kFsDesc = kDram + 0x20000ULL;
+  constexpr uint64_t kFsAvail = kDram + 0x21000ULL;
+  constexpr uint64_t kFsUsed = kDram + 0x22000ULL;
+  constexpr uint64_t kFsIn = kDram + 0x23000ULL;
+  constexpr uint64_t kFsOut = kDram + 0x24000ULL;
+  setup_queue(*fs_dev, prism::VirtioFsBackend::kQueueRequest, 16U, kFsDesc, kFsAvail, kFsUsed);
+
+  const std::string fname = "probe.txt";
+  prism::fuse::FuseInHeader hdr{};
+  hdr.len = static_cast<uint32_t>(sizeof(hdr) + fname.size() + 1U);
+  hdr.opcode = prism::fuse::kOpLookup;
+  hdr.unique = 7ULL;
+  hdr.nodeid = prism::fuse::kRootNodeId;
+  std::memcpy(bus.DramHostPtr(kFsIn, sizeof(hdr)), &hdr, sizeof(hdr));
+  std::memcpy(bus.DramHostPtr(kFsIn + sizeof(hdr), fname.size() + 1U), fname.c_str(),
+              fname.size() + 1U);
+
+  const std::array<prism::VirtqDesc, 2> fs_descs = {{
+      {kFsIn, hdr.len, prism::VirtioMmioDevice::kDescFlagNext, 1U},
+      {kFsOut, 256U, prism::VirtioMmioDevice::kDescFlagWrite, 0U},
+  }};
+  std::memcpy(bus.DramHostPtr(kFsDesc, sizeof(fs_descs)), fs_descs.data(), sizeof(fs_descs));
+  const uint16_t fs_head = 0U;
+  const uint16_t fs_avail_idx = 1U;
+  std::memcpy(bus.DramHostPtr(kFsAvail + 4ULL, 2U), &fs_head, 2U);
+  std::memcpy(bus.DramHostPtr(kFsAvail + 2ULL, 2U), &fs_avail_idx, 2U);
+
+  blk.Write(prism::VirtioMmioDevice::kRegQueueNotify, 4U, 0U);
+  fs_dev->Write(prism::VirtioMmioDevice::kRegQueueNotify, 4U,
+                prism::VirtioFsBackend::kQueueRequest);
+
+  // Non-destructive `DrainAsyncIo()` must wait for both devices cleanly without
+  // discarding the disk write or resetting device state.
+  board.DrainAsyncIo();
+
+  uint16_t blk_used_idx = 0U;
+  uint16_t fs_used_idx = 0U;
+  std::memcpy(&blk_used_idx, bus.DramHostPtr(kBlkUsed + 2ULL, 2U), 2U);
+  std::memcpy(&fs_used_idx, bus.DramHostPtr(kFsUsed + 2ULL, 2U), 2U);
+  EXPECT_EQ(blk_used_idx, 2U);
+  EXPECT_EQ(fs_used_idx, 1U);
+  EXPECT_EQ(*bus.DramHostPtr(kBlkStatus, 1U), prism::VirtioBlkBackend::kStatusOk);
+  EXPECT_EQ(*bus.DramHostPtr(kBlkStatus + 8ULL, 1U), prism::VirtioBlkBackend::kStatusOk);
+
+  prism::fuse::FuseOutHeader out_hdr{};
+  std::memcpy(&out_hdr, bus.DramHostPtr(kFsOut, sizeof(out_hdr)), sizeof(out_hdr));
+  EXPECT_EQ(out_hdr.error, 0);
+  EXPECT_GE(wake_count.load(std::memory_order_acquire), 1);
+
+  // Verify the written sector persisted cleanly on disk.
+  {
+    std::ifstream in(disk_path, std::ios::binary);
+    in.seekg(2 * 512);
+    char b = 0;
+    in.read(&b, 1);
+    EXPECT_EQ(static_cast<uint8_t>(b), 0x7EU);
+  }
+
+  board.ResetDevices();
+  EXPECT_EQ(blk.Read(prism::VirtioMmioDevice::kRegStatus, 4U), 0ULL);
+  EXPECT_EQ(fs_dev->Read(prism::VirtioMmioDevice::kRegStatus, 4U), 0ULL);
+
+  board.ShutdownAsyncIo();
+  board.ShutdownAsyncIo();  // Must be idempotent.
+  EXPECT_FALSE(board.HasInFlightAsyncIo());
+}
+
+TEST(VirtBoardAsyncIoTest, CrossDeviceBackpressureDoesNotStallSiblingDevice) {
+  std::string share_dir =
+      (std::filesystem::temp_directory_path() / "prism_vb_cross_bp_XXXXXX").string();
+  ASSERT_NE(::mkdtemp(share_dir.data()), nullptr);
+  struct DirCleanup {
+    std::string dir;
+    ~DirCleanup() {
+      std::error_code ec;
+      std::filesystem::remove_all(dir, ec);
+    }
+  } cleanup{share_dir};
+  {
+    std::ofstream f(std::filesystem::path(share_dir) / "item.txt", std::ios::binary);
+    f << "cross-device";
+  }
+
+  prism::AddressSpace bus(prism::virt_map::kDramBase, 512ULL * 1024ULL);
+  prism::Plic plic(1U);
+
+  auto blk_backend = std::make_unique<prism::VirtioBlkBackend>();
+  prism::VirtioBlkBackend* blk_raw = blk_backend.get();
+  blk_raw->AttachMemoryImage(std::vector<uint8_t>(8U * 512U, 0x4DU));
+  prism::VirtioMmioDevice blk_dev(bus, plic, 1U, std::move(blk_backend));
+
+  auto srv_res = prism::FuseServer::Create(prism::ShareConfig{share_dir, "xshare", false});
+  ASSERT_TRUE(srv_res.IsOk());
+  auto fs_backend = std::make_unique<prism::VirtioFsBackend>(std::move(srv_res).Value());
+  prism::VirtioFsBackend* fs_raw = fs_backend.get();
+  prism::VirtioMmioDevice fs_dev(bus, plic, 5U, std::move(fs_backend));
+
+  // Share a 1-worker, 1-slot `AsyncIoPool` between BOTH devices: Device A fills
+  // the pool while Device B starts with `in_flight == 0` and hits backpressure.
+  prism::AsyncIoPool tiny_pool(/*num_workers=*/1U, /*max_queue_depth=*/1U);
+  blk_raw->AttachAsyncIo(&tiny_pool, &blk_dev);
+  fs_raw->AttachAsyncIo(&tiny_pool, &fs_dev);
+
+  auto setup_queue = [](prism::VirtioMmioDevice& dev, uint32_t qidx, uint32_t qnum,
+                        uint64_t desc_pa, uint64_t avail_pa, uint64_t used_pa) {
+    dev.Write(prism::VirtioMmioDevice::kRegQueueSel, 4U, qidx);
+    dev.Write(prism::VirtioMmioDevice::kRegQueueNum, 4U, qnum);
+    dev.Write(prism::VirtioMmioDevice::kRegQueueDescLow, 4U, static_cast<uint32_t>(desc_pa));
+    dev.Write(prism::VirtioMmioDevice::kRegQueueDescHigh, 4U, static_cast<uint32_t>(desc_pa >> 32));
+    dev.Write(prism::VirtioMmioDevice::kRegQueueDriverLow, 4U, static_cast<uint32_t>(avail_pa));
+    dev.Write(prism::VirtioMmioDevice::kRegQueueDriverHigh, 4U,
+              static_cast<uint32_t>(avail_pa >> 32));
+    dev.Write(prism::VirtioMmioDevice::kRegQueueDeviceLow, 4U, static_cast<uint32_t>(used_pa));
+    dev.Write(prism::VirtioMmioDevice::kRegQueueDeviceHigh, 4U,
+              static_cast<uint32_t>(used_pa >> 32));
+    dev.Write(prism::VirtioMmioDevice::kRegQueueReady, 4U, 1U);
+    dev.Write(prism::VirtioMmioDevice::kRegStatus, 4U, prism::VirtioMmioDevice::kStatusDriverOk);
+  };
+
+  constexpr uint64_t kDram = prism::virt_map::kDramBase;
+  constexpr uint64_t kBlkDesc = kDram + 0x10000ULL;
+  constexpr uint64_t kBlkAvail = kDram + 0x11000ULL;
+  constexpr uint64_t kBlkUsed = kDram + 0x12000ULL;
+  constexpr uint64_t kFsDesc = kDram + 0x20000ULL;
+  constexpr uint64_t kFsAvail = kDram + 0x21000ULL;
+  constexpr uint64_t kFsUsed = kDram + 0x22000ULL;
+  setup_queue(blk_dev, 0U, 16U, kBlkDesc, kBlkAvail, kBlkUsed);
+  setup_queue(fs_dev, prism::VirtioFsBackend::kQueueRequest, 16U, kFsDesc, kFsAvail, kFsUsed);
+
+  struct BlkReq {
+    uint32_t type;
+    uint32_t reserved;
+    uint64_t sector;
+  };
+  constexpr uint16_t kN = 4U;
+  for (uint16_t i = 0U; i < kN; ++i) {
+    const uint64_t req_pa = kDram + 0x30000ULL + i * 32ULL;
+    const uint64_t data_pa = kDram + 0x34000ULL + i * 512ULL;
+    const uint64_t st_pa = kDram + 0x38000ULL + i * 16ULL;
+    const BlkReq req{prism::VirtioBlkBackend::kReqIn, 0U, static_cast<uint64_t>(i)};
+    std::memcpy(bus.DramHostPtr(req_pa, sizeof(req)), &req, sizeof(req));
+    const uint16_t d0 = static_cast<uint16_t>(i * 3U);
+    const std::array<prism::VirtqDesc, 3> descs = {{
+        {req_pa, 16U, prism::VirtioMmioDevice::kDescFlagNext, static_cast<uint16_t>(d0 + 1U)},
+        {data_pa, 512U,
+         prism::VirtioMmioDevice::kDescFlagNext | prism::VirtioMmioDevice::kDescFlagWrite,
+         static_cast<uint16_t>(d0 + 2U)},
+        {st_pa, 1U, prism::VirtioMmioDevice::kDescFlagWrite, 0U},
+    }};
+    std::memcpy(bus.DramHostPtr(kBlkDesc + d0 * sizeof(prism::VirtqDesc), sizeof(descs)),
+                descs.data(), sizeof(descs));
+    std::memcpy(bus.DramHostPtr(kBlkAvail + 4ULL + i * 2ULL, 2U), &d0, 2U);
+
+    const std::string fname = "item.txt";
+    prism::fuse::FuseInHeader hdr{};
+    hdr.len = static_cast<uint32_t>(sizeof(hdr) + fname.size() + 1U);
+    hdr.opcode = prism::fuse::kOpLookup;
+    hdr.unique = 10U + i;
+    hdr.nodeid = prism::fuse::kRootNodeId;
+    const uint64_t in_pa = kDram + 0x40000ULL + i * 256ULL;
+    const uint64_t out_pa = kDram + 0x44000ULL + i * 256ULL;
+    std::memcpy(bus.DramHostPtr(in_pa, sizeof(hdr)), &hdr, sizeof(hdr));
+    std::memcpy(bus.DramHostPtr(in_pa + sizeof(hdr), fname.size() + 1U), fname.c_str(),
+                fname.size() + 1U);
+    const uint16_t fd0 = static_cast<uint16_t>(i * 2U);
+    const std::array<prism::VirtqDesc, 2> fdescs = {{
+        {in_pa, hdr.len, prism::VirtioMmioDevice::kDescFlagNext, static_cast<uint16_t>(fd0 + 1U)},
+        {out_pa, 256U, prism::VirtioMmioDevice::kDescFlagWrite, 0U},
+    }};
+    std::memcpy(bus.DramHostPtr(kFsDesc + fd0 * sizeof(prism::VirtqDesc), sizeof(fdescs)),
+                fdescs.data(), sizeof(fdescs));
+    std::memcpy(bus.DramHostPtr(kFsAvail + 4ULL + i * 2ULL, 2U), &fd0, 2U);
+  }
+  std::memcpy(bus.DramHostPtr(kBlkAvail + 2ULL, 2U), &kN, 2U);
+  std::memcpy(bus.DramHostPtr(kFsAvail + 2ULL, 2U), &kN, 2U);
+
+  // Blast Device A (blk) then immediately Device B (fs) onto the 1-slot pool.
+  blk_dev.Write(prism::VirtioMmioDevice::kRegQueueNotify, 4U, 0U);
+  fs_dev.Write(prism::VirtioMmioDevice::kRegQueueNotify, 4U, prism::VirtioFsBackend::kQueueRequest);
+
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  uint16_t blk_used = 0U;
+  uint16_t fs_used = 0U;
+  while (std::chrono::steady_clock::now() < deadline) {
+    std::memcpy(&blk_used, bus.DramHostPtr(kBlkUsed + 2ULL, 2U), 2U);
+    std::memcpy(&fs_used, bus.DramHostPtr(kFsUsed + 2ULL, 2U), 2U);
+    if (blk_used == kN && fs_used == kN) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+
+  EXPECT_EQ(blk_used, kN);
+  EXPECT_EQ(fs_used, kN);
+
+  blk_raw->AttachAsyncIo(nullptr, nullptr);
+  fs_raw->AttachAsyncIo(nullptr, nullptr);
+  tiny_pool.Shutdown();
 }
 
 }  // namespace

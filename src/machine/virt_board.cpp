@@ -103,6 +103,25 @@ void VirtBoard::ResetDevices() {
   clint_.Reset();
 }
 
+bool VirtBoard::HasInFlightAsyncIo() const noexcept {
+  return io_pool_ != nullptr && io_pool_->HasInFlight();
+}
+
+void VirtBoard::DrainAsyncIo() {
+  for (auto& dev : virtio_slots_) {
+    if (dev != nullptr && dev->Backend() != nullptr) {
+      dev->Backend()->DrainAsync();
+    }
+  }
+}
+
+void VirtBoard::ShutdownAsyncIo() {
+  ResetDevices();
+  if (io_pool_ != nullptr) {
+    io_pool_->Shutdown();
+  }
+}
+
 Status VirtBoard::LoadConfiguredBootImages() {
   boot_info_ = VirtBootInfo{};
 
@@ -180,6 +199,12 @@ Result<std::unique_ptr<VirtBoard>> VirtBoard::Create(const VirtBoardConfig& cfg)
     board->plic_.SetIrqWakeCallback(cfg.on_irq_wake);
   }
 
+  // Create the shared bounded async I/O worker pool backing `VirtioBlkBackend`
+  // and `VirtioFsBackend` slots. Passing `cfg.on_irq_wake` ensures a headless
+  // hart parked in `WFI` re-evaluates its halt state when the last task drains.
+  board->io_pool_ = std::make_unique<AsyncIoPool>(
+      AsyncIoPool::DefaultWorkerCount(), AsyncIoPool::kDefaultMaxQueueDepth, cfg.on_irq_wake);
+
   // Register every core QEMU `virt` MMIO peripheral strictly from `virt_map`.
   const std::array<Status, 5> mmio_statuses = {
       board->bus_.RegisterMmio(virt_map::kSifiveTestBase, virt_map::kSifiveTestSize,
@@ -203,6 +228,8 @@ Result<std::unique_ptr<VirtBoard>> VirtBoard::Create(const VirtBoardConfig& cfg)
       !st.IsOk()) {
     return st;
   }
+  board->virtio_blk_backend_->AttachAsyncIo(board->io_pool_.get(),
+                                            board->VirtioSlot(virt_map::kVirtioBlkSlot));
 
   // Optionally install VirtIO-RNG into Slot 1 (`0x1000_2000`, IRQ 2).
   if (cfg.enable_virtio_rng) {
@@ -253,11 +280,12 @@ Result<std::unique_ptr<VirtBoard>> VirtBoard::Create(const VirtBoardConfig& cfg)
       }
 
       const uint32_t slot = virt_map::kVirtioFsSlotBase + static_cast<uint32_t>(i);
-      if (const Status st = board->AttachVirtioDevice(
-              slot, std::make_unique<VirtioFsBackend>(std::move(srv_res).Value()));
-          !st.IsOk()) {
+      auto fs_backend = std::make_unique<VirtioFsBackend>(std::move(srv_res).Value());
+      VirtioFsBackend* const fs_raw = fs_backend.get();
+      if (const Status st = board->AttachVirtioDevice(slot, std::move(fs_backend)); !st.IsOk()) {
         return st;
       }
+      fs_raw->AttachAsyncIo(board->io_pool_.get(), board->VirtioSlot(slot));
     }
   }
 

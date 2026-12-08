@@ -31,6 +31,7 @@
 #include "core/isa_config.hpp"
 #include "core/status.hpp"
 #include "core/types.hpp"
+#include "devices/async_io_pool.hpp"
 #include "devices/clint.hpp"
 #include "devices/goldfish_rtc.hpp"
 #include "devices/plic.hpp"
@@ -123,6 +124,18 @@ class VirtBoard {
   // (leaf MMIO devices first -> PLIC -> CLINT) while preserving static wiring.
   void ResetDevices();
 
+  // Returns `true` iff any async VirtIO disk or filesystem request is currently
+  // reserved, queued, or executing on the board's shared `AsyncIoPool`.
+  bool HasInFlightAsyncIo() const noexcept;
+
+  // Non-destructively waits until all in-flight async VirtIO requests have
+  // completed without resetting device state or discarding pending writes.
+  void DrainAsyncIo();
+
+  // Cancels & drains all VirtIO devices and joins the shared `AsyncIoPool`
+  // worker threads. Safe to call multiple times (called from `~Machine()`).
+  void ShutdownAsyncIo();
+
   // Zeroes guest DRAM and reloads the configured ELF64 or OpenSBI + Linux +
   // initrd + freshly generated DTB boot images for a clean warm reboot.
   Status ReloadBootImages();
@@ -169,6 +182,10 @@ class VirtBoard {
   GoldfishRtc rtc_;
   Uart16550 uart_;
   std::function<void(uint64_t paddr)> on_dma_code_page_write_;
+  // Declared BEFORE `virtio_slots_` so reverse member destruction tears down
+  // every `VirtioMmioDevice` (draining async backends) before `io_pool_` joins
+  // workers, and strictly before `plic_` / `bus_` are destroyed.
+  std::unique_ptr<AsyncIoPool> io_pool_;
   std::array<std::unique_ptr<VirtioMmioDevice>, virt_map::kVirtioSlotCount> virtio_slots_{};
   VirtioBlkBackend* virtio_blk_backend_ = nullptr;
   VirtioConsoleBackend* virtio_console_backend_ = nullptr;

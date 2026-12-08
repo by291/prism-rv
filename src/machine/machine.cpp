@@ -52,7 +52,14 @@ Machine::Machine(const MachineConfig& cfg, const IsaConfig& isa)
       console_(std::make_unique<HostConsole>(cfg.enable_stdin)),
       insns_per_tick_(std::max<uint64_t>(1ULL, cfg.insns_per_tick)) {}
 
-Machine::~Machine() = default;
+Machine::~Machine() {
+  // Shut down `VirtBoard`'s async VirtIO worker pool strictly BEFORE `smp_`,
+  // `harts_`, and `shared_tb_store_` are destroyed so background workers cannot
+  // invoke `on_dma_code_page_write` or `on_irq_wake` on destroyed members.
+  if (board_ != nullptr) {
+    board_->ShutdownAsyncIo();
+  }
+}
 
 Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
   // 1. Validate CLI / embedding configuration before allocating any hardware.
@@ -605,10 +612,11 @@ Status Machine::RunHartLoop(HartContext& hart, bool is_primary, bool initial_gdb
   };
 
   auto has_external_wake_sources = [this]() -> bool {
-    // Keep GDB counted as a live external wake source even during the brief
-    // transition after its one-shot watch fires and before `PollRunning()` re-arms it.
+    // Keep GDB and in-flight async VirtIO disk/fs I/O counted as live external
+    // wake sources so headless guests parked in `WFI` while waiting for an
+    // async completion IRQ never halt prematurely.
     return (io_loop_ != nullptr && io_loop_->HasActiveFdWatches()) ||
-           (gdb_stub_ != nullptr && gdb_stub_->PollFd() >= 0);
+           (gdb_stub_ != nullptr && gdb_stub_->PollFd() >= 0) || board_->HasInFlightAsyncIo();
   };
   auto extra_wake_ready = [this, is_primary]() -> bool {
     return is_primary && gdb_stub_ != nullptr &&
@@ -831,9 +839,9 @@ Result<int> Machine::Run() {
   };
 
   auto detach_io_and_stop = [&]() {
-    // Tear down all host I/O watches, networking watches, RTC timers, and join
-    // the I/O thread strictly BEFORE `PerformWarmReboot()`, `console_session`
-    // teardown, or `VirtBoard` destruction.
+    // Tear down all host I/O watches, networking watches, RTC timers, join
+    // the I/O thread, and drain any in-flight async VirtIO requests strictly
+    // BEFORE `PerformWarmReboot()`, `console_session` teardown, or returning.
     SyncGdbWatch(false);
     if (user_net_ != nullptr) {
       user_net_->DetachFromEventLoop();
@@ -841,6 +849,7 @@ Result<int> Machine::Run() {
     board_->Rtc().SetAlarmScheduler({}, {});
     console_->DetachFromEventLoop();
     io_loop_->Stop();
+    board_->DrainAsyncIo();
   };
 
   if (const Status io_st = attach_io_and_start(); !io_st.IsOk()) {
