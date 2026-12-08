@@ -708,8 +708,9 @@ TEST(FdtBootTest, BuildVirtFdtOrdersZbbBeforeSstcInCanonicalIsaString) {
     EXPECT_EQ(dts.find("riscv,cbom-block-size"), std::string::npos);
   }
 
-  // With `Zicboz` & `Zicbom` enabled, FDT advertises 64-byte block sizes.
-  cfg.isa = IsaConfig::Parse("rv64gc_zicond_zicboz_zicbom_zicntr_sstc").Value();
+  // With `Zicboz`, `Zicbom`, `Svnapot`, & `Svpbmt` enabled, FDT advertises
+  // 64-byte block sizes and both Sv* MMU extensions in `riscv,isa` / `riscv,isa-extensions`.
+  cfg.isa = IsaConfig::Parse("rv64gc_zicond_zicboz_zicbom_zicntr_sstc_svnapot_svpbmt").Value();
   auto cmo_dtb_res = BuildVirtFdt(cfg);
   ASSERT_TRUE(cmo_dtb_res.IsOk()) << cmo_dtb_res.GetStatus().Message();
   std::string cmo_dts;
@@ -717,6 +718,8 @@ TEST(FdtBootTest, BuildVirtFdtOrdersZbbBeforeSstcInCanonicalIsaString) {
     EXPECT_NE(cmo_dts.find("riscv,cboz-block-size = <0x40>"), std::string::npos);
     EXPECT_NE(cmo_dts.find("riscv,cbom-block-size = <0x40>"), std::string::npos);
     EXPECT_NE(cmo_dts.find("zicond"), std::string::npos);
+    EXPECT_NE(cmo_dts.find("svnapot"), std::string::npos);
+    EXPECT_NE(cmo_dts.find("svpbmt"), std::string::npos);
   }
 }
 

@@ -187,11 +187,15 @@ TEST(CsrTrapTest, ZeroDebugTriggerAndMinimalPmpStubs) {
   EXPECT_EQ(tselect.value, 0ULL);
   EXPECT_EQ(tdata1.value, 0ULL);
 
-  // `pmpcfg0` and `pmpaddr0` store and read back cleanly in M-mode (`xv6` startup pattern).
+  // `pmpcfg0` and `pmpaddr0` store and read back cleanly in M-mode (`xv6` startup pattern),
+  // reporting `context_changed == true` on mutation and `false` on a no-op repeat write.
   ASSERT_TRUE(csrs.Write(prism::csr::kPmpaddr0, cpu, 0x3fffffffffffffull, context_changed));
+  EXPECT_TRUE(context_changed);
   ASSERT_TRUE(csrs.Write(prism::csr::kPmpcfg0, cpu, 0x0fULL, context_changed));
+  EXPECT_TRUE(context_changed);
   EXPECT_EQ(csrs.Read(prism::csr::kPmpaddr0, cpu).value, 0x3fffffffffffffull);
   EXPECT_EQ(csrs.Read(prism::csr::kPmpcfg0, cpu).value, 0x0fULL);
+  ASSERT_TRUE(csrs.Write(prism::csr::kPmpcfg0, cpu, 0x0fULL, context_changed));
   EXPECT_FALSE(context_changed);
 
   // Odd `pmpcfg1` does not exist on RV64; S-mode cannot read PMP CSRs.
@@ -1025,6 +1029,161 @@ TEST(CsrTrapTest, MenvcfgAndSenvcfgCmoWarlAndPrivilegeGating) {
   EXPECT_FALSE(no_cmo_csrs.CanExecuteCboZero(PrivMode::MACHINE));
   EXPECT_FALSE(no_cmo_csrs.CanExecuteCboCleanFlush(PrivMode::MACHINE));
   EXPECT_EQ(no_cmo_csrs.EffectiveCboInvalMode(PrivMode::MACHINE), 0U);
+}
+
+TEST(CsrTrapTest, MenvcfgPbmteGatingAndEffects) {
+  CpuState cpu{};
+  cpu.priv = PrivMode::MACHINE;
+
+  // Without `Svpbmt`, `menvcfg.PBMTE` (bit 62) is hardwired to 0 with no effects.
+  CsrBank no_pbmt_csrs(MakePhase1Isa());
+  const auto no_pbmt_res =
+      no_pbmt_csrs.WriteWithEffects(prism::csr::kMenvcfg, cpu, prism::csr::kMenvcfgPbmte);
+  ASSERT_TRUE(no_pbmt_res.ok);
+  EXPECT_EQ(no_pbmt_csrs.Menvcfg(), 0ULL);
+  EXPECT_EQ(no_pbmt_res.effects, prism::csr_effect::kNone);
+
+  // With `Svpbmt`, toggling `menvcfg.PBMTE` flushes Sv39/48/57 TLB + vaddr + exits slice;
+  // writing the identical value is a zero-effect no-op.
+  const IsaConfig pbmt_isa = IsaConfig::Parse("rv64gc_zicntr_sstc_svpbmt").Value();
+  CsrBank csrs(pbmt_isa);
+
+  const auto on_res = csrs.WriteWithEffects(prism::csr::kMenvcfg, cpu, prism::csr::kMenvcfgPbmte);
+  ASSERT_TRUE(on_res.ok);
+  EXPECT_EQ(csrs.Menvcfg(), prism::csr::kMenvcfgPbmte);
+  EXPECT_EQ(on_res.effects, prism::csr_effect::kFlushSv39Tlb | prism::csr_effect::kFlushVaddr |
+                                prism::csr_effect::kExitSlice);
+
+  const auto noop_res = csrs.WriteWithEffects(prism::csr::kMenvcfg, cpu, prism::csr::kMenvcfgPbmte);
+  ASSERT_TRUE(noop_res.ok);
+  EXPECT_EQ(noop_res.effects, prism::csr_effect::kNone);
+
+  const auto off_res = csrs.WriteWithEffects(prism::csr::kMenvcfg, cpu, 0ULL);
+  ASSERT_TRUE(off_res.ok);
+  EXPECT_EQ(csrs.Menvcfg(), 0ULL);
+  EXPECT_EQ(off_res.effects, prism::csr_effect::kFlushSv39Tlb | prism::csr_effect::kFlushVaddr |
+                                 prism::csr_effect::kExitSlice);
+}
+
+TEST(CsrTrapTest, PmpWarlRuleDecodingPriorityAndWriteEffects) {
+  CsrBank csrs(MakePhase1Isa());
+  CpuState cpu{};
+  cpu.priv = PrivMode::MACHINE;
+
+  constexpr uint8_t kExpectedPmpEffects =
+      prism::csr_effect::kFlushAllTlb | prism::csr_effect::kSyncTlb |
+      prism::csr_effect::kFlushVaddr | prism::csr_effect::kExitSlice;
+  constexpr uint16_t kPmpaddr1 = static_cast<uint16_t>(prism::csr::kPmpaddr0 + 1U);
+  constexpr uint16_t kPmpaddr2 = static_cast<uint16_t>(prism::csr::kPmpaddr0 + 2U);
+  constexpr uint16_t kPmpaddr3 = static_cast<uint16_t>(prism::csr::kPmpaddr0 + 3U);
+  constexpr uint16_t kPmpaddr4 = static_cast<uint16_t>(prism::csr::kPmpaddr0 + 4U);
+
+  // 1. QEMU 0-rule passthrough: with all 16 entries `OFF`, S/U/M accesses pass.
+  EXPECT_FALSE(csrs.HasActivePmp());
+  EXPECT_TRUE(csrs.CheckPmpRange(0x8000'0000ULL, 8ULL, PrivMode::USER, prism::csr::kPmpW));
+  EXPECT_TRUE(csrs.CheckPmpPageUniform(0x8000'0000ULL, PrivMode::SUPERVISOR, prism::csr::kPmpX));
+
+  // 2. WARL `R=0 && W=1` legalization: `W` is cleared to 0 while `X` and `A` survive.
+  const uint8_t bad_rw_cfg =
+      prism::csr::kPmpModeNa4 | prism::csr::kPmpW | prism::csr::kPmpX;  // `0x16` -> `0x14`
+  const auto warl_res = csrs.WriteWithEffects(prism::csr::kPmpcfg0, cpu, bad_rw_cfg);
+  ASSERT_TRUE(warl_res.ok);
+  EXPECT_EQ(warl_res.effects, kExpectedPmpEffects);
+  EXPECT_EQ(csrs.Read(prism::csr::kPmpcfg0, cpu).value & 0xFFULL,
+            static_cast<uint64_t>(prism::csr::kPmpModeNa4 | prism::csr::kPmpX));
+
+  // Re-writing the same legalized value is a no-op with zero invalidation effects.
+  const auto warl_noop = csrs.WriteWithEffects(prism::csr::kPmpcfg0, cpu, bad_rw_cfg);
+  ASSERT_TRUE(warl_noop.ok);
+  EXPECT_EQ(warl_noop.effects, prism::csr_effect::kNone);
+
+  // 3. Empty TOR rule (`A=TOR` with `pmpaddr0 == 0`) still activates PMP default-deny for S/U.
+  ASSERT_TRUE(csrs.WriteWithEffects(prism::csr::kPmpaddr0, cpu, 0ULL).ok);
+  ASSERT_TRUE(csrs.WriteWithEffects(prism::csr::kPmpcfg0, cpu, prism::csr::kPmpModeTor).ok);
+  EXPECT_TRUE(csrs.HasActivePmp());
+  EXPECT_FALSE(csrs.CheckPmpRange(0x8000'0000ULL, 4ULL, PrivMode::SUPERVISOR, prism::csr::kPmpR));
+  EXPECT_TRUE(csrs.CheckPmpRange(0x8000'0000ULL, 4ULL, PrivMode::MACHINE, prism::csr::kPmpR));
+
+  // 4. Multi-mode decoding (`NA4`, `TOR`, `NAPOT` 8B & 4 KiB & all-1s) + priority:
+  //   - Entry 0: NA4 `[0x8000'1000 .. 0x8000'1003]`, R only (unlocked).
+  //   - Entry 1: TOR `[0x8000'1004 .. 0x8000'1FFF]`, R|W (unlocked; lower bound = pmpaddr0 << 2 =
+  //   0x8000'1000,
+  //              so Entry 0 wins on `[0x8000'1000..0x8000'1003]`, Entry 1 covers
+  //              `[0x8000'1004..0x8000'1FFF]`).
+  //   - Entry 2: NAPOT 8B `[0x8000'2000 .. 0x8000'2007]`, R|W|X (unlocked).
+  //   - Entry 3: NAPOT 4 KiB `[0x8000'4000 .. 0x8000'4FFF]`, L=1, R only (enforced in M-mode!).
+  //   - Entry 4: NAPOT all-1s `[0 .. ~0ULL]`, R|X (catch-all fallback for S/U).
+  ASSERT_TRUE(csrs.WriteWithEffects(prism::csr::kPmpaddr0, cpu, 0x8000'1000ULL >> 2).ok);
+  ASSERT_TRUE(csrs.WriteWithEffects(kPmpaddr1, cpu, 0x8000'2000ULL >> 2).ok);
+  ASSERT_TRUE(csrs.WriteWithEffects(kPmpaddr2, cpu, 0x8000'2000ULL >> 2).ok);  // tz=0 -> 8B
+  ASSERT_TRUE(
+      csrs.WriteWithEffects(kPmpaddr3, cpu, (0x8000'4000ULL >> 2) | 0x1FFULL)  // tz=9 -> 4KiB
+          .ok);
+  ASSERT_TRUE(csrs.WriteWithEffects(kPmpaddr4, cpu, ~uint64_t{0}).ok);         // tz=54 -> full
+
+  const uint64_t cfg0_multi =
+      (static_cast<uint64_t>(prism::csr::kPmpModeNa4 | prism::csr::kPmpR) << 0) |
+      (static_cast<uint64_t>(prism::csr::kPmpModeTor | prism::csr::kPmpR | prism::csr::kPmpW)
+       << 8) |
+      (static_cast<uint64_t>(prism::csr::kPmpModeNapot | prism::csr::kPmpR | prism::csr::kPmpW |
+                             prism::csr::kPmpX)
+       << 16) |
+      (static_cast<uint64_t>(prism::csr::kPmpL | prism::csr::kPmpModeNapot | prism::csr::kPmpR)
+       << 24) |
+      (static_cast<uint64_t>(prism::csr::kPmpModeNapot | prism::csr::kPmpR | prism::csr::kPmpX)
+       << 32);
+  ASSERT_TRUE(csrs.WriteWithEffects(prism::csr::kPmpcfg0, cpu, cfg0_multi).ok);
+
+  // Entry 0 (NA4 R-only) overrides Entry 1 (TOR R|W) on `[0x8000'1000..0x8000'1003]`.
+  EXPECT_TRUE(csrs.CheckPmpRange(0x8000'1000ULL, 4ULL, PrivMode::SUPERVISOR, prism::csr::kPmpR));
+  EXPECT_FALSE(csrs.CheckPmpRange(0x8000'1000ULL, 4ULL, PrivMode::SUPERVISOR, prism::csr::kPmpW));
+  EXPECT_TRUE(csrs.CheckPmpRange(0x8000'1004ULL, 4ULL, PrivMode::SUPERVISOR, prism::csr::kPmpW));
+
+  // Partial overlap across Entry 0 / Entry 1 boundary (`[0x8000'1002..0x8000'1005]`) fails for S/U
+  // even though both regions grant `R`.
+  EXPECT_FALSE(csrs.CheckPmpRange(0x8000'1002ULL, 4ULL, PrivMode::SUPERVISOR, prism::csr::kPmpR));
+
+  // Page `0x8000'1000` is split by NA4 Entry 0 -> NOT uniform for S-mode `R` or `W`.
+  EXPECT_FALSE(csrs.CheckPmpPageUniform(0x8000'1000ULL, PrivMode::SUPERVISOR, prism::csr::kPmpR));
+
+  // Entry 2 (8B NAPOT `[0x8000'2000..0x8000'2007]`): exact 8B R|W|X, byte 8 falls through to Entry
+  // 4 (R|X).
+  EXPECT_TRUE(csrs.CheckPmpRange(0x8000'2000ULL, 8ULL, PrivMode::USER, prism::csr::kPmpW));
+  EXPECT_FALSE(csrs.CheckPmpRange(0x8000'2008ULL, 4ULL, PrivMode::USER, prism::csr::kPmpW));
+  EXPECT_TRUE(csrs.CheckPmpRange(0x8000'2008ULL, 4ULL, PrivMode::USER, prism::csr::kPmpR));
+  EXPECT_TRUE(csrs.CheckPmpRange(0x8000'2008ULL, 4ULL, PrivMode::USER,
+                                 prism::csr::kPmpR | prism::csr::kPmpW, /*any_perm=*/true));
+
+  // Entry 3 (4 KiB NAPOT `L=1`, R-only): enforced on M-mode too AND uniform for R across the 4 KiB
+  // page!
+  EXPECT_TRUE(csrs.CheckPmpRange(0x8000'4000ULL, 8ULL, PrivMode::MACHINE, prism::csr::kPmpR));
+  EXPECT_FALSE(csrs.CheckPmpRange(0x8000'4000ULL, 8ULL, PrivMode::MACHINE, prism::csr::kPmpW));
+  EXPECT_FALSE(csrs.CheckPmpRange(0x8000'4000ULL, 8ULL, PrivMode::MACHINE, prism::csr::kPmpX));
+  EXPECT_TRUE(csrs.CheckPmpPageUniform(0x8000'4000ULL, PrivMode::MACHINE, prism::csr::kPmpR));
+  EXPECT_FALSE(csrs.CheckPmpPageUniform(0x8000'4000ULL, PrivMode::MACHINE, prism::csr::kPmpW));
+
+  // Locked `pmpaddr3` ignores writes and reports zero invalidation effects.
+  const auto locked_wr = csrs.WriteWithEffects(kPmpaddr3, cpu, 0ULL);
+  ASSERT_TRUE(locked_wr.ok);
+  EXPECT_EQ(locked_wr.effects, prism::csr_effect::kNone);
+
+  // 5. M-mode straddling an unlocked entry (`L=0`) onto a lower-priority locked entry (`L=1`):
+  // Reset, then place Entry 0 unlocked NA4 `[0x8000'8000..0x8000'8003]` and Entry 1 locked NA4
+  // `[0x8000'8004..0x8000'8007]` with `RWX=0`. An 8-byte M-mode write `[0x8000'8000..0x8000'8007]`
+  // MUST fail because bytes `4..7` hit locked Entry 1, whereas `[0x8000'8000..0x8000'8003]`
+  // succeeds.
+  csrs.Reset();
+  EXPECT_FALSE(csrs.HasActivePmp());
+  ASSERT_TRUE(csrs.WriteWithEffects(prism::csr::kPmpaddr0, cpu, 0x8000'8000ULL >> 2).ok);
+  ASSERT_TRUE(csrs.WriteWithEffects(kPmpaddr1, cpu, 0x8000'8004ULL >> 2).ok);
+  const uint64_t straddle_cfg =
+      (static_cast<uint64_t>(prism::csr::kPmpModeNa4) << 0) |
+      (static_cast<uint64_t>(prism::csr::kPmpL | prism::csr::kPmpModeNa4) << 8);
+  ASSERT_TRUE(csrs.WriteWithEffects(prism::csr::kPmpcfg0, cpu, straddle_cfg).ok);
+
+  EXPECT_TRUE(csrs.CheckPmpRange(0x8000'8000ULL, 4ULL, PrivMode::MACHINE, prism::csr::kPmpW));
+  EXPECT_FALSE(csrs.CheckPmpRange(0x8000'8000ULL, 8ULL, PrivMode::MACHINE, prism::csr::kPmpW));
+  EXPECT_FALSE(csrs.CheckPmpPageUniform(0x8000'8000ULL, PrivMode::MACHINE, prism::csr::kPmpR));
 }
 
 }  // namespace

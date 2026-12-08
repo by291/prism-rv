@@ -1134,7 +1134,8 @@ TEST(MachineElfTest, DefaultIsaRv64gcExecutesFpAndDynamicFrmAndFsTbCacheInvalida
     cfg.enable_stdin = false;
     cfg.max_insns = 10000;
 
-    EXPECT_EQ(cfg.isa_str, "rv64gc_zba_zbb_zbc_zbs_zicond_zicboz_zicbom_zicntr_sstc");
+    EXPECT_EQ(cfg.isa_str,
+              "rv64gc_zba_zbb_zbc_zbs_zicond_zicboz_zicbom_zicntr_sstc_svnapot_svpbmt");
     auto machine_res = Machine::Create(cfg);
     ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
     Machine& machine = *machine_res.Value();

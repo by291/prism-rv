@@ -166,8 +166,8 @@ inline constexpr uint64_t kIrqMtip = uint64_t{1} << 7;
 inline constexpr uint64_t kIrqSeip = uint64_t{1} << 9;
 inline constexpr uint64_t kIrqMeip = uint64_t{1} << 11;
 
-// `menvcfg` / `senvcfg` (`Sstc` & `Zicboz`/`Zicbom`), `mcounteren`/`scounteren`,
-// and `satp` constants.
+// `menvcfg` / `senvcfg` (`Sstc`, `Svpbmt`, & `Zicboz`/`Zicbom`),
+// `mcounteren`/`scounteren`, PMP, and `satp` constants.
 inline constexpr uint64_t kEnvcfgCbieShift = 4;
 inline constexpr uint64_t kEnvcfgCbieMask = uint64_t{3} << kEnvcfgCbieShift;
 inline constexpr uint64_t kEnvcfgCbieOff = 0;
@@ -175,7 +175,19 @@ inline constexpr uint64_t kEnvcfgCbieFlush = 1;
 inline constexpr uint64_t kEnvcfgCbieInval = 3;
 inline constexpr uint64_t kEnvcfgCbcfe = uint64_t{1} << 6;
 inline constexpr uint64_t kEnvcfgCbze = uint64_t{1} << 7;
+inline constexpr uint64_t kMenvcfgPbmte = uint64_t{1} << 62;
 inline constexpr uint64_t kMenvcfgStce = uint64_t{1} << 63;
+
+// RV64 Physical Memory Protection (`pmpcfg*`) per-entry bit masks (Priv Spec §3.7.1).
+inline constexpr uint8_t kPmpR = 0x01U;
+inline constexpr uint8_t kPmpW = 0x02U;
+inline constexpr uint8_t kPmpX = 0x04U;
+inline constexpr uint8_t kPmpAddrModeMask = 0x18U;
+inline constexpr uint8_t kPmpModeOff = 0x00U;
+inline constexpr uint8_t kPmpModeTor = 0x08U;
+inline constexpr uint8_t kPmpModeNa4 = 0x10U;
+inline constexpr uint8_t kPmpModeNapot = 0x18U;
+inline constexpr uint8_t kPmpL = 0x80U;
 
 // Architectural cache-block geometry advertised for `Zicboz` and `Zicbom` (64 B).
 inline constexpr uint64_t kCacheBlockSize = 64ULL;
@@ -203,10 +215,13 @@ inline constexpr uint8_t kSyncTlb = 1U << 1;       // Switch/sync active 4-bank 
 inline constexpr uint8_t kFlushVaddr = 1U << 2;    // Flush vaddr TB & JumpCache (keep SoftTLB).
 inline constexpr uint8_t kExitSlice = 1U << 3;     // Zero `cpu.exec_budget` to re-enter dispatcher.
 inline constexpr uint8_t kMxrChanged = 1U << 4;  // `sstatus.MXR` bit changed (fallback TLB flush).
+inline constexpr uint8_t kFlushAllTlb =
+    1U << 5;  // Flush all 4 SoftTLB banks including `MACHINE` (PMP).
 
 // Legacy summary bitmask indicating that translation or TB specialization
 // context changed (`Write(..., bool& context_changed)` compatibility).
-inline constexpr uint8_t kContextChangedMask = kFlushSv39Tlb | kSyncTlb | kFlushVaddr;
+inline constexpr uint8_t kContextChangedMask =
+    kFlushSv39Tlb | kSyncTlb | kFlushVaddr | kFlushAllTlb;
 
 }  // namespace csr_effect
 
@@ -337,7 +352,35 @@ class CsrBank {
   // `2 = Dirty` (steady state with zero per-insn FS overhead).
   uint8_t FsState() const noexcept;
 
+  // Returns true iff at least one of the 16 PMP entries has `A != OFF`.
+  // Under QEMU's 0-rule passthrough convention, S/U-mode accesses bypass PMP
+  // while `HasActivePmp() == false` and strictly default-deny once `>= 1` rule
+  // is configured.
+  bool HasActivePmp() const noexcept { return pmp_active_count_ != 0U; }
+
+  // Validates whether physical byte range `[paddr, paddr + len)` is permitted
+  // under the active 16-entry PMP configuration for privilege `priv` and
+  // requested permission mask `req_perm` (`csr::kPmp{R,W,X}`).
+  // When `any_perm == true` (used by `cbo.clean`/`cbo.flush`/`CBIE=01 inval`),
+  // matching any bit in `req_perm` suffices; otherwise all bits are required.
+  bool CheckPmpRange(uint64_t paddr, uint64_t len, PrivMode priv, uint8_t req_perm,
+                     bool any_perm = false) const noexcept;
+
+  // Returns true iff the entire 4 KiB physical page containing `page_paddr`
+  // has uniform permission `req_perm` under PMP (no sub-page boundary splits
+  // the page), making it safe to install in `SoftTlb` or cache/chain TBs.
+  bool CheckPmpPageUniform(uint64_t page_paddr, PrivMode priv, uint8_t req_perm) const noexcept;
+
  private:
+  // Precomputed inclusive physical range for one RV64 PMP entry (`0..15`),
+  // rebuilt only on `pmpcfg*`/`pmpaddr*` mutations or `Reset()`.
+  struct PmpRule {
+    uint64_t start = 0;    // Inclusive physical start address.
+    uint64_t end = 0;      // Inclusive physical end address (`start <= end` when enabled).
+    uint8_t cfg = 0;       // Legalized `pmpcfg` byte (`L`, `A[4:3]`, `X`, `W`, `R`).
+    bool enabled = false;  // True iff `A != OFF` and non-empty (`TOR` with `start < end_excl`).
+  };
+
   friend void TakeTrap(CpuState& cpu, CsrBank& csrs, const TrapCause& trap);
   friend bool ExecMret(CpuState& cpu, CsrBank& csrs);
   friend bool ExecSret(CpuState& cpu, CsrBank& csrs);
@@ -347,6 +390,9 @@ class CsrBank {
   uint8_t InvokeWrite(const CsrDescriptor& desc, CpuState& cpu, uint64_t val);
   uint64_t ReadMtime() const;
   bool SstcTimerActive() const noexcept;
+  void RebuildPmpRules() noexcept;
+  bool CheckPmpRangeFrom(uint64_t req_start, uint64_t req_end, PrivMode priv, uint8_t req_perm,
+                         bool any_perm, std::size_t start_idx) const noexcept;
 
   void RegisterCsrUnchecked(CsrDescriptor desc);
   void RegisterUnprivilegedCsrs();
@@ -389,11 +435,15 @@ class CsrBank {
   uint64_t stimecmp_ = 0;
   uint64_t satp_ = 0;
 
-  // Minimal non-enforcing PMP storage (`pmpcfg0`, `pmpcfg2`, `pmpaddr0..15`).
+  // Enforced 16-region Physical Memory Protection state (`pmpcfg0`, `pmpcfg2`,
+  // `pmpaddr0..15`) plus precomputed lookup table (`pmp_rules_`).
   static constexpr std::size_t kNumPmpRegions = 16;
   uint64_t pmpcfg0_ = 0;
   uint64_t pmpcfg2_ = 0;
   std::array<uint64_t, kNumPmpRegions> pmpaddr_{};
+  std::array<PmpRule, kNumPmpRegions> pmp_rules_{};
+  uint8_t pmp_active_count_ = 0;
+  bool pmp_has_locked_ = false;
 };
 
 }  // namespace prism

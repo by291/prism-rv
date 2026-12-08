@@ -48,7 +48,7 @@ int main(int argc, char** argv) {
       ->default_val(1U)
       ->check(CLI::Range(1U, prism::Machine::kMaxHarts));
   app.add_option("--isa", cfg.isa_str, "RV64 ISA string")
-      ->default_val("rv64gc_zba_zbb_zbc_zbs_zicond_zicboz_zicbom_zicntr_sstc");
+      ->default_val("rv64gc_zba_zbb_zbc_zbs_zicond_zicboz_zicbom_zicntr_sstc_svnapot_svpbmt");
   app.add_option("--exec", exec_mode, "Execution mode: jit or ir-interp")
       ->default_val("jit")
       ->check(CLI::IsMember({"jit", "ir-interp"}));

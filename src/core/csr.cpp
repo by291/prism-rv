@@ -5,6 +5,7 @@
 #include "core/csr.hpp"
 
 #include <array>
+#include <bit>
 #include <cassert>
 #include <utility>
 
@@ -85,12 +86,13 @@ constexpr uint64_t kMachineIrqMask =
 
 // `pmpcfg*` stores 8 bytes of `(L, reserved[6:5]=0, A[4:3], X, W, R)`.
 constexpr uint64_t kPmpcfgWritableMask = 0x9F9F9F9F9F9F9F9FULL;
-constexpr uint8_t kPmpcfgLockBit = 0x80U;
-constexpr uint8_t kPmpcfgAddrModeMask = 0x18U;
-constexpr uint8_t kPmpcfgAddrModeTor = 0x08U;
+constexpr uint8_t kPmpcfgLockBit = csr::kPmpL;
+constexpr uint8_t kPmpcfgAddrModeMask = csr::kPmpAddrModeMask;
+constexpr uint8_t kPmpcfgAddrModeTor = csr::kPmpModeTor;
 
 // RV64 `pmpaddr*` stores 54 address bits `[55:2]` (bits `[63:54]` are WPRI 0).
 constexpr uint64_t kPmpaddrMask = (uint64_t{1} << 54) - 1ULL;
+constexpr int kPmpaddrWidthBits = 54;
 
 // Null-terminated canonical names for `pmpaddr0..15` (zero heap allocation).
 constexpr std::array<const char*, 16> kPmpaddrNames = {
@@ -108,7 +110,8 @@ constexpr std::array<std::pair<uint16_t, const char*>, 4> kDebugTriggerCsrs = {{
 }};
 
 // Writes an RV64 `pmpcfg*` register while preserving any byte whose `L` (Lock)
-// bit is already set (RISC-V Privileged Spec §3.7.1).
+// bit is already set and legalizing reserved `R=0 && W=1` encodings to
+// `R=0 && W=0` (RISC-V Privileged Spec §3.7.1, base PMP without Smepmp).
 void WritePmpcfgRespectingLock(uint64_t& cfg_reg, uint64_t val) noexcept {
   const uint64_t sanitized = val & kPmpcfgWritableMask;
   uint64_t next = cfg_reg;
@@ -120,8 +123,13 @@ void WritePmpcfgRespectingLock(uint64_t& cfg_reg, uint64_t val) noexcept {
       continue;
     }
 
+    uint8_t next_byte = static_cast<uint8_t>((sanitized >> shift) & 0xFFULL);
+    if ((next_byte & (csr::kPmpR | csr::kPmpW)) == csr::kPmpW) {
+      next_byte &= static_cast<uint8_t>(~csr::kPmpW);
+    }
+
     const uint64_t lane_mask = 0xFFULL << shift;
-    next = (next & ~lane_mask) | (sanitized & lane_mask);
+    next = (next & ~lane_mask) | (static_cast<uint64_t>(next_byte) << shift);
   }
 
   cfg_reg = next;
@@ -255,6 +263,7 @@ void CsrBank::Reset() noexcept {
   pmpcfg0_ = 0ULL;
   pmpcfg2_ = 0ULL;
   pmpaddr_.fill(0ULL);
+  RebuildPmpRules();
 }
 
 Status CsrBank::RegisterCsr(CsrDescriptor desc) {
@@ -504,6 +513,159 @@ uint8_t CsrBank::FsState() const noexcept {
     return 2U;
   }
   return 1U;
+}
+
+void CsrBank::RebuildPmpRules() noexcept {
+  uint8_t active = 0U;
+  bool has_locked = false;
+
+  for (std::size_t idx = 0U; idx < kNumPmpRegions; ++idx) {
+    const uint8_t cfg = ReadPmpcfgByte(pmpcfg0_, pmpcfg2_, idx);
+    const uint8_t mode = cfg & csr::kPmpAddrModeMask;
+
+    PmpRule rule{};
+    rule.cfg = cfg;
+
+    if (mode != csr::kPmpModeOff) {
+      ++active;
+      if ((cfg & csr::kPmpL) != 0U) {
+        has_locked = true;
+      }
+    }
+
+    switch (mode) {
+      case csr::kPmpModeOff:
+        rule.enabled = false;
+        break;
+
+      case csr::kPmpModeTor: {
+        // TOR matches `[pmpaddr[i-1] << 2, pmpaddr[i] << 2)` (with lower bound
+        // `0` for entry 0). If `lo >= hi`, the rule matches zero addresses.
+        const uint64_t lo = (idx == 0U) ? 0ULL : (pmpaddr_[idx - 1U] << 2);
+        const uint64_t hi_excl = pmpaddr_[idx] << 2;
+        if (lo < hi_excl) {
+          rule.start = lo;
+          rule.end = hi_excl - 1ULL;
+          rule.enabled = true;
+        }
+        break;
+      }
+
+      case csr::kPmpModeNa4: {
+        // NA4 matches the naturally aligned 4-byte region `[pmpaddr << 2, +3]`.
+        const uint64_t base = pmpaddr_[idx] << 2;
+        rule.start = base;
+        rule.end = base + 3ULL;
+        rule.enabled = true;
+        break;
+      }
+
+      case csr::kPmpModeNapot: {
+        // NAPOT encodes size `2^(tz + 3)` bytes where `tz` is the number of
+        // trailing 1-bits in `pmpaddr[i]` (`0 <= tz <= 54`). All 54 bits set
+        // (`tz == 54`) covers the entire physical address space `[0, ~0ULL]`.
+        const uint64_t raw = pmpaddr_[idx] & kPmpaddrMask;
+        const int tz = std::countr_one(raw);
+        if (tz >= kPmpaddrWidthBits) {
+          rule.start = 0ULL;
+          rule.end = ~uint64_t{0};
+        } else {
+          const uint64_t size = uint64_t{1} << (tz + 3);
+          const uint64_t low_mask = (uint64_t{1} << tz) - 1ULL;
+          rule.start = (raw & ~low_mask) << 2;
+          rule.end = rule.start + (size - 1ULL);
+        }
+        rule.enabled = true;
+        break;
+      }
+
+      default:
+        rule.enabled = false;
+        break;
+    }
+
+    pmp_rules_[idx] = rule;
+  }
+
+  pmp_active_count_ = active;
+  pmp_has_locked_ = has_locked;
+}
+
+bool CsrBank::CheckPmpRangeFrom(uint64_t req_start, uint64_t req_end, PrivMode priv,
+                                uint8_t req_perm, bool any_perm,
+                                std::size_t start_idx) const noexcept {
+  for (std::size_t idx = start_idx; idx < kNumPmpRegions; ++idx) {
+    const PmpRule& rule = pmp_rules_[idx];
+    if (!rule.enabled || rule.end < req_start || rule.start > req_end) {
+      continue;
+    }
+
+    // Full containment: lowest-numbered matching entry completely determines
+    // access rights for the entire byte range (RISC-V Priv Spec §3.7.1).
+    if (rule.start <= req_start && req_end <= rule.end) {
+      if (priv == PrivMode::MACHINE && (rule.cfg & csr::kPmpL) == 0U) {
+        return true;
+      }
+      return any_perm ? ((rule.cfg & req_perm) != 0U) : ((rule.cfg & req_perm) == req_perm);
+    }
+
+    // Partial overlap across a PMP region boundary:
+    // - S/U-mode accesses (and M-mode accesses touching a locked `L=1` rule)
+    //   strictly fail per RISC-V Priv Spec §3.7.1.
+    // - M-mode accesses partially overlapping an unlocked (`L=0`) rule succeed
+    //   for the covered bytes, while any uncovered prefix/suffix must still be
+    //   checked against lower-priority entries (`idx + 1 .. 15`) in case a
+    //   subsequent locked entry restricts them.
+    if (priv != PrivMode::MACHINE || (rule.cfg & csr::kPmpL) != 0U) {
+      return false;
+    }
+
+    if (req_start < rule.start &&
+        !CheckPmpRangeFrom(req_start, rule.start - 1ULL, priv, req_perm, any_perm, idx + 1U)) {
+      return false;
+    }
+    if (rule.end < req_end &&
+        !CheckPmpRangeFrom(rule.end + 1ULL, req_end, priv, req_perm, any_perm, idx + 1U)) {
+      return false;
+    }
+    return true;
+  }
+
+  // No matching entry: M-mode defaults to allow; S/U-mode defaults to deny
+  // whenever at least one PMP rule is active.
+  return priv == PrivMode::MACHINE;
+}
+
+bool CsrBank::CheckPmpRange(uint64_t paddr, uint64_t len, PrivMode priv, uint8_t req_perm,
+                            bool any_perm) const noexcept {
+  if (len == 0ULL || pmp_active_count_ == 0U) {
+    return true;
+  }
+
+  if (priv == PrivMode::MACHINE && !pmp_has_locked_) {
+    return true;
+  }
+
+  if (paddr > ~uint64_t{0} - (len - 1ULL)) {
+    return false;
+  }
+
+  return CheckPmpRangeFrom(paddr, paddr + (len - 1ULL), priv, req_perm, any_perm, /*start_idx=*/0U);
+}
+
+bool CsrBank::CheckPmpPageUniform(uint64_t page_paddr, PrivMode priv,
+                                  uint8_t req_perm) const noexcept {
+  if (pmp_active_count_ == 0U) {
+    return true;
+  }
+
+  if (priv == PrivMode::MACHINE && !pmp_has_locked_) {
+    return true;
+  }
+
+  const uint64_t page_base = page_paddr & ~kPageMask;
+  return CheckPmpRangeFrom(page_base, page_base + kPageMask, priv, req_perm, /*any_perm=*/false,
+                           /*start_idx=*/0U);
 }
 
 void CsrBank::RegisterUnprivilegedCsrs() {
@@ -956,9 +1118,10 @@ void CsrBank::RegisterMachineCsrs() {
       .name = "mcounteren",
   });
 
-  // Machine Configuration (`menvcfg`): exposes `Sstc` (`STCE`), `Zicboz`
-  // (`CBZE`), and `Zicbom` (`CBCFE`, `CBIE`). Only `CBZE` changes
-  // `TbSpecFlags::cboz_enabled`, and only `STCE` alters timer IRQ ownership.
+  // Machine Configuration (`menvcfg`): exposes `Sstc` (`STCE`), `Svpbmt`
+  // (`PBMTE`), `Zicboz` (`CBZE`), and `Zicbom` (`CBCFE`, `CBIE`).
+  //   - Toggling `PBMTE` alters legal leaf PTE encodings -> flush Sv39/48/57 TLB + vaddr.
+  //   - Toggling `CBZE` or `STCE` alters TB specialization / timer IRQ ownership -> flush vaddr.
   RegisterCsrUnchecked(CsrDescriptor{
       .addr = csr::kMenvcfg,
       .min_priv = PrivMode::MACHINE,
@@ -972,6 +1135,9 @@ void CsrBank::RegisterMachineCsrs() {
             uint64_t writable = 0ULL;
             if (bank.isa_.Has(IsaExt::SSTC)) {
               writable |= csr::kMenvcfgStce;
+            }
+            if (bank.isa_.Has(IsaExt::SVPBMT)) {
+              writable |= csr::kMenvcfgPbmte;
             }
             if (bank.isa_.Has(IsaExt::ZICBOZ)) {
               writable |= csr::kEnvcfgCbze;
@@ -992,9 +1158,15 @@ void CsrBank::RegisterMachineCsrs() {
             }
 
             const uint64_t diff = old ^ next;
-            return (diff & (csr::kEnvcfgCbze | csr::kMenvcfgStce)) != 0ULL
-                       ? static_cast<uint8_t>(csr_effect::kFlushVaddr | csr_effect::kExitSlice)
-                       : csr_effect::kNone;
+            uint8_t effects = csr_effect::kNone;
+            if ((diff & csr::kMenvcfgPbmte) != 0ULL) {
+              effects |= static_cast<uint8_t>(csr_effect::kFlushSv39Tlb | csr_effect::kFlushVaddr |
+                                              csr_effect::kExitSlice);
+            }
+            if ((diff & (csr::kEnvcfgCbze | csr::kMenvcfgStce)) != 0ULL) {
+              effects |= static_cast<uint8_t>(csr_effect::kFlushVaddr | csr_effect::kExitSlice);
+            }
+            return effects;
           },
   });
 
@@ -1092,17 +1264,28 @@ void CsrBank::RegisterMachineCsrs() {
       .name = "minstret",
   });
 
-  // Minimal Physical Memory Protection (PMP): even-numbered `pmpcfg0`/`pmpcfg2`
-  // plus `pmpaddr0..15` with spec-compliant `L`-bit write locking (without
-  // enforcing sub-page SoftTLB checks).
+  // Physical Memory Protection (PMP): even-numbered `pmpcfg0`/`pmpcfg2` plus
+  // `pmpaddr0..15` with spec-compliant `L`-bit write locking, `R=0 && W=1` WARL
+  // legalization, and full 4-bank SoftTLB + vaddr invalidation on mutations.
+  constexpr uint8_t kPmpWriteEffects = csr_effect::kFlushAllTlb | csr_effect::kSyncTlb |
+                                       csr_effect::kFlushVaddr | csr_effect::kExitSlice;
+
   RegisterCsrUnchecked(CsrDescriptor{
       .addr = csr::kPmpcfg0,
       .min_priv = PrivMode::MACHINE,
       .read_only = false,
       .read = [](const CsrBank& bank, const CpuState&) { return bank.pmpcfg0_; },
-      .write = [](CsrBank& bank, CpuState&,
-                  uint64_t val) { WritePmpcfgRespectingLock(bank.pmpcfg0_, val); },
       .name = "pmpcfg0",
+      .write_with_effects =
+          [](CsrBank& bank, CpuState&, uint64_t val) {
+            const uint64_t old = bank.pmpcfg0_;
+            WritePmpcfgRespectingLock(bank.pmpcfg0_, val);
+            if (bank.pmpcfg0_ == old) {
+              return csr_effect::kNone;
+            }
+            bank.RebuildPmpRules();
+            return kPmpWriteEffects;
+          },
   });
 
   RegisterCsrUnchecked(CsrDescriptor{
@@ -1110,9 +1293,17 @@ void CsrBank::RegisterMachineCsrs() {
       .min_priv = PrivMode::MACHINE,
       .read_only = false,
       .read = [](const CsrBank& bank, const CpuState&) { return bank.pmpcfg2_; },
-      .write = [](CsrBank& bank, CpuState&,
-                  uint64_t val) { WritePmpcfgRespectingLock(bank.pmpcfg2_, val); },
       .name = "pmpcfg2",
+      .write_with_effects =
+          [](CsrBank& bank, CpuState&, uint64_t val) {
+            const uint64_t old = bank.pmpcfg2_;
+            WritePmpcfgRespectingLock(bank.pmpcfg2_, val);
+            if (bank.pmpcfg2_ == old) {
+              return csr_effect::kNone;
+            }
+            bank.RebuildPmpRules();
+            return kPmpWriteEffects;
+          },
   });
 
   for (std::size_t idx = 0; idx < kNumPmpRegions; ++idx) {
@@ -1121,14 +1312,20 @@ void CsrBank::RegisterMachineCsrs() {
         .min_priv = PrivMode::MACHINE,
         .read_only = false,
         .read = [idx](const CsrBank& bank, const CpuState&) { return bank.pmpaddr_[idx]; },
-        .write =
+        .name = kPmpaddrNames[idx],
+        .write_with_effects =
             [idx](CsrBank& bank, CpuState&, uint64_t val) {
               if (IsPmpAddrLocked(bank.pmpcfg0_, bank.pmpcfg2_, idx, kNumPmpRegions)) {
-                return;
+                return csr_effect::kNone;
               }
-              bank.pmpaddr_[idx] = val & kPmpaddrMask;
+              const uint64_t next = val & kPmpaddrMask;
+              if (bank.pmpaddr_[idx] == next) {
+                return csr_effect::kNone;
+              }
+              bank.pmpaddr_[idx] = next;
+              bank.RebuildPmpRules();
+              return kPmpWriteEffects;
             },
-        .name = kPmpaddrNames[idx],
     });
   }
 
