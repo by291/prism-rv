@@ -34,12 +34,12 @@ class Arm64Trampoline final : public JitTrampoline {
   // saved callee-saved registers (`64` 8-byte slots at `[sp, #0]`..`[sp, #504]`).
   // Normal TBs with `total_frame_bytes <= kSpillFrameBytes` emit zero prologue
   // or epilogue stack adjustments.
-  static constexpr uint32_t kSpillFrameBytes = 512;
+  static constexpr uint32_t kSpillFrameBytes = JitTrampoline::kDefaultSpillFrameBytes;
 
   // Hard upper bound for `fp`-anchored dynamic spill + slow-stub save frames
   // (`32 KiB`, matching ARM64 unsigned 12-bit scaled-by-8 `str`/`ldr [sp, #off]`
   // addressing up to offset `32760`).
-  static constexpr uint32_t kMaxDynamicSpillFrameBytes = 32768;
+  static constexpr uint32_t kMaxDynamicSpillFrameBytes = JitTrampoline::kMaxDynamicSpillFrameBytes;
 
   static Result<Arm64Trampoline> Create();
 

@@ -43,14 +43,14 @@ class X86_64Trampoline final : public JitTrampoline {
   // saved-register record (`64` 8-byte slots at `[rsp + 0]`..`[rsp + 504]`).
   // Normal TBs with `total_frame_bytes <= kSpillFrameBytes` emit zero prologue
   // or epilogue stack adjustments.
-  static constexpr uint32_t kSpillFrameBytes = 512;
+  static constexpr uint32_t kSpillFrameBytes = JitTrampoline::kDefaultSpillFrameBytes;
 
   // Default `rbp - rsp` byte distance upon entering any TB (`48 + 512 = 560`).
   static constexpr uint32_t kDefaultRspFromRbp = kSavedRegsFrameBytes + kSpillFrameBytes;
 
   // Hard upper bound for `rbp`-anchored dynamic spill + slow-stub save frames
   // (`32 KiB`, matching `Arm64Trampoline::kMaxDynamicSpillFrameBytes`).
-  static constexpr uint32_t kMaxDynamicSpillFrameBytes = 32768;
+  static constexpr uint32_t kMaxDynamicSpillFrameBytes = JitTrampoline::kMaxDynamicSpillFrameBytes;
 
   static Result<X86_64Trampoline> Create();
 

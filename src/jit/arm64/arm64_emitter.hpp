@@ -41,61 +41,17 @@
 #include "ir/ir_block.hpp"
 #include "ir/ir_op.hpp"
 #include "jit/arm64/trampoline.hpp"
+#include "jit/jit_abi_offsets.hpp"
 #include "jit/jit_backend.hpp"
 #include "jit/reg_alloc.hpp"
-#include "jit/tb_cache.hpp"
 #include "mmu/soft_tlb.hpp"
 
 namespace prism::arm64_detail {
 
-// Verified byte offsets into `CpuState` for single-instruction `[x19, #off]` access.
-inline constexpr int32_t kPcOffset = static_cast<int32_t>(offsetof(CpuState, pc));
-inline constexpr int32_t kExecBudgetOffset = static_cast<int32_t>(offsetof(CpuState, exec_budget));
-inline constexpr int32_t kSliceStartBudgetOffset =
-    static_cast<int32_t>(offsetof(CpuState, slice_start_budget));
-inline constexpr int32_t kInstretOffset = static_cast<int32_t>(offsetof(CpuState, instret));
-inline constexpr int32_t kReservationValidOffset =
-    static_cast<int32_t>(offsetof(CpuState, reservation_valid));
-inline constexpr int32_t kTrapPendingOffset =
-    static_cast<int32_t>(offsetof(CpuState, trap_pending));
-inline constexpr int32_t kTlbPtrOffset = static_cast<int32_t>(offsetof(CpuState, tlb_ptr));
-inline constexpr int32_t kJumpCachePtrOffset =
-    static_cast<int32_t>(offsetof(CpuState, jump_cache_ptr));
-inline constexpr int32_t kExitReasonOffset = static_cast<int32_t>(offsetof(CpuState, exit_reason));
-inline constexpr int32_t kExitSlotAddrOffset =
-    static_cast<int32_t>(offsetof(CpuState, exit_slot_addr));
-inline constexpr int32_t kNextPcOffset = static_cast<int32_t>(offsetof(CpuState, next_pc));
-inline constexpr int32_t kPcPageBaseOffset = static_cast<int32_t>(offsetof(CpuState, pc_page_base));
-inline constexpr int32_t kTlbHitsOffset = static_cast<int32_t>(offsetof(CpuState, tlb_hits));
-inline constexpr int32_t kIndirectCacheHitsOffset =
-    static_cast<int32_t>(offsetof(CpuState, indirect_cache_hits));
-inline constexpr int32_t kFprOffset = static_cast<int32_t>(offsetof(CpuState, fpr));
-
-// Verified byte offsets into 32-byte `SoftTlbEntry`.
-inline constexpr int32_t kReadTagOffset = static_cast<int32_t>(offsetof(SoftTlbEntry, read_tag));
-inline constexpr int32_t kWriteTagOffset = static_cast<int32_t>(offsetof(SoftTlbEntry, write_tag));
-inline constexpr int32_t kHostAddendOffset =
-    static_cast<int32_t>(offsetof(SoftTlbEntry, host_addend));
-
-static_assert(sizeof(SoftTlbEntry) == 32 && SoftTlb::kSize == 1024,
-              "SoftTLB fast path assumes 1024 entries of 32 bytes each (ubfx #12, #10 + lsl #5)");
-static_assert(sizeof(JumpCacheEntry) == 16 && kJumpCacheSize == 2048,
-              "JumpCache fast path assumes 2048 entries of 16 bytes each (ubfx #1, #11 + lsl #4)");
-static_assert(offsetof(JumpCacheEntry, vaddr) == 0 && offsetof(JumpCacheEntry, tb_entry) == 8,
-              "JumpCache fast path assumes ldp {vaddr, tb_entry}");
-static_assert(offsetof(CpuState, gpr) == 0, "CpuState::gpr must start at offset 0");
-static_assert(kSliceStartBudgetOffset % 8 == 0 && kTlbPtrOffset % 8 == 0 &&
-                  kJumpCachePtrOffset % 8 == 0 && kPcPageBaseOffset % 8 == 0 &&
-                  kTlbHitsOffset % 8 == 0 && kIndirectCacheHitsOffset % 8 == 0,
-              "CpuState budget/SoftTLB/JumpCache/pc_page_base fields must remain 8-byte aligned");
-static_assert(kIndirectCacheHitsOffset + 8 <= 4096,
-              "CpuState offsets must fit ARM64 single-insn ldr/str");
-static_assert(kFprOffset % 8 == 0 && kFprOffset + static_cast<int32_t>(kNumFprs) * 8 <= 4096,
-              "CpuState::fpr must be 8-byte aligned and fit ARM64 single-insn [x19, #off]");
+using namespace prism::jit_abi;
 
 inline Status MakeAsmError(asmjit::Error err, const char* step) {
-  return Status::Errorf(ErrorCode::JIT_ERROR, "Arm64Backend: AsmJit error at {} ({})", step,
-                        asmjit::DebugUtils::errorAsString(err));
+  return MakeJitAsmError("Arm64Backend", err, step);
 }
 
 // Which operand slot (if any) of an IR instruction is folded into an inline

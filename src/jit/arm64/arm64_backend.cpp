@@ -37,6 +37,7 @@ using arm64_detail::MemSlowStub;
 
 struct Arm64Backend::CompileScratch {
   TargetRegInfo target_reg_info = MakeArm64TargetRegInfo();
+  bool has_pmull = false;
   Arm64FoldingPlan folding;
   RegAllocScratch regalloc_scratch;
   RegAllocResult regalloc_result;
@@ -51,7 +52,12 @@ Arm64Backend::Arm64Backend(const JitTrampoline& trampoline, const RuntimeHelperT
     : trampoline_(trampoline),
       helpers_(helpers),
       cfg_(cfg),
-      scratch_(std::make_unique<CompileScratch>()) {}
+      scratch_(std::make_unique<CompileScratch>()) {
+  // Probe host ARM64 PMULL support once at backend construction instead of
+  // querying `asmjit::CpuInfo::host()` on every compiled TB.
+  scratch_->has_pmull = !cfg_.force_scalar_clmul &&
+                        asmjit::CpuInfo::host().features().has(asmjit::CpuFeatures::ARM::kPMULL);
+}
 
 Arm64Backend::~Arm64Backend() = default;
 
@@ -100,17 +106,14 @@ Result<PreparedTb> Arm64Backend::CompileToBuffer(const IrBlock& block) {
   // Stage 2: Soft-reset AsmJit's zone slabs and emit TB entry budget guard,
   // optional dynamic frame expansion, lowered IR body, and deferred stubs.
   s.code.reset(asmjit::ResetPolicy::kSoft);
-  if (const asmjit::Error init_err = s.code.init(asmjit::Environment::host());
+  if (const asmjit::Error init_err = s.code.init(asmjit::Environment(asmjit::Arch::kAArch64));
       init_err != asmjit::kErrorOk) {
     return MakeAsmError(init_err, "CodeHolder::init");
   }
   asmjit::a64::Assembler a(&s.code);
 
-  const bool has_pmull = !cfg_.force_scalar_clmul &&
-                         asmjit::CpuInfo::host().features().has(asmjit::CpuFeatures::ARM::kPMULL);
-
   EmitCtx ctx(a, block, s.folding, s.regalloc_result, helpers_, trampoline_.ExitEpilogueAddr(),
-              cfg_.enable_inline_stats, has_pmull, total_frame_bytes, s.inst_labels,
+              cfg_.enable_inline_stats, s.has_pmull, total_frame_bytes, s.inst_labels,
               s.mem_slow_stubs);
 
   // TB Entry Budget Check: if signed `exec_budget` (`x20`) is `<= 0`

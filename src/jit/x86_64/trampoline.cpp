@@ -39,26 +39,16 @@
 
 #include <asmjit/x86.h>
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <utility>
-#include <vector>
 
-#include "core/cpu_state.hpp"
-#include "mmu/soft_tlb.hpp"
+#include "jit/jit_abi_offsets.hpp"
+#include "jit/trampoline_common.hpp"
 
 namespace prism {
 
 namespace {
-
-// Minimum allocation request for the trampoline's private `JitMemory`; rounds
-// up to one host OS page (`4 KiB` on x86_64 Linux/macOS).
-constexpr size_t kTrampolineAllocHintBytes = 4096;
-
-constexpr int32_t kExecBudgetOffset = static_cast<int32_t>(offsetof(CpuState, exec_budget));
-constexpr int32_t kTlbPtrOffset = static_cast<int32_t>(offsetof(CpuState, tlb_ptr));
 
 static_assert(X86_64Trampoline::kSavedRegsFrameBytes % 16U == 0U,
               "kSavedRegsFrameBytes must preserve 16-byte SysV stack alignment");
@@ -67,33 +57,13 @@ static_assert(X86_64Trampoline::kSpillFrameBytes % 16U == 0U,
 static_assert(X86_64Trampoline::kMaxDynamicSpillFrameBytes % 16U == 0U,
               "kMaxDynamicSpillFrameBytes must be 16-byte aligned");
 
-// Shared static all-invalid SoftTLB table loaded into `r14` whenever
-// `cpu.tlb_ptr == nullptr`. Because every tag is `kInvalidTlbTag`, any inline
-// SoftTLB lookup misses cleanly into the C++ slow path without needing a null
-// check on every guest load or store.
-const SoftTlbEntry* NullTlbFallback() noexcept {
-  alignas(32) static const std::array<SoftTlbEntry, SoftTlb::kSize> kInvalidTlb{};
-  return kInvalidTlb.data();
-}
-
-Status MakeAsmError(asmjit::Error err, const char* step) {
-  return Status::Errorf(ErrorCode::JIT_ERROR, "X86_64Trampoline: AsmJit error at {} ({})", step,
-                        asmjit::DebugUtils::errorAsString(err));
-}
-
 }  // namespace
 
 Result<X86_64Trampoline> X86_64Trampoline::Create() {
-  auto mem_res = JitMemory::Create(kTrampolineAllocHintBytes);
-  if (!mem_res.IsOk()) {
-    return mem_res.GetStatus();
-  }
-  JitMemory memory = std::move(mem_res).Value();
-
   Status asm_err = Status::Ok();
   auto CheckAsm = [&asm_err](asmjit::Error err, const char* step) {
     if (err != asmjit::kErrorOk && asm_err.IsOk()) {
-      asm_err = MakeAsmError(err, step);
+      asm_err = jit_abi::MakeJitAsmError("X86_64Trampoline", err, step);
     }
   };
 
@@ -130,16 +100,19 @@ Result<X86_64Trampoline> X86_64Trampoline::Create() {
   // Pin `r12 = CpuState*`, load `r13 = cpu->exec_budget`, and pin `r14 = non-null
   // SoftTlbEntry*` (falling back to the static all-invalid table when null).
   CheckAsm(a.mov(asmjit::x86::r12, asmjit::x86::rdi), "mov r12, rdi");
-  CheckAsm(a.mov(asmjit::x86::r13, asmjit::x86::qword_ptr(asmjit::x86::r12, kExecBudgetOffset)),
-           "mov r13, exec_budget");
-  CheckAsm(a.mov(asmjit::x86::r14, asmjit::x86::qword_ptr(asmjit::x86::r12, kTlbPtrOffset)),
-           "mov r14, tlb_ptr");
+  CheckAsm(
+      a.mov(asmjit::x86::r13, asmjit::x86::qword_ptr(asmjit::x86::r12, jit_abi::kExecBudgetOffset)),
+      "mov r13, exec_budget");
+  CheckAsm(
+      a.mov(asmjit::x86::r14, asmjit::x86::qword_ptr(asmjit::x86::r12, jit_abi::kTlbPtrOffset)),
+      "mov r14, tlb_ptr");
 
   const asmjit::Label tlb_ready = a.newLabel();
   CheckAsm(a.test(asmjit::x86::r14, asmjit::x86::r14), "test r14, r14");
   CheckAsm(a.jnz(tlb_ready), "jnz tlb_ready");
-  CheckAsm(a.mov(asmjit::x86::r14, reinterpret_cast<uint64_t>(NullTlbFallback())),
-           "mov r14, fallback_tlb");
+  CheckAsm(
+      a.mov(asmjit::x86::r14, reinterpret_cast<uint64_t>(jit_trampoline_detail::NullTlbFallback())),
+      "mov r14, fallback_tlb");
   CheckAsm(a.bind(tlb_ready), "bind tlb_ready");
 
   // Tail-jump directly into the compiled Translation Block (`rsi`).
@@ -151,8 +124,9 @@ Result<X86_64Trampoline> X86_64Trampoline::Create() {
   CheckAsm(a.bind(exit_label), "bind(exit_label)");
 
   // Flush updated remaining `exec_budget` back into `CpuState`.
-  CheckAsm(a.mov(asmjit::x86::qword_ptr(asmjit::x86::r12, kExecBudgetOffset), asmjit::x86::r13),
-           "str r13, exec_budget");
+  CheckAsm(
+      a.mov(asmjit::x86::qword_ptr(asmjit::x86::r12, jit_abi::kExecBudgetOffset), asmjit::x86::r13),
+      "str r13, exec_budget");
 
   // Restore all SysV callee-saved GPRs directly from `[rbp - 8 .. rbp - 40]`
   // and unwind `rsp` to `rbp`, safely unwinding both 512B TBs and dynamic
@@ -165,39 +139,17 @@ Result<X86_64Trampoline> X86_64Trampoline::Create() {
   CheckAsm(a.mov(asmjit::x86::rsp, asmjit::x86::rbp), "mov rsp, rbp");
   CheckAsm(a.pop(asmjit::x86::rbp), "pop rbp");
   CheckAsm(a.ret(), "ret");
-
-  CheckAsm(code.flatten(), "CodeHolder::flatten");
-  CheckAsm(code.resolveUnresolvedLinks(), "CodeHolder::resolveUnresolvedLinks");
   if (!asm_err.IsOk()) {
     return asm_err;
   }
 
-  const size_t code_size = code.codeSize();
-  if (code_size == 0 || code_size > memory.Size()) {
-    return Status::Error(ErrorCode::JIT_ERROR,
-                         "X86_64Trampoline: generated stub exceeds dedicated JitMemory page");
+  auto fin_res = jit_trampoline_detail::FinalizeTrampolineMemory(code, enter_label, exit_label,
+                                                                 "X86_64Trampoline");
+  if (!fin_res.IsOk()) {
+    return fin_res.GetStatus();
   }
-
-  CheckAsm(code.relocateToBase(reinterpret_cast<uint64_t>(memory.ExecBase())),
-           "CodeHolder::relocateToBase");
-
-  std::vector<uint8_t> buf(code_size);
-  CheckAsm(code.copyFlattenedData(buf.data(), code_size), "CodeHolder::copyFlattenedData");
-  if (!asm_err.IsOk()) {
-    return asm_err;
-  }
-
-  // Write stub bytes through the writable alias (`WritableBase()`), then flush
-  // I-cache against the executable view (`ExecBase()`).
-  {
-    JitMemory::WriteScope write_scope(memory);
-    std::memcpy(memory.WritableBase(), buf.data(), code_size);
-  }
-  JitMemory::InvalidateIcache(memory.ExecBase(), code_size);
-
-  void* const enter_addr = memory.ExecBase() + code.labelOffsetFromBase(enter_label);
-  void* const exit_addr = memory.ExecBase() + code.labelOffsetFromBase(exit_label);
-  return X86_64Trampoline(std::move(memory), enter_addr, exit_addr, code_size);
+  jit_trampoline_detail::FinalizedTrampoline fin = std::move(fin_res).Value();
+  return X86_64Trampoline(std::move(fin.memory), fin.enter_addr, fin.exit_addr, fin.code_size);
 }
 
 X86_64Trampoline::X86_64Trampoline(X86_64Trampoline&& other) noexcept

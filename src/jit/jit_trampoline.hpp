@@ -19,6 +19,7 @@
 // =============================================================================
 
 #include <cstddef>
+#include <cstdint>
 
 #include "core/status.hpp"
 #include "core/types.hpp"
@@ -30,6 +31,17 @@ struct CpuState;
 // Abstract base for host-specific C++ <-> JIT execution trampolines.
 class JitTrampoline {
  public:
+  // Default 16-byte-aligned stack spill area reserved by every host trampoline
+  // (`64` 8-byte slots at `[sp/rsp + 0 .. + 504]`). Normal TBs with
+  // `total_frame_bytes <= kDefaultSpillFrameBytes` emit zero prologue or
+  // epilogue stack adjustments.
+  static constexpr uint32_t kDefaultSpillFrameBytes = 512;
+
+  // Hard upper bound for frame-pointer-anchored dynamic spill + slow-stub save
+  // frames (`32 KiB`, matching ARM64 unsigned 12-bit scaled-by-8 `ldr`/`str`
+  // `[sp, #off]` addressing up to offset `32760` and mirrored on x86_64).
+  static constexpr uint32_t kMaxDynamicSpillFrameBytes = 32768;
+
   virtual ~JitTrampoline() = default;
 
   // Prevent slicing through base references; concrete subclasses may opt into

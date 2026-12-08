@@ -40,6 +40,7 @@ using x86_64_detail::X86_64FoldingPlan;
 
 struct X86_64Backend::CompileScratch {
   TargetRegInfo target_reg_info = MakeX86_64TargetRegInfo();
+  x86_64_detail::X86_64BitmanipCaps host_caps{};
   X86_64FoldingPlan folding;
   RegAllocScratch regalloc_scratch;
   RegAllocResult regalloc_result;
@@ -54,7 +55,17 @@ X86_64Backend::X86_64Backend(const JitTrampoline& trampoline, const RuntimeHelpe
     : trampoline_(trampoline),
       helpers_(helpers),
       cfg_(cfg),
-      scratch_(std::make_unique<CompileScratch>()) {}
+      scratch_(std::make_unique<CompileScratch>()) {
+  // Probe host x86_64 Bitmanip capabilities once at backend construction
+  // instead of querying `asmjit::CpuInfo::host()` on every compiled TB.
+  if (!cfg_.force_baseline_bitmanip) {
+    const auto& features = asmjit::CpuInfo::host().features();
+    scratch_->host_caps.has_bmi1 = features.has(asmjit::CpuFeatures::X86::kBMI);
+    scratch_->host_caps.has_lzcnt = features.has(asmjit::CpuFeatures::X86::kLZCNT);
+    scratch_->host_caps.has_popcnt = features.has(asmjit::CpuFeatures::X86::kPOPCNT);
+    scratch_->host_caps.has_pclmulqdq = features.has(asmjit::CpuFeatures::X86::kPCLMULQDQ);
+  }
+}
 
 X86_64Backend::~X86_64Backend() = default;
 
@@ -109,17 +120,9 @@ Result<PreparedTb> X86_64Backend::CompileToBuffer(const IrBlock& block) {
   }
   asmjit::x86::Assembler a(&s.code);
 
-  x86_64_detail::X86_64BitmanipCaps caps{};
-  if (!cfg_.force_baseline_bitmanip) {
-    const auto& features = asmjit::CpuInfo::host().features();
-    caps.has_bmi1 = features.has(asmjit::CpuFeatures::X86::kBMI);
-    caps.has_lzcnt = features.has(asmjit::CpuFeatures::X86::kLZCNT);
-    caps.has_popcnt = features.has(asmjit::CpuFeatures::X86::kPOPCNT);
-    caps.has_pclmulqdq = features.has(asmjit::CpuFeatures::X86::kPCLMULQDQ);
-  }
-
   EmitCtx ctx(a, block, s.folding, s.regalloc_result, helpers_, trampoline_.ExitEpilogueAddr(),
-              cfg_.enable_inline_stats, caps, total_frame_bytes, s.inst_labels, s.mem_slow_stubs);
+              cfg_.enable_inline_stats, s.host_caps, total_frame_bytes, s.inst_labels,
+              s.mem_slow_stubs);
 
   // TB Entry Budget Check: if signed `exec_budget` (`r13`) is `<= 0`
   // (including negative overshoot from a chained predecessor TB), exit

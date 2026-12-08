@@ -260,6 +260,7 @@ add_library(prism_jit STATIC
   src/jit/reg_alloc.cpp
   src/jit/shared_tb_store.cpp
   src/jit/tb_cache.cpp
+  src/jit/trampoline_common.cpp
   ${PRISM_JIT_BACKEND_SRCS}
 )
 target_compile_definitions(prism_jit PUBLIC ${PRISM_HOST_ARCH_DEFINE})

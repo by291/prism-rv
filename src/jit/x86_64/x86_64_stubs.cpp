@@ -15,25 +15,16 @@
 
 #include "jit/x86_64/x86_64_emitter.hpp"
 
-#include <algorithm>
-#include <array>
 #include <bit>
 #include <cstdint>
 #include <limits>
+
+#include "jit/c_abi_moves.hpp"
 
 namespace prism::x86_64_detail {
 namespace {
 
 using namespace asmjit;
-
-// SysV AMD64 integer argument registers for helper args `a0..a3`
-// (`rdi` is reserved for arg 0 = `CpuState*` copied from `r12` last).
-inline constexpr std::array<PhysReg, 4> kCAbiArgRegs = {
-    6U,  // RSI (a0)
-    2U,  // RDX (a1)
-    1U,  // RCX (a2)
-    8U,  // R8  (a3)
-};
 
 // Saves or restores every `caller_saved` register whose bit is set in
 // `live_mask` at `[rsp + base_off + k * 8]`.
@@ -90,88 +81,23 @@ void EmitLoadPcRelAddr(EmitCtx& ctx, const x86::Gpq& rd, uint64_t delta) {
 }
 
 void EmitMoveArgsToCAbi(EmitCtx& ctx, const IrTemp* args, uint8_t argc, bool zero_unused) {
-  const uint8_t count = std::min<uint8_t>(argc, 4U);
-  std::array<PhysReg, 4> cur_reg{};
-  std::array<bool, 4> is_reg{};
-  std::array<bool, 4> done{};
+  constexpr CAbiMoveSpec kX86_64CAbiSpec{
+      .arg_regs = {6U, 2U, 1U, 8U},  // SysV AMD64 args a0..a3 -> rsi, rdx, rcx, r8
+      .cycle_scratch = 10U,          // r10 scratch for permutation cycle breaking
+      .cpu_arg_reg = 7U,             // rdi = CpuState* (pinned last)
+      .cpu_base_reg = 12U,           // r12 = fixed CpuState* base register
+  };
 
-  for (uint8_t i = 0; i < count; ++i) {
-    const TempLocation& loc = ctx.regalloc.locations[args[i]];
-    if (!loc.is_spilled) {
-      is_reg[i] = true;
-      cur_reg[i] = loc.reg;
-    } else {
-      done[i] = true;  // Spilled args are loaded after all register moves finish.
-    }
-  }
-
-  // Phase 1: Resolve all register-to-register moves (`cur_reg[i]` -> `rsi/rdx/rcx/r8`).
-  while (true) {
-    bool any_pending = false;
-    bool progressed = false;
-
-    for (uint8_t i = 0; i < count; ++i) {
-      if (!is_reg[i] || done[i]) {
-        continue;
-      }
-      any_pending = true;
-      const PhysReg target = kCAbiArgRegs[i];
-      if (cur_reg[i] == target) {
-        done[i] = true;
-        progressed = true;
-        continue;
-      }
-
-      bool target_still_needed = false;
-      for (uint8_t j = 0; j < count; ++j) {
-        if (j != i && is_reg[j] && !done[j] && cur_reg[j] == target) {
-          target_still_needed = true;
-          break;
-        }
-      }
-      if (!target_still_needed) {
-        ctx.Check(ctx.a.mov(x86::gpq(target), x86::gpq(cur_reg[i])), "mov c_arg");
-        done[i] = true;
-        progressed = true;
-      }
-    }
-
-    if (!any_pending) {
-      break;
-    }
-    if (!progressed) {
-      // Break a permutation cycle in `rsi`/`rdx`/`rcx`/`r8` via scratch `r10`.
-      for (uint8_t i = 0; i < count; ++i) {
-        if (is_reg[i] && !done[i]) {
-          const PhysReg broken_reg = cur_reg[i];
-          ctx.Check(ctx.a.mov(x86::r10, x86::gpq(broken_reg)), "mov cycle break");
-          for (uint8_t j = 0; j < count; ++j) {
-            if (is_reg[j] && !done[j] && cur_reg[j] == broken_reg) {
-              cur_reg[j] = 10U;  // `r10`
-            }
-          }
-          break;
-        }
-      }
-    }
-  }
-
-  // Phase 2: Load spilled arguments directly into `rsi`/`rdx`/`rcx`/`r8`.
-  for (uint8_t i = 0; i < count; ++i) {
-    if (!is_reg[i]) {
-      ctx.LoadSpill(x86::gpq(kCAbiArgRegs[i]), ctx.regalloc.locations[args[i]].spill_offset);
-    }
-  }
-
-  // Phase 3: Optionally zero unused argument slots and populate `rdi = CpuState*`
-  // (`r12`) LAST so any argument previously residing in `rdi` was already moved.
-  if (zero_unused) {
-    for (uint8_t i = count; i < 4U; ++i) {
-      const x86::Gpd reg32 = x86::gpd(kCAbiArgRegs[i]);
-      ctx.Check(ctx.a.xor_(reg32, reg32), "zero unused c_arg");
-    }
-  }
-  ctx.Check(ctx.a.mov(x86::rdi, x86::r12), "mov rdi, r12");
+  ResolveCAbiMoves(
+      ctx.regalloc.locations, args, argc, zero_unused, kX86_64CAbiSpec,
+      [&](PhysReg dst, PhysReg src, const char* op) {
+        ctx.Check(ctx.a.mov(x86::gpq(dst), x86::gpq(src)), op);
+      },
+      [&](PhysReg dst, int32_t spill_offset) { ctx.LoadSpill(x86::gpq(dst), spill_offset); },
+      [&](PhysReg dst) {
+        const x86::Gpd reg32 = x86::gpd(dst);
+        ctx.Check(ctx.a.xor_(reg32, reg32), "zero unused c_arg");
+      });
 }
 
 void EmitConsumeBudget(EmitCtx& ctx, uint16_t retired) {

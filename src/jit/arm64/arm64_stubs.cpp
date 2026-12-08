@@ -13,10 +13,11 @@
 
 #include "jit/arm64/arm64_emitter.hpp"
 
-#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstdint>
+
+#include "jit/c_abi_moves.hpp"
 
 namespace prism::arm64_detail {
 
@@ -106,87 +107,20 @@ void EmitLoadPcRelAddr(EmitCtx& ctx, const asmjit::a64::GpX& rd, const asmjit::a
 }
 
 void EmitMoveArgsToCAbi(EmitCtx& ctx, const IrTemp* args, uint8_t argc, bool zero_unused) {
-  const uint8_t count = std::min<uint8_t>(argc, 4);
-  std::array<uint8_t, 4> cur_reg{};
-  std::array<bool, 4> is_reg{};
-  std::array<bool, 4> done{};
+  constexpr CAbiMoveSpec kArm64CAbiSpec{
+      .arg_regs = {1U, 2U, 3U, 4U},  // AAPCS64 integer args a0..a3 -> x1..x4
+      .cycle_scratch = 16U,          // IP0 (x16) for permutation cycle breaking
+      .cpu_arg_reg = 0U,             // x0 = CpuState* (pinned last)
+      .cpu_base_reg = 19U,           // x19 = fixed CpuState* base register
+  };
 
-  for (uint8_t i = 0; i < count; ++i) {
-    const TempLocation& loc = ctx.regalloc.locations[args[i]];
-    if (!loc.is_spilled) {
-      is_reg[i] = true;
-      cur_reg[i] = loc.reg;
-    } else {
-      done[i] = true;  // Spilled args are loaded after all register moves finish.
-    }
-  }
-
-  // Phase 1: Resolve all register-to-register moves (`cur_reg[i]` -> `x(1 + i)`).
-  while (true) {
-    bool any_pending = false;
-    bool progressed = false;
-
-    for (uint8_t i = 0; i < count; ++i) {
-      if (!is_reg[i] || done[i]) {
-        continue;
-      }
-      any_pending = true;
-      const uint8_t target = static_cast<uint8_t>(1U + i);
-      if (cur_reg[i] == target) {
-        done[i] = true;
-        progressed = true;
-        continue;
-      }
-
-      bool target_still_needed = false;
-      for (uint8_t j = 0; j < count; ++j) {
-        if (j != i && is_reg[j] && !done[j] && cur_reg[j] == target) {
-          target_still_needed = true;
-          break;
-        }
-      }
-      if (!target_still_needed) {
-        ctx.Check(ctx.a.mov(asmjit::a64::x(target), asmjit::a64::x(cur_reg[i])), "mov c_arg");
-        done[i] = true;
-        progressed = true;
-      }
-    }
-
-    if (!any_pending) {
-      break;
-    }
-    if (!progressed) {
-      // Break a permutation cycle in `x1..x4` by staging one operand into `x16`.
-      for (uint8_t i = 0; i < count; ++i) {
-        if (is_reg[i] && !done[i]) {
-          const uint8_t broken_reg = cur_reg[i];
-          ctx.Check(ctx.a.mov(asmjit::a64::x16, asmjit::a64::x(broken_reg)), "mov cycle break");
-          for (uint8_t j = 0; j < count; ++j) {
-            if (is_reg[j] && !done[j] && cur_reg[j] == broken_reg) {
-              cur_reg[j] = 16U;
-            }
-          }
-          break;
-        }
-      }
-    }
-  }
-
-  // Phase 2: Load spilled arguments directly into `x1..x4`.
-  for (uint8_t i = 0; i < count; ++i) {
-    if (!is_reg[i]) {
-      ctx.LoadSpill(asmjit::a64::x(1U + i), ctx.regalloc.locations[args[i]].spill_offset);
-    }
-  }
-
-  // Phase 3: Optionally zero unused argument slots and set `x0 = CpuState*` (`x19`)
-  // last so `x0` cannot be clobbered before it is read as an argument source.
-  if (zero_unused) {
-    for (uint8_t i = count; i < 4; ++i) {
-      ctx.Check(ctx.a.movz(asmjit::a64::x(1U + i), 0), "zero unused c_arg");
-    }
-  }
-  ctx.Check(ctx.a.mov(asmjit::a64::x0, asmjit::a64::x19), "mov x0, x19");
+  ResolveCAbiMoves(
+      ctx.regalloc.locations, args, argc, zero_unused, kArm64CAbiSpec,
+      [&](PhysReg dst, PhysReg src, const char* op) {
+        ctx.Check(ctx.a.mov(asmjit::a64::x(dst), asmjit::a64::x(src)), op);
+      },
+      [&](PhysReg dst, int32_t spill_offset) { ctx.LoadSpill(asmjit::a64::x(dst), spill_offset); },
+      [&](PhysReg dst) { ctx.Check(ctx.a.movz(asmjit::a64::x(dst), 0), "zero unused c_arg"); });
 }
 
 void EmitConsumeBudget(EmitCtx& ctx, uint16_t retired) {
