@@ -3,6 +3,7 @@
   "name": "prism-rv",
   "version": "0.1.0",
   "description": "QEMU-inspired RV64 full-system JIT emulator on macOS and Linux (ARM64 / x86_64)",
+  "builtin-baseline": "9a5dfef5d1a0438a7d24856a85bd60f309d355e9",
   "dependencies": [
     "asmjit",
     "berkeley-softfloat-riscv",
@@ -16,10 +17,14 @@
       ]
     },
     "cli11",
+    "dtc",
     "elfio",
     "fmt",
     "gtest",
+    "libslirp",
+    "libuv",
     "lwip",
-    "spdlog"
+    "spdlog",
+    "unordered-dense"
   ]
 }

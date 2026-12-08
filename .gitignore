@@ -29,3 +29,7 @@ __pycache__/
 *.swo
 .vscode/
 .idea/
+
+# Local language-server caches and agent workflow scratch state
+.cache/
+.superpowers/
