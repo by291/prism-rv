@@ -324,6 +324,31 @@ TEST(JitRuntimeTest, CodeCacheEmitAlignmentCapacityAndPatchGuards) {
   EXPECT_EQ(read_back, x86_jmp);
 }
 
+// Host-agnostic contract check for `CompiledTb` metadata defaults and the
+// `JitBackend` virtual interface (`Compile` + `PatchDirectJump`).
+TEST(JitRuntimeTest, CompiledTbAndJitBackendInterface) {
+  auto cache_res = prism::CodeCache::Create(4096);
+  ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
+  prism::CodeCache cache = std::move(cache_res).Value();
+  MockJitBackend backend;
+
+  prism::IrBlock block{};
+  block.start_pc = 0x80000000ULL;
+  block.guest_insn_count = 4;
+
+  const auto tb_res = backend.Compile(block, cache);
+  ASSERT_TRUE(tb_res.IsOk()) << tb_res.GetStatus().Message();
+  const prism::CompiledTb& tb = tb_res.Value();
+  EXPECT_NE(tb.entry, nullptr);
+  EXPECT_EQ(tb.code_size, 4U);
+  EXPECT_EQ(tb.start_pc, 0x80000000ULL);
+  EXPECT_EQ(tb.guest_insns, 4U);
+  EXPECT_EQ(tb.exit_patch_addrs[0], nullptr);
+  EXPECT_EQ(tb.exit_patch_addrs[1], nullptr);
+
+  ASSERT_TRUE(backend.PatchDirectJump(cache, tb.entry, tb.entry).IsOk());
+}
+
 #if defined(PRISM_HOST_ARM64)
 
 TEST(JitRuntimeTest, TrampolineAbiAlignmentSpillSlotsAndCallback) {
@@ -518,29 +543,6 @@ TEST(JitRuntimeTest, CodeCacheResetPreservesDedicatedTrampolineMemory) {
   ASSERT_TRUE(trampoline.Enter(cpu, tb_b).IsOk());
   EXPECT_EQ(cpu.gpr[1], 222ULL);
   EXPECT_EQ(cpu.exec_budget, 22ULL);
-}
-
-TEST(JitRuntimeTest, CompiledTbAndJitBackendInterface) {
-  auto cache_res = prism::CodeCache::Create(4096);
-  ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
-  prism::CodeCache cache = std::move(cache_res).Value();
-  MockJitBackend backend;
-
-  prism::IrBlock block{};
-  block.start_pc = 0x80000000ULL;
-  block.guest_insn_count = 4;
-
-  const auto tb_res = backend.Compile(block, cache);
-  ASSERT_TRUE(tb_res.IsOk()) << tb_res.GetStatus().Message();
-  const prism::CompiledTb& tb = tb_res.Value();
-  EXPECT_NE(tb.entry, nullptr);
-  EXPECT_EQ(tb.code_size, 4U);
-  EXPECT_EQ(tb.start_pc, 0x80000000ULL);
-  EXPECT_EQ(tb.guest_insns, 4U);
-  EXPECT_EQ(tb.exit_patch_addrs[0], nullptr);
-  EXPECT_EQ(tb.exit_patch_addrs[1], nullptr);
-
-  ASSERT_TRUE(backend.PatchDirectJump(cache, tb.entry, tb.entry).IsOk());
 }
 
 TEST(JitRuntimeTest, TrampolinePreservesAllCallerCalleeSavedRegisters) {
@@ -2078,6 +2080,157 @@ TEST(JitRuntimeTest, X86_64TrampolinePinsR14TlbPtrWithNullFallbackAndLazyInstret
   EXPECT_EQ(cpu.exec_budget, 6);
 }
 
+// Verifies in-place `CodeCache::PatchBytes` updates live x86_64 machine code
+// (toggling W^X permissions and invalidating the instruction stream cleanly).
+TEST(JitRuntimeTest, X86_64PatchBytesUpdatesExecutedCodeWithICacheInvalidation) {
+  auto trampoline_res = prism::X86_64Trampoline::Create();
+  ASSERT_TRUE(trampoline_res.IsOk()) << trampoline_res.GetStatus().Message();
+  prism::X86_64Trampoline trampoline = std::move(trampoline_res).Value();
+
+  auto cache_res = prism::CodeCache::Create(1024 * 1024);
+  ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
+  prism::CodeCache cache = std::move(cache_res).Value();
+
+  asmjit::CodeHolder code;
+  ASSERT_EQ(code.init(asmjit::Environment(asmjit::Arch::kX64)), asmjit::kErrorOk);
+  asmjit::x86::Assembler a(&code);
+
+  // Bracket `mov qword ptr [r12 + 8], 11` (`C7 /0 id`) so the trailing 4-byte
+  // little-endian `imm32` offset is derived directly from AsmJit labels.
+  const asmjit::Label mov_start = a.newLabel();
+  const asmjit::Label mov_end = a.newLabel();
+  a.bind(mov_start);
+  a.mov(asmjit::x86::qword_ptr(asmjit::x86::r12, 8), int32_t{11});
+  a.bind(mov_end);
+  a.sub(asmjit::x86::r13, 1);
+  EmitX86JumpToExit(a, trampoline);
+
+  const std::vector<uint8_t> bytes = FinalizeX86Bytes(code);
+  const size_t mov_begin_off = static_cast<size_t>(code.labelOffsetFromBase(mov_start));
+  const size_t mov_end_off = static_cast<size_t>(code.labelOffsetFromBase(mov_end));
+  ASSERT_GE(mov_end_off - mov_begin_off, sizeof(uint32_t));
+  const size_t imm_offset = mov_end_off - sizeof(uint32_t);
+
+  uint8_t* const entry = cache.Emit(bytes.data(), bytes.size(), 16);
+  ASSERT_NE(entry, nullptr);
+
+  uint32_t original_imm = 0;
+  ASSERT_TRUE(cache.ReadBytes(entry + imm_offset, &original_imm, sizeof(original_imm)).IsOk());
+  EXPECT_EQ(original_imm, 11U);
+
+  prism::CpuState cpu{};
+  cpu.exec_budget = 100;
+  ASSERT_TRUE(trampoline.Enter(cpu, entry).IsOk());
+  EXPECT_EQ(cpu.gpr[1], 11ULL);
+  EXPECT_EQ(cpu.exec_budget, 99);
+
+  // Patch the 32-bit immediate (`11` -> `99`, little-endian) in place and re-run.
+  constexpr uint32_t kPatchedImm = 99U;
+  ASSERT_TRUE(cache.PatchBytes(entry + imm_offset, &kPatchedImm, sizeof(kPatchedImm)).IsOk());
+
+  ASSERT_TRUE(trampoline.Enter(cpu, entry).IsOk());
+  EXPECT_EQ(cpu.gpr[1], 99ULL);
+  EXPECT_EQ(cpu.exec_budget, 98);
+}
+
+// Verifies `CodeCache::Reset()` rewinds TB storage to offset 0 without touching
+// the separately mapped `X86_64Trampoline` RX region.
+TEST(JitRuntimeTest, X86_64CodeCacheResetPreservesDedicatedTrampolineMemory) {
+  auto trampoline_res = prism::X86_64Trampoline::Create();
+  ASSERT_TRUE(trampoline_res.IsOk()) << trampoline_res.GetStatus().Message();
+  prism::X86_64Trampoline trampoline = std::move(trampoline_res).Value();
+
+  auto cache_res = prism::CodeCache::Create(1024 * 1024);
+  ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
+  prism::CodeCache cache = std::move(cache_res).Value();
+
+  EXPECT_FALSE(cache.Contains(trampoline.ExitEpilogueAddr()));
+
+  auto emit_set_x1_and_exit = [&](int32_t val, int32_t budget_cost) -> uint8_t* {
+    asmjit::CodeHolder code;
+    EXPECT_EQ(code.init(asmjit::Environment(asmjit::Arch::kX64)), asmjit::kErrorOk);
+    asmjit::x86::Assembler a(&code);
+    a.mov(asmjit::x86::qword_ptr(asmjit::x86::r12, 8), val);
+    a.sub(asmjit::x86::r13, budget_cost);
+    EmitX86JumpToExit(a, trampoline);
+    const std::vector<uint8_t> bytes = FinalizeX86Bytes(code);
+    return cache.Emit(bytes.data(), bytes.size(), 16);
+  };
+
+  prism::CpuState cpu{};
+  cpu.exec_budget = 30;
+
+  uint8_t* const tb_a = emit_set_x1_and_exit(0x1111, 3);
+  ASSERT_NE(tb_a, nullptr);
+  EXPECT_GT(cache.UsedBytes(), 0U);
+  ASSERT_TRUE(trampoline.Enter(cpu, tb_a).IsOk());
+  EXPECT_EQ(cpu.gpr[1], 0x1111ULL);
+  EXPECT_EQ(cpu.exec_budget, 27);
+
+  // Reset `CodeCache` (simulating `fence.i` / SMC flush). Trampoline remains valid.
+  cache.Reset();
+  EXPECT_EQ(cache.UsedBytes(), 0U);
+
+  uint8_t* const tb_b = emit_set_x1_and_exit(0x2222, 5);
+  ASSERT_NE(tb_b, nullptr);
+  EXPECT_EQ(tb_b, tb_a);  // Cache bumped back to base offset 0.
+  ASSERT_TRUE(trampoline.Enter(cpu, tb_b).IsOk());
+  EXPECT_EQ(cpu.gpr[1], 0x2222ULL);
+  EXPECT_EQ(cpu.exec_budget, 22);
+}
+
+// Verifies `X86_64Backend` soft-resets its reusable `CompileScratch` cleanly
+// after a `VerifyIr` failure so subsequent compilations succeed identically.
+TEST(JitRuntimeTest, X86_64BackendReuseScratchCleanlyAfterCompileError) {
+  auto trampoline_res = prism::X86_64Trampoline::Create();
+  ASSERT_TRUE(trampoline_res.IsOk()) << trampoline_res.GetStatus().Message();
+  prism::X86_64Trampoline trampoline = std::move(trampoline_res).Value();
+
+  auto cache_res = prism::CodeCache::Create(1024 * 1024);
+  ASSERT_TRUE(cache_res.IsOk()) << cache_res.GetStatus().Message();
+  prism::CodeCache cache = std::move(cache_res).Value();
+
+  const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
+  prism::X86_64Backend backend(trampoline, helpers);
+
+  // 1. Trigger a `VerifyIr` failure (undefined temporary reference in `WRITE_GPR`).
+  prism::IrBlock invalid_block{};
+  invalid_block.start_pc = 0x80000000ULL;
+  invalid_block.temp_count = 1;
+  prism::IrInst bad_write{};
+  bad_write.op = prism::IrOp::WRITE_GPR;
+  bad_write.subop = 1;
+  bad_write.src1 = 0;  // Never defined in `invalid_block`.
+  invalid_block.insts.push_back(bad_write);
+  prism::IrInst exit_inst{};
+  exit_inst.op = prism::IrOp::EXIT_DIRECT;
+  exit_inst.imm = 0x80000004ULL;
+  exit_inst.insns_so_far = 1;
+  invalid_block.insts.push_back(exit_inst);
+
+  auto err_res = backend.Compile(invalid_block, cache);
+  ASSERT_FALSE(err_res.IsOk());
+  EXPECT_EQ(err_res.GetStatus().Code(), prism::ErrorCode::INVALID_ARGUMENT);
+
+  // 2. Subsequent valid compiles reusing the same soft-reset `CodeHolder` and
+  //    scratch buffers must succeed cleanly with exact execution results.
+  for (uint64_t val : {123ULL, 456ULL}) {
+    prism::IrBuilder b(0x80000000ULL + val * 4ULL);
+    const prism::IrTemp c = b.EmitConst(val);
+    b.EmitWriteGpr(10, c);
+    b.EmitExitDirect(0, 0x80000100ULL, 1);
+
+    auto ok_res = backend.Compile(b.Block(), cache);
+    ASSERT_TRUE(ok_res.IsOk()) << ok_res.GetStatus().Message();
+
+    prism::CpuState cpu{};
+    cpu.exec_budget = 10;
+    ASSERT_TRUE(trampoline.Enter(cpu, ok_res.Value().entry).IsOk());
+    EXPECT_EQ(cpu.gpr[10], val);
+    EXPECT_EQ(cpu.pc, 0x80000100ULL);
+  }
+}
+
 TEST(JitRuntimeTest, SharedHostTrampolineAndBackendFactoryCompileAndRun) {
   EXPECT_TRUE(prism::HostHasJitBackend());
   EXPECT_EQ(prism::CurrentHostArch(), prism::HostArch::X86_64);
@@ -2268,9 +2421,10 @@ TEST(JitRuntimeTest, X86_64BackendFenceMfenceFprLiveFlagsAndEdgeCases) {
     EXPECT_EQ(cpu3.pc, 0x8000'0210ULL);
   }
 
-  // 3. `EXIT_TRAP` emits zero direct patch slots; `temp_overflow` rejected even
-  //    when `verify_ir == false`; `pcrel` backward cross-page `EXIT_DIRECT`
-  //    routes through `JumpCache` / `INDIRECT_MISS` cleanly.
+  // 3. `EXIT_TRAP` emits zero direct patch slots and exits via `JitExitReason::TRAP`
+  //    while retiring `insns_so_far`; `temp_overflow` is rejected even when
+  //    `verify_ir == false`; `pcrel` backward cross-page `EXIT_DIRECT` routes
+  //    through `JumpCache` / `INDIRECT_MISS` cleanly.
   {
     prism::IrBuilder b_trap(0x8000'0300ULL);
     b_trap.EmitExitTrap(2);
@@ -2278,6 +2432,13 @@ TEST(JitRuntimeTest, X86_64BackendFenceMfenceFprLiveFlagsAndEdgeCases) {
     ASSERT_TRUE(trap_res.IsOk()) << trap_res.GetStatus().Message();
     EXPECT_EQ(trap_res.Value().exit_patch_addrs[0], nullptr);
     EXPECT_EQ(trap_res.Value().exit_patch_addrs[1], nullptr);
+
+    prism::CpuState trap_cpu{};
+    trap_cpu.exec_budget = 10;
+    ASSERT_TRUE(trampoline.Enter(trap_cpu, trap_res.Value().entry).IsOk());
+    EXPECT_EQ(trap_cpu.exit_reason, static_cast<uint64_t>(prism::JitExitReason::TRAP));
+    EXPECT_EQ(trap_cpu.instret, 2ULL);
+    EXPECT_EQ(trap_cpu.exec_budget, 8);
 
     prism::X86_64Backend fast_backend(trampoline, helpers,
                                       prism::X86_64BackendConfig{.verify_ir = false});

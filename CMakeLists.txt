@@ -379,53 +379,113 @@ target_link_libraries(prism-rv PRIVATE
 enable_testing()
 include(GoogleTest)
 
-add_executable(prism_unit_tests
-  tests/unit/test_chaining.cpp
-  tests/unit/test_core.cpp
-  tests/unit/test_csr_trap.cpp
-  tests/unit/test_decoder.cpp
-  tests/unit/test_devices.cpp
-  tests/unit/test_fdt_boot.cpp
-  tests/unit/test_fp_helpers.cpp
-  tests/unit/test_gdb_stub.cpp
-  tests/unit/test_ir.cpp
-  tests/unit/test_jit_runtime.cpp
-  tests/unit/test_machine_components.cpp
-  tests/unit/test_machine_elf.cpp
-  tests/unit/test_mmu_tlb.cpp
-  tests/unit/test_net.cpp
-  tests/unit/test_reg_alloc.cpp
-  tests/unit/test_shared_tb_store.cpp
-  tests/unit/test_smp.cpp
-  tests/unit/test_translator_tb.cpp
-  tests/unit/test_translators.cpp
-  tests/unit/test_virtio_fs.cpp
-)
-target_include_directories(prism_unit_tests PRIVATE
-  ${CMAKE_CURRENT_SOURCE_DIR}/tests
-)
-# Async VirtIO ring tests poll `used->idx` via `std::atomic_ref<uint16_t>` over
-# `uint8_t`-backed DRAM to pair cleanly with `VirtioMmioDevice` release stores.
-target_compile_options(prism_unit_tests PRIVATE -fno-strict-aliasing)
-target_link_libraries(prism_unit_tests PRIVATE
-  prism_machine
-  prism_debug
-  prism_devices
-  prism_frontend
-  prism_fs
-  prism_ir
-  prism_jit
-  prism_loader
-  prism_mmu
-  prism_net
-  prism_runtime
-  prism_warnings
-  asmjit::asmjit
-  elfio::elfio
-  GTest::gtest_main
+# Helper registering a layered unit-test binary linked strictly against the
+# minimal library slice for its architectural layer so missing dependencies
+# surface at link time rather than hiding behind a monolithic test binary.
+function(prism_add_unit_test_target TARGET_NAME)
+  cmake_parse_arguments(ARG "NO_STRICT_ALIASING" "" "SOURCES;LIBS" ${ARGN})
+
+  add_executable(${TARGET_NAME} ${ARG_SOURCES})
+  target_include_directories(${TARGET_NAME} PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests
+  )
+  if(ARG_NO_STRICT_ALIASING)
+    # Required by targets whose tests or headers inspect `uint8_t`-backed DRAM
+    # or shared memory buffers through `std::atomic_ref` (e.g., VirtIO rings,
+    # MMU/SMP memory helpers, and HTIF `tohost` polling).
+    target_compile_options(${TARGET_NAME} PRIVATE -fno-strict-aliasing)
+  endif()
+  target_link_libraries(${TARGET_NAME} PRIVATE
+    ${ARG_LIBS}
+    prism_warnings
+    GTest::gtest_main
+  )
+  gtest_discover_tests(${TARGET_NAME})
+endfunction()
+
+# Layer 0/1/2 base tests: core CPU/CSR/trap/FP semantics and disassembler checks.
+prism_add_unit_test_target(prism_core_tests
+  NO_STRICT_ALIASING
+  SOURCES
+    tests/unit/test_core.cpp
+    tests/unit/test_csr_trap.cpp
+    tests/unit/test_fp_helpers.cpp
+  LIBS
+    prism_core
+    prism_runtime
+    prism_mmu
+    prism_debug
 )
 
-gtest_discover_tests(prism_unit_tests)
+# Layer 1/2 IR and frontend tests: SSA IR verifier/interpreter, decoder, and TB translators.
+prism_add_unit_test_target(prism_frontend_ir_tests
+  SOURCES
+    tests/unit/test_ir.cpp
+    tests/unit/test_decoder.cpp
+    tests/unit/test_translators.cpp
+    tests/unit/test_translator_tb.cpp
+  LIBS
+    prism_frontend
+    prism_runtime
+)
+
+# Layer 1/2 MMU tests: Sv39/Sv48 page-table walker, SoftTLB, and side-effect-free debug peek.
+prism_add_unit_test_target(prism_mmu_tests
+  NO_STRICT_ALIASING
+  SOURCES
+    tests/unit/test_mmu_tlb.cpp
+  LIBS
+    prism_mmu
+    prism_devices
+)
+
+# Layer 2 JIT tests: register allocator, host code cache/trampoline/backend, TB chaining,
+# and SMP shared TB store. Only this test target links `asmjit::asmjit` directly.
+prism_add_unit_test_target(prism_jit_tests
+  SOURCES
+    tests/unit/test_reg_alloc.cpp
+    tests/unit/test_jit_runtime.cpp
+    tests/unit/test_chaining.cpp
+    tests/unit/test_shared_tb_store.cpp
+  LIBS
+    prism_jit
+    prism_frontend
+    prism_runtime
+    prism_mmu
+    asmjit::asmjit
+)
+
+# Layer 2/3 peripheral, VirtIO-FS, and networking tests (`prism_net` transitively
+# exposes `prism_core`, `prism_devices`, `prism_fs`, `prism_mmu`, and `prism_io`).
+prism_add_unit_test_target(prism_devices_fs_net_tests
+  NO_STRICT_ALIASING
+  SOURCES
+    tests/unit/test_devices.cpp
+    tests/unit/test_virtio_fs.cpp
+    tests/unit/test_net.cpp
+  LIBS
+    prism_net
+)
+
+# Layer 4 full-machine, ELF/FDT boot, SMP coordinator, and GDB remote stub tests.
+prism_add_unit_test_target(prism_machine_gdb_tests
+  NO_STRICT_ALIASING
+  SOURCES
+    tests/unit/test_fdt_boot.cpp
+    tests/unit/test_gdb_stub.cpp
+    tests/unit/test_machine_components.cpp
+    tests/unit/test_machine_elf.cpp
+    tests/unit/test_smp.cpp
+  LIBS
+    prism_machine
+    prism_debug
+    prism_devices
+    prism_jit
+    prism_loader
+    prism_mmu
+    prism_runtime
+    elfio::elfio
+)
 
 add_executable(prism_diff_tests
   tests/diff/test_ir_vs_jit.cpp
