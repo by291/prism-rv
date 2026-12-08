@@ -443,23 +443,11 @@ void EmitArm64Clmul(EmitCtx& ctx, const IrInst& inst) {
   ctx.CommitDst(inst.dst, d);
 }
 
-void EmitInstBody(EmitCtx& ctx, size_t idx) {
+// Lowers constants, temp moves, and architectural `CpuState` register/page-base
+// transfers (`CONST_I64`, `MOV`, `READ_GPR`, `WRITE_GPR`, `READ_FPR`,
+// `WRITE_FPR`, `READ_PC_PAGE_BASE`). All emitted instructions preserve NZCV.
+void EmitStateAndMoveInst(EmitCtx& ctx, const IrInst& inst) {
   asmjit::a64::Assembler& a = ctx.a;
-  const IrInst& inst = ctx.block.insts[idx];
-  const FoldSlot fold = ctx.folding.fold_slot[idx];
-
-  // Pure instructions whose destination temp is never read (`IsUnused()`) emit
-  // zero machine instructions. Side-effecting ops (`GUEST_LOAD`, `CALL_HELPER`)
-  // still execute and discard their result via `CommitDst` no-op.
-  if (inst.dst != kInvalidTemp && inst.op != IrOp::GUEST_LOAD && inst.op != IrOp::CALL_HELPER &&
-      ctx.regalloc.locations[inst.dst].IsUnused()) {
-    return;
-  }
-
-  // Elided `SHL(x, 1..3)` folded directly into the immediately following `ADD`.
-  if (ctx.folding.elided_shl[idx] != 0U) {
-    return;
-  }
 
   switch (inst.op) {
     case IrOp::CONST_I64: {
@@ -542,6 +530,18 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
       return;
     }
 
+    default:
+      return;
+  }
+}
+
+// Lowers 64-bit and 32-bit `W`-variant integer ALU, shifted-add fusion,
+// immediate/variable shifts & rotates, high-half multiplies, and exact RISC-V
+// signed/unsigned `DIV`/`REM` ops.
+void EmitAluAndShiftInst(EmitCtx& ctx, size_t idx, const IrInst& inst, FoldSlot fold) {
+  asmjit::a64::Assembler& a = ctx.a;
+
+  switch (inst.op) {
     case IrOp::ADD:
     case IrOp::SUB:
     case IrOp::MUL:
@@ -550,9 +550,6 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
     case IrOp::AND:
     case IrOp::OR:
     case IrOp::XOR:
-    case IrOp::ANDN:
-    case IrOp::ORN:
-    case IrOp::XNOR:
     case IrOp::SHL:
     case IrOp::SHR_U:
     case IrOp::SHR_S:
@@ -647,15 +644,6 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
           break;
         case IrOp::XOR:
           ctx.Check(a.eor(d, a1, a2), "eor");
-          break;
-        case IrOp::ANDN:
-          ctx.Check(a.bic(d, a1, a2), "bic");
-          break;
-        case IrOp::ORN:
-          ctx.Check(a.orn(d, a1, a2), "orn");
-          break;
-        case IrOp::XNOR:
-          ctx.Check(a.eon(d, a1, a2), "eon");
           break;
         case IrOp::SHL:
           ctx.Check(a.lsl(d, a1, a2), "lsl");
@@ -810,6 +798,18 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
       return;
     }
 
+    default:
+      return;
+  }
+}
+
+// Lowers sign/zero width extensions (`SEXT*`/`ZEXT*`), RV64 `Zbb`/`Zbc`
+// bit-manipulation ops (`ANDN`/`ORN`/`XNOR`, `MIN*`/`MAX*`, `CLZ*`/`CTZ*`,
+// `CPOP*`, `REV8`, `ORC_B`, `CLMUL*`), and `Zicond` conditional-zero ops.
+void EmitBitmanipAndExtInst(EmitCtx& ctx, const IrInst& inst) {
+  asmjit::a64::Assembler& a = ctx.a;
+
+  switch (inst.op) {
     case IrOp::SEXT8: {
       const asmjit::a64::GpX s = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
       const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x16);
@@ -830,6 +830,39 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
       const asmjit::a64::GpX s = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
       const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x16);
       ctx.Check(a.uxth(d.w(), s.w()), "uxth");
+      ctx.CommitDst(inst.dst, d);
+      return;
+    }
+
+    case IrOp::SEXT32: {
+      const asmjit::a64::GpX s = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
+      const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x16);
+      ctx.Check(a.sxtw(d, s.w()), "sxtw");
+      ctx.CommitDst(inst.dst, d);
+      return;
+    }
+
+    case IrOp::ZEXT32: {
+      const asmjit::a64::GpX s = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
+      const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x16);
+      ctx.Check(a.mov(d.w(), s.w()), "zext32");
+      ctx.CommitDst(inst.dst, d);
+      return;
+    }
+
+    case IrOp::ANDN:
+    case IrOp::ORN:
+    case IrOp::XNOR: {
+      const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x28);
+      const asmjit::a64::GpX a1 = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
+      const asmjit::a64::GpX a2 = ctx.ReadTemp(inst.src2, asmjit::a64::x17);
+      if (inst.op == IrOp::ANDN) {
+        ctx.Check(a.bic(d, a1, a2), "bic");
+      } else if (inst.op == IrOp::ORN) {
+        ctx.Check(a.orn(d, a1, a2), "orn");
+      } else {
+        ctx.Check(a.eon(d, a1, a2), "eon");
+      }
       ctx.CommitDst(inst.dst, d);
       return;
     }
@@ -948,48 +981,18 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
       return;
     }
 
-    case IrOp::SEXT32: {
-      const asmjit::a64::GpX s = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
-      const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x16);
-      ctx.Check(a.sxtw(d, s.w()), "sxtw");
-      ctx.CommitDst(inst.dst, d);
+    default:
       return;
-    }
+  }
+}
 
-    case IrOp::ZEXT32: {
-      const asmjit::a64::GpX s = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
-      const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x16);
-      ctx.Check(a.mov(d.w(), s.w()), "zext32");
-      ctx.CommitDst(inst.dst, d);
-      return;
-    }
+// Lowers inline SoftTLB guest memory operations (`GUEST_LOAD`, `GUEST_STORE`,
+// `CBO_ZERO`) and records their out-of-line slow-path stubs for emission at the
+// tail of the Translation Block.
+void EmitMemoryInst(EmitCtx& ctx, size_t idx, const IrInst& inst) {
+  asmjit::a64::Assembler& a = ctx.a;
 
-    case IrOp::SET_COND: {
-      const CondCode cc = static_cast<CondCode>(inst.subop);
-      const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x28);
-      asmjit::arm::CondCode arm_cc = ToArmCc(ctx, cc);
-
-      if (fold == FoldSlot::SRC2) {
-        const asmjit::a64::GpX a1 = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
-        EmitCmpImm64(ctx, a1, ctx.folding.const_val[inst.src2]);
-      } else if (fold == FoldSlot::SRC1) {
-        const asmjit::a64::GpX a2 = ctx.ReadTemp(inst.src2, asmjit::a64::x16);
-        EmitCmpImm64(ctx, a2, ctx.folding.const_val[inst.src1]);
-        arm_cc = SwapArmCc(ctx, cc);
-      } else {
-        const asmjit::a64::GpX a1 = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
-        const asmjit::a64::GpX a2 = ctx.ReadTemp(inst.src2, asmjit::a64::x17);
-        ctx.Check(a.cmp(a1, a2), "cmp set_cond");
-      }
-
-      ctx.Check(a.cset(d, arm_cc), "cset");
-      ctx.CommitDst(inst.dst, d);
-      // Record the live NZCV flags so a following `BRANCH_COND(EQ/NE, dst, 0)`
-      // across flag-preserving `WRITE_GPR` can branch directly on `arm_cc`.
-      ctx.live_nzcv = LiveNzcv{inst.dst, arm_cc};
-      return;
-    }
-
+  switch (inst.op) {
     case IrOp::GUEST_LOAD: {
       const asmjit::Label slow_label = a.newLabel();
       const asmjit::Label resume_label = a.newLabel();
@@ -1075,6 +1078,43 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
 
       ctx.Check(a.bind(resume_label), "bind cbo_zero_resume");
       ctx.mem_slow_stubs.push_back(MemSlowStub{idx, inst, slow_label, resume_label});
+      return;
+    }
+
+    default:
+      return;
+  }
+}
+
+// Lowers comparisons (`SET_COND`), intra-TB branches (`BRANCH_COND`), direct /
+// indirect / trap TB exits, C-ABI helper calls (`CALL_HELPER`), and `FENCE`.
+void EmitControlAndExitInst(EmitCtx& ctx, const IrInst& inst, FoldSlot fold) {
+  asmjit::a64::Assembler& a = ctx.a;
+
+  switch (inst.op) {
+    case IrOp::SET_COND: {
+      const CondCode cc = static_cast<CondCode>(inst.subop);
+      const asmjit::a64::GpX d = ctx.DstReg(inst.dst, asmjit::a64::x28);
+      asmjit::arm::CondCode arm_cc = ToArmCc(ctx, cc);
+
+      if (fold == FoldSlot::SRC2) {
+        const asmjit::a64::GpX a1 = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
+        EmitCmpImm64(ctx, a1, ctx.folding.const_val[inst.src2]);
+      } else if (fold == FoldSlot::SRC1) {
+        const asmjit::a64::GpX a2 = ctx.ReadTemp(inst.src2, asmjit::a64::x16);
+        EmitCmpImm64(ctx, a2, ctx.folding.const_val[inst.src1]);
+        arm_cc = SwapArmCc(ctx, cc);
+      } else {
+        const asmjit::a64::GpX a1 = ctx.ReadTemp(inst.src1, asmjit::a64::x16);
+        const asmjit::a64::GpX a2 = ctx.ReadTemp(inst.src2, asmjit::a64::x17);
+        ctx.Check(a.cmp(a1, a2), "cmp set_cond");
+      }
+
+      ctx.Check(a.cset(d, arm_cc), "cset");
+      ctx.CommitDst(inst.dst, d);
+      // Record the live NZCV flags so a following `BRANCH_COND(EQ/NE, dst, 0)`
+      // across flag-preserving `WRITE_GPR` can branch directly on `arm_cc`.
+      ctx.live_nzcv = LiveNzcv{inst.dst, arm_cc};
       return;
     }
 
@@ -1186,6 +1226,118 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
     case IrOp::FENCE:
       // Lower RISC-V `FENCE` directly to ARM64 full inner-shareable memory barrier.
       ctx.Check(a.dmb(asmjit::a64::Predicate::DB::kISH), "dmb ish");
+      return;
+
+    default:
+      return;
+  }
+}
+
+// Top-level exhaustive domain router (no `default:` so `-Wswitch -Werror`
+// enforces coverage of every `IrOp` enumerator at compile time).
+void EmitInstBody(EmitCtx& ctx, size_t idx) {
+  const IrInst& inst = ctx.block.insts[idx];
+  const FoldSlot fold = ctx.folding.fold_slot[idx];
+
+  // Pure instructions whose destination temp is never read (`IsUnused()`) emit
+  // zero machine instructions. Side-effecting ops (`GUEST_LOAD`, `CALL_HELPER`)
+  // still execute and discard their result via `CommitDst` no-op.
+  if (inst.dst != kInvalidTemp && inst.op != IrOp::GUEST_LOAD && inst.op != IrOp::CALL_HELPER &&
+      ctx.regalloc.locations[inst.dst].IsUnused()) {
+    return;
+  }
+
+  // Elided `SHL(x, 1..3)` folded directly into the immediately following `ADD`.
+  if (ctx.folding.elided_shl[idx] != 0U) {
+    return;
+  }
+
+  switch (inst.op) {
+    case IrOp::CONST_I64:
+    case IrOp::MOV:
+    case IrOp::READ_GPR:
+    case IrOp::WRITE_GPR:
+    case IrOp::READ_FPR:
+    case IrOp::WRITE_FPR:
+    case IrOp::READ_PC_PAGE_BASE:
+      EmitStateAndMoveInst(ctx, inst);
+      return;
+
+    case IrOp::ADD:
+    case IrOp::SUB:
+    case IrOp::MUL:
+    case IrOp::MUL_H:
+    case IrOp::MUL_HU:
+    case IrOp::MUL_HSU:
+    case IrOp::DIV:
+    case IrOp::DIV_U:
+    case IrOp::REM:
+    case IrOp::REM_U:
+    case IrOp::AND:
+    case IrOp::OR:
+    case IrOp::XOR:
+    case IrOp::SHL:
+    case IrOp::SHR_U:
+    case IrOp::SHR_S:
+    case IrOp::ROL:
+    case IrOp::ROR:
+    case IrOp::ADD_W:
+    case IrOp::SUB_W:
+    case IrOp::MUL_W:
+    case IrOp::DIV_W:
+    case IrOp::DIV_UW:
+    case IrOp::REM_W:
+    case IrOp::REM_UW:
+    case IrOp::SHL_W:
+    case IrOp::SHR_UW:
+    case IrOp::SHR_SW:
+    case IrOp::ROL_W:
+    case IrOp::ROR_W:
+      EmitAluAndShiftInst(ctx, idx, inst, fold);
+      return;
+
+    case IrOp::SEXT8:
+    case IrOp::SEXT16:
+    case IrOp::ZEXT16:
+    case IrOp::SEXT32:
+    case IrOp::ZEXT32:
+    case IrOp::ANDN:
+    case IrOp::ORN:
+    case IrOp::XNOR:
+    case IrOp::MIN:
+    case IrOp::MIN_U:
+    case IrOp::MAX:
+    case IrOp::MAX_U:
+    case IrOp::CLZ:
+    case IrOp::CLZ_W:
+    case IrOp::CTZ:
+    case IrOp::CTZ_W:
+    case IrOp::CPOP:
+    case IrOp::CPOP_W:
+    case IrOp::REV8:
+    case IrOp::ORC_B:
+    case IrOp::CLMUL:
+    case IrOp::CLMUL_H:
+    case IrOp::CLMUL_R:
+    case IrOp::CZERO_EQZ:
+    case IrOp::CZERO_NEZ:
+      EmitBitmanipAndExtInst(ctx, inst);
+      return;
+
+    case IrOp::GUEST_LOAD:
+    case IrOp::GUEST_STORE:
+    case IrOp::CBO_ZERO:
+      EmitMemoryInst(ctx, idx, inst);
+      return;
+
+    case IrOp::SET_COND:
+    case IrOp::BRANCH_COND:
+    case IrOp::EXIT_DIRECT:
+    case IrOp::EXIT_INDIRECT:
+    case IrOp::EXIT_TRAP:
+    case IrOp::CALL_HELPER:
+    case IrOp::FENCE:
+      EmitControlAndExitInst(ctx, inst, fold);
       return;
 
     case IrOp::COUNT:

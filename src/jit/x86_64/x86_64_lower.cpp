@@ -104,8 +104,9 @@ constexpr bool IrOpPreservesX86_64Flags(IrOp op) noexcept {
 }
 
 // Emits `CPOP` / `CPOP_W` using `popcnt` when supported, or a branchless SWAR
-// popcount fallback on baseline AMD64 hosts (safely spilling `rax` iff `dst`
-// itself is spilled to stack so `r10`/`r11` remain free as SWAR scratches).
+// popcount fallback on baseline AMD64 hosts (safely stashing `rax` into
+// caller-saved `xmm0` iff `dst` itself is spilled so `r10`/`r11` remain free
+// as SWAR scratches and `rsp` never shifts mid-TB).
 void EmitX86Cpop(EmitCtx& ctx, const IrInst& inst) {
   x86::Assembler& a = ctx.a;
   const bool is_w = (inst.op == IrOp::CPOP_W);
@@ -127,17 +128,13 @@ void EmitX86Cpop(EmitCtx& ctx, const IrInst& inst) {
   const x86::Gpq work = spill_rax ? x86::rax : d;
 
   if (spill_rax) {
-    // Load `s` into `r10` BEFORE `push rax` alters `rsp`.
-    if (s.id() != x86::r10.id()) {
-      ctx.Check(a.mov(x86::r10, s), "mov cpop src");
-    }
-    ctx.Check(a.push(x86::rax), "push rax cpop");
-    if (is_w) {
-      ctx.Check(a.mov(x86::eax, x86::r10d), "mov cpopw work");
-    } else {
-      ctx.Check(a.mov(x86::rax, x86::r10), "mov cpop work");
-    }
-  } else if (is_w) {
+    // Save `rax` into `xmm0` rather than pushing onto the stack: `xmm0` is
+    // SysV caller-saved, never live across IR instructions, unused in this
+    // scalar SWAR fallback, and SSE2 `movq` is guaranteed on 100% of x86_64
+    // CPUs with zero `rsp` shift.
+    ctx.Check(a.movq(x86::xmm0, x86::rax), "movq save rax cpop");
+  }
+  if (is_w) {
     ctx.Check(a.mov(work.r32(), s.r32()), "mov cpopw zext");
   } else if (work.id() != s.id()) {
     ctx.Check(a.mov(work, s), "mov cpop work");
@@ -173,7 +170,7 @@ void EmitX86Cpop(EmitCtx& ctx, const IrInst& inst) {
 
   if (spill_rax) {
     ctx.Check(a.mov(x86::r10, x86::rax), "mov cpop out");
-    ctx.Check(a.pop(x86::rax), "pop rax cpop");
+    ctx.Check(a.movq(x86::rax, x86::xmm0), "movq restore rax cpop");
     ctx.CommitDst(inst.dst, x86::r10);
   } else {
     ctx.CommitDst(inst.dst, work);
@@ -209,8 +206,8 @@ void EmitX86Clmul(EmitCtx& ctx, const IrInst& inst) {
     return;
   }
 
-  // Scalar fallback: stage operands into scratch `r10`/`r11` BEFORE any
-  // optional `push rax` (needed only when `dst` itself is spilled to stack).
+  // Scalar fallback: stage operands into scratch `r10`/`r11` so the loop
+  // accumulator (`d`, or `rax` when `dst` is spilled) never aliases inputs.
   if (a1.id() != x86::r10.id()) {
     ctx.Check(a.mov(x86::r10, a1), "mov clmul scalar a1");
   }
@@ -221,7 +218,11 @@ void EmitX86Clmul(EmitCtx& ctx, const IrInst& inst) {
   const bool spill_rax = (d.id() == x86::r10.id());
   const x86::Gpq acc = spill_rax ? x86::rax : d;
   if (spill_rax) {
-    ctx.Check(a.push(x86::rax), "push rax clmul");
+    // Save `rax` into `xmm0` rather than pushing onto the stack: `xmm0` is
+    // SysV caller-saved, never live across IR instructions, unused in this
+    // scalar loop, and SSE2 `movq` is guaranteed on 100% of x86_64 CPUs with
+    // zero `rsp` shift.
+    ctx.Check(a.movq(x86::xmm0, x86::rax), "movq save rax clmul");
   }
 
   const asmjit::Label loop = a.newLabel();
@@ -259,7 +260,7 @@ void EmitX86Clmul(EmitCtx& ctx, const IrInst& inst) {
   ctx.Check(a.bind(done), "bind clmul done");
   if (spill_rax) {
     ctx.Check(a.mov(x86::r10, x86::rax), "mov clmul out");
-    ctx.Check(a.pop(x86::rax), "pop rax clmul");
+    ctx.Check(a.movq(x86::rax, x86::xmm0), "movq restore rax clmul");
     ctx.CommitDst(inst.dst, x86::r10);
   } else {
     ctx.CommitDst(inst.dst, acc);
@@ -483,10 +484,12 @@ void EmitCmpImm64(EmitCtx& ctx, const x86::Gpq& reg, uint64_t imm_val) {
   }
 }
 
-void EmitInstBody(EmitCtx& ctx, size_t idx) {
+// Lowers constants, temp moves, and architectural `CpuState` register/page-base
+// transfers (`CONST_I64`, `MOV`, `READ_GPR`, `WRITE_GPR`, `READ_FPR`,
+// `WRITE_FPR`, `READ_PC_PAGE_BASE`). Every op here except `CONST_I64` preserves
+// live x86_64 EFLAGS (`READ_GPR x0` uses `mov r32, 0`, never `xor`).
+void EmitStateAndMoveInst(EmitCtx& ctx, const IrInst& inst) {
   x86::Assembler& a = ctx.a;
-  const IrInst& inst = ctx.block.insts[idx];
-  const FoldSlot fold = ctx.folding.fold_slot[idx];
 
   switch (inst.op) {
     case IrOp::CONST_I64: {
@@ -563,6 +566,18 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
       return;
     }
 
+    default:
+      return;
+  }
+}
+
+// Lowers 64-bit and 32-bit `W`-variant integer ALU, `lea` shifted-add fusion,
+// folded-immediate / 2-address register ops, immediate & `CL` shifts/rotates,
+// high-half multiplies (`MUL_H*`), and exact `#DE`-guarded `DIV`/`REM` ops.
+void EmitAluAndShiftInst(EmitCtx& ctx, size_t idx, const IrInst& inst, FoldSlot fold) {
+  x86::Assembler& a = ctx.a;
+
+  switch (inst.op) {
     case IrOp::ADD:
     case IrOp::SUB:
     case IrOp::MUL:
@@ -856,6 +871,18 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
       return;
     }
 
+    default:
+      return;
+  }
+}
+
+// Lowers sign/zero width extensions (`SEXT*`/`ZEXT*`), RV64 `Zbb`/`Zbc`
+// bit-manipulation ops (`ANDN`/`ORN`/`XNOR`, `MIN*`/`MAX*`, `CLZ*`/`CTZ*`,
+// `CPOP*`, `REV8`, `ORC_B`, `CLMUL*`), and `Zicond` conditional-zero ops.
+void EmitBitmanipAndExtInst(EmitCtx& ctx, const IrInst& inst) {
+  x86::Assembler& a = ctx.a;
+
+  switch (inst.op) {
     case IrOp::SEXT8: {
       const x86::Gpq s = ctx.ReadTemp(inst.src1, x86::r10);
       const x86::Gpq d = ctx.DstReg(inst.dst, x86::r10);
@@ -876,6 +903,22 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
       const x86::Gpq s = ctx.ReadTemp(inst.src1, x86::r10);
       const x86::Gpq d = ctx.DstReg(inst.dst, x86::r10);
       ctx.Check(a.movzx(d.r32(), s.r16()), "movzx zext16");
+      ctx.CommitDst(inst.dst, d);
+      return;
+    }
+
+    case IrOp::SEXT32: {
+      const x86::Gpq s = ctx.ReadTemp(inst.src1, x86::r10);
+      const x86::Gpq d = ctx.DstReg(inst.dst, x86::r10);
+      ctx.Check(a.movsxd(d, s.r32()), "movsxd sext32");
+      ctx.CommitDst(inst.dst, d);
+      return;
+    }
+
+    case IrOp::ZEXT32: {
+      const x86::Gpq s = ctx.ReadTemp(inst.src1, x86::r10);
+      const x86::Gpq d = ctx.DstReg(inst.dst, x86::r10);
+      ctx.Check(a.mov(d.r32(), s.r32()), "mov zext32");
       ctx.CommitDst(inst.dst, d);
       return;
     }
@@ -1081,49 +1124,18 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
       return;
     }
 
-    case IrOp::SEXT32: {
-      const x86::Gpq s = ctx.ReadTemp(inst.src1, x86::r10);
-      const x86::Gpq d = ctx.DstReg(inst.dst, x86::r10);
-      ctx.Check(a.movsxd(d, s.r32()), "movsxd sext32");
-      ctx.CommitDst(inst.dst, d);
+    default:
       return;
-    }
+  }
+}
 
-    case IrOp::ZEXT32: {
-      const x86::Gpq s = ctx.ReadTemp(inst.src1, x86::r10);
-      const x86::Gpq d = ctx.DstReg(inst.dst, x86::r10);
-      ctx.Check(a.mov(d.r32(), s.r32()), "mov zext32");
-      ctx.CommitDst(inst.dst, d);
-      return;
-    }
+// Lowers inline SoftTLB guest memory operations (`GUEST_LOAD`, `GUEST_STORE`,
+// `CBO_ZERO`) and records their out-of-line slow-path stubs for emission at the
+// tail of the Translation Block.
+void EmitMemoryInst(EmitCtx& ctx, size_t idx, const IrInst& inst) {
+  x86::Assembler& a = ctx.a;
 
-    case IrOp::SET_COND: {
-      const CondCode cc = static_cast<CondCode>(inst.subop);
-      const x86::Gpq d = ctx.DstReg(inst.dst, x86::r10);
-      x86::CondCode x86_cc = ToX86Cc(ctx, cc);
-
-      if (fold == FoldSlot::SRC2) {
-        const x86::Gpq a1 = ctx.ReadTemp(inst.src1, x86::r10);
-        EmitCmpImm64(ctx, a1, ctx.folding.const_val[inst.src2]);
-      } else if (fold == FoldSlot::SRC1) {
-        const x86::Gpq a2 = ctx.ReadTemp(inst.src2, x86::r10);
-        EmitCmpImm64(ctx, a2, ctx.folding.const_val[inst.src1]);
-        x86_cc = SwapX86Cc(ctx, cc);
-      } else {
-        const x86::Gpq a1 = ctx.ReadTemp(inst.src1, x86::r10);
-        const x86::Gpq a2 = ctx.ReadTemp(inst.src2, x86::r11);
-        ctx.Check(a.cmp(a1, a2), "cmp set_cond");
-      }
-
-      // Neither `set<cc>`, `movzx`, nor `CommitDst` (`mov`) modifies EFLAGS,
-      // so the comparison result stays live for a following `BRANCH_COND`.
-      ctx.Check(a.set(x86_cc, d.r8()), "setcc");
-      ctx.Check(a.movzx(d.r32(), d.r8()), "movzx setcc");
-      ctx.CommitDst(inst.dst, d);
-      ctx.live_flags = LiveFlags{inst.dst, x86_cc};
-      return;
-    }
-
+  switch (inst.op) {
     case IrOp::GUEST_LOAD: {
       const Label slow_label = a.newLabel();
       const Label resume_label = a.newLabel();
@@ -1205,6 +1217,44 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
 
       ctx.Check(a.bind(resume_label), "bind cbo_zero_resume");
       ctx.mem_slow_stubs.push_back(MemSlowStub{idx, inst, slow_label, resume_label});
+      return;
+    }
+
+    default:
+      return;
+  }
+}
+
+// Lowers comparisons (`SET_COND`), intra-TB branches (`BRANCH_COND`), direct /
+// indirect / trap TB exits, C-ABI helper calls (`CALL_HELPER`), and `FENCE`.
+void EmitControlAndExitInst(EmitCtx& ctx, const IrInst& inst, FoldSlot fold) {
+  x86::Assembler& a = ctx.a;
+
+  switch (inst.op) {
+    case IrOp::SET_COND: {
+      const CondCode cc = static_cast<CondCode>(inst.subop);
+      const x86::Gpq d = ctx.DstReg(inst.dst, x86::r10);
+      x86::CondCode x86_cc = ToX86Cc(ctx, cc);
+
+      if (fold == FoldSlot::SRC2) {
+        const x86::Gpq a1 = ctx.ReadTemp(inst.src1, x86::r10);
+        EmitCmpImm64(ctx, a1, ctx.folding.const_val[inst.src2]);
+      } else if (fold == FoldSlot::SRC1) {
+        const x86::Gpq a2 = ctx.ReadTemp(inst.src2, x86::r10);
+        EmitCmpImm64(ctx, a2, ctx.folding.const_val[inst.src1]);
+        x86_cc = SwapX86Cc(ctx, cc);
+      } else {
+        const x86::Gpq a1 = ctx.ReadTemp(inst.src1, x86::r10);
+        const x86::Gpq a2 = ctx.ReadTemp(inst.src2, x86::r11);
+        ctx.Check(a.cmp(a1, a2), "cmp set_cond");
+      }
+
+      // Neither `set<cc>`, `movzx`, nor `CommitDst` (`mov`) modifies EFLAGS,
+      // so the comparison result stays live for a following `BRANCH_COND`.
+      ctx.Check(a.set(x86_cc, d.r8()), "setcc");
+      ctx.Check(a.movzx(d.r32(), d.r8()), "movzx setcc");
+      ctx.CommitDst(inst.dst, d);
+      ctx.live_flags = LiveFlags{inst.dst, x86_cc};
       return;
     }
 
@@ -1325,6 +1375,105 @@ void EmitInstBody(EmitCtx& ctx, size_t idx) {
     case IrOp::FENCE:
       // Lower RISC-V `FENCE` to x86_64 full serializing load/store barrier (`mfence`).
       ctx.Check(a.mfence(), "mfence");
+      return;
+
+    default:
+      return;
+  }
+}
+
+// Top-level exhaustive domain router (no `default:` so `-Wswitch -Werror`
+// enforces coverage of every `IrOp` enumerator at compile time).
+void EmitInstBody(EmitCtx& ctx, size_t idx) {
+  const IrInst& inst = ctx.block.insts[idx];
+  const FoldSlot fold = ctx.folding.fold_slot[idx];
+
+  switch (inst.op) {
+    case IrOp::CONST_I64:
+    case IrOp::MOV:
+    case IrOp::READ_GPR:
+    case IrOp::WRITE_GPR:
+    case IrOp::READ_FPR:
+    case IrOp::WRITE_FPR:
+    case IrOp::READ_PC_PAGE_BASE:
+      EmitStateAndMoveInst(ctx, inst);
+      return;
+
+    case IrOp::ADD:
+    case IrOp::SUB:
+    case IrOp::MUL:
+    case IrOp::MUL_H:
+    case IrOp::MUL_HU:
+    case IrOp::MUL_HSU:
+    case IrOp::DIV:
+    case IrOp::DIV_U:
+    case IrOp::REM:
+    case IrOp::REM_U:
+    case IrOp::AND:
+    case IrOp::OR:
+    case IrOp::XOR:
+    case IrOp::SHL:
+    case IrOp::SHR_U:
+    case IrOp::SHR_S:
+    case IrOp::ROL:
+    case IrOp::ROR:
+    case IrOp::ADD_W:
+    case IrOp::SUB_W:
+    case IrOp::MUL_W:
+    case IrOp::DIV_W:
+    case IrOp::DIV_UW:
+    case IrOp::REM_W:
+    case IrOp::REM_UW:
+    case IrOp::SHL_W:
+    case IrOp::SHR_UW:
+    case IrOp::SHR_SW:
+    case IrOp::ROL_W:
+    case IrOp::ROR_W:
+      EmitAluAndShiftInst(ctx, idx, inst, fold);
+      return;
+
+    case IrOp::SEXT8:
+    case IrOp::SEXT16:
+    case IrOp::ZEXT16:
+    case IrOp::SEXT32:
+    case IrOp::ZEXT32:
+    case IrOp::ANDN:
+    case IrOp::ORN:
+    case IrOp::XNOR:
+    case IrOp::MIN:
+    case IrOp::MIN_U:
+    case IrOp::MAX:
+    case IrOp::MAX_U:
+    case IrOp::CLZ:
+    case IrOp::CLZ_W:
+    case IrOp::CTZ:
+    case IrOp::CTZ_W:
+    case IrOp::CPOP:
+    case IrOp::CPOP_W:
+    case IrOp::REV8:
+    case IrOp::ORC_B:
+    case IrOp::CLMUL:
+    case IrOp::CLMUL_H:
+    case IrOp::CLMUL_R:
+    case IrOp::CZERO_EQZ:
+    case IrOp::CZERO_NEZ:
+      EmitBitmanipAndExtInst(ctx, inst);
+      return;
+
+    case IrOp::GUEST_LOAD:
+    case IrOp::GUEST_STORE:
+    case IrOp::CBO_ZERO:
+      EmitMemoryInst(ctx, idx, inst);
+      return;
+
+    case IrOp::SET_COND:
+    case IrOp::BRANCH_COND:
+    case IrOp::EXIT_DIRECT:
+    case IrOp::EXIT_INDIRECT:
+    case IrOp::EXIT_TRAP:
+    case IrOp::CALL_HELPER:
+    case IrOp::FENCE:
+      EmitControlAndExitInst(ctx, inst, fold);
       return;
 
     case IrOp::COUNT:
