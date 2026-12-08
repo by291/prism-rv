@@ -68,11 +68,20 @@ bool ParseListenSpec(std::string_view spec, std::string& out_host, uint16_t& out
   return true;
 }
 
+// Configures a GDB TCP socket (both listening and accepted client fds) with
+// `FD_CLOEXEC` (so child processes never inherit debugger sockets) and
+// `O_NONBLOCK` (for zero-stall polling on the hart/event loop).
 bool SetNonBlocking(int fd) noexcept {
+  const int fd_flags = ::fcntl(fd, F_GETFD, 0);
+  if (fd_flags >= 0) {
+    (void)::fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC);
+  }
+
   const int flags = ::fcntl(fd, F_GETFL, 0);
   if (flags < 0) {
     return false;
   }
+
   return ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
 }
 

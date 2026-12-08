@@ -1,5 +1,5 @@
 // =============================================================================
-// machine/host_console.cpp — POSIX Raw Terminal, Event-Loop Stdin, & SIGWINCH
+// machine/host_console.cpp — POSIX Raw Terminal & Event-Loop Stdin / Signals
 // =============================================================================
 
 #include "machine/host_console.hpp"
@@ -7,11 +7,11 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <termios.h>
 #include <unistd.h>
 
 #include <cerrno>
-#include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -21,43 +21,10 @@
 namespace prism {
 namespace {
 
-// Process-global async-signal-safe state populated exclusively while a
-// `HostConsole::Session` has installed signal handlers.
-volatile std::sig_atomic_t g_os_sigint_received = 0;
-volatile std::sig_atomic_t g_winch_write_fd = -1;
-
-void HandleSigint(int /*signum*/) noexcept {
-  g_os_sigint_received = 1;
-}
-
-void HandleSigwinch(int /*signum*/) noexcept {
-  const int saved_errno = errno;
-  const int fd = static_cast<int>(g_winch_write_fd);
-  if (fd >= 0) {
-    const uint8_t token = 1U;
-    const ssize_t written = ::write(fd, &token, 1U);
-    (void)written;
-  }
-  errno = saved_errno;
-}
-
-bool ConfigureNonBlockingCloexec(int fd) noexcept {
-  const int flags = ::fcntl(fd, F_GETFL, 0);
-  if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
-    return false;
-  }
-
-  const int fd_flags = ::fcntl(fd, F_GETFD, 0);
-  if (fd_flags < 0 || ::fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC) != 0) {
-    return false;
-  }
-
-  return true;
-}
-
 void WriteStderrBestEffort(std::string_view text) noexcept {
   const char* ptr = text.data();
   size_t remaining = text.size();
+
   while (remaining > 0U) {
     const ssize_t n = ::write(STDERR_FILENO, ptr, remaining);
     if (n > 0) {
@@ -72,53 +39,51 @@ void WriteStderrBestEffort(std::string_view text) noexcept {
   }
 }
 
-void DrainPipeNonBlocking(int fd) noexcept {
-  if (fd < 0) {
-    return;
-  }
-
-  uint8_t scratch[64];
-  for (;;) {
-    const ssize_t n = ::read(fd, scratch, sizeof(scratch));
-    if (n > 0) {
-      continue;
-    }
-    if (n < 0 && errno == EINTR) {
-      continue;
-    }
-    return;
-  }
-}
-
 }  // namespace
+
+struct HostConsole::NonPollableDrainState {
+  IoEventLoop* loop = nullptr;
+  std::shared_ptr<std::atomic<bool>> active;
+  std::function<void(uint8_t)> on_rx_byte;
+  std::function<void()> on_exit_requested;
+  std::function<void()> on_eof_notify;
+};
 
 struct HostConsole::Session::Impl {
   HostConsole* owner = nullptr;
   int fd = STDIN_FILENO;
+  int orig_fl = -1;
+  bool restore_fl = false;
   struct termios orig_termios{};
-  struct sigaction prev_sigint{};
-  struct sigaction prev_sigwinch{};
-  int winch_pipe[2] = {-1, -1};
   bool tty_active = false;
-  bool sigint_installed = false;
-  bool sigwinch_installed = false;
 
   Impl(HostConsole& console, int stdin_fd, bool enable_stdin) : owner(&console), fd(stdin_fd) {
     owner->ResetRunState();
 
-    // Only alter terminal attributes and install signal handlers when stdin is
-    // a live interactive TTY so piped/headless runs remain untouched.
-    if (!enable_stdin || fd < 0 || ::isatty(fd) != 1) {
+    if (!enable_stdin || fd < 0) {
       return;
     }
 
-    if (::tcgetattr(fd, &orig_termios) != 0) {
+    // Snapshot original file status flags (`O_NONBLOCK`, etc.) for ANY valid
+    // stdin fd (TTY or pipe) because `uv_poll_init` enables `O_NONBLOCK` on
+    // watched descriptors. Restoring `orig_fl` in `~Impl()` ensures non-blocking
+    // mode never leaks back to the host shell or parent process.
+    const int fl = ::fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) {
+      orig_fl = fl;
+      restore_fl = true;
+    }
+
+    // Only alter terminal attributes when stdin is a live interactive TTY so
+    // piped/headless runs remain untouched.
+    if (::isatty(fd) != 1 || ::tcgetattr(fd, &orig_termios) != 0) {
       return;
     }
 
     // Disable canonical buffering, echo, XON/XOFF, and host signal generation
     // (`ISIG`) so `Ctrl+C`, `Ctrl+Z`, and `Ctrl+\` pass directly to guest jobs
-    // (matching QEMU `-nographic`), while `Ctrl-A x` exits cleanly.
+    // (matching QEMU `-nographic`), while `OPOST` stays intact for output
+    // formatting and `Ctrl-A x` exits cleanly.
     struct termios raw = orig_termios;
     raw.c_lflag &= ~static_cast<tcflag_t>(ICANON | ECHO | ISIG);
     raw.c_iflag &= ~static_cast<tcflag_t>(IXON);
@@ -130,67 +95,18 @@ struct HostConsole::Session::Impl {
 
     tty_active = true;
     owner->tty_active_.store(true, std::memory_order_release);
-
-    // Keep `SIGINT` handler installed so external `kill -INT` still exits cleanly.
-    struct sigaction sa{};
-    sa.sa_handler = &HandleSigint;
-    sigemptyset(&sa.sa_mask);
-    sa.sa_flags = 0;
-    if (::sigaction(SIGINT, &sa, &prev_sigint) == 0) {
-      sigint_installed = true;
-    }
-
-    // Install async-signal-safe `SIGWINCH` self-pipe for live terminal resizes.
-    if (::pipe(winch_pipe) == 0) {
-      if (ConfigureNonBlockingCloexec(winch_pipe[0]) &&
-          ConfigureNonBlockingCloexec(winch_pipe[1])) {
-        g_winch_write_fd = static_cast<std::sig_atomic_t>(winch_pipe[1]);
-        struct sigaction wsa{};
-        wsa.sa_handler = &HandleSigwinch;
-        sigemptyset(&wsa.sa_mask);
-        wsa.sa_flags = SA_RESTART;
-        if (::sigaction(SIGWINCH, &wsa, &prev_sigwinch) == 0) {
-          sigwinch_installed = true;
-          owner->winch_read_fd_.store(winch_pipe[0], std::memory_order_release);
-        } else {
-          g_winch_write_fd = -1;
-          ::close(winch_pipe[0]);
-          ::close(winch_pipe[1]);
-          winch_pipe[0] = -1;
-          winch_pipe[1] = -1;
-        }
-      } else {
-        ::close(winch_pipe[0]);
-        ::close(winch_pipe[1]);
-        winch_pipe[0] = -1;
-        winch_pipe[1] = -1;
-      }
-    }
   }
 
   ~Impl() {
-    if (sigwinch_installed) {
-      ::sigaction(SIGWINCH, &prev_sigwinch, nullptr);
-    }
-    g_winch_write_fd = -1;
-    if (owner != nullptr) {
-      owner->winch_read_fd_.store(-1, std::memory_order_release);
-    }
-    if (winch_pipe[0] >= 0) {
-      ::close(winch_pipe[0]);
-    }
-    if (winch_pipe[1] >= 0) {
-      ::close(winch_pipe[1]);
-    }
-
-    if (sigint_installed) {
-      ::sigaction(SIGINT, &prev_sigint, nullptr);
-    }
     if (tty_active) {
-      ::tcsetattr(fd, TCSANOW, &orig_termios);
+      (void)::tcsetattr(fd, TCSANOW, &orig_termios);
       if (owner != nullptr) {
         owner->tty_active_.store(false, std::memory_order_release);
       }
+    }
+
+    if (restore_fl) {
+      (void)::fcntl(fd, F_SETFL, orig_fl);
     }
   }
 };
@@ -251,62 +167,142 @@ void HostConsole::AttachToEventLoop(IoEventLoop& loop, std::function<void(uint8_
     return;
   }
 
-  attached_loop_ = &loop;
-  const WatchId id = loop.AddFd(
-      stdin_fd_, PollEvents::kRead,
-      [this, rx_cb = std::move(on_rx_byte), exit_cb = std::move(on_exit_requested),
-       eof_cb = std::move(on_eof_notify)](int /*fd*/, PollEvents revents) {
-        HandleStdinEvent(revents, rx_cb, exit_cb, eof_cb);
-      },
-      /*oneshot=*/false);
-  watch_id_.store(id, std::memory_order_release);
+  // Regular files are rejected by `epoll` on Linux and do not behave as
+  // readiness streams uniformly across OS pollers, so drain them via posted
+  // chunks rather than `AddFd`. Other non-pollable descriptors (e.g.,
+  // `/dev/null`) fall back to the same drain path when `AddFd` returns
+  // `kInvalidWatchId`.
+  struct stat st{};
+  const bool is_regular_file = (::fstat(stdin_fd_, &st) == 0 && S_ISREG(st.st_mode));
 
-  const int winch_fd = winch_read_fd_.load(std::memory_order_acquire);
-  if (winch_fd >= 0 && on_resize) {
-    const WatchId wid = loop.AddFd(
-        winch_fd, PollEvents::kRead,
-        [this, resize_cb = std::move(on_resize)](int fd, PollEvents /*revents*/) {
-          DrainPipeNonBlocking(fd);
+  auto attach_active = std::make_shared<std::atomic<bool>>(true);
+  const bool tty_active = TtyActive();
+
+  // Execute handle installation and state publication atomically on the loop
+  // thread so no `libuv` poll/signal callback can fire before `watch_id_`,
+  // `sigint_signal_id_`, `winch_signal_id_`, and `attached_loop_` are stored.
+  loop.RunOnLoopSync([&]() {
+    SignalId sigint_id = kInvalidSignalId;
+    SignalId winch_id = kInvalidSignalId;
+    WatchId fd_watch_id = kInvalidWatchId;
+
+    if (tty_active) {
+      sigint_id = loop.AddSignal(
+          SIGINT, [this, active = attach_active, eof_cb = on_eof_notify](int /*signum*/) {
+            if (!active->load(std::memory_order_acquire)) {
+              return;
+            }
+            sigint_received_.store(true, std::memory_order_release);
+            // Wake parked WFI harts promptly when external `SIGINT` arrives.
+            if (eof_cb) {
+              eof_cb();
+            }
+          });
+
+      if (on_resize) {
+        winch_id = loop.AddSignal(SIGWINCH, [this, active = attach_active,
+                                             resize_cb = std::move(on_resize)](int /*signum*/) {
+          if (!active->load(std::memory_order_acquire)) {
+            return;
+          }
           uint16_t cols = 0U;
           uint16_t rows = 0U;
           if (QueryTerminalSize(cols, rows)) {
             resize_cb(cols, rows);
           }
-        },
-        /*oneshot=*/false);
-    winch_watch_id_.store(wid, std::memory_order_release);
-  }
+        });
+      }
+    }
+
+    if (!is_regular_file) {
+      fd_watch_id = loop.AddFd(
+          stdin_fd_, PollEvents::kRead,
+          [this, active = attach_active, rx_cb = on_rx_byte, exit_cb = on_exit_requested,
+           eof_cb = on_eof_notify](int /*fd*/, PollEvents revents) {
+            if (!active->load(std::memory_order_acquire)) {
+              return;
+            }
+            HandleStdinEvent(revents, rx_cb, exit_cb, eof_cb);
+          },
+          /*oneshot=*/false);
+    }
+
+    {
+      std::lock_guard<std::mutex> lock(attach_mu_);
+      attached_loop_ = &loop;
+      watch_id_ = fd_watch_id;
+      sigint_signal_id_ = sigint_id;
+      winch_signal_id_ = winch_id;
+      attach_active_ = attach_active;
+      detached_ = false;
+      eof_notified_ = false;
+    }
+
+    if (is_regular_file || fd_watch_id == kInvalidWatchId) {
+      auto state = std::make_shared<NonPollableDrainState>();
+      state->loop = &loop;
+      state->active = std::move(attach_active);
+      state->on_rx_byte = std::move(on_rx_byte);
+      state->on_exit_requested = std::move(on_exit_requested);
+      state->on_eof_notify = std::move(on_eof_notify);
+      ScheduleNonPollableDrain(std::move(state));
+    }
+  });
 }
 
 void HostConsole::DetachFromEventLoop() {
-  IoEventLoop* loop = attached_loop_;
-  const WatchId id = watch_id_.exchange(kInvalidWatchId, std::memory_order_acq_rel);
-  const WatchId wid = winch_watch_id_.exchange(kInvalidWatchId, std::memory_order_acq_rel);
-  attached_loop_ = nullptr;
+  IoEventLoop* loop = nullptr;
+  WatchId fd_watch = kInvalidWatchId;
+  SignalId sigint_sig = kInvalidSignalId;
+  SignalId winch_sig = kInvalidSignalId;
+
+  {
+    std::lock_guard<std::mutex> lock(attach_mu_);
+    loop = std::exchange(attached_loop_, nullptr);
+    fd_watch = std::exchange(watch_id_, kInvalidWatchId);
+    sigint_sig = std::exchange(sigint_signal_id_, kInvalidSignalId);
+    winch_sig = std::exchange(winch_signal_id_, kInvalidSignalId);
+    if (attach_active_ != nullptr) {
+      attach_active_->store(false, std::memory_order_release);
+      attach_active_.reset();
+    }
+    detached_ = true;
+  }
 
   if (loop != nullptr) {
-    if (id != kInvalidWatchId) {
-      loop->RemoveFd(id);
+    if (fd_watch != kInvalidWatchId) {
+      loop->RemoveFd(fd_watch);
     }
-    if (wid != kInvalidWatchId) {
-      loop->RemoveFd(wid);
+    if (sigint_sig != kInvalidSignalId) {
+      (void)loop->RemoveSignal(sigint_sig);
     }
+    if (winch_sig != kInvalidSignalId) {
+      (void)loop->RemoveSignal(winch_sig);
+    }
+
+    // Always execute a final synchronous barrier on the loop thread even when
+    // `DetachSelfOnEof()` already removed `watch_id_` and `winch_signal_id_`.
+    // Because `IoEventLoop` runs callbacks and posted tasks on a single thread,
+    // returning from `RunOnLoopSync` guarantees any in-flight `DetachSelfOnEof()`,
+    // poll/signal callback, or posted drain step has completed before `this`
+    // can be destroyed. Any still-queued posted drain task sees `active == false`
+    // through its shared token without dereferencing `this`.
+    loop->RunOnLoopSync([]() {});
   }
 }
 
 bool HostConsole::SigintReceived() const noexcept {
-  return g_os_sigint_received != 0 || test_sigint_.load(std::memory_order_acquire);
+  return sigint_received_.load(std::memory_order_acquire);
 }
 
 void HostConsole::ResetRunState() noexcept {
-  g_os_sigint_received = 0;
-  test_sigint_.store(false, std::memory_order_release);
+  sigint_received_.store(false, std::memory_order_release);
   stdin_eof_.store(false, std::memory_order_release);
   ctrl_a_pending_ = false;
 }
 
 void HostConsole::TriggerInterruptForTest() noexcept {
-  test_sigint_.store(true, std::memory_order_release);
+  sigint_received_.store(true, std::memory_order_release);
 }
 
 bool HostConsole::ProcessInputBytes(std::span<const uint8_t> bytes, bool tty_active,
@@ -351,22 +347,94 @@ bool HostConsole::ProcessInputBytes(std::span<const uint8_t> bytes, bool tty_act
 }
 
 void HostConsole::DetachSelfOnEof(const std::function<void()>& on_eof_notify) {
-  stdin_eof_.store(true, std::memory_order_release);
+  IoEventLoop* loop = nullptr;
+  WatchId fd_watch = kInvalidWatchId;
+  SignalId winch_sig = kInvalidSignalId;
 
-  IoEventLoop* loop = attached_loop_;
-  const WatchId id = watch_id_.exchange(kInvalidWatchId, std::memory_order_acq_rel);
-  const WatchId wid = winch_watch_id_.exchange(kInvalidWatchId, std::memory_order_acq_rel);
-  if (loop != nullptr) {
-    if (id != kInvalidWatchId) {
-      loop->RemoveFd(id);
+  {
+    std::lock_guard<std::mutex> lock(attach_mu_);
+    if (detached_ || eof_notified_) {
+      return;
     }
-    if (wid != kInvalidWatchId) {
-      loop->RemoveFd(wid);
+
+    eof_notified_ = true;
+    stdin_eof_.store(true, std::memory_order_release);
+
+    // Steal only the stdin watch and `SIGWINCH` watch while leaving
+    // `sigint_signal_id_` and `attached_loop_` intact until
+    // `DetachFromEventLoop()` so external `SIGINT` remains active and
+    // `DetachFromEventLoop()` always performs its synchronous teardown barrier.
+    loop = attached_loop_;
+    fd_watch = std::exchange(watch_id_, kInvalidWatchId);
+    winch_sig = std::exchange(winch_signal_id_, kInvalidSignalId);
+  }
+
+  if (loop != nullptr) {
+    if (fd_watch != kInvalidWatchId) {
+      loop->RemoveFd(fd_watch);
+    }
+    if (winch_sig != kInvalidSignalId) {
+      (void)loop->RemoveSignal(winch_sig);
     }
   }
 
   if (on_eof_notify) {
     on_eof_notify();
+  }
+}
+
+void HostConsole::ScheduleNonPollableDrain(std::shared_ptr<NonPollableDrainState> state) {
+  IoEventLoop* loop = state->loop;
+  loop->Post([this, state = std::move(state)]() mutable {
+    // Guard against stale queued tasks after `DetachFromEventLoop()` /
+    // `~HostConsole()` strictly BEFORE touching `this`.
+    if (!state->active->load(std::memory_order_acquire)) {
+      return;
+    }
+
+    DrainNonPollableStep(std::move(state));
+  });
+}
+
+void HostConsole::DrainNonPollableStep(std::shared_ptr<NonPollableDrainState> state) {
+  {
+    std::lock_guard<std::mutex> lock(attach_mu_);
+    if (detached_) {
+      return;
+    }
+  }
+
+  uint8_t buf[64];
+  const ssize_t n = ::read(stdin_fd_, buf, sizeof(buf));
+  if (n == 0) {
+    DetachSelfOnEof(state->on_eof_notify);
+    return;
+  }
+
+  if (n < 0) {
+    if (errno == EINTR) {
+      if (state->active->load(std::memory_order_acquire)) {
+        ScheduleNonPollableDrain(std::move(state));
+      }
+      return;
+    }
+    DetachSelfOnEof(state->on_eof_notify);
+    return;
+  }
+
+  if (ProcessInputBytes(std::span<const uint8_t>(buf, static_cast<size_t>(n)), TtyActive(),
+                        state->on_rx_byte)) {
+    if (state->on_exit_requested) {
+      state->on_exit_requested();
+    }
+    DetachSelfOnEof(state->on_eof_notify);
+    return;
+  }
+
+  // Yield back to `IoEventLoop` between 64-byte chunks so timers, signals, and
+  // `DetachFromEventLoop()` stay responsive even for large redirected inputs.
+  if (state->active->load(std::memory_order_acquire)) {
+    ScheduleNonPollableDrain(std::move(state));
   }
 }
 

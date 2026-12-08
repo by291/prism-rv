@@ -4,6 +4,9 @@
 
 #include <gtest/gtest.h>
 
+#include <fcntl.h>
+#include <sys/ioctl.h>
+#include <termios.h>
 #include <unistd.h>
 
 #include <array>
@@ -16,6 +19,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -146,6 +150,344 @@ TEST(MachineComponentsTest, HostConsoleEventLoopAttachmentAndEofHandling) {
   EXPECT_FALSE(loop.HasActiveFdWatches());
 
   console.DetachFromEventLoop();
+}
+
+TEST(HostConsoleTest, RegularFileAndDevNullStdinDrainToEofCleanly) {
+  auto loop_res = prism::IoEventLoop::Create();
+  ASSERT_TRUE(loop_res.IsOk()) << loop_res.GetStatus().Message();
+  prism::IoEventLoop& loop = *loop_res.Value();
+  ASSERT_TRUE(loop.Start().IsOk());
+
+  // 1. Regular file exceeding one 64-byte read chunk drains completely via
+  //    posted steps and triggers EOF cleanly on both macOS and Linux.
+  std::string file_tmpl = (std::filesystem::temp_directory_path() / "prism_hc_reg_XXXXXX").string();
+  const int reg_fd = ::mkstemp(file_tmpl.data());
+  ASSERT_GE(reg_fd, 0);
+
+  struct FileGuard {
+    int fd;
+    std::string path;
+    ~FileGuard() {
+      if (fd >= 0) {
+        ::close(fd);
+      }
+      std::error_code ec;
+      std::filesystem::remove(path, ec);
+    }
+  } reg_guard{reg_fd, file_tmpl};
+
+  const std::string payload = "hi\n" + std::string(140U, 'Z') + "end\n";
+  ASSERT_EQ(::write(reg_fd, payload.data(), payload.size()), static_cast<ssize_t>(payload.size()));
+  ASSERT_EQ(::lseek(reg_fd, 0, SEEK_SET), 0);
+
+  {
+    HostConsole console(/*enable_stdin=*/true, reg_fd);
+    auto session = console.BeginSession();
+    EXPECT_FALSE(session.TtyActive());
+
+    std::mutex rx_mu;
+    std::string received;
+    std::atomic<bool> eof_notified{false};
+
+    console.AttachToEventLoop(
+        loop,
+        [&](uint8_t b) {
+          std::lock_guard<std::mutex> lock(rx_mu);
+          received.push_back(static_cast<char>(b));
+        },
+        []() {}, [&]() { eof_notified.store(true, std::memory_order_release); });
+
+    EXPECT_TRUE(
+        prism::test::WaitUntil([&]() { return eof_notified.load(std::memory_order_acquire); }));
+    EXPECT_FALSE(console.CanPollStdin());
+
+    {
+      std::lock_guard<std::mutex> lock(rx_mu);
+      EXPECT_EQ(received, payload);
+    }
+
+    console.DetachFromEventLoop();
+  }
+
+  // 2. `/dev/null` is rejected by `kqueue`/`epoll` (`uv_poll_init` fails); the
+  //    fallback drain helper observes immediate EOF cleanly without hanging.
+  const int null_fd = ::open("/dev/null", O_RDONLY);
+  ASSERT_GE(null_fd, 0);
+
+  struct FdGuard {
+    int fd;
+    ~FdGuard() {
+      if (fd >= 0) {
+        ::close(fd);
+      }
+    }
+  } null_guard{null_fd};
+
+  {
+    HostConsole console(/*enable_stdin=*/true, null_fd);
+    auto session = console.BeginSession();
+    EXPECT_FALSE(session.TtyActive());
+
+    std::atomic<int> rx_count{0};
+    std::atomic<bool> eof_notified{false};
+
+    console.AttachToEventLoop(
+        loop, [&](uint8_t) { rx_count.fetch_add(1, std::memory_order_relaxed); }, []() {},
+        [&]() { eof_notified.store(true, std::memory_order_release); });
+
+    EXPECT_TRUE(
+        prism::test::WaitUntil([&]() { return eof_notified.load(std::memory_order_acquire); }));
+    EXPECT_FALSE(console.CanPollStdin());
+    EXPECT_EQ(rx_count.load(std::memory_order_acquire), 0);
+
+    console.DetachFromEventLoop();
+  }
+
+  loop.Stop();
+}
+
+TEST(HostConsoleTest, SessionRestoresOriginalStdinStatusFlags) {
+  int stdin_pipe[2] = {-1, -1};
+  ASSERT_EQ(::pipe(stdin_pipe), 0);
+
+  struct PipeGuard {
+    int fds[2];
+    ~PipeGuard() {
+      for (int fd : fds) {
+        if (fd >= 0) {
+          ::close(fd);
+        }
+      }
+    }
+  } guard{{stdin_pipe[0], stdin_pipe[1]}};
+
+  const int initial_flags = ::fcntl(stdin_pipe[0], F_GETFL, 0);
+  ASSERT_GE(initial_flags, 0);
+  ASSERT_EQ(initial_flags & O_NONBLOCK, 0);
+
+  auto loop_res = prism::IoEventLoop::Create();
+  ASSERT_TRUE(loop_res.IsOk()) << loop_res.GetStatus().Message();
+  prism::IoEventLoop& loop = *loop_res.Value();
+
+  HostConsole console(/*enable_stdin=*/true, stdin_pipe[0]);
+  {
+    auto session = console.BeginSession();
+    console.AttachToEventLoop(loop, [](uint8_t) {}, []() {}, []() {});
+
+    // `uv_poll_init` inside `IoEventLoop::AddFd` flips `O_NONBLOCK` on the fd.
+    const int attached_flags = ::fcntl(stdin_pipe[0], F_GETFL, 0);
+    ASSERT_GE(attached_flags, 0);
+    EXPECT_NE(attached_flags & O_NONBLOCK, 0);
+
+    console.DetachFromEventLoop();
+  }
+
+  // Exiting `HostConsole::Session` must restore the original status flags so
+  // `O_NONBLOCK` never leaks back to the host shell or parent process.
+  const int restored_flags = ::fcntl(stdin_pipe[0], F_GETFL, 0);
+  ASSERT_GE(restored_flags, 0);
+  EXPECT_EQ(restored_flags & O_NONBLOCK, 0);
+}
+
+TEST(HostConsoleTest, ConcurrentDetachAndEofAreRaceFree) {
+  auto loop_res = prism::IoEventLoop::Create();
+  ASSERT_TRUE(loop_res.IsOk()) << loop_res.GetStatus().Message();
+  prism::IoEventLoop& loop = *loop_res.Value();
+  ASSERT_TRUE(loop.Start().IsOk());
+
+  // 1. Race pipe EOF on the I/O thread against `DetachFromEventLoop()` and
+  //    immediate `HostConsole` destruction while `loop` keeps running.
+  for (int iter = 0; iter < 30; ++iter) {
+    int pipe_fds[2] = {-1, -1};
+    ASSERT_EQ(::pipe(pipe_fds), 0);
+
+    std::atomic<int> rx_count{0};
+    std::atomic<int> eof_count{0};
+    auto console = std::make_unique<HostConsole>(/*enable_stdin=*/true, pipe_fds[0]);
+    auto session = console->BeginSession();
+
+    console->AttachToEventLoop(
+        loop, [&](uint8_t) { rx_count.fetch_add(1, std::memory_order_relaxed); }, []() {},
+        [&]() { eof_count.fetch_add(1, std::memory_order_relaxed); });
+
+    std::atomic<bool> go{false};
+    std::thread eof_thread([&]() {
+      while (!go.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      if ((iter % 2) == 0) {
+        const char ch = 'a';
+        const ssize_t n = ::write(pipe_fds[1], &ch, 1);
+        (void)n;
+      }
+      ::close(pipe_fds[1]);
+      pipe_fds[1] = -1;
+    });
+
+    std::thread detach_thread([&]() {
+      while (!go.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      console->DetachFromEventLoop();
+    });
+
+    go.store(true, std::memory_order_release);
+    eof_thread.join();
+    detach_thread.join();
+
+    // Destroy `HostConsole` immediately while the background loop is still
+    // running to catch any missing teardown barrier under ASan/TSan.
+    {
+      auto release_session = std::move(session);
+    }
+    console.reset();
+    ::close(pipe_fds[0]);
+  }
+
+  // 2. Also race posted regular-file chunk draining against `DetachFromEventLoop()`
+  //    and immediate `HostConsole` destruction.
+  std::string file_tmpl =
+      (std::filesystem::temp_directory_path() / "prism_hc_race_XXXXXX").string();
+  const int reg_fd = ::mkstemp(file_tmpl.data());
+  ASSERT_GE(reg_fd, 0);
+
+  struct FileGuard {
+    int fd;
+    std::string path;
+    ~FileGuard() {
+      if (fd >= 0) {
+        ::close(fd);
+      }
+      std::error_code ec;
+      std::filesystem::remove(path, ec);
+    }
+  } reg_guard{reg_fd, file_tmpl};
+
+  const std::string bulk(4096U, 'R');
+  ASSERT_EQ(::write(reg_fd, bulk.data(), bulk.size()), static_cast<ssize_t>(bulk.size()));
+
+  for (int iter = 0; iter < 10; ++iter) {
+    ASSERT_EQ(::lseek(reg_fd, 0, SEEK_SET), 0);
+
+    std::atomic<int> rx_count{0};
+    auto console = std::make_unique<HostConsole>(/*enable_stdin=*/true, reg_fd);
+    console->AttachToEventLoop(
+        loop, [&](uint8_t) { rx_count.fetch_add(1, std::memory_order_relaxed); }, []() {}, []() {});
+    console->DetachFromEventLoop();
+    console.reset();
+  }
+
+  // Synchronize with the loop thread so any cancelled posted chunks have drained
+  // harmlessly without touching the destroyed `HostConsole` instances.
+  loop.RunOnLoopSync([]() {});
+  loop.Stop();
+}
+
+TEST(HostConsoleTest, TtySessionSignalsAndRawModeLifecycle) {
+  int master_fd = ::posix_openpt(O_RDWR | O_NOCTTY);
+  if (master_fd < 0) {
+    GTEST_SKIP() << "PTY allocation unavailable in current environment";
+  }
+
+  int slave_fd = -1;
+  struct PtyGuard {
+    int& master;
+    int& slave;
+    ~PtyGuard() {
+      if (slave >= 0) {
+        ::close(slave);
+      }
+      if (master >= 0) {
+        ::close(master);
+      }
+    }
+  } pty_guard{master_fd, slave_fd};
+
+  if (::grantpt(master_fd) != 0 || ::unlockpt(master_fd) != 0) {
+    GTEST_SKIP() << "PTY grantpt/unlockpt unavailable in current environment";
+  }
+  const char* slave_name = ::ptsname(master_fd);
+  if (slave_name == nullptr) {
+    GTEST_SKIP() << "PTY ptsname unavailable in current environment";
+  }
+  slave_fd = ::open(slave_name, O_RDWR | O_NOCTTY);
+  if (slave_fd < 0 || ::isatty(slave_fd) != 1) {
+    GTEST_SKIP() << "PTY slave open unavailable in current environment";
+  }
+
+  struct winsize ws{};
+  ws.ws_col = 132U;
+  ws.ws_row = 43U;
+  ASSERT_EQ(::ioctl(master_fd, TIOCSWINSZ, &ws), 0);
+
+  struct termios orig_termios{};
+  ASSERT_EQ(::tcgetattr(slave_fd, &orig_termios), 0);
+  const int orig_fl = ::fcntl(slave_fd, F_GETFL, 0);
+  ASSERT_GE(orig_fl, 0);
+
+  auto loop_res = prism::IoEventLoop::Create();
+  ASSERT_TRUE(loop_res.IsOk()) << loop_res.GetStatus().Message();
+  prism::IoEventLoop& loop = *loop_res.Value();
+  ASSERT_TRUE(loop.Start().IsOk());
+
+  HostConsole console(/*enable_stdin=*/true, slave_fd);
+  {
+    auto session = console.BeginSession();
+    ASSERT_TRUE(session.TtyActive());
+    EXPECT_TRUE(console.TtyActive());
+
+    // Raw mode clears `ICANON | ECHO | ISIG` and `IXON` while preserving `OPOST`.
+    struct termios raw_termios{};
+    ASSERT_EQ(::tcgetattr(slave_fd, &raw_termios), 0);
+    EXPECT_EQ(raw_termios.c_lflag & static_cast<tcflag_t>(ICANON | ECHO | ISIG), 0U);
+    EXPECT_EQ(raw_termios.c_iflag & static_cast<tcflag_t>(IXON), 0U);
+    EXPECT_EQ(raw_termios.c_oflag & static_cast<tcflag_t>(OPOST),
+              orig_termios.c_oflag & static_cast<tcflag_t>(OPOST));
+
+    std::atomic<uint16_t> resized_cols{0U};
+    std::atomic<uint16_t> resized_rows{0U};
+    std::atomic<bool> exit_requested{false};
+    std::atomic<int> wake_count{0};
+
+    console.AttachToEventLoop(
+        loop, [](uint8_t) {}, [&]() { exit_requested.store(true, std::memory_order_release); },
+        [&]() { wake_count.fetch_add(1, std::memory_order_acq_rel); },
+        [&](uint16_t cols, uint16_t rows) {
+          resized_cols.store(cols, std::memory_order_release);
+          resized_rows.store(rows, std::memory_order_release);
+        });
+
+    // 1. `SIGWINCH` routes through `IoEventLoop::AddSignal` to `on_resize`.
+    ASSERT_EQ(::raise(SIGWINCH), 0);
+    EXPECT_TRUE(prism::test::WaitUntil(
+        [&]() { return resized_cols.load(std::memory_order_acquire) == 132U; }));
+    EXPECT_EQ(resized_rows.load(std::memory_order_acquire), 43U);
+
+    // 2. `SIGINT` sets per-instance `SigintReceived()` and wakes via `on_eof_notify`.
+    EXPECT_FALSE(console.SigintReceived());
+    ASSERT_EQ(::raise(SIGINT), 0);
+    EXPECT_TRUE(prism::test::WaitUntil([&]() {
+      return console.SigintReceived() && wake_count.load(std::memory_order_acquire) >= 1;
+    }));
+
+    // 3. `Ctrl-A x` on the interactive TTY invokes `on_exit_requested`.
+    const std::array<uint8_t, 2> ctrl_a_x{0x01U, 'x'};
+    ASSERT_EQ(::write(master_fd, ctrl_a_x.data(), ctrl_a_x.size()), 2);
+    EXPECT_TRUE(
+        prism::test::WaitUntil([&]() { return exit_requested.load(std::memory_order_acquire); }));
+
+    console.DetachFromEventLoop();
+  }
+
+  // Session destruction restores original `termios` and `F_GETFL` flags.
+  EXPECT_FALSE(console.TtyActive());
+  struct termios restored_termios{};
+  ASSERT_EQ(::tcgetattr(slave_fd, &restored_termios), 0);
+  EXPECT_EQ(restored_termios.c_lflag, orig_termios.c_lflag);
+  EXPECT_EQ(restored_termios.c_iflag, orig_termios.c_iflag);
+  EXPECT_EQ(::fcntl(slave_fd, F_GETFL, 0) & O_NONBLOCK, orig_fl & O_NONBLOCK);
+
+  loop.Stop();
 }
 
 TEST(MachineComponentsTest, VirtBoardRegistersVirtMapDevicesAndSyncsIrqLines) {

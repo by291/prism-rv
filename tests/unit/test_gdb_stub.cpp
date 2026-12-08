@@ -3,6 +3,7 @@
 // =============================================================================
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -572,6 +573,53 @@ TEST(GdbStubTest, TcpLoopbackHandlesNoAckCtrlCAndReconnect) {
       stub->ServeUntilResume(prism::GdbStopReason::TRAP, 0U, 0, []() { return false; }).action;
   EXPECT_EQ(a2, prism::GdbAction::KILL);
   ::close(c2);
+}
+
+TEST(GdbStubTest, SocketsHaveCloseOnExecAndNonBlockingSet) {
+  const auto isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc").Value();
+  MockGdbTarget target(isa);
+  auto stub_res = prism::GdbStub::Create("127.0.0.1:0", target);
+  if (!stub_res.IsOk()) {
+    GTEST_SKIP() << "Loopback socket bind unavailable in current environment: "
+                 << stub_res.GetStatus().Message();
+  }
+  auto stub = std::move(stub_res).Value();
+
+  // 1. Listening socket must carry both `FD_CLOEXEC` and `O_NONBLOCK`.
+  const int listen_fd = stub->PollFd();
+  ASSERT_GE(listen_fd, 0);
+  const int listen_fd_flags = ::fcntl(listen_fd, F_GETFD, 0);
+  ASSERT_GE(listen_fd_flags, 0);
+  EXPECT_NE(listen_fd_flags & FD_CLOEXEC, 0);
+  const int listen_fl_flags = ::fcntl(listen_fd, F_GETFL, 0);
+  ASSERT_GE(listen_fl_flags, 0);
+  EXPECT_NE(listen_fl_flags & O_NONBLOCK, 0);
+
+  // 2. Accepted client socket must also carry both `FD_CLOEXEC` and `O_NONBLOCK`.
+  const int client = ::socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_GE(client, 0);
+  struct sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(stub->BoundPort());
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  ASSERT_EQ(::connect(client, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)), 0);
+
+  ASSERT_TRUE(prism::test::WaitUntil([&]() {
+    (void)stub->PollRunning();
+    return stub->HasClient();
+  }));
+
+  const int accepted_fd = stub->PollFd();
+  ASSERT_GE(accepted_fd, 0);
+  ASSERT_NE(accepted_fd, listen_fd);
+  const int accepted_fd_flags = ::fcntl(accepted_fd, F_GETFD, 0);
+  ASSERT_GE(accepted_fd_flags, 0);
+  EXPECT_NE(accepted_fd_flags & FD_CLOEXEC, 0);
+  const int accepted_fl_flags = ::fcntl(accepted_fd, F_GETFL, 0);
+  ASSERT_GE(accepted_fl_flags, 0);
+  EXPECT_NE(accepted_fl_flags & O_NONBLOCK, 0);
+
+  ::close(client);
 }
 
 TEST(GdbStubTest, PipelinedContinueAndCtrlCAndAckModeBadChecksumNack) {
