@@ -6,7 +6,6 @@
 
 #include <charconv>
 #include <cstdint>
-#include <fstream>
 #include <string>
 #include <string_view>
 
@@ -28,18 +27,6 @@ bool ParsePort(std::string_view text, uint16_t& out_port) noexcept {
 
   out_port = static_cast<uint16_t>(value);
   return true;
-}
-
-std::string_view TrimAsciiWhitespace(std::string_view s) noexcept {
-  while (!s.empty() &&
-         (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n')) {
-    s.remove_prefix(1U);
-  }
-  while (!s.empty() &&
-         (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) {
-    s.remove_suffix(1U);
-  }
-  return s;
 }
 
 }  // namespace
@@ -191,48 +178,6 @@ Status ParseNetOption(std::string_view spec, bool& enable_user_net_out,
   }
 
   return Status::Ok();
-}
-
-uint32_t ResolveHostDnsServer(const char* resolv_conf_path) {
-  constexpr uint32_t kFallbackDns = MakeIpv4(1, 1, 1, 1);
-  if (resolv_conf_path == nullptr) {
-    return kFallbackDns;
-  }
-
-  std::ifstream in(resolv_conf_path);
-  if (!in.is_open()) {
-    return kFallbackDns;
-  }
-
-  std::string line;
-  while (std::getline(in, line)) {
-    std::string_view sv = TrimAsciiWhitespace(line);
-    if (sv.empty() || sv.front() == '#' || sv.front() == ';') {
-      continue;
-    }
-
-    constexpr std::string_view kPrefix = "nameserver";
-    if (!sv.starts_with(kPrefix)) {
-      continue;
-    }
-    sv.remove_prefix(kPrefix.size());
-    if (sv.empty() || (sv.front() != ' ' && sv.front() != '\t')) {
-      continue;
-    }
-
-    sv = TrimAsciiWhitespace(sv);
-    const size_t end = sv.find_first_of(" \t#;");
-    if (end != std::string_view::npos) {
-      sv = sv.substr(0U, end);
-    }
-
-    uint32_t ip = 0U;
-    if (ParseIpv4(sv, ip) && ip != 0U) {
-      return ip;
-    }
-  }
-
-  return kFallbackDns;
 }
 
 }  // namespace prism

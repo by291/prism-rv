@@ -319,11 +319,9 @@ target_link_libraries(prism_io
     prism_warnings
 )
 
-# Rootless cross-platform user-mode IPv4 NAT, DHCP, DNS, and TCP `hostfwd` (`lwIP` `NO_SYS=1`).
+# Rootless cross-platform user-mode IPv4 NAT, DHCP, DNS, and TCP `hostfwd` (`libslirp`).
 add_library(prism_net STATIC
-  src/net/dhcp_server.cpp
   src/net/net_config.cpp
-  src/net/udp_nat.cpp
   src/net/user_net_backend.cpp
 )
 target_link_libraries(prism_net
@@ -332,7 +330,7 @@ target_link_libraries(prism_net
     prism_devices
     prism_io
   PRIVATE
-    lwip::lwip
+    PkgConfig::SLIRP
     prism_warnings
 )
 

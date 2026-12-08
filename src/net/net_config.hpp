@@ -57,12 +57,6 @@ struct UserNetConfig {
   uint32_t dns_ip = MakeIpv4(10, 0, 2, 3);
   uint32_t netmask = MakeIpv4(255, 255, 255, 0);
 
-  // Optional upstream DNS override (primarily for deterministic offline tests).
-  // When `dns_upstream_ip == 0`, `UserNetBackend` resolves the first IPv4
-  // `nameserver` from `/etc/resolv.conf` (falling back to `1.1.1.1:53`).
-  uint32_t dns_upstream_ip = 0U;
-  uint16_t dns_upstream_port = 53U;
-
   std::vector<HostFwdRule> hostfwd_rules;
 };
 
@@ -74,9 +68,5 @@ Result<HostFwdRule> ParseHostFwdRule(std::string_view spec);
 // Appends any inline `hostfwd=` rules onto `hostfwds_out`.
 Status ParseNetOption(std::string_view spec, bool& enable_user_net_out,
                       std::vector<HostFwdRule>& hostfwds_out);
-
-// Reads the first valid non-zero IPv4 `nameserver` entry from `resolv_conf_path`,
-// falling back to `1.1.1.1` if unavailable.
-uint32_t ResolveHostDnsServer(const char* resolv_conf_path = "/etc/resolv.conf");
 
 }  // namespace prism

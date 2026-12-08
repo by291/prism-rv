@@ -1,39 +1,51 @@
 #pragma once
 
 // =============================================================================
-// net/user_net_backend.hpp — Rootless lwIP User-Mode IPv4 NAT & TCP HostFwd
+// net/user_net_backend.hpp — Rootless `libslirp` User-Mode IPv4 NAT & HostFwd
 // =============================================================================
 //
-// Implements `NetBackend` for `VirtioNetBackend` using `lwIP 2.2.1` (`NO_SYS=1`)
-// paired with C++20 L2/ARP, DHCPv4, ICMP Echo, UDP NAT (virtual DNS), and
-// POSIX non-blocking host TCP socket bridging:
-//   - Virtual `10.0.2.0/24` subnet:
-//       * Guest IP:   `10.0.2.15/24` (assigned via `DhcpServer`)
-//       * Gateway IP: `10.0.2.2`     (routes guest TCP/UDP to host `127.0.0.1`)
-//       * DNS IP:     `10.0.2.3:53`  (forwards UDP DNS to `/etc/resolv.conf`)
-//   - Outbound TCP NAT: guest connects to arbitrary external `IP:port` (or
-//     `10.0.2.2:port` -> `127.0.0.1:port`) via `lwIP`'s transparent-proxy
-//     wildcard listener + non-blocking host `SOCK_STREAM` proxy.
+// Implements `NetBackend` for `VirtioNetBackend` on top of `libslirp 4.9.6`
+// (`SlirpConfig` v6) integrated onto `IoEventLoop` in purely event-driven mode:
+//   - Virtual `10.0.2.0/24` subnet (configurable via `UserNetConfig`):
+//       * Guest IP:   `10.0.2.15/24` (assigned via `libslirp`'s built-in DHCPv4)
+//       * Gateway IP: `10.0.2.2`     (aliases host loopback `127.0.0.1`)
+//       * DNS IP:     `10.0.2.3:53`  (forwards DNS to the host resolver)
+//   - Event-driven `IoEventLoop` integration:
+//       * Reconciles `slirp_pollfds_fill_socket()` / `slirp_pollfds_poll()`
+//         onto `IoEventLoop::AddFd` / `UpdateFd` / `RemoveFd` and arms a
+//         one-shot timer only when `timeout_ms != UINT32_MAX` (zero idle
+//         polling wakeups).
+//       * Unregisters closed sockets from `IoEventLoop` synchronously inside
+//         `unregister_poll_socket` before `libslirp` calls `::close(fd)`.
 //   - Inbound TCP `hostfwd`: eagerly binds configured host TCP listeners in
-//     `Create()` (preserving bound ephemeral ports across warm reboots) and
-//     actively opens lwIP TCP connections (`tcp_connect`) to the guest on accept.
+//     `Create()`, records OS-assigned ephemeral ports (`host_port == 0`), and
+//     re-binds the exact same host ports across warm reboot `Reset()`.
 //
 // CONCURRENCY & LIFETIME INVARIANTS:
-// 1. 100% of `lwIP` calls, timers, and host socket I/O execute exclusively on
-//    the single `IoEventLoop` thread (or synchronously when `IoEventLoop` is
-//    stopped). `SendFrame()` from CPU hart threads only pushes onto `tx_mu_`
-//    and posts a drain task via `IoEventLoop::Post()`.
-// 2. `Reset()` tears down all active guest TCP/UDP NAT flows and pending TX
-//    frames while keeping eagerly bound `hostfwd` listening sockets open. It
-//    MUST ONLY be called while `IoEventLoop` is stopped (during warm reboot).
-// 3. Because `lwIP` owns process-global state (`netif_list`, `tcp_active_pcbs`),
-//    at most one `UserNetBackend` instance may exist per process at a time.
+// 1. 100% of `libslirp` calls, socket readiness dispatches, and timers execute
+//    exclusively on the single `IoEventLoop` thread (or synchronously when
+//    `IoEventLoop` is stopped). Multiple concurrent `UserNetBackend` instances
+//    coexist cleanly with zero process-global state.
+// 2. `SendFrame()` from CPU hart threads is strictly non-blocking: it checks
+//    `accepting_tx_` under `tx_mu_`, enforces `kMaxPendingTxFrames`, and posts
+//    a token-guarded drain task via `IoEventLoop::Post()`. Lock order is always
+//    `VirtioMmioDevice::mu_` -> `tx_mu_` -> `IoEventLoop::task_mu_`, never
+//    reversed.
+// 3. `DetachFromEventLoop()` flips `accepting_tx_ = false` and invalidates the
+//    attachment-scoped `attach_active_` token under `tx_mu_`, then runs a
+//    synchronous `RunOnLoopSync` teardown barrier that removes every fd watch
+//    and timer on the I/O thread before returning (and strictly before
+//    `slirp_cleanup()` or `~UserNetBackend()` can close sockets or free `this`).
+// 4. `Reset()` tears down and recreates the `libslirp` instance while pinning
+//    previously bound `hostfwd` ports. Caller guarantees `IoEventLoop` is
+//    stopped during warm reboot.
 //
-// HEADER HYGIENE: keeps all `<lwip/*.h>` and POSIX socket headers strictly
-// private to `user_net_backend.cpp`.
+// HEADER HYGIENE: keeps `<libslirp.h>`, `<glib.h>`, and all POSIX socket
+// headers strictly private to `src/net/user_net_backend.cpp`.
 // =============================================================================
 
-#include <array>
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -43,21 +55,18 @@
 #include "core/status.hpp"
 #include "devices/net_backend.hpp"
 #include "io/io_event_loop.hpp"
-#include "net/dhcp_server.hpp"
 #include "net/net_config.hpp"
-#include "net/udp_nat.hpp"
 
 namespace prism {
 
-// Rootless cross-platform `lwIP`-backed `NetBackend` with NAT and TCP `hostfwd`.
+// Rootless cross-platform `libslirp`-backed `NetBackend` with NAT and TCP `hostfwd`.
 class UserNetBackend final : public NetBackend {
  public:
-  static constexpr size_t kMaxTcpConns = 256U;
   static constexpr size_t kMaxPendingTxFrames = 256U;
 
-  // Creates a `UserNetBackend`, initializes `lwIP`, and eagerly binds all
-  // configured `hostfwd` listening sockets (returning an error immediately on
-  // invalid config, port conflicts, or a second concurrent instance).
+  // Validates `cfg`, initializes a `libslirp` v6 stack, and eagerly binds all
+  // configured TCP `hostfwd` listening sockets (returning an error immediately
+  // on invalid subnet/rule configuration or bind conflicts).
   static Result<std::unique_ptr<UserNetBackend>> Create(const UserNetConfig& cfg);
 
   ~UserNetBackend() override;
@@ -65,15 +74,15 @@ class UserNetBackend final : public NetBackend {
   UserNetBackend(const UserNetBackend&) = delete;
   UserNetBackend& operator=(const UserNetBackend&) = delete;
 
-  // Attaches `hostfwd` listeners, UDP NAT, and the 50 ms `lwIP` timer to `io_loop`.
+  // Attaches `libslirp` sockets and timers onto `io_loop` and enables guest TX.
   void AttachToEventLoop(IoEventLoop& io_loop);
 
-  // Detaches all watches and timers from `io_loop` (keeping bound `hostfwd`
-  // listening sockets open for seamless re-attach after warm reboot).
+  // Synchronously detaches all `libslirp` watches and timers from the attached
+  // `IoEventLoop` and invalidates any still-queued posted drain/notify tasks.
   void DetachFromEventLoop();
 
   // Returns the actual bound host TCP ports for each configured `hostfwd` rule
-  // in configuration order (useful when `host_port == 0` requests ephemeral ports).
+  // in configuration order (resolving OS-assigned ports when `host_port == 0`).
   std::vector<uint16_t> BoundHostFwdPorts() const;
 
   void SetRxCallback(RxFrameCallback cb) override;
@@ -81,53 +90,27 @@ class UserNetBackend final : public NetBackend {
   void Reset() override;
 
  private:
-  struct LwipCallbacks;
-  struct LwipState;
-  struct HostFwdListener;
-  struct TcpProxyConn;
+  struct Impl;
 
-  explicit UserNetBackend(const UserNetConfig& cfg);
+  UserNetBackend(const UserNetConfig& cfg, std::unique_ptr<Impl> impl);
 
-  Status BindHostFwdListeners();
   void DrainPendingTxFrames();
-  void ProcessGuestFrame(std::span<const uint8_t> frame);
-  void HandleArpFrame(std::span<const uint8_t> arp_payload, const std::array<uint8_t, 6>& src_mac);
-  void HandleIpv4Frame(std::span<const uint8_t> ip_bytes, const std::array<uint8_t, 6>& src_mac);
-  void HandleIcmpEcho(std::span<const uint8_t> ip_bytes, size_t ihl, uint32_t src_ip,
-                      uint32_t dst_ip, const std::array<uint8_t, 6>& src_mac);
   void EmitRxFrame(std::span<const uint8_t> frame);
 
-  // TCP proxy helpers (called strictly on the `IoEventLoop` thread).
-  void OnHostFwdAccept(size_t listener_idx);
-  void OnHostTcpEvent(uint64_t conn_id, PollEvents revents);
-  void UpdateHostWatch(TcpProxyConn& conn);
-  bool PumpGuestToHost(TcpProxyConn& conn);
-  bool PumpHostToGuest(TcpProxyConn& conn);
-  void TryCloseIfBothEof(TcpProxyConn& conn, bool& aborted_pcb_out);
-  void DestroyTcpConn(uint64_t conn_id, bool abort_pcb);
-  void CloseAllTcpConns();
-  TcpProxyConn* FindTcpConn(uint64_t conn_id) noexcept;
-
   UserNetConfig cfg_;
-  std::array<uint8_t, 6> guest_mac_{};
-  DhcpServer dhcp_;
-  UdpNatProxy udp_nat_;
-  std::unique_ptr<LwipState> lwip_;
+  std::unique_ptr<Impl> impl_;
 
   std::mutex rx_cb_mu_;
   RxFrameCallback rx_cb_;
 
+  // Guards guest TX queueing and cross-thread attach/detach handoff.
+  // Lock order: `VirtioMmioDevice::mu_` -> `tx_mu_` -> `IoEventLoop::task_mu_`.
   std::mutex tx_mu_;
   std::vector<std::vector<uint8_t>> pending_tx_frames_;
   bool tx_drain_scheduled_ = false;
-
+  bool accepting_tx_ = false;
   IoEventLoop* io_loop_ = nullptr;
-  TimerId lwip_timer_id_ = kInvalidTimerId;
-  uint64_t next_conn_id_ = 1ULL;
-  uint16_t next_icmp_ip_id_ = 1U;
-
-  std::vector<std::unique_ptr<HostFwdListener>> hostfwd_listeners_;
-  std::vector<std::unique_ptr<TcpProxyConn>> tcp_conns_;
+  std::shared_ptr<std::atomic<bool>> attach_active_;
 };
 
 }  // namespace prism

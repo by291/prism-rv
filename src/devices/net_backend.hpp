@@ -6,8 +6,8 @@
 //
 // Decouples `VirtioNetBackend` (VirtIO-MMIO v2 queue/DMA framing in
 // `prism_devices`) from concrete host network stacks (such as `UserNetBackend`
-// backed by `lwIP` in `prism_net`, or deterministic in-memory loopback mocks
-// in unit tests).
+// backed by `libslirp` in `prism_net`, or deterministic in-memory loopback
+// mocks in unit tests).
 //
 // THREADING CONTRACT:
 // 1. `SendFrame()` may be invoked from any CPU hart thread while holding
