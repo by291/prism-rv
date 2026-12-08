@@ -159,8 +159,10 @@ class Machine {
   void ConfigureTracing();
   void SyncGdbWatch(bool arm);
   bool ShouldNotifyGdbExit() const noexcept;
-  void ServeGdbSession(uint32_t initial_stop_hart, GdbStopReason initial_reason);
-  void EnterGdbStop(uint32_t hart_id, GdbStopReason reason);
+  void ServeGdbSession(uint32_t initial_stop_hart, GdbStopReason initial_reason,
+                       Addr initial_watch_addr = 0ULL);
+  void EnterGdbStop(uint32_t hart_id, GdbStopReason reason, Addr watch_addr = 0ULL,
+                    uint64_t expected_stop_epoch = 0ULL);
   void ClearGdbBreakpointsAtSafepoint();
   Status PerformWarmReboot();
   Status RunHartLoop(HartContext& hart, bool is_primary);

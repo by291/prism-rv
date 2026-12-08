@@ -81,16 +81,19 @@ class GdbStub {
 
   // Blocks until the client issues a resume/step/detach/kill command (or
   // `should_abort()` becomes `true`, e.g., host `SIGINT`). `stop_hart` is the
-  // 0-based guest hart index that caused `stop_reason`.
+  // 0-based guest hart index that caused `stop_reason`, and `watch_addr` is
+  // the matched virtual address for `WATCH_{WRITE,READ,ACCESS}` stop replies.
   GdbResumeRequest ServeUntilResume(GdbStopReason stop_reason, uint32_t stop_hart, int exit_code,
-                                    const std::function<bool()>& should_abort);
+                                    const std::function<bool()>& should_abort,
+                                    Addr watch_addr = 0ULL);
 
   // Sends an exit reply (`W<exit_code>`) if a client is currently connected.
   void NotifyExit(int exit_code);
 
   // Directly dispatches one RSP packet payload without sockets (for unit tests).
   std::string HandlePacketForTest(std::string_view payload, GdbStopReason current_stop,
-                                  GdbResumeRequest& out_req, uint32_t stop_hart = 0U);
+                                  GdbResumeRequest& out_req, uint32_t stop_hart = 0U,
+                                  Addr watch_addr = 0ULL);
   std::string HandlePacketForTest(std::string_view payload, GdbStopReason current_stop,
                                   GdbAction& out_action);
 
@@ -108,7 +111,8 @@ class GdbStub {
   bool SendAll(std::string_view data, const std::function<bool()>& should_abort = {},
                bool clear_breakpoints_on_error = true, bool* out_disconnected = nullptr);
   bool SendPacket(std::string_view payload, const std::function<bool()>& should_abort = {});
-  std::string FormatStopReply(GdbStopReason reason, uint32_t stop_hart, int exit_code) const;
+  std::string FormatStopReply(GdbStopReason reason, uint32_t stop_hart, int exit_code,
+                              Addr watch_addr = 0ULL) const;
   std::string DispatchPacket(std::string_view payload, GdbStopReason stop_reason, int exit_code,
                              GdbResumeRequest& out_req, bool& send_reply);
 
@@ -137,10 +141,12 @@ class GdbStub {
   bool no_ack_mode_ = false;
   bool fresh_connect_ = false;
 
-  // All-stop multi-hart thread selectors (0-based guest hart indices).
+  // All-stop multi-hart thread selectors (0-based guest hart indices) and
+  // matched watchpoint address for the current stop (`?` status queries).
   uint32_t stop_hart_ = 0U;
   uint32_t general_hart_ = 0U;
   std::optional<uint32_t> continue_hart_;
+  Addr stop_watch_addr_ = 0ULL;
 
   gdb::RspParser parser_;
   std::string last_sent_frame_;

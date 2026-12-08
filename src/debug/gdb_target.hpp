@@ -25,6 +25,7 @@
 
 #include "core/isa_config.hpp"
 #include "core/types.hpp"
+#include "core/watchpoint.hpp"
 
 namespace prism {
 
@@ -40,11 +41,14 @@ inline constexpr uint32_t kGdbRegCsrBase = 65U;  // CSR `addr` sits at `65 + add
 // Reason the guest transitioned from running/stepping to stopped in `GdbStub`.
 enum class GdbStopReason : uint8_t {
   NONE,
-  TRAP,       // Entry pause or single-step (`T05thread:01;`).
-  SW_BREAK,   // Software breakpoint `Z0` (`T05swbreak:;thread:01;`).
-  HW_BREAK,   // Hardware breakpoint `Z1` (`T05hwbreak:;thread:01;`).
-  INTERRUPT,  // Asynchronous `Ctrl-C` (`S02`).
-  EXITED,     // Guest terminated cleanly (`W<exit_code>`).
+  TRAP,          // Entry pause or single-step (`T05thread:01;`).
+  SW_BREAK,      // Software breakpoint `Z0` (`T05swbreak:;thread:01;`).
+  HW_BREAK,      // Hardware breakpoint `Z1` (`T05hwbreak:;thread:01;`).
+  WATCH_WRITE,   // Write watchpoint `Z2` (`T05watch:<hex>;thread:01;`).
+  WATCH_READ,    // Read watchpoint `Z3` (`T05rwatch:<hex>;thread:01;`).
+  WATCH_ACCESS,  // Access watchpoint `Z4` (`T05awatch:<hex>;thread:01;`).
+  INTERRUPT,     // Asynchronous `Ctrl-C` (`S02` on 1-hart, `T02thread:<tid>;` on SMP).
+  EXITED,        // Guest terminated cleanly (`W<exit_code>`).
 };
 
 // Execution command returned by `GdbStub::ServeUntilResume` to `Machine::Run`.
@@ -109,6 +113,18 @@ class GdbTarget {
   // instruction breakpoints at guest virtual PC `vaddr` across all harts.
   virtual bool AddBreakpoint(Addr vaddr, bool is_hw) = 0;
   virtual bool RemoveBreakpoint(Addr vaddr, bool is_hw) = 0;
+
+  // Adds/removes host-managed data watchpoints (`Z2` write, `Z3` read, `Z4`
+  // access) over guest virtual byte range `[vaddr, vaddr + len)` across all
+  // harts. Default returns `false` for targets without watchpoint support.
+  virtual bool AddWatchpoint(Addr /*vaddr*/, uint64_t /*len*/, WatchpointType /*type*/) {
+    return false;
+  }
+  virtual bool RemoveWatchpoint(Addr /*vaddr*/, uint64_t /*len*/, WatchpointType /*type*/) {
+    return false;
+  }
+
+  // Clears all active breakpoints and watchpoints (called on detach/kill/EOF).
   virtual void ClearAllBreakpoints() = 0;
 };
 

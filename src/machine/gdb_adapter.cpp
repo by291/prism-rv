@@ -4,6 +4,7 @@
 
 #include "machine/gdb_adapter.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <utility>
@@ -52,8 +53,12 @@ uint32_t LoadLe32(std::span<const uint8_t> data) noexcept {
 }  // namespace
 
 MachineGdbAdapter::MachineGdbAdapter(std::vector<std::unique_ptr<HartContext>>& harts,
-                                     const IsaConfig& isa, std::function<void()> on_flush_all_jit)
-    : harts_(harts), isa_(isa), on_flush_all_jit_(std::move(on_flush_all_jit)) {
+                                     const IsaConfig& isa, std::function<void()> on_flush_all_jit,
+                                     std::function<void()> on_flush_all_tlb)
+    : harts_(harts),
+      isa_(isa),
+      on_flush_all_jit_(std::move(on_flush_all_jit)),
+      on_flush_all_tlb_(std::move(on_flush_all_tlb)) {
   InitCsrList();
 }
 
@@ -292,13 +297,48 @@ bool MachineGdbAdapter::RemoveBreakpoint(Addr vaddr, bool is_hw) {
   return true;
 }
 
+bool MachineGdbAdapter::AddWatchpoint(Addr vaddr, uint64_t len, WatchpointType type) {
+  if (len == 0ULL) {
+    return false;
+  }
+
+  const Watchpoint wp{.addr = vaddr, .len = len, .type = type};
+  if (std::find(watchpoints_.begin(), watchpoints_.end(), wp) == watchpoints_.end()) {
+    watchpoints_.push_back(wp);
+    if (on_flush_all_tlb_) {
+      // Flush all 4 SoftTLB banks across every hart so no stale fast-path tag
+      // bypasses the newly watched 4 KiB page(s).
+      on_flush_all_tlb_();
+    }
+  }
+  return true;
+}
+
+bool MachineGdbAdapter::RemoveWatchpoint(Addr vaddr, uint64_t len, WatchpointType type) {
+  const Watchpoint wp{.addr = vaddr, .len = len, .type = type};
+  const auto it = std::find(watchpoints_.begin(), watchpoints_.end(), wp);
+  if (it != watchpoints_.end()) {
+    watchpoints_.erase(it);
+    if (on_flush_all_tlb_) {
+      on_flush_all_tlb_();
+    }
+  }
+  return true;
+}
+
 void MachineGdbAdapter::ClearAllBreakpoints() {
-  const bool had_any = !all_breakpoints_.empty();
+  const bool had_bps = !all_breakpoints_.empty();
+  const bool had_wps = !watchpoints_.empty();
   sw_breakpoints_.clear();
   hw_breakpoints_.clear();
   all_breakpoints_.clear();
-  if (had_any && on_flush_all_jit_) {
+  watchpoints_.clear();
+
+  if (had_bps && on_flush_all_jit_) {
     on_flush_all_jit_();
+  }
+  if (had_wps && on_flush_all_tlb_) {
+    on_flush_all_tlb_();
   }
 }
 

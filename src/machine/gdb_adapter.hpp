@@ -35,11 +35,13 @@ namespace prism {
 struct HartContext;
 class IsaConfig;
 
-// Adapts all guest `HartContext`s to `GdbTarget` and manages active breakpoints.
+// Adapts all guest `HartContext`s to `GdbTarget` and manages active breakpoints
+// and host watchpoints.
 class MachineGdbAdapter final : public GdbTarget {
  public:
   MachineGdbAdapter(std::vector<std::unique_ptr<HartContext>>& harts, const IsaConfig& isa,
-                    std::function<void()> on_flush_all_jit);
+                    std::function<void()> on_flush_all_jit,
+                    std::function<void()> on_flush_all_tlb = {});
 
   const IsaConfig& Isa() const noexcept override { return isa_; }
   std::span<const GdbCsrEntry> CsrList() const noexcept override { return gdb_csr_list_; }
@@ -56,10 +58,16 @@ class MachineGdbAdapter final : public GdbTarget {
 
   bool AddBreakpoint(Addr vaddr, bool is_hw) override;
   bool RemoveBreakpoint(Addr vaddr, bool is_hw) override;
+  bool AddWatchpoint(Addr vaddr, uint64_t len, WatchpointType type) override;
+  bool RemoveWatchpoint(Addr vaddr, uint64_t len, WatchpointType type) override;
   void ClearAllBreakpoints() override;
 
   // Returns the combined set of active software and hardware breakpoint PCs.
   const std::unordered_set<Addr>& AllBreakpoints() const noexcept { return all_breakpoints_; }
+
+  // Returns the active host GDB watchpoints (mutated strictly at safepoints,
+  // read lock-free across all harts while running).
+  const std::vector<Watchpoint>& Watchpoints() const noexcept { return watchpoints_; }
 
   // Classifies an active breakpoint at `pc` as `SW_BREAK`, `HW_BREAK`, or `TRAP`.
   GdbStopReason BreakpointStopReason(Addr pc) const noexcept;
@@ -72,11 +80,13 @@ class MachineGdbAdapter final : public GdbTarget {
   std::vector<std::unique_ptr<HartContext>>& harts_;
   const IsaConfig& isa_;
   std::function<void()> on_flush_all_jit_;
+  std::function<void()> on_flush_all_tlb_;
 
   std::vector<GdbCsrEntry> gdb_csr_list_;
   std::unordered_set<Addr> sw_breakpoints_;
   std::unordered_set<Addr> hw_breakpoints_;
   std::unordered_set<Addr> all_breakpoints_;
+  std::vector<Watchpoint> watchpoints_;
 };
 
 }  // namespace prism

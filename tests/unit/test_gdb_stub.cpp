@@ -32,6 +32,7 @@
 #include "debug/gdb_target.hpp"
 #include "jit/jit_target.hpp"
 #include "machine/machine.hpp"
+#include "mmu/address_space.hpp"
 
 namespace {
 
@@ -312,9 +313,27 @@ class MockGdbTarget : public prism::GdbTarget {
     return true;
   }
 
+  bool AddWatchpoint(prism::Addr vaddr, uint64_t len, prism::WatchpointType type) override {
+    const prism::Watchpoint wp{.addr = vaddr, .len = len, .type = type};
+    if (std::find(watchpoints_.begin(), watchpoints_.end(), wp) == watchpoints_.end()) {
+      watchpoints_.push_back(wp);
+    }
+    return true;
+  }
+
+  bool RemoveWatchpoint(prism::Addr vaddr, uint64_t len, prism::WatchpointType type) override {
+    const prism::Watchpoint wp{.addr = vaddr, .len = len, .type = type};
+    const auto it = std::find(watchpoints_.begin(), watchpoints_.end(), wp);
+    if (it != watchpoints_.end()) {
+      watchpoints_.erase(it);
+    }
+    return true;
+  }
+
   void ClearAllBreakpoints() override {
     sw_bps_.clear();
     hw_bps_.clear();
+    watchpoints_.clear();
   }
 
   std::vector<HartRegs> harts_;
@@ -326,6 +345,7 @@ class MockGdbTarget : public prism::GdbTarget {
   std::vector<uint8_t>& mem_ = harts_[0].mem;
   std::unordered_set<prism::Addr> sw_bps_;
   std::unordered_set<prism::Addr> hw_bps_;
+  std::vector<prism::Watchpoint> watchpoints_;
   std::optional<uint32_t> fail_write_reg_;
 
   void AddExtraCsr(uint16_t addr, const char* name) { csrs_.push_back({addr, name}); }
@@ -448,12 +468,16 @@ TEST(GdbStubTest, ProtocolDispatchCoversXmlRegsMemoryBreakpointsAndControl) {
   EXPECT_EQ(stub->HandlePacketForTest("m1000,7ff", prism::GdbStopReason::TRAP, action), "E01");
   EXPECT_EQ(stub->HandlePacketForTest("m5000,4", prism::GdbStopReason::TRAP, action), "E14");
 
-  // Breakpoints (`Z0`/`z0`, `Z1`/`z1`) and unsupported watchpoints (`Z2` -> `""`).
+  // Breakpoints (`Z0`/`z0`, `Z1`/`z1`), watchpoints (`Z2`/`z2`), and unknown `Z5`.
   EXPECT_EQ(stub->HandlePacketForTest("Z0,80000040,4", prism::GdbStopReason::TRAP, action), "OK");
   EXPECT_TRUE(target.sw_bps_.contains(0x8000'0040ULL));
   EXPECT_EQ(stub->HandlePacketForTest("Z1,80000080,4", prism::GdbStopReason::TRAP, action), "OK");
   EXPECT_TRUE(target.hw_bps_.contains(0x8000'0080ULL));
-  EXPECT_EQ(stub->HandlePacketForTest("Z2,80000080,4", prism::GdbStopReason::TRAP, action), "");
+  EXPECT_EQ(stub->HandlePacketForTest("Z2,80000080,4", prism::GdbStopReason::TRAP, action), "OK");
+  EXPECT_EQ(target.watchpoints_.size(), 1U);
+  EXPECT_EQ(stub->HandlePacketForTest("z2,80000080,4", prism::GdbStopReason::TRAP, action), "OK");
+  EXPECT_TRUE(target.watchpoints_.empty());
+  EXPECT_EQ(stub->HandlePacketForTest("Z5,80000080,4", prism::GdbStopReason::TRAP, action), "");
   EXPECT_EQ(stub->HandlePacketForTest("z0,80000040,4", prism::GdbStopReason::TRAP, action), "OK");
   EXPECT_FALSE(target.sw_bps_.contains(0x8000'0040ULL));
 
@@ -1135,6 +1159,302 @@ TEST_P(GdbMachineTest, SmpCtrlCInterruptsWfiAndSpinningHartsAndAbruptDisconnectC
   EXPECT_EQ(run_res.Value(), 0);
 }
 
+TEST_P(GdbMachineTest, WatchpointsWriteReadAccessAmoCboZeroAndColocatedBreakpoint) {
+  constexpr uint64_t kEntry = 0x8000'0000ULL;
+  constexpr uint64_t kDataAddr = 0x8000'1000ULL;
+
+  auto enc_ld = [](int32_t imm12, uint8_t rs1, uint8_t rd) -> uint32_t {
+    return EncI(imm12, rs1, 3U, rd, 0x03U);
+  };
+  auto enc_sd = [](int32_t imm12, uint8_t rs2, uint8_t rs1) -> uint32_t {
+    return EncS(imm12, rs2, rs1, 3U, 0x23U);
+  };
+  auto enc_amoadd_d = [](uint8_t rs2, uint8_t rs1, uint8_t rd) -> uint32_t {
+    return (uint32_t{rs2 & 0x1FU} << 20) | (uint32_t{rs1 & 0x1FU} << 15) | (3U << 12) |
+           (uint32_t{rd & 0x1FU} << 7) | 0x2FU;
+  };
+  auto enc_cbo_zero = [](uint8_t rs1) -> uint32_t {
+    return (0x004U << 20) | (uint32_t{rs1 & 0x1FU} << 15) | (2U << 12) | 0x0FU;
+  };
+
+  // Program at `kEntry` (`0x8000'0000`):
+  //   +0:  lui  x10, 0x80001         (sign-extended in RV64; clear upper 32 bits next)
+  //   +4:  slli x10, x10, 32
+  //   +8:  srli x10, x10, 32         (x10 = 0x8000'1000)
+  //   +12: addi x11, x0, 0x11        (initial value = 0x11)
+  //   +16: sd   x11, 0(x10)          (warmup store -> populates SoftTLB write_tag)
+  //   +20: ld   x12, 0(x10)          (warmup load  -> populates SoftTLB read_tag)
+  //   +24: addi x11, x0, 0x22        (Z0 breakpoint set here to arm watchpoints after warmup)
+  //   +28: sd   x11, 0(x10)          (co-located Z0 BP + Z2 write watchpoint on 0x8000'1000)
+  //   +32: ld   x13, 0(x10)          (Z3 read watchpoint on 0x8000'1000)
+  //   +36: amoadd.d x14, x11, (x10)  (Z4 access watchpoint on 0x8000'1004..+4)
+  //   +40: cbo.zero (x10)            (Z2 write watchpoint on 0x8000'1020)
+  //   +44: lui  x5, 0x100            (SifiveTest 0x100000)
+  //   +48: lui  x6, 5
+  //   +52: addi x6, x6, 0x555
+  //   +56: sw   x6, 0(x5)            (poweroff exit code 0)
+  const std::vector<uint32_t> insns{
+      EncU(0x80001U, 10, 0x37U),
+      EncI(32, 10, 1, 10, 0x13U),
+      EncI(32, 10, 5, 10, 0x13U),
+      EncI(0x11, 0, 0, 11, 0x13U),
+      enc_sd(0, 11, 10),
+      enc_ld(0, 10, 12),
+      EncI(0x22, 0, 0, 11, 0x13U),
+      enc_sd(0, 11, 10),
+      enc_ld(0, 10, 13),
+      enc_amoadd_d(11, 10, 14),
+      enc_cbo_zero(10),
+      EncU(0x100U, 5, 0x37U),
+      EncU(5U, 6, 0x37U),
+      EncI(0x555, 6, 0, 6, 0x13U),
+      EncS(0, 6, 5, 2, 0x23U),
+  };
+  const std::string elf_path = WriteTempRv64Elf("gdb_watchpoints_all", kEntry, insns);
+
+  prism::MachineConfig cfg;
+  cfg.kernel_path = elf_path;
+  cfg.ram_mb = 8;
+  cfg.exec_mode = GetParam();
+  cfg.enable_stdin = false;
+  cfg.gdb_listen = "127.0.0.1:0";
+  cfg.gdb_wait = true;
+
+  auto machine_res = prism::Machine::Create(cfg);
+  ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
+  auto machine = std::move(machine_res).Value();
+  const uint16_t port = machine->GdbBoundPort();
+
+  prism::Result<int> run_res = 1;
+  std::thread runner([&]() { run_res = machine->Run(); });
+
+  TestRspClient client(port);
+  ASSERT_TRUE(client.Connected());
+
+  std::string reply;
+  ASSERT_TRUE(client.Exchange("QStartNoAckMode", reply));
+  EXPECT_EQ(reply, "OK");
+
+  // 1. Run past SoftTLB warmup and pause at `+24` (`0x8000'0018`).
+  ASSERT_TRUE(client.Exchange("Z0,80000018,4", reply));
+  EXPECT_EQ(reply, "OK");
+  ASSERT_TRUE(client.Exchange("c", reply));
+  EXPECT_EQ(reply, "T05swbreak:;thread:01;");
+  ASSERT_TRUE(client.Exchange("z0,80000018,4", reply));
+  EXPECT_EQ(reply, "OK");
+
+  // 2. Co-located `Z0` + `Z2` on `+28` (`sd x11, 0(x10)`):
+  //    First `c` stops on `Z0` at `+28`; second `c` (WITHOUT removing either `Z0`
+  //    or `Z2`) must report `T05watch:80001000;thread:01;` with memory still `0x11`,
+  //    and third `c` (still with `Z2` armed!) must step over the watchpoint cleanly
+  //    and commit `0x22`!
+  ASSERT_TRUE(client.Exchange("Z0,8000001c,4", reply));
+  EXPECT_EQ(reply, "OK");
+  ASSERT_TRUE(client.Exchange("Z2,80001000,8", reply));
+  EXPECT_EQ(reply, "OK");
+
+  ASSERT_TRUE(client.Exchange("c", reply));
+  EXPECT_EQ(reply, "T05swbreak:;thread:01;");
+  ASSERT_TRUE(client.Exchange("p20", reply));
+  EXPECT_EQ(reply, EncodeRegLe64(kEntry + 28ULL));
+
+  ASSERT_TRUE(client.Exchange("c", reply));
+  EXPECT_EQ(reply, "T05watch:80001000;thread:01;");
+  ASSERT_TRUE(client.Exchange("?", reply));
+  EXPECT_EQ(reply, "T05watch:80001000;thread:01;");
+  ASSERT_TRUE(client.Exchange("p20", reply));
+  EXPECT_EQ(reply, EncodeRegLe64(kEntry + 28ULL));
+  // Pre-access guarantee: memory at `0x8000'1000` still holds `0x11`!
+  ASSERT_TRUE(client.Exchange("m80001000,8", reply));
+  EXPECT_EQ(reply, EncodeRegLe64(0x11ULL));
+
+  // Remove `Z0`, keep `Z2` armed, add `Z3` on `0x8000'1000` -> `c` commits `sd`
+  // (`0x22`) and stops on `+32` (`ld`) with `rwatch:80001000`.
+  ASSERT_TRUE(client.Exchange("z0,8000001c,4", reply));
+  EXPECT_EQ(reply, "OK");
+  ASSERT_TRUE(client.Exchange("Z3,80001000,8", reply));
+  EXPECT_EQ(reply, "OK");
+  ASSERT_TRUE(client.Exchange("c", reply));
+  EXPECT_EQ(reply, "T05rwatch:80001000;thread:01;");
+  ASSERT_TRUE(client.Exchange("p20", reply));
+  EXPECT_EQ(reply, EncodeRegLe64(kEntry + 32ULL));
+  ASSERT_TRUE(client.Exchange("m80001000,8", reply));
+  EXPECT_EQ(reply, EncodeRegLe64(0x22ULL));
+
+  // 3. Remove `Z2`/`Z3`, add `Z4` access watchpoint on upper half `0x8000'1004` (len 4)
+  //    and `Z2` write watchpoint on `0x8000'1020` (len 4, inside `cbo.zero` 64B block).
+  ASSERT_TRUE(client.Exchange("z2,80001000,8", reply));
+  EXPECT_EQ(reply, "OK");
+  ASSERT_TRUE(client.Exchange("z3,80001000,8", reply));
+  EXPECT_EQ(reply, "OK");
+  ASSERT_TRUE(client.Exchange("Z4,80001004,4", reply));
+  EXPECT_EQ(reply, "OK");
+  ASSERT_TRUE(client.Exchange("Z2,80001020,4", reply));
+  EXPECT_EQ(reply, "OK");
+
+  // `amoadd.d` at `+36` overlaps `0x8000'1004` -> `T05awatch:80001004;thread:01;`.
+  ASSERT_TRUE(client.Exchange("c", reply));
+  EXPECT_EQ(reply, "T05awatch:80001004;thread:01;");
+  ASSERT_TRUE(client.Exchange("p20", reply));
+  EXPECT_EQ(reply, EncodeRegLe64(kEntry + 36ULL));
+
+  // Remove `Z4` (which also sits inside `cbo.zero`'s 64-byte block), then
+  // continue: steps over `amoadd.d` (`0x22 + 0x22 == 0x44`) and hits `cbo.zero`
+  // at `+40` via `Z2` on `0x8000'1020`.
+  ASSERT_TRUE(client.Exchange("z4,80001004,4", reply));
+  EXPECT_EQ(reply, "OK");
+  ASSERT_TRUE(client.Exchange("c", reply));
+  EXPECT_EQ(reply, "T05watch:80001020;thread:01;");
+  ASSERT_TRUE(client.Exchange("p20", reply));
+  EXPECT_EQ(reply, EncodeRegLe64(kEntry + 40ULL));
+  ASSERT_TRUE(client.Exchange("m80001000,8", reply));
+  EXPECT_EQ(reply, EncodeRegLe64(0x44ULL));
+
+  // Final `c` steps over `cbo.zero` (zeroing `0x8000'1000`) and powers off (`W00`).
+  ASSERT_TRUE(client.Exchange("c", reply));
+  EXPECT_EQ(reply, "W00");
+
+  runner.join();
+  std::filesystem::remove(elf_path);
+
+  ASSERT_TRUE(run_res.IsOk()) << run_res.GetStatus().Message();
+  EXPECT_EQ(run_res.Value(), 0);
+  uint64_t final_word = 0xDEADULL;
+  ASSERT_TRUE(machine->Bus().ReadPhys(kDataAddr, 8, final_word));
+  EXPECT_EQ(final_word, 0ULL);
+  EXPECT_EQ(machine->Cpu().gpr[13], 0x22ULL);
+  EXPECT_EQ(machine->Cpu().gpr[14], 0x22ULL);
+}
+
+TEST_P(GdbMachineTest, SmpSecondaryHartWatchpointLrScReservationAndAbruptDisconnect) {
+  constexpr uint64_t kEntry = 0x8000'0000ULL;
+  constexpr uint64_t kSharedWord = 0x8000'1000ULL;
+
+  auto enc_lr_d = [](uint8_t rs1, uint8_t rd) -> uint32_t {
+    return (0x02U << 27) | (uint32_t{rs1 & 0x1FU} << 15) | (3U << 12) |
+           (uint32_t{rd & 0x1FU} << 7) | 0x2FU;
+  };
+  auto enc_sc_d = [](uint8_t rs2, uint8_t rs1, uint8_t rd) -> uint32_t {
+    return (0x03U << 27) | (uint32_t{rs2 & 0x1FU} << 20) | (uint32_t{rs1 & 0x1FU} << 15) |
+           (3U << 12) | (uint32_t{rd & 0x1FU} << 7) | 0x2FU;
+  };
+
+  // Program for `--smp 2`:
+  //   +0:  csrr x10, mhartid
+  //   +4:  bne  x10, x0, +12         (Hart 1 -> +16; Hart 0 -> +8)
+  //   +8:  wfi                       (Hart 0 parks in WFI)
+  //   +12: jal  x0, -4               (Hart 0 -> +8)
+  //   +16: lui  x11, 0x80001
+  //   +20: slli x11, x11, 32
+  //   +24: srli x11, x11, 32         (x11 = 0x8000'1000)
+  //   +28: addi x12, x0, 0x77
+  //   +32: lr.d x13, (x11)           (Hart 1 reserves `kSharedWord`)
+  //   +36: sc.d x14, x12, (x11)      (watched by `Z2`; reservation MUST survive GDB stop!)
+  //   +40: addi x15, x15, 1          (post-SC spin loop on Hart 1; writes `kSharedWord+8`)
+  //   +44: sd   x15, 8(x11)          (watched during abrupt-disconnect phase)
+  //   +48: jal  x0, -8               (Hart 1 -> +40)
+  const std::vector<uint32_t> insns{
+      0xF140'2573U,
+      EncB(12, 0, 10, 1, 0x63U),
+      0x1050'0073U,
+      EncJ(-4, 0, 0x6FU),
+      EncU(0x80001U, 11, 0x37U),
+      EncI(32, 11, 1, 11, 0x13U),
+      EncI(32, 11, 5, 11, 0x13U),
+      EncI(0x77, 0, 0, 12, 0x13U),
+      enc_lr_d(11, 13),
+      enc_sc_d(12, 11, 14),
+      EncI(1, 15, 0, 15, 0x13U),
+      EncS(8, 15, 11, 3, 0x23U),
+      EncJ(-8, 0, 0x6FU),
+  };
+  const std::string elf_path = WriteTempRv64Elf("smp_gdb_watchpoint", kEntry, insns);
+
+  prism::MachineConfig cfg;
+  cfg.kernel_path = elf_path;
+  cfg.ram_mb = 8;
+  cfg.num_harts = 2U;
+  cfg.exec_mode = GetParam();
+  cfg.enable_stdin = false;
+  cfg.gdb_listen = "127.0.0.1:0";
+  cfg.gdb_wait = true;
+
+  auto machine_res = prism::Machine::Create(cfg);
+  ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
+  auto machine = std::move(machine_res).Value();
+  const uint16_t port = machine->GdbBoundPort();
+
+  prism::Result<int> run_res = 1;
+  std::thread runner([&]() { run_res = machine->Run(); });
+
+  {
+    TestRspClient client1(port);
+    ASSERT_TRUE(client1.Connected());
+
+    std::string reply;
+    ASSERT_TRUE(client1.Exchange("QStartNoAckMode", reply));
+    EXPECT_EQ(reply, "OK");
+
+    // 1. Arm `Z2` write watchpoint on `kSharedWord` -> Hart 1 stops at `sc.d` (`+36`).
+    ASSERT_TRUE(client1.Exchange("Z2,80001000,8", reply));
+    EXPECT_EQ(reply, "OK");
+    ASSERT_TRUE(client1.Exchange("c", reply));
+    EXPECT_EQ(reply, "T05watch:80001000;thread:02;");
+    ASSERT_TRUE(client1.Exchange("p20", reply));
+    EXPECT_EQ(reply, EncodeRegLe64(kEntry + 36ULL));
+    ASSERT_TRUE(client1.Exchange("m80001000,8", reply));
+    EXPECT_EQ(reply, EncodeRegLe64(0ULL));
+
+    // Simulate GNU GDB `have_nonsteppable_watchpoint`: remove `z2`, `vCont;s:2;c`,
+    // verify `sc.d` SUCCEEDED (`x14 == 0` AND `*[kSharedWord] == 0x77`!).
+    ASSERT_TRUE(client1.Exchange("z2,80001000,8", reply));
+    EXPECT_EQ(reply, "OK");
+    ASSERT_TRUE(client1.Exchange("vCont;s:2;c", reply));
+    EXPECT_EQ(reply, "T05thread:02;");
+    ASSERT_TRUE(client1.Exchange("pe", reply));  // x14 = sc.d result (0 == success)
+    EXPECT_EQ(reply, EncodeRegLe64(0ULL));
+    ASSERT_TRUE(client1.Exchange("m80001000,8", reply));
+    EXPECT_EQ(reply, EncodeRegLe64(0x77ULL));
+
+    // 2. Arm `Z2` on `kSharedWord + 8`, resume, and abruptly drop `client1`!
+    ASSERT_TRUE(client1.Exchange("Z2,80001008,8", reply));
+    EXPECT_EQ(reply, "OK");
+    ASSERT_TRUE(client1.SendRaw(EncodePacket("c")));
+  }
+
+  ::usleep(20000);
+
+  // 3. Reconnect `client2`: verify stale watchpoint from `client1` was cleared
+  //    (continuing for 15ms and sending Ctrl-C returns `T02thread:01;` without
+  //    stopping on `80001008`), then terminate cleanly via `k`.
+  {
+    TestRspClient client2(port);
+    ASSERT_TRUE(client2.Connected());
+    std::string reply;
+    ASSERT_TRUE(client2.Exchange("QStartNoAckMode", reply));
+    EXPECT_EQ(reply, "OK");
+    ASSERT_TRUE(client2.Exchange("?", reply));
+    EXPECT_EQ(reply, "T02thread:01;");
+
+    ASSERT_TRUE(client2.SendRaw(EncodePacket("c")));
+    ::usleep(15000);
+    ASSERT_TRUE(client2.SendRaw(std::string("\x03", 1)));
+    ASSERT_TRUE(client2.RecvPacket(reply));
+    EXPECT_EQ(reply, "T02thread:01;");
+
+    ASSERT_TRUE(client2.SendRaw(EncodePacket("k")));
+  }
+
+  runner.join();
+  std::filesystem::remove(elf_path);
+
+  ASSERT_TRUE(run_res.IsOk()) << run_res.GetStatus().Message();
+  EXPECT_EQ(run_res.Value(), 0);
+  uint64_t written_val = 0;
+  ASSERT_TRUE(machine->Bus().ReadPhys(kSharedWord, 8, written_val));
+  EXPECT_EQ(written_val, 0x77ULL);
+}
+
 INSTANTIATE_TEST_SUITE_P(BothBackends, GdbMachineTest,
                          ::testing::Values(prism::MachineConfig::ExecMode::JIT,
                                            prism::MachineConfig::ExecMode::IR_INTERP));
@@ -1530,6 +1850,44 @@ TEST(GdbStubTest, MultiHartThreadQueriesSelectionVContAndStopReplies) {
   // Reject invalid `vCont` thread IDs and malformed signal clauses.
   EXPECT_EQ(stub->HandlePacketForTest("vCont;s:4;c", prism::GdbStopReason::TRAP, req, 0U), "E01");
   EXPECT_EQ(stub->HandlePacketForTest("vCont;Szz:1", prism::GdbStopReason::TRAP, req, 0U), "E01");
+}
+
+TEST(GdbStubTest, WatchpointProtocolDispatchAndStopReplies) {
+  const auto isa = prism::IsaConfig::Parse("rv64gc").Value();
+  MockGdbTarget target(isa, /*hart_count=*/2U);
+  auto stub = prism::GdbStub::CreateForTest(target);
+
+  prism::GdbResumeRequest req{};
+  EXPECT_EQ(stub->HandlePacketForTest("Z2,80001000,8", prism::GdbStopReason::TRAP, req), "OK");
+  EXPECT_EQ(stub->HandlePacketForTest("Z3,80002000,4", prism::GdbStopReason::TRAP, req), "OK");
+  EXPECT_EQ(stub->HandlePacketForTest("Z4,80003000,10;X1,0", prism::GdbStopReason::TRAP, req),
+            "OK");
+  EXPECT_EQ(target.watchpoints_.size(), 3U);
+  EXPECT_EQ(target.watchpoints_[0].type, prism::WatchpointType::WRITE);
+  EXPECT_EQ(target.watchpoints_[1].type, prism::WatchpointType::READ);
+  EXPECT_EQ(target.watchpoints_[2].type, prism::WatchpointType::ACCESS);
+  EXPECT_EQ(target.watchpoints_[2].len, 0x10ULL);
+
+  // Zero-length or malformed watchpoints are rejected with `E01`; unknown type returns `""`.
+  EXPECT_EQ(stub->HandlePacketForTest("Z2,80001000,0", prism::GdbStopReason::TRAP, req), "E01");
+  EXPECT_EQ(stub->HandlePacketForTest("Z2,zzzz,4", prism::GdbStopReason::TRAP, req), "E01");
+  EXPECT_EQ(stub->HandlePacketForTest("Z5,80001000,4", prism::GdbStopReason::TRAP, req), "");
+
+  // Stop-reply formatting for `WATCH_WRITE`, `WATCH_READ`, `WATCH_ACCESS` on Thread 2.
+  EXPECT_EQ(
+      stub->HandlePacketForTest("?", prism::GdbStopReason::WATCH_WRITE, req, 1U, 0x8000'1004ULL),
+      "T05watch:80001004;thread:02;");
+  EXPECT_EQ(
+      stub->HandlePacketForTest("?", prism::GdbStopReason::WATCH_READ, req, 0U, 0x8000'2000ULL),
+      "T05rwatch:80002000;thread:01;");
+  EXPECT_EQ(
+      stub->HandlePacketForTest("?", prism::GdbStopReason::WATCH_ACCESS, req, 1U, 0x8000'3008ULL),
+      "T05awatch:80003008;thread:02;");
+
+  EXPECT_EQ(stub->HandlePacketForTest("z2,80001000,8", prism::GdbStopReason::TRAP, req), "OK");
+  EXPECT_EQ(stub->HandlePacketForTest("z3,80002000,4", prism::GdbStopReason::TRAP, req), "OK");
+  EXPECT_EQ(stub->HandlePacketForTest("z4,80003000,10", prism::GdbStopReason::TRAP, req), "OK");
+  EXPECT_TRUE(target.watchpoints_.empty());
 }
 
 }  // namespace

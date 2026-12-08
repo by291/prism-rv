@@ -289,7 +289,8 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
   // 5. Optionally bind the all-stop multi-hart GDB RSP server across all harts.
   if (!cfg.gdb_listen.empty()) {
     machine->gdb_adapter_ = std::make_unique<MachineGdbAdapter>(
-        machine->harts_, machine->isa_, [raw = machine.get()]() {
+        machine->harts_, machine->isa_,
+        [raw = machine.get()]() {
           // Always invoked while all harts are parked at GDB's all-stop
           // safepoint (or before worker threads spawn), so flush
           // `shared_tb_store_` directly without re-entering `RunAtSafepoint`.
@@ -299,7 +300,20 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
           for (auto& h : raw->harts_) {
             raw->smp_->FlushAllHartJit(*h);
           }
+        },
+        [raw = machine.get()]() {
+          // Flush all 4 SoftTLB banks across every hart on watchpoint add/remove/clear
+          // (strictly inside GDB's safepoint or entry pause).
+          for (auto& h : raw->harts_) {
+            h->mmu.FlushAllTlb();
+          }
         });
+
+    const auto* const watchpoints = &machine->gdb_adapter_->Watchpoints();
+    for (auto& h : machine->harts_) {
+      h->mmu.SetWatchpoints(watchpoints);
+      h->env.gdb_watchpoints = watchpoints;
+    }
 
     auto stub_res = GdbStub::Create(cfg.gdb_listen, *machine->gdb_adapter_, machine->logger_);
     if (!stub_res.IsOk()) {
@@ -564,6 +578,9 @@ Status Machine::PerformWarmReboot() {
     hart->cpu.indirect_cache_hits = saved_indirect_hits;
 
     hart->env.wfi_requested = false;
+    hart->env.suppress_gdb_watchpoints_once = false;
+    hart->env.gdb_watch_hit = false;
+    hart->env.gdb_watch_info = {};
     hart->last_instret = 0ULL;
     hart->tick_remainder = 0ULL;
 
@@ -588,13 +605,15 @@ bool Machine::ShouldNotifyGdbExit() const noexcept {
            !reached_insn_limit);
 }
 
-void Machine::ServeGdbSession(uint32_t initial_stop_hart, GdbStopReason initial_reason) {
+void Machine::ServeGdbSession(uint32_t initial_stop_hart, GdbStopReason initial_reason,
+                              Addr initial_watch_addr) {
   if (gdb_stub_ == nullptr || gdb_adapter_ == nullptr) {
     return;
   }
 
   // Record that an interactive GDB stop ran in this safepoint so any sibling
-  // follower waiting on a concurrent `Ctrl-C` does not trigger a duplicate stop.
+  // follower waiting on a concurrent `Ctrl-C` or stale watchpoint hit does not
+  // trigger a duplicate or phantom stop.
   gdb_stop_epoch_.fetch_add(1U, std::memory_order_acq_rel);
 
   // Synchronously detach the GDB fd from `IoEventLoop` before entering
@@ -603,19 +622,45 @@ void Machine::ServeGdbSession(uint32_t initial_stop_hart, GdbStopReason initial_
   gdb_wake_requested_.store(false, std::memory_order_release);
   gdb_wfi_interrupted_.store(false, std::memory_order_release);
 
+  auto is_watch_reason = [](GdbStopReason r) noexcept {
+    return r == GdbStopReason::WATCH_WRITE || r == GdbStopReason::WATCH_READ ||
+           r == GdbStopReason::WATCH_ACCESS;
+  };
+  auto watch_reason_for = [](WatchpointType t) noexcept {
+    switch (t) {
+      case WatchpointType::WRITE:
+        return GdbStopReason::WATCH_WRITE;
+      case WatchpointType::READ:
+        return GdbStopReason::WATCH_READ;
+      case WatchpointType::ACCESS:
+        return GdbStopReason::WATCH_ACCESS;
+    }
+    return GdbStopReason::WATCH_WRITE;
+  };
+
   const auto* const active_bps = &gdb_adapter_->AllBreakpoints();
   uint32_t cur_hart = (initial_stop_hart < harts_.size()) ? initial_stop_hart : 0U;
   GdbStopReason reason = initial_reason;
+  Addr watch_addr = initial_watch_addr;
   int exit_code = 0;
 
-  // Track harts that reported stopping on a breakpoint during this session so
-  // switching threads to single-step another hart before issuing `continue`
-  // still steps `initial_stop_hart` over its own breakpoint without swallowing
-  // first-time breakpoint hits on untouched sibling harts.
+  // Track harts that reported stopping on a breakpoint or pre-access watchpoint
+  // during this session. Keying watchpoint stops on the exact stopped `pc`
+  // ensures editing `$pc` via `P20=...` / `set $pc = ...` never leaks
+  // watchpoint or IRQ suppression onto the newly selected instruction.
   std::array<bool, kMaxHarts> reported_bp_harts{};
+  std::array<std::optional<Addr>, kMaxHarts> reported_watch_pc{};
   if (initial_reason == GdbStopReason::SW_BREAK || initial_reason == GdbStopReason::HW_BREAK) {
     reported_bp_harts[cur_hart] = true;
   }
+  if (is_watch_reason(initial_reason)) {
+    reported_watch_pc[cur_hart] = harts_[cur_hart]->cpu.pc;
+  }
+
+  auto is_at_reported_watch = [&](uint32_t hid) noexcept {
+    return hid < harts_.size() && reported_watch_pc[hid].has_value() &&
+           *reported_watch_pc[hid] == harts_[hid]->cpu.pc;
+  };
 
   auto notify_exit_once = [this](int code) {
     if (ShouldNotifyGdbExit() && !gdb_exit_notified_.exchange(true, std::memory_order_acq_rel)) {
@@ -623,13 +668,50 @@ void Machine::ServeGdbSession(uint32_t initial_stop_hart, GdbStopReason initial_
     }
   };
 
-  auto step_over_if_bp = [&](uint32_t hid) -> bool {
-    if (hid >= harts_.size() || !active_bps->contains(harts_[hid]->cpu.pc)) {
+  // Steps `hid` over a reported pre-access watchpoint (suppressing GDB
+  // watchpoints for that single instruction so raw RSP clients issuing `c`
+  // without removing `Z2`/`Z3`/`Z4` advance cleanly) OR over an active
+  // breakpoint (without suppressing watchpoints so a co-located BP + watchpoint
+  // on the same load/store reports the watchpoint immediately instead of
+  // infinitely re-hitting the breakpoint).
+  auto step_over_if_bp_or_watch = [&](uint32_t hid, bool& hit_new_watch,
+                                      WatchpointHit& new_watch) -> bool {
+    hit_new_watch = false;
+    if (hid >= harts_.size()) {
       return false;
     }
+
     HartContext& target = *harts_[hid];
+    if (is_at_reported_watch(hid)) {
+      reported_watch_pc[hid].reset();
+      reported_bp_harts[hid] = false;
+      target.env.wfi_requested = false;
+      target.env.gdb_watch_hit = false;
+      target.env.suppress_gdb_watchpoints_once = true;
+      const bool exited = StepOneInstruction(target, exit_code);
+      target.env.suppress_gdb_watchpoints_once = false;
+      if (exited) {
+        notify_exit_once(exit_code);
+        return true;
+      }
+      return false;
+    }
+
+    if (!active_bps->contains(target.cpu.pc)) {
+      return false;
+    }
+
+    reported_bp_harts[hid] = false;
     target.env.wfi_requested = false;
-    if (StepOneInstruction(target, exit_code)) {
+    target.env.gdb_watch_hit = false;
+    const bool exited = StepOneInstruction(target, exit_code);
+    if (target.env.gdb_watch_hit) {
+      new_watch = target.env.gdb_watch_info;
+      target.env.gdb_watch_hit = false;
+      hit_new_watch = true;
+      return false;
+    }
+    if (exited) {
       notify_exit_once(exit_code);
       return true;
     }
@@ -638,7 +720,7 @@ void Machine::ServeGdbSession(uint32_t initial_stop_hart, GdbStopReason initial_
 
   for (;;) {
     const GdbResumeRequest resume = gdb_stub_->ServeUntilResume(
-        reason, cur_hart, exit_code, [this]() { return console_->SigintReceived(); });
+        reason, cur_hart, exit_code, [this]() { return console_->SigintReceived(); }, watch_addr);
 
     if (resume.action == GdbAction::KILL) {
       smp_->RequestStop(0);
@@ -654,34 +736,75 @@ void Machine::ServeGdbSession(uint32_t initial_stop_hart, GdbStopReason initial_
       const uint32_t target_id =
           (resume.target_hart < harts_.size()) ? resume.target_hart : cur_hart;
       HartContext& target = *harts_[target_id];
+      const bool stepping_reported_watch = is_at_reported_watch(target_id);
       reported_bp_harts[target_id] = false;
+      reported_watch_pc[target_id].reset();
 
-      board_->SyncHartIrqLines(target.hart_id, target.csrs);
-      if (DeliverPendingIrq(target)) {
-        cur_hart = target_id;
-        reason = GdbStopReason::TRAP;
-        continue;
+      // Suppress pending IRQ delivery specifically when stepping over a
+      // reported pre-access watchpoint so GNU GDB's non-steppable `rwatch`/
+      // `awatch` (`z3`/`z4` + `vCont;s`) always retires the watched instruction
+      // instead of being diverted into a timer/IPI trap handler.
+      if (!stepping_reported_watch) {
+        board_->SyncHartIrqLines(target.hart_id, target.csrs);
+        if (DeliverPendingIrq(target)) {
+          cur_hart = target_id;
+          reason = GdbStopReason::TRAP;
+          watch_addr = 0ULL;
+          continue;
+        }
       }
 
       target.env.wfi_requested = false;
-      if (StepOneInstruction(target, exit_code)) {
+      target.env.gdb_watch_hit = false;
+      target.env.suppress_gdb_watchpoints_once = stepping_reported_watch;
+      const bool exited = StepOneInstruction(target, exit_code);
+      target.env.suppress_gdb_watchpoints_once = false;
+
+      if (target.env.gdb_watch_hit) {
+        const WatchpointHit hit = target.env.gdb_watch_info;
+        target.env.gdb_watch_hit = false;
+        cur_hart = target_id;
+        reason = watch_reason_for(hit.type);
+        watch_addr = hit.addr;
+        reported_watch_pc[target_id] = target.cpu.pc;
+        continue;
+      }
+
+      if (exited) {
         notify_exit_once(exit_code);
         return;
       }
 
       cur_hart = target_id;
       reason = GdbStopReason::TRAP;
+      watch_addr = 0ULL;
       continue;
     }
 
     if (resume.action == GdbAction::CONTINUE) {
-      if (step_over_if_bp(cur_hart)) {
+      bool hit_new_watch = false;
+      WatchpointHit new_watch{};
+      if (step_over_if_bp_or_watch(cur_hart, hit_new_watch, new_watch)) {
         return;
       }
+      if (hit_new_watch) {
+        reason = watch_reason_for(new_watch.type);
+        watch_addr = new_watch.addr;
+        reported_watch_pc[cur_hart] = harts_[cur_hart]->cpu.pc;
+        continue;
+      }
+
       if (initial_stop_hart < harts_.size() && initial_stop_hart != cur_hart &&
-          reported_bp_harts[initial_stop_hart]) {
-        if (step_over_if_bp(initial_stop_hart)) {
+          (reported_bp_harts[initial_stop_hart] || is_at_reported_watch(initial_stop_hart))) {
+        if (step_over_if_bp_or_watch(initial_stop_hart, hit_new_watch, new_watch)) {
           return;
+        }
+        if (hit_new_watch) {
+          cur_hart = initial_stop_hart;
+          reason = watch_reason_for(new_watch.type);
+          watch_addr = new_watch.addr;
+          reported_watch_pc[cur_hart] = harts_[cur_hart]->cpu.pc;
+          continue;
         }
       }
 
@@ -698,7 +821,8 @@ void Machine::ServeGdbSession(uint32_t initial_stop_hart, GdbStopReason initial_
   }
 }
 
-void Machine::EnterGdbStop(uint32_t hart_id, GdbStopReason reason) {
+void Machine::EnterGdbStop(uint32_t hart_id, GdbStopReason reason, Addr watch_addr,
+                           uint64_t expected_stop_epoch) {
   if (gdb_stub_ == nullptr || gdb_adapter_ == nullptr) {
     return;
   }
@@ -718,6 +842,31 @@ void Machine::EnterGdbStop(uint32_t hart_id, GdbStopReason reason) {
         return;
       }
     }
+    return;
+  }
+
+  if (reason == GdbStopReason::WATCH_WRITE || reason == GdbStopReason::WATCH_READ ||
+      reason == GdbStopReason::WATCH_ACCESS) {
+    // Watchpoint hit on `hart_id`: re-verify inside the safepoint that the
+    // client is still connected, no earlier GDB stop ran since `RunSlice`
+    // (which could have deleted this watchpoint or modified `hart_id`'s `$pc`),
+    // and at least one watchpoint remains active. If a `CodeCache` flush won
+    // first (`RunAtSafepoint` returned `false`), `hart_id`'s pre-access `pc`
+    // naturally re-executes and re-triggers cleanly on the next loop iteration.
+    (void)smp_->RunAtSafepoint(
+        [&]() {
+          if (!gdb_stub_->HasClient()) {
+            gdb_adapter_->ClearAllBreakpoints();
+            SyncGdbWatch(true);
+            return;
+          }
+          if (gdb_stop_epoch_.load(std::memory_order_acquire) != expected_stop_epoch ||
+              gdb_adapter_->Watchpoints().empty()) {
+            return;
+          }
+          ServeGdbSession(hart_id, reason, watch_addr);
+        },
+        /*wake_wfi_after=*/true);
     return;
   }
 
@@ -864,6 +1013,9 @@ Status Machine::RunHartLoop(HartContext& hart, bool is_primary) {
       slice_budget = std::min(slice_budget, cfg_.max_insns - retired);
     }
 
+    const uint64_t slice_stop_epoch = gdb_stop_epoch_.load(std::memory_order_acquire);
+    hart.env.gdb_watch_hit = false;
+
     auto slice_res = hart.engine->RunSlice(hart, slice_budget, active_bps);
     if (!slice_res.IsOk()) {
       smp_->RequestStop(1);
@@ -876,6 +1028,22 @@ Status Machine::RunHartLoop(HartContext& hart, bool is_primary) {
 
     if (SyncAfterSlice(hart, slice_res.Value().max_expected_insns, exit_code)) {
       break;
+    }
+
+    if (gdb_stub_ != nullptr && slice_res.Value().hit_watchpoint && hart.env.gdb_watch_hit) {
+      const WatchpointHit hit = hart.env.gdb_watch_info;
+      hart.env.gdb_watch_hit = false;
+      // If a sibling hart ran a GDB session while we were parked at
+      // `CheckSafepoint()`, drop this potentially stale hit and let `pc`
+      // re-execute cleanly on the next loop iteration.
+      if (gdb_stop_epoch_.load(std::memory_order_acquire) == slice_stop_epoch) {
+        const GdbStopReason wp_reason =
+            (hit.type == WatchpointType::WRITE)  ? GdbStopReason::WATCH_WRITE
+            : (hit.type == WatchpointType::READ) ? GdbStopReason::WATCH_READ
+                                                 : GdbStopReason::WATCH_ACCESS;
+        EnterGdbStop(hart.hart_id, wp_reason, hit.addr, slice_stop_epoch);
+      }
+      continue;
     }
 
     if (gdb_stub_ != nullptr && slice_res.Value().hit_breakpoint) {

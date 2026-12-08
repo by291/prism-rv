@@ -337,6 +337,7 @@ bool GdbStub::TryAcceptClient() {
   stop_hart_ = 0U;
   general_hart_ = 0U;
   continue_hart_.reset();
+  stop_watch_addr_ = 0ULL;
   parser_.Reset();
   last_sent_frame_.clear();
 
@@ -356,6 +357,7 @@ void GdbStub::CloseClient(bool clear_breakpoints) {
   stop_hart_ = 0U;
   general_hart_ = 0U;
   continue_hart_.reset();
+  stop_watch_addr_ = 0ULL;
   parser_.Reset();
   last_sent_frame_.clear();
 
@@ -460,14 +462,20 @@ bool GdbStub::SendPacket(std::string_view payload, const std::function<bool()>& 
   return SendAll(last_sent_frame_, should_abort);
 }
 
-std::string GdbStub::FormatStopReply(GdbStopReason reason, uint32_t stop_hart,
-                                     int exit_code) const {
+std::string GdbStub::FormatStopReply(GdbStopReason reason, uint32_t stop_hart, int exit_code,
+                                     Addr watch_addr) const {
   const std::string tid = FormatThreadId(ClampHart(stop_hart));
   switch (reason) {
     case GdbStopReason::SW_BREAK:
       return fmt::format("T05swbreak:;thread:{};", tid);
     case GdbStopReason::HW_BREAK:
       return fmt::format("T05hwbreak:;thread:{};", tid);
+    case GdbStopReason::WATCH_WRITE:
+      return fmt::format("T05watch:{:x};thread:{};", watch_addr, tid);
+    case GdbStopReason::WATCH_READ:
+      return fmt::format("T05rwatch:{:x};thread:{};", watch_addr, tid);
+    case GdbStopReason::WATCH_ACCESS:
+      return fmt::format("T05awatch:{:x};thread:{};", watch_addr, tid);
     case GdbStopReason::INTERRUPT:
       // Preserve exact `"S02"` reply on single-hart targets; include `thread:<tid>;`
       // on multi-hart targets so GDB immediately focuses the interrupted hart.
@@ -545,11 +553,12 @@ void GdbStub::NotifyExit(int exit_code) {
 }
 
 GdbResumeRequest GdbStub::ServeUntilResume(GdbStopReason stop_reason, uint32_t stop_hart,
-                                           int exit_code,
-                                           const std::function<bool()>& should_abort) {
+                                           int exit_code, const std::function<bool()>& should_abort,
+                                           Addr watch_addr) {
   stop_hart_ = ClampHart(stop_hart);
   general_hart_ = stop_hart_;
   continue_hart_.reset();
+  stop_watch_addr_ = watch_addr;
 
   // Block waiting for a client if none is connected yet (e.g., default entry pause).
   while (client_fd_ < 0) {
@@ -565,9 +574,10 @@ GdbResumeRequest GdbStub::ServeUntilResume(GdbStopReason stop_reason, uint32_t s
     pfd.events = POLLIN;
     if (::poll(&pfd, 1, kPollSliceMs) > 0) {
       if (TryAcceptClient()) {
-        // Preserve the caller's `stop_hart_` across initial accept.
+        // Preserve the caller's `stop_hart_` and `stop_watch_addr_` across initial accept.
         stop_hart_ = ClampHart(stop_hart);
         general_hart_ = stop_hart_;
+        stop_watch_addr_ = watch_addr;
       }
     }
   }
@@ -577,7 +587,8 @@ GdbResumeRequest GdbStub::ServeUntilResume(GdbStopReason stop_reason, uint32_t s
   if (fresh_connect_) {
     fresh_connect_ = false;
   } else if (stop_reason != GdbStopReason::NONE) {
-    if (!SendPacket(FormatStopReply(stop_reason, stop_hart_, exit_code), should_abort)) {
+    if (!SendPacket(FormatStopReply(stop_reason, stop_hart_, exit_code, stop_watch_addr_),
+                    should_abort)) {
       return {(should_abort && should_abort()) ? GdbAction::KILL : GdbAction::DETACH, stop_hart_};
     }
   }
@@ -672,8 +683,10 @@ GdbResumeRequest GdbStub::ServeUntilResume(GdbStopReason stop_reason, uint32_t s
 }
 
 std::string GdbStub::HandlePacketForTest(std::string_view payload, GdbStopReason current_stop,
-                                         GdbResumeRequest& out_req, uint32_t stop_hart) {
+                                         GdbResumeRequest& out_req, uint32_t stop_hart,
+                                         Addr watch_addr) {
   stop_hart_ = ClampHart(stop_hart);
+  stop_watch_addr_ = watch_addr;
   out_req = GdbResumeRequest{};
   bool send_reply = true;
   const std::string reply = DispatchPacket(payload, current_stop, 0, out_req, send_reply);
@@ -698,7 +711,7 @@ std::string GdbStub::DispatchPacket(std::string_view payload, GdbStopReason stop
   }
 
   if (payload == "?") {
-    return FormatStopReply(stop_reason, stop_hart_, exit_code);
+    return FormatStopReply(stop_reason, stop_hart_, exit_code, stop_watch_addr_);
   }
   if (payload == "QStartNoAckMode") {
     no_ack_mode_ = true;
@@ -1071,8 +1084,7 @@ std::string GdbStub::HandleBreakpoint(std::string_view payload, bool insert) {
   }
 
   const char type = payload[1];
-  if (type != '0' && type != '1') {
-    // Watchpoints (`2`/`3`/`4`) are intentionally unsupported in Phase 3B.
+  if (type < '0' || type > '4') {
     return "";
   }
 
@@ -1087,9 +1099,31 @@ std::string GdbStub::HandleBreakpoint(std::string_view payload, bool insert) {
     return "E01";
   }
 
-  const bool is_hw = (type == '1');
-  const bool ok =
-      insert ? target_.AddBreakpoint(addr, is_hw) : target_.RemoveBreakpoint(addr, is_hw);
+  if (type == '0' || type == '1') {
+    const bool is_hw = (type == '1');
+    const bool ok =
+        insert ? target_.AddBreakpoint(addr, is_hw) : target_.RemoveBreakpoint(addr, is_hw);
+    return ok ? "OK" : "E01";
+  }
+
+  // Watchpoints (`Z2` write, `Z3` read, `Z4` access): `kind` encodes the
+  // watched byte length in hex (strip any optional `;...` condition suffix).
+  std::string_view kind_hex = kind_and_rest;
+  std::string_view extra;
+  if (SplitOnce(kind_and_rest, ';', kind_hex, extra)) {
+    // Target-side conditional expressions are not evaluated; accept length prefix.
+  }
+
+  uint64_t len = 0;
+  if (!gdb::ParseHexU64(kind_hex, len) || len == 0ULL) {
+    return "E01";
+  }
+
+  const WatchpointType wp_type = (type == '2')   ? WatchpointType::WRITE
+                                 : (type == '3') ? WatchpointType::READ
+                                                 : WatchpointType::ACCESS;
+  const bool ok = insert ? target_.AddWatchpoint(addr, len, wp_type)
+                         : target_.RemoveWatchpoint(addr, len, wp_type);
   return ok ? "OK" : "E01";
 }
 
