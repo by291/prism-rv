@@ -5,23 +5,23 @@
 // =============================================================================
 //
 // Thin top-level orchestrator composing the QEMU `virt`-compatible RV64
-// full-system emulator from six focused sub-components under `src/machine/`:
-//   - `VirtBoard`:          Physical `AddressSpace`, 5 QEMU `virt` peripherals,
-//                           and ELF64 / OpenSBI+Linux boot image loading.
-//   - `HostConsole`:        POSIX raw TTY session, `SIGINT`, `Ctrl-A` escapes,
-//                           and multiplexed `stdin` polling.
-//   - `HartContext`:        Cache-line-isolated per-hart architectural state.
-//   - `ExecutionEngine`:    Pluggable per-hart `JIT` or `IR_INTERP` backend.
-//   - `SmpCoordinator`:     Dekker cross-hart SMC coherence, unified `WFI`
-//                           idle scheduling, and shutdown/error coordination.
-//   - `MachineGdbAdapter`:  Single-hart `GdbTarget` bridge and breakpoints.
+// full-system emulator from focused sub-components under `src/machine/`:
+//   - `VirtBoard`:            Physical `AddressSpace`, QEMU `virt` peripherals,
+//                             and ELF64 / OpenSBI+Linux boot image loading.
+//   - `HostConsole`:          POSIX raw TTY session, `SIGINT`, `Ctrl-A` escapes,
+//                             and multiplexed `stdin` polling.
+//   - `HartContext`:          Cache-line-isolated per-hart architectural state.
+//   - `ExecutionEngine`:      Pluggable per-hart `JIT` or `IR_INTERP` backend.
+//   - `SmpCoordinator`:       Dekker cross-hart SMC coherence, unified `WFI`
+//                             idle scheduling, and shutdown/error coordination.
+//   - `GdbSessionController`: All-stop multi-hart GDB RSP server, breakpoints,
+//                             watchpoints, and `IoEventLoop` socket wakeups.
 //
 // HEADER HYGIENE: forward-declares all internal subsystems so `main.cpp` and
 // top-level callers incur zero transitive dependency on peripheral headers,
 // `Arm64Backend`, `Arm64Trampoline`, or `AsmJit`.
 // =============================================================================
 
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -48,12 +48,10 @@ namespace prism {
 class AddressSpace;
 struct CpuState;
 class CsrBank;
-enum class GdbStopReason : uint8_t;
-class GdbStub;
+class GdbSessionController;
 struct HartContext;
 class HostConsole;
 class IoEventLoop;
-class MachineGdbAdapter;
 class SharedTbStore;
 class SmpCoordinator;
 class Uart16550;
@@ -171,13 +169,6 @@ class Machine {
   Machine(const MachineConfig& cfg, const IsaConfig& isa);
 
   void ConfigureTracing();
-  void SyncGdbWatch(bool arm);
-  bool ShouldNotifyGdbExit() const noexcept;
-  void ServeGdbSession(uint32_t initial_stop_hart, GdbStopReason initial_reason,
-                       Addr initial_watch_addr = 0ULL);
-  void EnterGdbStop(uint32_t hart_id, GdbStopReason reason, Addr watch_addr = 0ULL,
-                    uint64_t expected_stop_epoch = 0ULL);
-  void ClearGdbBreakpointsAtSafepoint();
   Status PerformWarmReboot();
   Status RunHartLoop(HartContext& hart, bool is_primary);
   bool SyncAfterSlice(HartContext& hart, uint64_t max_expected_delta, int& exit_code);
@@ -192,29 +183,30 @@ class Machine {
   RuntimeHelperTable helpers_;
   std::mutex mmio_amo_mutex_;
 
-  // Destruction order is exact reverse of declaration:
-  // `gdb_stub_` -> `gdb_adapter_` -> `io_loop_` -> `smp_` -> `harts_` ->
-  // `shared_tb_store_` -> `board_` -> `user_net_` -> `console_`.
+  // Destruction order (exact reverse of declaration, after `~Machine()` runs
+  // `board_->ShutdownAsyncIo()`, clears RTC alarm hooks, detaches
+  // `gdb_`/`console_`/`user_net_`, and stops `io_loop_`):
+  //   1. `gdb_` (`~GdbSessionController` unwatches fd on `io_loop_` then closes stub)
+  //   2. `smp_` (stops any worker coordination referencing `harts_`/`board_`)
+  //   3. `harts_` (engines, MMUs, SoftTLBs referencing `shared_tb_store_`/`board_`)
+  //   4. `shared_tb_store_` (code-page invalidation hooks into `board_->Bus()`)
+  //   5. `board_` (VirtIO-net holds `user_net_.get()`; UART/console hold `console_.get()`)
+  //   6. `user_net_` (`~UserNetBackend` detaches cleanly from live `io_loop_`)
+  //   7. `console_` (`~HostConsole` detaches cleanly from live `io_loop_`)
+  //   8. `io_loop_` (destroyed LAST after every watcher/console/net/gdb has detached)
+  std::unique_ptr<IoEventLoop> io_loop_;
   std::unique_ptr<HostConsole> console_;
   std::unique_ptr<UserNetBackend> user_net_;
   std::unique_ptr<VirtBoard> board_;
   std::unique_ptr<SharedTbStore> shared_tb_store_;
   std::vector<std::unique_ptr<HartContext>> harts_;
   std::unique_ptr<SmpCoordinator> smp_;
-  std::unique_ptr<IoEventLoop> io_loop_;
-  std::unique_ptr<MachineGdbAdapter> gdb_adapter_;
-  std::unique_ptr<GdbStub> gdb_stub_;
+  std::unique_ptr<GdbSessionController> gdb_;
 
   ExecStats stats_{};
   uint64_t insns_per_tick_ = 1;
   double wall_seconds_ = 0.0;
 
-  std::atomic<bool> gdb_wake_requested_{false};
-  std::atomic<bool> gdb_wfi_interrupted_{false};
-  std::atomic<uint64_t> gdb_stop_epoch_{0ULL};
-  std::atomic<bool> gdb_exit_notified_{false};
-  uint64_t gdb_watch_id_ = 0ULL;
-  int watched_gdb_fd_ = -1;
   bool trace_tb_ = false;
   bool trace_trap_ = false;
   bool trace_irq_ = false;
