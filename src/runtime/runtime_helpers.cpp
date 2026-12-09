@@ -10,7 +10,7 @@
 //     conflicting LR/SC physical reservation, and draining device side effects.
 //   - Zicsr read-modify-write (`HelperCsr`) enforcing RISC-V read/write
 //     side-effect suppression (`rd == x0` / `rs1 == x0`), exact mid-TB
-//     `instret`/`minstret` accounting, and descriptor-driven `ApplyCsrWriteEffects`.
+//     `instret`/`minstret` accounting, and descriptor-driven `ApplyCsrChanges`.
 //   - RV64A atomics (`HelperLr`, `HelperSc`, `HelperAmo`) enforcing natural
 //     alignment, physical reservation tracking, and Sv39 write permissions.
 //   - Synchronous traps and privileged/synchronizing instructions (`HelperTrap`,
@@ -204,22 +204,22 @@ bool ExecDramAtomicAmo(AmoOp op, uint8_t* dram_ptr, UInt src_val, std::memory_or
 
 }  // namespace
 
-void ApplyCsrWriteEffects(uint8_t effects, CpuState& cpu, const CsrBank& csrs, Mmu* mmu,
-                          SoftTlb* tlb, const std::function<void()>& on_flush_vaddr_cache) {
-  if (effects == csr_effect::kNone) {
+void ApplyCsrChanges(uint8_t changes, CpuState& cpu, const CsrBank& csrs, Mmu* mmu, SoftTlb* tlb,
+                     const std::function<void()>& on_flush_vaddr_cache) {
+  if (changes == csr_change::kNone) {
     return;
   }
 
-  // 1. Full 4-bank TLB invalidation (`pmpcfg*`/`pmpaddr*` mutations, since
-  //    locked PMP rules also constrain M-mode) or 3-bank Sv39/Sv48/Sv57 TLB
-  //    invalidation (`satp` / `menvcfg.PBMTE`).
-  if ((effects & csr_effect::kFlushAllTlb) != 0U) {
+  // 1. Full 4-bank SoftTLB invalidation when PMP rules or `Sdtrig` triggers
+  //    mutated (since locked PMP rules and triggers also apply in M-mode), or
+  //    3-bank paged SoftTLB invalidation when `satp` / `menvcfg.PBMTE` changed.
+  if ((changes & (csr_change::kPmp | csr_change::kTriggers)) != 0U) {
     if (mmu != nullptr) {
       mmu->FlushAllTlb();
     } else if (tlb != nullptr) {
       tlb->FlushAll();
     }
-  } else if ((effects & csr_effect::kFlushSv39Tlb) != 0U) {
+  } else if ((changes & csr_change::kAddressTranslation) != 0U) {
     if (mmu != nullptr) {
       mmu->FlushSv39Tlb();
     } else if (tlb != nullptr) {
@@ -227,28 +227,33 @@ void ApplyCsrWriteEffects(uint8_t effects, CpuState& cpu, const CsrBank& csrs, M
     }
   }
 
-  // 2. Active 4-bank SoftTLB synchronization (`satp`, `SUM`/`MXR`/`MPRV`/`MPP`).
-  //    Switching banks handles `SUM`/`MPRV`/`MPP` with zero TLB flushes, while
-  //    `MXR` flushes only the affected Sv39 bank inside `SyncActiveTlb`.
-  if ((effects & csr_effect::kSyncTlb) != 0U) {
+  // 2. Active 4-bank SoftTLB synchronization (`satp`/`menvcfg.PBMTE`,
+  //    `SUM`/`MPRV`/`MPP`, `MXR`, or PMP). Switching banks handles
+  //    `SUM`/`MPRV`/`MPP` with zero TLB flushes, while `MXR` flushes only the
+  //    affected paged bank inside `SyncActiveTlb` (or falls back to
+  //    `tlb->FlushSv39()` when no `Mmu` is attached).
+  constexpr uint8_t kSyncTlbMask = csr_change::kAddressTranslation | csr_change::kTranslationMode |
+                                   csr_change::kMxr | csr_change::kPmp;
+  if ((changes & kSyncTlbMask) != 0U) {
     if (mmu != nullptr) {
       mmu->SyncActiveTlb(cpu, csrs);
-    } else if ((effects & csr_effect::kMxrChanged) != 0U && tlb != nullptr) {
+    } else if ((changes & csr_change::kMxr) != 0U && tlb != nullptr) {
       tlb->FlushSv39();
     }
   }
 
-  // 3. Virtual-address TB & JumpCache invalidation (`satp`, `FS`, `frm_invalid`,
-  //    `menvcfg.PBMTE`/`CBZE`, `senvcfg.CBZE`, `PMP`, `Sdtrig`).
-  if ((effects & csr_effect::kFlushVaddr) != 0U && on_flush_vaddr_cache) {
+  // 3. Virtual-address TB & JumpCache invalidation (`satp`/`menvcfg.PBMTE`,
+  //    PMP, `Sdtrig` triggers, `FS`/`frm_invalid`/`{m,s}envcfg.CBZE`).
+  //    `SUM`/`MPRV`/`MPP`/`MXR` alone do NOT invalidate cached TBs.
+  constexpr uint8_t kFlushVaddrMask = csr_change::kAddressTranslation | csr_change::kPmp |
+                                      csr_change::kTriggers | csr_change::kExecMode;
+  if ((changes & kFlushVaddrMask) != 0U && on_flush_vaddr_cache) {
     on_flush_vaddr_cache();
   }
 
-  // 4. Slice exit so the execution loop reloads `x21` (`cpu.tlb_ptr`) and
-  //    re-evaluates newly enabled pending interrupts or trap controls.
-  if ((effects & csr_effect::kExitSlice) != 0U) {
-    cpu.exec_budget = 0;
-  }
+  // 4. Slice exit so the execution loop reloads `cpu.tlb_ptr` and re-evaluates
+  //    newly enabled pending interrupts or trap-control bits.
+  cpu.exec_budget = 0;
 }
 
 extern "C" {
@@ -361,7 +366,7 @@ uint64_t HelperCsr(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
     old_val = res.value;
   }
 
-  uint8_t write_effects = csr_effect::kNone;
+  uint8_t write_changes = csr_change::kNone;
   if (should_write) {
     // Per RISC-V Privileged Spec §3.1.9, `CSRRS`/`CSRRC` on `mip`/`sip` return
     // the logical-OR of software and hardware lines in `rd`, but the RMW update
@@ -376,13 +381,13 @@ uint64_t HelperCsr(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
       new_val = rmw_base & ~src_val;
     }
 
-    const CsrWriteResult wr = env->csrs->WriteWithEffects(addr, *cpu, new_val);
+    const CsrWriteResult wr = env->csrs->WriteWithChanges(addr, *cpu, new_val);
     if (!wr.ok) {
       cpu->instret = base_instret;
       return RaiseTrap(cpu, TrapCause::Exception(ExceptionCode::ILLEGAL_INSTRUCTION, raw), pc,
                        insns);
     }
-    write_effects = wr.effects;
+    write_changes = wr.changes;
   }
 
   if (should_write && addr == csr::kMinstret) {
@@ -394,8 +399,7 @@ uint64_t HelperCsr(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
   }
 
   if (should_write) {
-    ApplyCsrWriteEffects(write_effects, *cpu, *env->csrs, env->mmu, env->tlb,
-                         env->on_flush_vaddr_cache);
+    ApplyCsrChanges(write_changes, *cpu, *env->csrs, env->mmu, env->tlb, env->on_flush_vaddr_cache);
   }
 
   return old_val;
@@ -793,8 +797,10 @@ uint64_t HelperSfenceVma(CpuState* cpu, uint64_t a0, uint64_t a1, uint64_t a2, u
     env->tlb->FlushVaddr(vaddr);
   }
 
-  ApplyCsrWriteEffects(csr_effect::kFlushVaddr | csr_effect::kExitSlice, *cpu, *env->csrs, env->mmu,
-                       env->tlb, env->on_flush_vaddr_cache);
+  if (env->on_flush_vaddr_cache) {
+    env->on_flush_vaddr_cache();
+  }
+  cpu->exec_budget = 0;
   return 0;
 }
 

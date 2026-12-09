@@ -5,8 +5,8 @@
 // =============================================================================
 //
 // Defines the table-driven Control and Status Register (`CsrBank`) layer
-// shared by instruction translators, runtime helpers, the Sv39 MMU, GDB target
-// XML generation, and trap transitions.
+// shared by instruction translators, runtime helpers, the Sv39/48/57 MMU, GDB
+// target XML generation, and trap transitions.
 //
 // ARCHITECTURAL INVARIANTS:
 // 1. All 62 built-in RV64 CSRs live in a shared process-wide `.rodata`
@@ -25,9 +25,13 @@
 // 5. Optional custom CSRs registered via `RegisterCsr(CsrDescriptor)` live in
 //    an empty-by-default `custom_descriptors_` overlay that takes precedence
 //    over built-in entries at the same 12-bit address.
+// 6. PMP (`PmpUnit`) and `Sdtrig` (`TriggerUnit`) state are composed as value
+//    sub-objects, and write APIs return pure architectural `csr_change::*`
+//    domain bits translated into SoftTLB/TB invalidation by Layer 2
+//    `ApplyCsrChanges`.
 // =============================================================================
 
-#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -36,14 +40,19 @@
 
 #include "core/cpu_state.hpp"
 #include "core/isa_config.hpp"
+#include "core/pmp_unit.hpp"
 #include "core/status.hpp"
+#include "core/trigger_unit.hpp"
 #include "core/types.hpp"
 
 namespace prism {
 
 class CsrBank;
 
-// Well-known Phase 1 RISC-V CSR addresses and architectural field bitmasks.
+// Architectural RISC-V CSR addresses and field bitmasks.
+// Note: PMP (`kPmp*`) and `Sdtrig` (`kTselect`, `kTdata*`, `kTinfo`,
+// `kMcontrol6*`) constants are defined in `core/pmp_unit.hpp` and
+// `core/trigger_unit.hpp` inside `namespace prism::csr`.
 namespace csr {
 
 // Unprivileged floating-point CSRs (gated by `IsaExt::F` and `mstatus.FS != Off`).
@@ -66,7 +75,7 @@ inline constexpr uint16_t kCycle = 0xC00;
 inline constexpr uint16_t kTime = 0xC01;
 inline constexpr uint16_t kInstret = 0xC02;
 
-// Supervisor-mode CSRs (`PrivMode::Supervisor`).
+// Supervisor-mode CSRs (`PrivMode::SUPERVISOR`).
 inline constexpr uint16_t kSstatus = 0x100;
 inline constexpr uint16_t kSie = 0x104;
 inline constexpr uint16_t kStvec = 0x105;
@@ -95,19 +104,6 @@ inline constexpr uint16_t kMepc = 0x341;
 inline constexpr uint16_t kMcause = 0x342;
 inline constexpr uint16_t kMtval = 0x343;
 inline constexpr uint16_t kMip = 0x344;
-
-// Minimal Physical Memory Protection (PMP) CSRs (16 entries in RV64).
-inline constexpr uint16_t kPmpcfg0 = 0x3A0;
-inline constexpr uint16_t kPmpcfg2 = 0x3A2;
-inline constexpr uint16_t kPmpaddr0 = 0x3B0;
-
-// Architectural `Sdtrig` Debug / Trace Trigger CSRs (`kNumTriggers = 4`,
-// `mcontrol6` `type = 6`).
-inline constexpr uint16_t kTselect = 0x7A0;
-inline constexpr uint16_t kTdata1 = 0x7A1;
-inline constexpr uint16_t kTdata2 = 0x7A2;
-inline constexpr uint16_t kTdata3 = 0x7A3;
-inline constexpr uint16_t kTinfo = 0x7A4;
 
 // Machine-mode performance counters.
 inline constexpr uint16_t kMcycle = 0xB00;
@@ -169,7 +165,7 @@ inline constexpr uint64_t kIrqSeip = uint64_t{1} << 9;
 inline constexpr uint64_t kIrqMeip = uint64_t{1} << 11;
 
 // `menvcfg` / `senvcfg` (`Sstc`, `Svpbmt`, & `Zicboz`/`Zicbom`),
-// `mcounteren`/`scounteren`, PMP, and `satp` constants.
+// `mcounteren`/`scounteren`, and `satp` constants.
 inline constexpr uint64_t kEnvcfgCbieShift = 4;
 inline constexpr uint64_t kEnvcfgCbieMask = uint64_t{3} << kEnvcfgCbieShift;
 inline constexpr uint64_t kEnvcfgCbieOff = 0;
@@ -180,39 +176,9 @@ inline constexpr uint64_t kEnvcfgCbze = uint64_t{1} << 7;
 inline constexpr uint64_t kMenvcfgPbmte = uint64_t{1} << 62;
 inline constexpr uint64_t kMenvcfgStce = uint64_t{1} << 63;
 
-// RV64 Physical Memory Protection (`pmpcfg*`) per-entry bit masks (Priv Spec §3.7.1).
-inline constexpr uint8_t kPmpR = 0x01U;
-inline constexpr uint8_t kPmpW = 0x02U;
-inline constexpr uint8_t kPmpX = 0x04U;
-inline constexpr uint8_t kPmpAddrModeMask = 0x18U;
-inline constexpr uint8_t kPmpModeOff = 0x00U;
-inline constexpr uint8_t kPmpModeTor = 0x08U;
-inline constexpr uint8_t kPmpModeNa4 = 0x10U;
-inline constexpr uint8_t kPmpModeNapot = 0x18U;
-inline constexpr uint8_t kPmpL = 0x80U;
-
 // Architectural cache-block geometry advertised for `Zicboz` and `Zicbom` (64 B).
 inline constexpr uint64_t kCacheBlockSize = 64ULL;
 inline constexpr uint64_t kCacheBlockMask = kCacheBlockSize - 1ULL;
-
-// Architectural `Sdtrig` Debug Trigger constants (RISC-V Debug Spec v1.0 §5.7).
-inline constexpr std::size_t kNumTriggers = 4;
-inline constexpr uint64_t kMcontrol6TypeShift = 60;
-inline constexpr uint64_t kMcontrol6TypeMask = uint64_t{0xF} << kMcontrol6TypeShift;
-inline constexpr uint64_t kMcontrol6Type = uint64_t{6} << kMcontrol6TypeShift;
-inline constexpr uint64_t kMcontrol6Hit0 = uint64_t{1} << 22;
-inline constexpr uint64_t kMcontrol6MatchShift = 7;
-inline constexpr uint64_t kMcontrol6MatchMask = uint64_t{0xF} << kMcontrol6MatchShift;
-inline constexpr uint64_t kMcontrol6MatchExact = uint64_t{0} << kMcontrol6MatchShift;
-inline constexpr uint64_t kMcontrol6MatchNapot = uint64_t{1} << kMcontrol6MatchShift;
-inline constexpr uint64_t kMcontrol6M = uint64_t{1} << 6;
-inline constexpr uint64_t kMcontrol6S = uint64_t{1} << 4;
-inline constexpr uint64_t kMcontrol6U = uint64_t{1} << 3;
-inline constexpr uint64_t kMcontrol6Execute = uint64_t{1} << 2;
-inline constexpr uint64_t kMcontrol6Store = uint64_t{1} << 1;
-inline constexpr uint64_t kMcontrol6Load = uint64_t{1} << 0;
-// `tinfo`: `version[31:24] = 1` (Sdtrig v1.0) | bit 6 (`mcontrol6` supported).
-inline constexpr uint64_t kTinfoValue = (uint64_t{1} << 24) | (uint64_t{1} << 6);
 
 inline constexpr uint64_t kCounterenCy = uint64_t{1} << 0;
 inline constexpr uint64_t kCounterenTm = uint64_t{1} << 1;
@@ -225,26 +191,30 @@ inline constexpr uint64_t kSatpModeSv57 = 10;
 
 }  // namespace csr
 
-// Post-write architectural invalidation bitmask returned by `CsrBank` write
-// APIs so runtime helpers (`HelperCsr`) and debugger writes (`MachineGdbAdapter`)
-// apply identical TLB, vaddr-TB, and slice-exit actions from one source of truth.
-namespace csr_effect {
+// Pure architectural mutation domains returned by `CsrBank` write APIs.
+// Layer 0 (`core`) reports only which architectural domains mutated; Layer 2
+// `ApplyCsrChanges` (`src/runtime/runtime_helpers.cpp`) translates these bits
+// into SoftTLB, vaddr-TB/JumpCache, and execution-slice actions.
+namespace csr_change {
 
 inline constexpr uint8_t kNone = 0U;
-inline constexpr uint8_t kFlushSv39Tlb = 1U << 0;  // Flush all 3 Sv39 SoftTLB banks (`satp`).
-inline constexpr uint8_t kSyncTlb = 1U << 1;       // Switch/sync active 4-bank SoftTLB bank.
-inline constexpr uint8_t kFlushVaddr = 1U << 2;    // Flush vaddr TB & JumpCache (keep SoftTLB).
-inline constexpr uint8_t kExitSlice = 1U << 3;     // Zero `cpu.exec_budget` to re-enter dispatcher.
-inline constexpr uint8_t kMxrChanged = 1U << 4;  // `sstatus.MXR` bit changed (fallback TLB flush).
-inline constexpr uint8_t kFlushAllTlb =
-    1U << 5;  // Flush all 4 SoftTLB banks including `MACHINE` (PMP).
+inline constexpr uint8_t kAddressTranslation = 1U << 0;  // `satp` or `menvcfg.PBMTE` changed.
+inline constexpr uint8_t kTranslationMode = 1U << 1;     // `mstatus.{SUM,MPRV,MPP}` changed.
+inline constexpr uint8_t kMxr = 1U << 2;                 // `mstatus.MXR` changed.
+inline constexpr uint8_t kPmp = 1U << 3;                 // `pmpcfg*` or `pmpaddr*` mutated.
+inline constexpr uint8_t kTriggers = 1U << 4;            // `tdata1` or `tdata2` mutated.
+// `mstatus.FS`, `frm_invalid`, or `{m,s}envcfg.CBZE` changed.
+inline constexpr uint8_t kExecMode = 1U << 5;
+// `mie`/`mip`/`sie`/`sip`/`mideleg`/`stimecmp`/`menvcfg.STCE`, or
+// `mstatus.{MIE↑,SIE↑,TVM,TW,TSR}` changed.
+inline constexpr uint8_t kInterruptOrTrapCtrl = 1U << 6;
 
-// Legacy summary bitmask indicating that translation or TB specialization
-// context changed (`Write(..., bool& context_changed)` compatibility).
+// Summary mask indicating that translation or TB-specialization context changed
+// (used by `Write(..., bool& context_changed)` convenience API).
 inline constexpr uint8_t kContextChangedMask =
-    kFlushSv39Tlb | kSyncTlb | kFlushVaddr | kFlushAllTlb;
+    kAddressTranslation | kTranslationMode | kMxr | kPmp | kTriggers | kExecMode;
 
-}  // namespace csr_effect
+}  // namespace csr_change
 
 // Result of an architectural CSR read attempt.
 struct CsrResult {
@@ -255,7 +225,7 @@ struct CsrResult {
 // Result of an architectural or debugger CSR write attempt.
 struct CsrWriteResult {
   bool ok = false;                      // `false` if CSR write is illegal or read-only.
-  uint8_t effects = csr_effect::kNone;  // Bitmask of `csr_effect::*` post-write actions.
+  uint8_t changes = csr_change::kNone;  // Bitmask of mutated architectural `csr_change::*` domains.
 };
 
 // Lightweight, trivially copyable metadata for a single 12-bit RISC-V CSR.
@@ -280,10 +250,10 @@ struct CsrDescriptor {
   std::function<void(CsrBank&, CpuState&, uint64_t)> write{};       // Simple write callback.
   const char* name = "";  // Canonical null-terminated CSR name.
   std::function<bool(const CsrBank&, const CpuState&)> can_access{};  // Optional dynamic gate.
-  uint8_t write_effects = csr_effect::kNone;  // Static `csr_effect::*` flags for `write`.
-  // Optional write callback returning dynamic `csr_effect::*` bits based on
-  // which architectural fields actually mutated (e.g. `mstatus`, `sstatus`, FP CSRs).
-  std::function<uint8_t(CsrBank&, CpuState&, uint64_t)> write_with_effects{};
+  uint8_t write_changes = csr_change::kNone;  // Static `csr_change::*` flags for `write`.
+  // Optional write callback returning dynamic `csr_change::*` bits based on
+  // which architectural fields actually mutated (e.g., `mstatus`, `sstatus`, FP CSRs).
+  std::function<uint8_t(CsrBank&, CpuState&, uint64_t)> write_with_changes{};
 };
 
 // Architectural CSR storage and privilege-checked dispatch registry for one hart.
@@ -295,9 +265,9 @@ class CsrBank {
   explicit CsrBank(const IsaConfig& isa);
 
   // Resets all architectural CSR state to power-on values (including RV64
-  // `UXL`/`SXL` in `mstatus`, zeroed trap/PMP/Satp CSRs, and cleared pending
-  // interrupts) while preserving `isa_`, `misa_`, registered descriptors, and
-  // the bound CLINT `mtime` callback.
+  // `UXL`/`SXL` in `mstatus`, zeroed trap/PMP/Trigger/Satp CSRs, and cleared
+  // pending interrupts) while preserving `isa_`, `misa_`, registered
+  // descriptors, and the bound CLINT `mtime` callback.
   void Reset() noexcept;
 
   // Registers (or replaces) a custom CSR descriptor for a 12-bit CSR address.
@@ -336,11 +306,11 @@ class CsrBank {
   CsrResult Read(uint16_t addr, const CpuState& cpu) const;
 
   // Attempts a privilege-, extension-, and dynamic-gate-checked CSR write,
-  // returning exact post-write `csr_effect::*` flags.
-  CsrWriteResult WriteWithEffects(uint16_t addr, CpuState& cpu, uint64_t val);
+  // returning exact architectural `csr_change::*` domain flags.
+  CsrWriteResult WriteWithChanges(uint16_t addr, CpuState& cpu, uint64_t val);
 
-  // Convenience wrapper setting `context_changed` whenever `WriteWithEffects`
-  // reports any bit in `csr_effect::kContextChangedMask`.
+  // Convenience wrapper setting `context_changed` whenever `WriteWithChanges`
+  // reports any bit in `csr_change::kContextChangedMask`.
   bool Write(uint16_t addr, CpuState& cpu, uint64_t val, bool& context_changed);
 
   // Debugger CSR read bypassing privilege checks and dynamic gates (`FS == Off`,
@@ -349,10 +319,10 @@ class CsrBank {
 
   // Debugger CSR write bypassing privilege and dynamic gates while honoring
   // ISA extension presence and read-only descriptors, returning exact
-  // post-write `csr_effect::*` flags.
-  CsrWriteResult DebugWriteWithEffects(uint16_t addr, CpuState& cpu, uint64_t val);
+  // architectural `csr_change::*` domain flags.
+  CsrWriteResult DebugWriteWithChanges(uint16_t addr, CpuState& cpu, uint64_t val);
 
-  // Convenience wrapper setting `context_changed` from `DebugWriteWithEffects`.
+  // Convenience wrapper setting `context_changed` from `DebugWriteWithChanges`.
   bool DebugWrite(uint16_t addr, CpuState& cpu, uint64_t val, bool& context_changed);
 
   // Binds the CLINT `mtime` callback used by `time` (`Zicntr`) and `stimecmp` (`Sstc`).
@@ -408,132 +378,40 @@ class CsrBank {
   // `2 = Dirty` (steady state with zero per-insn FS overhead).
   uint8_t FsState() const noexcept;
 
-  // Returns true iff at least one of the 16 PMP entries has `A != OFF`.
-  // Under QEMU's 0-rule passthrough convention, S/U-mode accesses bypass PMP
-  // while `HasActivePmp() == false` and strictly default-deny once `>= 1` rule
-  // is configured.
-  bool HasActivePmp() const noexcept { return pmp_active_count_ != 0U; }
+  // Thin inline PMP delegations to the embedded `PmpUnit`.
+  bool HasActivePmp() const noexcept { return pmp_.HasActive(); }
 
-  // Validates whether physical byte range `[paddr, paddr + len)` is permitted
-  // under the active 16-entry PMP configuration for privilege `priv` and
-  // requested permission mask `req_perm` (`csr::kPmp{R,W,X}`).
-  // When `any_perm == true` (used by `cbo.clean`/`cbo.flush`/`CBIE=01 inval`),
-  // matching any bit in `req_perm` suffices; otherwise all bits are required.
-  //
-  // Inline O(1) fast paths avoid cross-TU calls and rule-table scans for:
-  //   1. Unconfigured PMP (`pmp_active_count_ == 0`, QEMU 0-rule passthrough),
-  //   2. M-mode with zero locked entries (`!pmp_has_locked_`), and
-  //   3. Ranges fully inside the precomputed disjoint `R|W|X` fast span
-  //      `[pmp_fast_rwx_start_, pmp_fast_rwx_end_]` (covers 99.99%+ of Linux/xv6 DRAM).
   bool CheckPmpRange(uint64_t paddr, uint64_t len, PrivMode priv, uint8_t req_perm,
                      bool any_perm = false) const noexcept {
-    if (len == 0ULL || pmp_active_count_ == 0U) {
-      return true;
-    }
-
-    if (priv == PrivMode::MACHINE && !pmp_has_locked_) {
-      return true;
-    }
-
-    const uint64_t req_end = paddr + (len - 1ULL);
-    if (req_end < paddr) {
-      return false;
-    }
-
-    if (paddr >= pmp_fast_rwx_start_ && req_end <= pmp_fast_rwx_end_ &&
-        (!any_perm || (req_perm & (csr::kPmpR | csr::kPmpW | csr::kPmpX)) != 0U)) {
-      return true;
-    }
-
-    return CheckPmpRangeSlow(paddr, req_end, priv, req_perm, any_perm);
+    return pmp_.CheckRange(paddr, len, priv, req_perm, any_perm);
   }
 
-  // Returns true iff the entire 4 KiB physical page containing `page_paddr`
-  // has uniform permission `req_perm` under PMP (no sub-page boundary splits
-  // the page), making it safe to install in `SoftTlb` or cache/chain TBs.
   bool CheckPmpPageUniform(uint64_t page_paddr, PrivMode priv, uint8_t req_perm) const noexcept {
-    if (pmp_active_count_ == 0U) {
-      return true;
-    }
-
-    if (priv == PrivMode::MACHINE && !pmp_has_locked_) {
-      return true;
-    }
-
-    const uint64_t page_base = page_paddr & ~kPageMask;
-    const uint64_t page_end = page_base + kPageMask;
-    if (page_base >= pmp_fast_rwx_start_ && page_end <= pmp_fast_rwx_end_) {
-      return true;
-    }
-
-    return CheckPmpRangeSlow(page_base, page_end, priv, req_perm, /*any_perm=*/false);
+    return pmp_.CheckPageUniform(page_paddr, priv, req_perm);
   }
 
-  // Returns `true` if any armed `Sdtrig` `execute=1` trigger enabled for `priv`
-  // overlaps the 4 KiB virtual page containing `vaddr`. Conservatively ignores
-  // `MIE`/`SIE` re-entrancy gating so toggling interrupt enables never flushes
-  // `TbCache` or `JumpCache`.
+  // Thin inline `Sdtrig` delegations to the embedded `TriggerUnit`.
   [[nodiscard]] bool HasExecTriggerOnPage(Addr vaddr, PrivMode priv) const noexcept {
-    const uint8_t priv_bit = static_cast<uint8_t>(1U << static_cast<uint8_t>(priv));
-    if ((trigger_exec_priv_mask_ & priv_bit) == 0U) {
-      return false;
-    }
-    return HasTriggerOnPageSlow(vaddr, priv, /*is_exec=*/true, /*is_write=*/false);
+    return triggers_.HasExecOnPage(vaddr, priv);
   }
 
-  // Returns `true` if any armed `Sdtrig` `load=1` (`!is_write`) or `store=1`
-  // (`is_write`) trigger enabled for `eff_priv` overlaps the 4 KiB virtual page
-  // containing `page_vaddr`. Conservatively ignores `MIE`/`SIE` gating so
-  // `SoftTlb` skips tag installation strictly on triggered pages.
   [[nodiscard]] bool HasDataTriggerOnPage(Addr page_vaddr, PrivMode eff_priv,
                                           bool is_write) const noexcept {
-    const uint8_t priv_bit = static_cast<uint8_t>(1U << static_cast<uint8_t>(eff_priv));
-    const uint8_t mask = is_write ? trigger_store_priv_mask_ : trigger_load_priv_mask_;
-    if ((mask & priv_bit) == 0U) {
-      return false;
-    }
-    return HasTriggerOnPageSlow(page_vaddr, eff_priv, /*is_exec=*/false, is_write);
+    return triggers_.HasDataOnPage(page_vaddr, eff_priv, is_write);
   }
 
-  // Checks whether fetching/executing at `pc` in `priv` matches an active
-  // `Sdtrig` `execute=1` trigger, enforcing RISC-V Debug Spec §5.2.3
-  // `action=0` `MIE`/`SIE` trap-handler re-entrancy gating. On match, latches
-  // `hit0` on all matching triggers, writes `pc` to `matched_tval`, and returns
-  // `true`.
-  [[nodiscard]] bool MatchExecTrigger(Addr pc, PrivMode priv, Addr& matched_tval) noexcept;
+  [[nodiscard]] bool MatchExecTrigger(Addr pc, PrivMode priv, Addr& matched_tval) noexcept {
+    return triggers_.MatchExec(pc, priv, mstatus_, medeleg_, matched_tval);
+  }
 
-  // Checks whether a data access `[vaddr, vaddr + len)` executing at `cur_priv`
-  // with effective privilege `eff_priv` (honoring `mstatus.MPRV`/`MPP`) matches
-  // an active `Sdtrig` `load=1` and/or `store=1` trigger, enforcing `action=0`
-  // `MIE`/`SIE` re-entrancy gating. On match, latches `hit0`, writes the first
-  // overlapped byte address (`max(vaddr, trigger.base)`) to `matched_tval`, and
-  // returns `true`.
   [[nodiscard]] bool MatchDataTrigger(Addr vaddr, uint64_t len, PrivMode cur_priv,
                                       PrivMode eff_priv, bool is_read, bool is_write,
-                                      Addr& matched_tval) noexcept;
+                                      Addr& matched_tval) noexcept {
+    return triggers_.MatchData(vaddr, len, cur_priv, eff_priv, is_read, is_write, mstatus_,
+                               medeleg_, matched_tval);
+  }
 
  private:
-  // Precomputed `Sdtrig` `mcontrol6` trigger slot (`0..kNumTriggers-1`).
-  struct DebugTrigger {
-    uint64_t tdata1 = csr::kMcontrol6Type;  // Legalized `mcontrol6` register value.
-    uint64_t tdata2 = 0;                    // Match address or NAPOT pattern.
-    Addr range_base = 0;                    // Inclusive decoded match start address.
-    Addr range_end = 0;                     // Inclusive decoded match end address.
-    uint8_t priv_mask = 0;                  // Bitmask indexed by `static_cast<uint8_t>(PrivMode)`.
-    bool exec = false;                      // `mcontrol6.execute`
-    bool load = false;                      // `mcontrol6.load`
-    bool store = false;                     // `mcontrol6.store`
-  };
-
-  // Precomputed inclusive physical range for one RV64 PMP entry (`0..15`),
-  // rebuilt only on `pmpcfg*`/`pmpaddr*` mutations or `Reset()`.
-  struct PmpRule {
-    uint64_t start = 0;    // Inclusive physical start address.
-    uint64_t end = 0;      // Inclusive physical end address (`start <= end` when enabled).
-    uint8_t cfg = 0;       // Legalized `pmpcfg` byte (`L`, `A[4:3]`, `X`, `W`, `R`).
-    bool enabled = false;  // True iff `A != OFF` and non-empty (`TOR` with `start < end_excl`).
-  };
-
   friend struct CsrStaticTable;
   friend void TakeTrap(CpuState& cpu, CsrBank& csrs, const TrapCause& trap);
   friend bool ExecMret(CpuState& cpu, CsrBank& csrs);
@@ -544,24 +422,14 @@ class CsrBank {
   uint8_t InvokeWrite(const CsrDescriptor& desc, CpuState& cpu, uint64_t val);
   uint64_t ReadMtime() const;
   bool SstcTimerActive() const noexcept;
-  void RebuildPmpRules() noexcept;
-  void RebuildTriggerCache() noexcept;
-  bool IsNativeTriggerSuppressed(PrivMode cur_priv) const noexcept;
-  bool HasTriggerOnPageSlow(Addr vaddr, PrivMode priv, bool is_exec, bool is_write) const noexcept;
-  bool CheckPmpRangeSlow(uint64_t req_start, uint64_t req_end, PrivMode priv, uint8_t req_perm,
-                         bool any_perm) const noexcept;
-  bool CheckPmpRangeFrom(uint64_t req_start, uint64_t req_end, PrivMode priv, uint8_t req_perm,
-                         bool any_perm, std::size_t start_idx) const noexcept;
 
-  // Thin PMP CSR accessors routed from `CsrStaticTable` so extracting PMP
-  // state into a dedicated `PmpUnit` requires zero changes to the static table.
+  // Thin PMP CSR accessors delegating to `pmp_`.
   uint64_t ReadPmpCfg(uint16_t addr) const noexcept;
   uint8_t WritePmpCfg(uint16_t addr, uint64_t val) noexcept;
   uint64_t ReadPmpAddr(uint16_t addr) const noexcept;
   uint8_t WritePmpAddr(uint16_t addr, uint64_t val) noexcept;
 
-  // Thin `Sdtrig` CSR accessors routed from `CsrStaticTable` so extracting
-  // trigger state into a dedicated `TriggerUnit` requires zero table changes.
+  // Thin `Sdtrig` CSR accessors delegating to `triggers_`.
   uint64_t ReadTselect() const noexcept;
   void WriteTselect(uint64_t val) noexcept;
   uint64_t ReadTdata(uint16_t addr) const noexcept;
@@ -603,30 +471,9 @@ class CsrBank {
   uint64_t stimecmp_ = 0;
   uint64_t satp_ = 0;
 
-  // Enforced 16-region Physical Memory Protection state (`pmpcfg0`, `pmpcfg2`,
-  // `pmpaddr0..15`) plus precomputed lookup table (`pmp_rules_`).
-  static constexpr std::size_t kNumPmpRegions = 16;
-  uint64_t pmpcfg0_ = 0;
-  uint64_t pmpcfg2_ = 0;
-  std::array<uint64_t, kNumPmpRegions> pmpaddr_{};
-  std::array<PmpRule, kNumPmpRegions> pmp_rules_{};
-  // Largest contiguous inclusive interval `[pmp_fast_rwx_start_, pmp_fast_rwx_end_]`
-  // completely inside a single `R|W|X` rule and disjoint from all higher-priority
-  // rules (`start > end` sentinel means empty). Enables 2-comparison O(1) inline
-  // PMP fast paths for OS DRAM regions (e.g. OpenSBI catch-all Region 7 above
-  // firmware/MMIO regions).
-  uint64_t pmp_fast_rwx_start_ = 1ULL;
-  uint64_t pmp_fast_rwx_end_ = 0ULL;
-  uint8_t pmp_active_count_ = 0;
-  bool pmp_has_locked_ = false;
-
-  // Per-hart architectural `Sdtrig` debug triggers (`tselect`, `tdata1..3`,
-  // `tinfo`) and cached per-privilege active bitmasks for O(1) fast-path skip.
-  uint64_t tselect_ = 0;
-  std::array<DebugTrigger, csr::kNumTriggers> triggers_{};
-  uint8_t trigger_exec_priv_mask_ = 0;
-  uint8_t trigger_load_priv_mask_ = 0;
-  uint8_t trigger_store_priv_mask_ = 0;
+  // Embedded value sub-units for 16-region PMP and 4-slot `Sdtrig` triggers.
+  PmpUnit pmp_{};
+  TriggerUnit triggers_{};
 };
 
 // Decodes architectural `mstatus.MPP` against implemented privilege modes in

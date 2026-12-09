@@ -235,12 +235,12 @@ bool MachineGdbAdapter::WriteReg(uint32_t hart_id, uint32_t regnum, std::span<co
     }
 
     const uint16_t addr = static_cast<uint16_t>(regnum - kGdbRegCsrBase);
-    const CsrWriteResult wr = hart->csrs.DebugWriteWithEffects(addr, hart->cpu, LoadLe64(data));
+    const CsrWriteResult wr = hart->csrs.DebugWriteWithChanges(addr, hart->cpu, LoadLe64(data));
     if (!wr.ok) {
       return false;
     }
 
-    ApplyCsrWriteEffects(wr.effects, hart->cpu, hart->csrs, &hart->mmu, &hart->tlb, [hart]() {
+    ApplyCsrChanges(wr.changes, hart->cpu, hart->csrs, &hart->mmu, &hart->tlb, [hart]() {
       if (hart->engine != nullptr) {
         hart->engine->FlushVaddr(*hart);
       }

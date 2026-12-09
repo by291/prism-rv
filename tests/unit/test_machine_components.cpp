@@ -605,7 +605,7 @@ TEST(MachineComponentsTest, SmpCoordinatorSmcQueueAndUnifiedWfiHandling) {
   harts[0]->env.wfi_requested = true;
   ASSERT_TRUE(
       harts[0]
-          ->csrs.DebugWriteWithEffects(prism::csr::kMie, harts[0]->cpu, prism::csr::kIrqMtip)
+          ->csrs.DebugWriteWithChanges(prism::csr::kMie, harts[0]->cpu, prism::csr::kIrqMtip)
           .ok);
   ASSERT_TRUE(board.Bus().WritePhys(prism::virt_map::kClintBase + prism::Clint::kMtimecmpOffset, 8U,
                                     500ULL));
@@ -750,13 +750,13 @@ TEST(MachineComponentsTest, IrInterpRunSliceHonorsSliceBudget) {
 
   // 2. Armed `Sdtrig` `execute=1` trigger on the same 4 KiB page overrides a
   //    larger `slice_budget` down to 1 instruction per slice.
-  ASSERT_TRUE(hart.csrs.WriteWithEffects(prism::csr::kTselect, hart.cpu, 0ULL).ok);
+  ASSERT_TRUE(hart.csrs.WriteWithChanges(prism::csr::kTselect, hart.cpu, 0ULL).ok);
   const uint64_t exec_mctrl =
       prism::csr::kMcontrol6Type | prism::csr::kMcontrol6M | prism::csr::kMcontrol6Execute;
-  ASSERT_TRUE(hart.csrs.WriteWithEffects(prism::csr::kTdata1, hart.cpu, exec_mctrl).ok);
+  ASSERT_TRUE(hart.csrs.WriteWithChanges(prism::csr::kTdata1, hart.cpu, exec_mctrl).ok);
   ASSERT_TRUE(
       hart.csrs
-          .WriteWithEffects(prism::csr::kTdata2, hart.cpu, prism::virt_map::kDramBase + 0x100ULL)
+          .WriteWithChanges(prism::csr::kTdata2, hart.cpu, prism::virt_map::kDramBase + 0x100ULL)
           .ok);
   ASSERT_TRUE(hart.csrs.HasExecTriggerOnPage(hart.cpu.pc, hart.cpu.priv));
 
@@ -769,7 +769,7 @@ TEST(MachineComponentsTest, IrInterpRunSliceHonorsSliceBudget) {
 
   // Disarm the execute trigger and retire the remaining 7 instructions cleanly
   // with `slice_budget = 0` (unlimited, up to `MaxTbInsns()`).
-  ASSERT_TRUE(hart.csrs.WriteWithEffects(prism::csr::kTdata1, hart.cpu, 0ULL).ok);
+  ASSERT_TRUE(hart.csrs.WriteWithChanges(prism::csr::kTdata1, hart.cpu, 0ULL).ok);
   ASSERT_FALSE(hart.csrs.HasExecTriggerOnPage(hart.cpu.pc, hart.cpu.priv));
 
   auto slice3 = hart.engine->RunSlice(hart, /*slice_budget=*/0ULL, nullptr);
@@ -1418,7 +1418,7 @@ TEST(MachineComponentsTest, SmpWfiHonorsShortTimerWhenSiblingActive) {
   harts[1]->env.wfi_requested = true;
   ASSERT_TRUE(
       harts[1]
-          ->csrs.DebugWriteWithEffects(prism::csr::kMie, harts[1]->cpu, prism::csr::kIrqMtip)
+          ->csrs.DebugWriteWithChanges(prism::csr::kMie, harts[1]->cpu, prism::csr::kIrqMtip)
           .ok);
   const uint64_t now = board.ClintDev().Mtime();
   const uint64_t deadline_ticks = now + 1500ULL;  // 150 us at 10 MHz.

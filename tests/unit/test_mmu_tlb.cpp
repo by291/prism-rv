@@ -1509,10 +1509,10 @@ TEST(MmuTlbTest, PmpEnforcementAndSubPageSoftTlbGating) {
   //   Entry 2: 4 KiB NAPOT `page3_pa`, R only
   //   Entry 3: 16 KiB NAPOT `l2_pt .. l0_pt + 0xFFF` (`0x8000'4000..0x8000'7FFF`), R|W (page
   //   tables)
-  ASSERT_TRUE(csrs.WriteWithEffects(prism::csr::kPmpaddr0, cpu, (page1_pa >> 2) | 0x1FFULL).ok);
-  ASSERT_TRUE(csrs.WriteWithEffects(kPmpaddr1, cpu, (page2_pa + 0x100ULL) >> 2).ok);
-  ASSERT_TRUE(csrs.WriteWithEffects(kPmpaddr2, cpu, (page3_pa >> 2) | 0x1FFULL).ok);
-  ASSERT_TRUE(csrs.WriteWithEffects(kPmpaddr3, cpu, (l2_pt >> 2) | 0x7FFULL).ok);
+  ASSERT_TRUE(csrs.WriteWithChanges(prism::csr::kPmpaddr0, cpu, (page1_pa >> 2) | 0x1FFULL).ok);
+  ASSERT_TRUE(csrs.WriteWithChanges(kPmpaddr1, cpu, (page2_pa + 0x100ULL) >> 2).ok);
+  ASSERT_TRUE(csrs.WriteWithChanges(kPmpaddr2, cpu, (page3_pa >> 2) | 0x1FFULL).ok);
+  ASSERT_TRUE(csrs.WriteWithChanges(kPmpaddr3, cpu, (l2_pt >> 2) | 0x7FFULL).ok);
   const uint64_t pmpcfg0 =
       (static_cast<uint64_t>(prism::csr::kPmpModeNapot | prism::csr::kPmpR | prism::csr::kPmpW)
        << 0) |
@@ -1521,7 +1521,7 @@ TEST(MmuTlbTest, PmpEnforcementAndSubPageSoftTlbGating) {
       (static_cast<uint64_t>(prism::csr::kPmpModeNapot | prism::csr::kPmpR) << 16) |
       (static_cast<uint64_t>(prism::csr::kPmpModeNapot | prism::csr::kPmpR | prism::csr::kPmpW)
        << 24);
-  ASSERT_TRUE(csrs.WriteWithEffects(prism::csr::kPmpcfg0, cpu, pmpcfg0).ok);
+  ASSERT_TRUE(csrs.WriteWithChanges(prism::csr::kPmpcfg0, cpu, pmpcfg0).ok);
 
   // Drop to S-mode Bare WITHOUT flushing `TlbBank::MACHINE` manually: bank
   // isolation alone must prevent S-mode from hitting M-mode's cached `page0_pa`.
@@ -1611,7 +1611,7 @@ TEST(MmuTlbTest, PmpEnforcementAndSubPageSoftTlbGating) {
   const uint64_t pmpcfg0_pt_ro =
       (pmpcfg0 & ~(0xFFULL << 24)) |
       (static_cast<uint64_t>(prism::csr::kPmpModeNapot | prism::csr::kPmpR) << 24);
-  ASSERT_TRUE(csrs.WriteWithEffects(prism::csr::kPmpcfg0, cpu, pmpcfg0_pt_ro).ok);
+  ASSERT_TRUE(csrs.WriteWithChanges(prism::csr::kPmpcfg0, cpu, pmpcfg0_pt_ro).ok);
   mmu.FlushAllTlb();
 
   cpu.priv = PrivMode::SUPERVISOR;
@@ -1624,7 +1624,7 @@ TEST(MmuTlbTest, PmpEnforcementAndSubPageSoftTlbGating) {
   cpu.priv = PrivMode::MACHINE;
   const uint64_t pmpcfg0_pt_none =
       (pmpcfg0 & ~(0xFFULL << 24)) | (static_cast<uint64_t>(prism::csr::kPmpModeNapot) << 24);
-  ASSERT_TRUE(csrs.WriteWithEffects(prism::csr::kPmpcfg0, cpu, pmpcfg0_pt_none).ok);
+  ASSERT_TRUE(csrs.WriteWithChanges(prism::csr::kPmpcfg0, cpu, pmpcfg0_pt_none).ok);
   mmu.FlushAllTlb();
 
   cpu.priv = PrivMode::SUPERVISOR;
@@ -1715,7 +1715,7 @@ TEST(MmuTlbTest, SvpbmtAndSvnapotTranslationValidationAndSfence) {
 
   // Enable `menvcfg.PBMTE = 1`: `PBMT=NC` and `PBMT=IO` succeed; `PBMT=3` still faults!
   cpu.priv = PrivMode::MACHINE;
-  ASSERT_TRUE(csrs.WriteWithEffects(prism::csr::kMenvcfg, cpu, prism::csr::kMenvcfgPbmte).ok);
+  ASSERT_TRUE(csrs.WriteWithChanges(prism::csr::kMenvcfg, cpu, prism::csr::kMenvcfgPbmte).ok);
   mmu.FlushSv39Tlb();
   cpu.priv = PrivMode::SUPERVISOR;
 
@@ -1926,14 +1926,14 @@ TEST(MmuTlbTest, CrossPageStorePrechecksSecondPtePmpAndDeduplicatesSuperpageSmc)
     // PMP Entry 0: 4 KiB NAPOT `l0_pt_2` read-only (`R`).
     // PMP Entry 1: 128 KiB NAPOT covering `[kDramBase, kDramBase + 128 KiB)` (`R|W|X`).
     constexpr uint16_t kPmpaddr1 = static_cast<uint16_t>(prism::csr::kPmpaddr0 + 1U);
-    ASSERT_TRUE(csrs.WriteWithEffects(prism::csr::kPmpaddr0, cpu, (l0_pt_2 >> 2) | 0x1FFULL).ok);
-    ASSERT_TRUE(csrs.WriteWithEffects(kPmpaddr1, cpu, (kDramBase >> 2) | 0x3FFFULL).ok);
+    ASSERT_TRUE(csrs.WriteWithChanges(prism::csr::kPmpaddr0, cpu, (l0_pt_2 >> 2) | 0x1FFULL).ok);
+    ASSERT_TRUE(csrs.WriteWithChanges(kPmpaddr1, cpu, (kDramBase >> 2) | 0x3FFFULL).ok);
     const uint64_t pmpcfg0 =
         (static_cast<uint64_t>(prism::csr::kPmpModeNapot | prism::csr::kPmpR) << 0) |
         (static_cast<uint64_t>(prism::csr::kPmpModeNapot | prism::csr::kPmpR | prism::csr::kPmpW |
                                prism::csr::kPmpX)
          << 8);
-    ASSERT_TRUE(csrs.WriteWithEffects(prism::csr::kPmpcfg0, cpu, pmpcfg0).ok);
+    ASSERT_TRUE(csrs.WriteWithChanges(prism::csr::kPmpcfg0, cpu, pmpcfg0).ok);
 
     cpu.priv = PrivMode::SUPERVISOR;
     cpu.trap_pending = false;

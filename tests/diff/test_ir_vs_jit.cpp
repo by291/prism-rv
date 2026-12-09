@@ -2279,13 +2279,13 @@ TEST(IrVsJitDiffTest, Rv64PmpSubPageExecutionSvpbmtAndSvnapot) {
   auto configure_pmp = [&](ExecEnv& e) {
     e.cpu.priv = PrivMode::MACHINE;
     ASSERT_TRUE(
-        e.csrs.WriteWithEffects(prism::csr::kPmpaddr0, e.cpu, (code_pa >> 2) | 0x1FFULL).ok);
+        e.csrs.WriteWithChanges(prism::csr::kPmpaddr0, e.cpu, (code_pa >> 2) | 0x1FFULL).ok);
     ASSERT_TRUE(e.csrs
-                    .WriteWithEffects(static_cast<uint16_t>(prism::csr::kPmpaddr0 + 1U), e.cpu,
+                    .WriteWithChanges(static_cast<uint16_t>(prism::csr::kPmpaddr0 + 1U), e.cpu,
                                       (data_pa + 0x100ULL) >> 2)
                     .ok);
     ASSERT_TRUE(e.csrs
-                    .WriteWithEffects(static_cast<uint16_t>(prism::csr::kPmpaddr0 + 2U), e.cpu,
+                    .WriteWithChanges(static_cast<uint16_t>(prism::csr::kPmpaddr0 + 2U), e.cpu,
                                       (locked_pa >> 2) | 0x1FFULL)
                     .ok);
     const uint64_t cfg0 =
@@ -2295,7 +2295,7 @@ TEST(IrVsJitDiffTest, Rv64PmpSubPageExecutionSvpbmtAndSvnapot) {
          << 8) |
         (static_cast<uint64_t>(prism::csr::kPmpL | prism::csr::kPmpModeNapot | prism::csr::kPmpR)
          << 16);
-    ASSERT_TRUE(e.csrs.WriteWithEffects(prism::csr::kPmpcfg0, e.cpu, cfg0).ok);
+    ASSERT_TRUE(e.csrs.WriteWithChanges(prism::csr::kPmpcfg0, e.cpu, cfg0).ok);
     e.mmu.FlushAllTlb();
   };
 
@@ -2422,7 +2422,7 @@ TEST(IrVsJitDiffTest, Rv64PmpSubPageExecutionSvpbmtAndSvnapot) {
 
       e.cpu.priv = PrivMode::MACHINE;
       ASSERT_TRUE(
-          e.csrs.WriteWithEffects(prism::csr::kMenvcfg, e.cpu, prism::csr::kMenvcfgPbmte).ok);
+          e.csrs.WriteWithChanges(prism::csr::kMenvcfg, e.cpu, prism::csr::kMenvcfgPbmte).ok);
       bool ctx = false;
       ASSERT_TRUE(e.csrs.Write(
           prism::csr::kSatp, e.cpu,

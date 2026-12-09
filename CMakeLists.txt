@@ -87,7 +87,9 @@ add_library(prism_core STATIC
   src/core/csr.cpp
   src/core/host_entropy.cpp
   src/core/isa_config.cpp
+  src/core/pmp_unit.cpp
   src/core/trap.cpp
+  src/core/trigger_unit.cpp
 )
 target_include_directories(prism_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/src
