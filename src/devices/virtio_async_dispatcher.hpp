@@ -58,7 +58,7 @@ class VirtioAsyncDispatcher {
   struct PreparedWork {
     PrepareOutcome outcome = PrepareOutcome::COMPLETED_INLINE;
     uint32_t inline_bytes_written = 0U;
-    std::function<void()> worker_task;
+    std::function<void()> worker_task{};
   };
 
   explicit VirtioAsyncDispatcher(size_t num_queues);

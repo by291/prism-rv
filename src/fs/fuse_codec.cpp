@@ -6,6 +6,8 @@
 
 #include <dirent.h>
 
+#include <cstring>
+
 #include "fs/fuse_abi_translate.hpp"
 
 namespace prism::fuse_codec {

@@ -230,7 +230,7 @@ struct ResolvedTbFrontend {
 
   Outcome outcome = Outcome::TRAP_DELIVERED;
   Addr paddr = 0;
-  std::optional<Addr> straddle_paddr2;
+  std::optional<Addr> straddle_paddr2 = std::nullopt;
   TbSpecFlags spec{};
   TbKey key{};
   bool is_straddle = false;

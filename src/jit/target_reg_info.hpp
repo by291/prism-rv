@@ -67,9 +67,9 @@ struct OpRegConstraint {
 // Target-agnostic physical register pool, spill geometry, and per-op constraints
 // consumed by `AllocateRegisters`.
 struct TargetRegInfo {
-  std::vector<PhysReg> caller_saved;  // Clobbered across hot C-ABI helper calls (`CALL_HELPER`).
-  std::vector<PhysReg> callee_saved;  // Preserved across C-ABI calls by the shared trampoline.
-  uint32_t spill_slot_bytes = 8;      // Byte size of one 64-bit stack spill slot.
+  std::vector<PhysReg> caller_saved{};  // Clobbered across hot C-ABI helper calls (`CALL_HELPER`).
+  std::vector<PhysReg> callee_saved{};  // Preserved across C-ABI calls by the shared trampoline.
+  uint32_t spill_slot_bytes = 8;        // Byte size of one 64-bit stack spill slot.
 
   // When true, `GUEST_LOAD`/`GUEST_STORE` do NOT force crossing temporaries into
   // `callee_saved`; instead `RegAllocResult` emits exact per-instruction live
