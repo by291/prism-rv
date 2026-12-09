@@ -8,49 +8,38 @@
 // a single host directory (`root_fd_`) with zero external dependencies (no
 // `libfuse`, `macFUSE`, or `vhost-user`).
 //
-// SECURITY & CONFINEMENT INVARIANTS:
-//   1. `kRootNodeId` (`1`) holds an `O_RDONLY | O_DIRECTORY | O_CLOEXEC` fd for
-//      the exported host directory.
-//   2. Every child directory inode holds an open `dir_fd` obtained strictly via
-//      `openat(parent.dir_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`.
-//   3. Every non-directory inode (regular file, symlink, etc.) is accessed only
-//      by `{parent_dir_fd, validated_single_component_name}` with `O_NOFOLLOW` /
-//      `AT_SYMLINK_NOFOLLOW`, rejecting empty names, `.`, `..`, NUL, and `/`.
-//   4. Open file handles (`fh`) own independent POSIX fds so open-then-unlink
-//      and `FORGET`-before-`RELEASE` follow standard POSIX semantics.
-//   5. Read-only shares (`ShareConfig::read_only == true`) reject every mutating
-//      request with `-EROFS` before touching the host filesystem.
-//
-// Decoupled from `VirtioFsBackend` so the transport layer can later move from
-// synchronous `OnQueueNotify` dispatch to an async worker pool without changing
-// FUSE protocol or sandbox code.
+// ARCHITECTURE & LOCKING INVARIANTS:
+//   - Wire framing (`fuse_codec`), O(1) sandboxed inode indexing
+//     (`SandboxInodeTable`), and handle lifecycle (`FuseHandleTable`) are
+//     decomposed into dedicated collaborators.
+//   - Strict global lock hierarchy: `inode_mu_` -> `handle_table_.mu_` (NEVER
+//     reversed).
+//   - Handle-only & lock-free opcodes (`READ`, `WRITE`, `FSYNC`, `FSYNCDIR`,
+//     `SYNCFS`, `INTERRUPT`, `FLUSH`, `RELEASE`, `RELEASEDIR`, `READDIR`, and
+//     `OPENDIR`'s directory scan) never hold `inode_mu_` across blocking I/O.
+//   - `kRootNodeId` (`1`) holds an immutable `O_RDONLY | O_DIRECTORY | O_CLOEXEC`
+//     fd for the exported host directory; child dirs use `O_NOFOLLOW | O_DIRECTORY`,
+//     non-dirs use `{parent_dir_fd, validated_single_component}` with `O_NOFOLLOW`
+//     / `AT_SYMLINK_NOFOLLOW`, and read-only shares reject mutations with `-EROFS`.
 // =============================================================================
 
 #include <sys/stat.h>
-#include <sys/types.h>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <span>
-#include <string>
-#include <unordered_map>
 #include <vector>
 
 #include "core/status.hpp"
+#include "fs/fuse_handle_table.hpp"
+#include "fs/fuse_limits.hpp"
 #include "fs/fuse_protocol.hpp"
+#include "fs/sandbox_inode_table.hpp"
 #include "fs/share_config.hpp"
 
 namespace prism {
-
-// Configurable resource caps protecting the host against guest FUSE inode,
-// descriptor, and directory-snapshot exhaustion.
-struct FuseServerLimits {
-  size_t max_open_handles = 1024U;
-  size_t max_open_dir_inodes = 1024U;
-  size_t max_live_inodes = 65536U;
-  size_t max_total_dir_snapshot_bytes = 16U * 1024U * 1024U;
-};
 
 // Stateful FUSE v7.31 request processor confined to one host directory.
 class FuseServer {
@@ -93,101 +82,18 @@ class FuseServer {
   size_t OpenDirHandleCount() const noexcept;
 
  private:
-  // Reference-counted POSIX file descriptor closed automatically when the last
-  // handle-table reference and every in-flight lock-free `READ`/`WRITE`/`FSYNC`
-  // operation finish with it.
-  struct OwnedFd {
-    int fd = -1;
-
-    explicit OwnedFd(int f) noexcept : fd(f) {}
-    ~OwnedFd();
-
-    OwnedFd(const OwnedFd&) = delete;
-    OwnedFd& operator=(const OwnedFd&) = delete;
-  };
-  struct HostInoKey {
-    dev_t dev = 0;
-    ino_t ino = 0;
-
-    bool operator==(const HostInoKey&) const noexcept = default;
-  };
-
-  struct HostInoKeyHash {
-    size_t operator()(const HostInoKey& key) const noexcept {
-      const auto h1 = static_cast<uint64_t>(key.dev);
-      const auto h2 = static_cast<uint64_t>(key.ino);
-      return static_cast<size_t>(h1 * 0x9E3779B97F4A7C15ULL ^ (h2 + 0x9E3779B97F4A7C15ULL));
-    }
-  };
-
-  struct ParentLink {
-    uint64_t parent_id = 0ULL;
-    std::string name;
-
-    bool operator==(const ParentLink&) const noexcept = default;
-  };
-
-  struct InodeEntry {
-    uint64_t nodeid = 0ULL;
-    HostInoKey host_key{};
-    bool is_dir = false;
-    int dir_fd = -1;                // Owned fd (`>= 0`) iff `is_dir == true`.
-    std::vector<ParentLink> links;  // Live `(parent_id, name)` anchors for non-dir nodes.
-    uint64_t nlookup = 0ULL;
-  };
-
-  struct FileHandle {
-    std::shared_ptr<OwnedFd> fd;
-    uint64_t nodeid = 0ULL;
-
-    int RawFd() const noexcept { return (fd != nullptr) ? fd->fd : -1; }
-  };
-
-  struct DirSnapEntry {
-    std::string name;
-    uint64_t host_ino = 0ULL;
-    uint32_t d_type = 0U;
-  };
-
-  struct DirHandle {
-    std::shared_ptr<OwnedFd> dir_fd;  // Duplicated dir fd used for `FUSE_FSYNCDIR`.
-    uint64_t nodeid = 0ULL;
-    std::vector<DirSnapEntry> entries;
-    size_t snapshot_bytes = 0U;
-
-    int RawFd() const noexcept { return (dir_fd != nullptr) ? dir_fd->fd : -1; }
-  };
-
   FuseServer(ShareConfig cfg, FuseServerLimits limits, int root_fd, HostInoKey root_key);
   void ResetLocked();
 
-  // Path, capacity & lookup helpers.
-  static bool IsValidSingleComponent(std::string_view name) noexcept;
-  int32_t CheckNewInodeCapacity(bool is_dir) const noexcept;
-  bool IsReusableCachedInode(const struct stat& st) const noexcept;
   static int RenameNoReplaceAt(int old_dirfd, const char* old_name, int new_dirfd,
                                const char* new_name) noexcept;
-  InodeEntry* FindInode(uint64_t nodeid) noexcept;
-  InodeEntry* FindDirInode(uint64_t nodeid, int32_t& out_err) noexcept;
-  bool ResolveNonDirAnchor(const InodeEntry& inode, int& out_parent_fd,
-                           std::string& out_name) const;
-  int FindOpenFdForNode(uint64_t nodeid) const noexcept;
+
   int32_t StatInode(const InodeEntry& inode, uint64_t fh, bool use_fh, struct stat& out_st) const;
-  int32_t LookupOrInsertChild(uint64_t parent_id, std::string_view name,
-                              fuse::FuseEntryOut& out_entry);
-  void DetachChildLink(uint64_t parent_id, std::string_view name);
-  void MoveChildLink(uint64_t old_parent_id, std::string_view old_name, uint64_t new_parent_id,
-                     std::string_view new_name);
-  void DecrementLookup(uint64_t nodeid, uint64_t nlookup);
 
-  // Response builders.
-  static void WriteErrorReply(std::vector<uint8_t>& out_buf, uint64_t unique, int32_t linux_err);
-  static void WritePayloadReply(std::vector<uint8_t>& out_buf, uint64_t unique,
-                                std::span<const uint8_t> payload);
-  template <typename T>
-  static void WriteStructReply(std::vector<uint8_t>& out_buf, uint64_t unique, const T& body);
-
-  // Per-opcode handlers.
+  // Per-opcode handlers. Handlers invoked under `inode_mu_` assume exclusive
+  // access to `inodes_`; handle-only handlers (`READ`, `WRITE`, `FSYNC`,
+  // `FSYNCDIR`, `FLUSH`, `RELEASE`, `RELEASEDIR`, `OPENDIR`, `READDIR`) manage
+  // their own synchronization without blocking metadata operations.
   void HandleInit(const fuse::FuseInHeader& hdr, std::span<const uint8_t> body,
                   std::vector<uint8_t>& out_buf);
   void HandleLookup(const fuse::FuseInHeader& hdr, std::span<const uint8_t> body,
@@ -237,24 +143,12 @@ class FuseServer {
 
   ShareConfig cfg_;
   FuseServerLimits limits_{};
-  int root_fd_ = -1;
-  HostInoKey root_key_{};
+  std::atomic<bool> initialized_{false};
 
-  // Protects inode/handle tables and metadata state. Data-path opcodes (`READ`,
-  // `WRITE`, `FSYNC`, `FSYNCDIR`) acquire `state_mu_` solely to fetch a
-  // `std::shared_ptr<OwnedFd>` and then release it before invoking blocking
-  // POSIX I/O syscalls so multiple `AsyncIoPool` workers run in parallel.
-  mutable std::mutex state_mu_;
-  bool initialized_ = false;
-  uint64_t next_nodeid_ = 2ULL;
-  uint64_t next_fh_ = 1ULL;
-
-  std::unordered_map<uint64_t, InodeEntry> inodes_;
-  std::unordered_map<HostInoKey, uint64_t, HostInoKeyHash> host_ino_to_nodeid_;
-  std::unordered_map<uint64_t, FileHandle> file_handles_;
-  std::unordered_map<uint64_t, DirHandle> dir_handles_;
-  size_t open_dir_inodes_ = 0U;
-  size_t total_dir_snapshot_bytes_ = 0U;
+  // Protects `inodes_`. Strict global lock order: `inode_mu_` -> `handle_table_.mu_`.
+  mutable std::mutex inode_mu_;
+  SandboxInodeTable inodes_;
+  FuseHandleTable handle_table_;
 };
 
 }  // namespace prism

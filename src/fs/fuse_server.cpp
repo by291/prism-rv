@@ -24,74 +24,15 @@
 #include <cerrno>
 #include <cstring>
 #include <limits>
+#include <string>
+#include <string_view>
 
 #include <fmt/format.h>
 
 #include "fs/fuse_abi_translate.hpp"
+#include "fs/fuse_codec.hpp"
 
 namespace prism {
-
-namespace {
-
-// Default kernel dentry / attribute cache TTL (1 second) advertised in
-// `FUSE_LOOKUP` / `FUSE_GETATTR` / `FUSE_SETATTR`.
-constexpr uint64_t kDefaultCacheTtlSec = 1ULL;
-
-// Extracts a NUL-terminated string starting at `offset` inside `buf`.
-// Updates `offset` to point immediately past the terminating NUL byte.
-bool ExtractCString(std::span<const uint8_t> buf, size_t& offset, std::string_view& out) noexcept {
-  if (offset >= buf.size()) {
-    return false;
-  }
-
-  const size_t start = offset;
-  while (offset < buf.size() && buf[offset] != 0U) {
-    ++offset;
-  }
-
-  if (offset >= buf.size()) {
-    return false;
-  }
-
-  out = std::string_view(reinterpret_cast<const char*>(buf.data() + start), offset - start);
-  ++offset;  // Consume terminating NUL.
-  return true;
-}
-
-// Safely copies a trivially-copyable FUSE struct from a byte span.
-template <typename T>
-bool ReadPod(std::span<const uint8_t> buf, size_t offset, T& out) noexcept {
-  if (offset > buf.size() || buf.size() - offset < sizeof(T)) {
-    return false;
-  }
-
-  std::memcpy(&out, buf.data() + offset, sizeof(T));
-  return true;
-}
-
-// Converts a POSIX `dirent::d_type` into a Linux `DT_*` type constant.
-uint32_t HostDirentTypeToLinux(unsigned char d_type) noexcept {
-  switch (d_type) {
-    case DT_FIFO:
-      return fuse::kLinuxDtFifo;
-    case DT_CHR:
-      return fuse::kLinuxDtChr;
-    case DT_DIR:
-      return fuse::kLinuxDtDir;
-    case DT_BLK:
-      return fuse::kLinuxDtBlk;
-    case DT_REG:
-      return fuse::kLinuxDtReg;
-    case DT_LNK:
-      return fuse::kLinuxDtLnk;
-    case DT_SOCK:
-      return fuse::kLinuxDtSock;
-    default:
-      return fuse::kLinuxDtUnknown;
-  }
-}
-
-}  // namespace
 
 Result<std::unique_ptr<FuseServer>> FuseServer::Create(ShareConfig cfg, FuseServerLimits limits) {
   if (const Status st = ValidateShareConfigs({cfg}); !st.IsOk()) {
@@ -116,172 +57,46 @@ Result<std::unique_ptr<FuseServer>> FuseServer::Create(ShareConfig cfg, FuseServ
   return std::unique_ptr<FuseServer>(new FuseServer(std::move(cfg), limits, root_fd, root_key));
 }
 
-FuseServer::OwnedFd::~OwnedFd() {
-  if (fd >= 0) {
-    ::close(fd);
-    fd = -1;
-  }
-}
-
 FuseServer::FuseServer(ShareConfig cfg, FuseServerLimits limits, int root_fd, HostInoKey root_key)
-    : cfg_(std::move(cfg)), limits_(limits), root_fd_(root_fd), root_key_(root_key) {
-  Reset();
-}
+    : cfg_(std::move(cfg)),
+      limits_(limits),
+      inodes_(root_fd, root_key, limits),
+      handle_table_(limits) {}
 
 FuseServer::~FuseServer() {
   Reset();
-
-  if (root_fd_ >= 0) {
-    ::close(root_fd_);
-    root_fd_ = -1;
-  }
 }
 
 void FuseServer::Reset() {
-  std::lock_guard<std::mutex> lock(state_mu_);
+  std::lock_guard<std::mutex> lock(inode_mu_);
   ResetLocked();
 }
 
 void FuseServer::ResetLocked() {
-  // Clearing the handle tables drops the server's `OwnedFd` references; any
-  // fd still held by an active lock-free syscall closes safely when that call exits.
-  file_handles_.clear();
-  dir_handles_.clear();
-  total_dir_snapshot_bytes_ = 0U;
-
-  for (auto& [nodeid, entry] : inodes_) {
-    if (nodeid != fuse::kRootNodeId && entry.dir_fd >= 0) {
-      ::close(entry.dir_fd);
-    }
-  }
-  inodes_.clear();
-  host_ino_to_nodeid_.clear();
-  open_dir_inodes_ = 0U;
-
-  // Re-seed `kRootNodeId` (`1`) anchored to the persistent `root_fd_`.
-  InodeEntry root{};
-  root.nodeid = fuse::kRootNodeId;
-  root.host_key = root_key_;
-  root.is_dir = true;
-  root.dir_fd = root_fd_;
-  root.nlookup = 1ULL;
-  inodes_.emplace(fuse::kRootNodeId, std::move(root));
-  host_ino_to_nodeid_.emplace(root_key_, fuse::kRootNodeId);
-
-  initialized_ = false;
-  next_nodeid_ = 2ULL;
-  next_fh_ = 1ULL;
+  // Always hold `inode_mu_` while calling `handle_table_.Reset()` (strict lock
+  // order `inode_mu_` -> `handle_table_.mu_`) so any concurrent lock-free
+  // `OPENDIR` that captured `expected_gen` under `inode_mu_` before `Reset()`
+  // is guaranteed to observe the bumped `reset_gen_` and abort with `-ESTALE`.
+  initialized_.store(false, std::memory_order_release);
+  inodes_.Reset();
+  handle_table_.Reset();
 }
 
 bool FuseServer::IsInitialized() const noexcept {
-  std::lock_guard<std::mutex> lock(state_mu_);
-  return initialized_;
+  return initialized_.load(std::memory_order_acquire);
 }
 
 size_t FuseServer::LiveInodeCount() const noexcept {
-  std::lock_guard<std::mutex> lock(state_mu_);
-  return inodes_.size();
+  std::lock_guard<std::mutex> lock(inode_mu_);
+  return inodes_.LiveInodeCount();
 }
 
 size_t FuseServer::OpenFileHandleCount() const noexcept {
-  std::lock_guard<std::mutex> lock(state_mu_);
-  return file_handles_.size();
+  return handle_table_.OpenFileHandleCount();
 }
 
 size_t FuseServer::OpenDirHandleCount() const noexcept {
-  std::lock_guard<std::mutex> lock(state_mu_);
-  return dir_handles_.size();
-}
-
-bool FuseServer::IsValidSingleComponent(std::string_view name) noexcept {
-  if (name.empty() || name.size() > 255U || name == "." || name == "..") {
-    return false;
-  }
-
-  for (const char ch : name) {
-    if (ch == '/' || ch == '\0') {
-      return false;
-    }
-  }
-
-  return true;
-}
-
-FuseServer::InodeEntry* FuseServer::FindInode(uint64_t nodeid) noexcept {
-  const auto it = inodes_.find(nodeid);
-  return (it != inodes_.end()) ? &it->second : nullptr;
-}
-
-FuseServer::InodeEntry* FuseServer::FindDirInode(uint64_t nodeid, int32_t& out_err) noexcept {
-  InodeEntry* const inode = FindInode(nodeid);
-  if (inode == nullptr) {
-    out_err = -fuse::kLinuxEnoent;
-    return nullptr;
-  }
-
-  if (!inode->is_dir || inode->dir_fd < 0) {
-    out_err = -fuse::kLinuxEnotdir;
-    return nullptr;
-  }
-
-  out_err = 0;
-  return inode;
-}
-
-bool FuseServer::ResolveNonDirAnchor(const InodeEntry& inode, int& out_parent_fd,
-                                     std::string& out_name) const {
-  for (const ParentLink& link : inode.links) {
-    const auto it = inodes_.find(link.parent_id);
-    if (it != inodes_.end() && it->second.is_dir && it->second.dir_fd >= 0) {
-      out_parent_fd = it->second.dir_fd;
-      out_name = link.name;
-      return true;
-    }
-  }
-
-  return false;
-}
-
-int FuseServer::FindOpenFdForNode(uint64_t nodeid) const noexcept {
-  for (const auto& [fh, handle] : file_handles_) {
-    (void)fh;
-    const int raw_fd = handle.RawFd();
-    if (handle.nodeid == nodeid && raw_fd >= 0) {
-      return raw_fd;
-    }
-  }
-
-  return -1;
-}
-
-int32_t FuseServer::CheckNewInodeCapacity(bool is_dir) const noexcept {
-  if (is_dir && open_dir_inodes_ >= limits_.max_open_dir_inodes) {
-    return -fuse::kLinuxEmfile;
-  }
-
-  if (inodes_.size() >= limits_.max_live_inodes) {
-    return -fuse::kLinuxEnomem;
-  }
-
-  return 0;
-}
-
-bool FuseServer::IsReusableCachedInode(const struct stat& st) const noexcept {
-  const HostInoKey host_key{st.st_dev, st.st_ino};
-  const auto existing = host_ino_to_nodeid_.find(host_key);
-  if (existing == host_ino_to_nodeid_.end()) {
-    return false;
-  }
-
-  const auto inode_it = inodes_.find(existing->second);
-  if (inode_it == inodes_.end()) {
-    return false;
-  }
-
-  const InodeEntry& entry = inode_it->second;
-  const bool is_dir = S_ISDIR(st.st_mode);
-  const bool stale_recycled = (entry.is_dir != is_dir) || (!entry.is_dir && entry.links.empty());
-  return !stale_recycled;
+  return handle_table_.OpenDirHandleCount();
 }
 
 int FuseServer::RenameNoReplaceAt(int old_dirfd, const char* old_name, int new_dirfd,
@@ -311,8 +126,8 @@ int32_t FuseServer::StatInode(const InodeEntry& inode, uint64_t fh, bool use_fh,
   // to preserve Linux `fstat(dir_fd)`, `file_handles_` for non-directories).
   if (use_fh) {
     if (inode.is_dir) {
-      const auto dir_it = dir_handles_.find(fh);
-      if (dir_it == dir_handles_.end() || dir_it->second.nodeid != inode.nodeid) {
+      const auto dir_fh = handle_table_.GetDirFd(fh, inode.nodeid);
+      if (dir_fh == nullptr) {
         return -fuse::kLinuxEbadf;
       }
       if (inode.dir_fd < 0) {
@@ -324,15 +139,11 @@ int32_t FuseServer::StatInode(const InodeEntry& inode, uint64_t fh, bool use_fh,
       return fuse::HostErrnoToLinux(errno);
     }
 
-    const auto fh_it = file_handles_.find(fh);
-    if (fh_it == file_handles_.end() || fh_it->second.nodeid != inode.nodeid) {
+    const auto file_fh = handle_table_.GetFileFd(fh, inode.nodeid);
+    if (file_fh == nullptr || file_fh->fd < 0) {
       return -fuse::kLinuxEbadf;
     }
-    const int raw_fd = fh_it->second.RawFd();
-    if (raw_fd < 0) {
-      return -fuse::kLinuxEbadf;
-    }
-    if (::fstat(raw_fd, &out_st) == 0) {
+    if (::fstat(file_fh->fd, &out_st) == 0) {
       return 0;
     }
     return fuse::HostErrnoToLinux(errno);
@@ -350,23 +161,23 @@ int32_t FuseServer::StatInode(const InodeEntry& inode, uint64_t fh, bool use_fh,
 
   int parent_fd = -1;
   std::string name;
-  if (ResolveNonDirAnchor(inode, parent_fd, name)) {
+  if (inodes_.ResolveNonDirAnchor(inode, parent_fd, name)) {
     if (::fstatat(parent_fd, name.c_str(), &out_st, AT_SYMLINK_NOFOLLOW) == 0) {
       return 0;
     }
     const int saved_errno = errno;
     // If the file was unlinked on disk while still held open by a guest `fh`,
-    // fall back to `fstat` on any open descriptor for this inode.
-    const int open_fd = FindOpenFdForNode(inode.nodeid);
-    if (open_fd >= 0 && ::fstat(open_fd, &out_st) == 0) {
+    // fall back to `fstat` on a pinned open descriptor for this inode.
+    const auto open_fd = handle_table_.FindOpenFdForNode(inode.nodeid);
+    if (open_fd != nullptr && open_fd->fd >= 0 && ::fstat(open_fd->fd, &out_st) == 0) {
       return 0;
     }
     return fuse::HostErrnoToLinux(saved_errno);
   }
 
-  const int open_fd = FindOpenFdForNode(inode.nodeid);
-  if (open_fd >= 0) {
-    if (::fstat(open_fd, &out_st) == 0) {
+  const auto open_fd = handle_table_.FindOpenFdForNode(inode.nodeid);
+  if (open_fd != nullptr && open_fd->fd >= 0) {
+    if (::fstat(open_fd->fd, &out_st) == 0) {
       return 0;
     }
     return fuse::HostErrnoToLinux(errno);
@@ -375,232 +186,28 @@ int32_t FuseServer::StatInode(const InodeEntry& inode, uint64_t fh, bool use_fh,
   return -fuse::kLinuxEnoent;
 }
 
-int32_t FuseServer::LookupOrInsertChild(uint64_t parent_id, std::string_view name,
-                                        fuse::FuseEntryOut& out_entry) {
-  if (!IsValidSingleComponent(name)) {
-    return -fuse::kLinuxEinval;
-  }
-
-  int32_t parent_err = 0;
-  InodeEntry* const parent = FindDirInode(parent_id, parent_err);
-  if (parent == nullptr) {
-    return parent_err;
-  }
-
-  const std::string name_str(name);
-  struct stat st{};
-  if (::fstatat(parent->dir_fd, name_str.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) {
-    return fuse::HostErrnoToLinux(errno);
-  }
-
-  const HostInoKey host_key{st.st_dev, st.st_ino};
-  const bool is_dir = S_ISDIR(st.st_mode);
-
-  uint64_t nodeid = 0ULL;
-  auto existing = host_ino_to_nodeid_.find(host_key);
-  if (existing != host_ino_to_nodeid_.end()) {
-    InodeEntry& entry = inodes_.at(existing->second);
-    // Guard against host OS inode-number recycling (common on Linux `tmpfs` /
-    // `ext4` after an unlinked file's last fd closes before FUSE `FORGET`).
-    const bool stale_recycled = (entry.is_dir != is_dir) || (!entry.is_dir && entry.links.empty());
-    if (stale_recycled) {
-      host_ino_to_nodeid_.erase(existing);
-      existing = host_ino_to_nodeid_.end();
-    } else {
-      nodeid = existing->second;
-      ++entry.nlookup;
-
-      // Record this `(parent_id, name)` anchor if not already present (e.g. hard link).
-      if (!entry.is_dir) {
-        const ParentLink link{parent_id, name_str};
-        if (std::find(entry.links.begin(), entry.links.end(), link) == entry.links.end()) {
-          entry.links.push_back(link);
-        }
-      }
-    }
-  }
-
-  if (existing == host_ino_to_nodeid_.end()) {
-    if (const int32_t cap_err = CheckNewInodeCapacity(is_dir); cap_err != 0) {
-      return cap_err;
-    }
-
-    int dir_fd = -1;
-    if (is_dir) {
-      dir_fd = ::openat(parent->dir_fd, name_str.c_str(),
-                        O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-      if (dir_fd < 0) {
-        return fuse::HostErrnoToLinux(errno);
-      }
-    }
-
-    nodeid = next_nodeid_++;
-    InodeEntry entry{};
-    entry.nodeid = nodeid;
-    entry.host_key = host_key;
-    entry.is_dir = is_dir;
-    entry.dir_fd = dir_fd;
-    entry.nlookup = 1ULL;
-    if (!is_dir) {
-      entry.links.push_back(ParentLink{parent_id, name_str});
-    }
-
-    inodes_.emplace(nodeid, std::move(entry));
-    host_ino_to_nodeid_.emplace(host_key, nodeid);
-    if (is_dir) {
-      ++open_dir_inodes_;
-    }
-  }
-
-  out_entry = fuse::FuseEntryOut{};
-  out_entry.nodeid = nodeid;
-  out_entry.generation = 0ULL;
-  out_entry.entry_valid = kDefaultCacheTtlSec;
-  out_entry.attr_valid = kDefaultCacheTtlSec;
-  out_entry.attr = fuse::HostStatToFuseAttr(st, nodeid);
-  return 0;
-}
-
-void FuseServer::DetachChildLink(uint64_t parent_id, std::string_view name) {
-  const ParentLink target{parent_id, std::string(name)};
-  for (auto& [nodeid, entry] : inodes_) {
-    if (entry.is_dir) {
-      continue;
-    }
-
-    auto& links = entry.links;
-    const size_t before = links.size();
-    links.erase(std::remove(links.begin(), links.end(), target), links.end());
-
-    // Once the last known directory link to this unlinked file is removed,
-    // detach its `(dev, ino)` lookup entry immediately so Linux `tmpfs`/`ext4`
-    // inode-number recycling cannot collide with this pending-FORGET node.
-    if (before > 0U && links.empty()) {
-      const auto map_it = host_ino_to_nodeid_.find(entry.host_key);
-      if (map_it != host_ino_to_nodeid_.end() && map_it->second == nodeid) {
-        host_ino_to_nodeid_.erase(map_it);
-      }
-    }
-  }
-}
-
-void FuseServer::MoveChildLink(uint64_t old_parent_id, std::string_view old_name,
-                               uint64_t new_parent_id, std::string_view new_name) {
-  if (old_parent_id == new_parent_id && old_name == new_name) {
-    return;
-  }
-
-  // First detach any overwritten destination link.
-  DetachChildLink(new_parent_id, new_name);
-
-  const ParentLink old_link{old_parent_id, std::string(old_name)};
-  const ParentLink new_link{new_parent_id, std::string(new_name)};
-
-  for (auto& [nodeid, entry] : inodes_) {
-    (void)nodeid;
-    if (entry.is_dir) {
-      continue;
-    }
-
-    for (ParentLink& link : entry.links) {
-      if (link == old_link) {
-        link = new_link;
-      }
-    }
-  }
-}
-
-void FuseServer::DecrementLookup(uint64_t nodeid, uint64_t nlookup) {
-  if (nodeid == fuse::kRootNodeId) {
-    return;
-  }
-
-  const auto it = inodes_.find(nodeid);
-  if (it == inodes_.end()) {
-    return;
-  }
-
-  if (nlookup >= it->second.nlookup) {
-    it->second.nlookup = 0ULL;
-  } else {
-    it->second.nlookup -= nlookup;
-  }
-
-  if (it->second.nlookup == 0ULL) {
-    if (it->second.dir_fd >= 0) {
-      ::close(it->second.dir_fd);
-      it->second.dir_fd = -1;
-      if (it->second.is_dir && open_dir_inodes_ > 0U) {
-        --open_dir_inodes_;
-      }
-    }
-
-    // Only erase the `(dev, ino)` mapping if it still points to `nodeid`
-    // (a newer recycled inode may already own the same host inode number).
-    const auto map_it = host_ino_to_nodeid_.find(it->second.host_key);
-    if (map_it != host_ino_to_nodeid_.end() && map_it->second == nodeid) {
-      host_ino_to_nodeid_.erase(map_it);
-    }
-    inodes_.erase(it);
-  }
-}
-
-void FuseServer::WriteErrorReply(std::vector<uint8_t>& out_buf, uint64_t unique,
-                                 int32_t linux_err) {
-  fuse::FuseOutHeader out{};
-  out.len = static_cast<uint32_t>(sizeof(fuse::FuseOutHeader));
-  out.error = linux_err;
-  out.unique = unique;
-
-  out_buf.resize(sizeof(fuse::FuseOutHeader));
-  std::memcpy(out_buf.data(), &out, sizeof(out));
-}
-
-void FuseServer::WritePayloadReply(std::vector<uint8_t>& out_buf, uint64_t unique,
-                                   std::span<const uint8_t> payload) {
-  fuse::FuseOutHeader out{};
-  out.len = static_cast<uint32_t>(sizeof(fuse::FuseOutHeader) + payload.size());
-  out.error = 0;
-  out.unique = unique;
-
-  out_buf.resize(sizeof(fuse::FuseOutHeader) + payload.size());
-  std::memcpy(out_buf.data(), &out, sizeof(out));
-  if (!payload.empty()) {
-    std::memcpy(out_buf.data() + sizeof(fuse::FuseOutHeader), payload.data(), payload.size());
-  }
-}
-
-template <typename T>
-void FuseServer::WriteStructReply(std::vector<uint8_t>& out_buf, uint64_t unique, const T& body) {
-  WritePayloadReply(out_buf, unique,
-                    std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&body), sizeof(T)));
-}
-
 void FuseServer::HandleRequest(std::span<const uint8_t> in_bytes, std::vector<uint8_t>& out_buf,
                                size_t max_out_bytes) {
   out_buf.clear();
 
   fuse::FuseInHeader hdr{};
-  if (!ReadPod(in_bytes, 0U, hdr) || hdr.len < sizeof(fuse::FuseInHeader) ||
-      hdr.len > in_bytes.size()) {
+  std::span<const uint8_t> body;
+  if (!fuse_codec::ParseInHeader(in_bytes, hdr, body)) {
     if (max_out_bytes >= sizeof(fuse::FuseOutHeader)) {
-      WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
+      fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
     }
     return;
   }
 
-  const std::span<const uint8_t> body =
-      in_bytes.subspan(sizeof(fuse::FuseInHeader), hdr.len - sizeof(fuse::FuseInHeader));
-
   // No-reply opcodes (`FORGET` / `BATCH_FORGET`) must leave `out_buf` empty.
   if (hdr.opcode == fuse::kOpForget) {
-    std::lock_guard<std::mutex> lock(state_mu_);
+    std::lock_guard<std::mutex> lock(inode_mu_);
     HandleForget(hdr, body);
     return;
   }
 
   if (hdr.opcode == fuse::kOpBatchForget) {
-    std::lock_guard<std::mutex> lock(state_mu_);
+    std::lock_guard<std::mutex> lock(inode_mu_);
     HandleBatchForget(body);
     return;
   }
@@ -609,9 +216,10 @@ void FuseServer::HandleRequest(std::span<const uint8_t> in_bytes, std::vector<ui
     return;
   }
 
-  // Concurrent data-path fast path: `READ`, `WRITE`, `FSYNC`, `FSYNCDIR`, and
-  // `SYNCFS` manage `state_mu_` internally (holding it only to copy a
-  // `std::shared_ptr<OwnedFd>` and releasing it before blocking host syscalls).
+  // Handle-only and lock-free fast paths: these opcodes either touch only
+  // `handle_table_` (never acquiring `inode_mu_`), run completely lock-free,
+  // or coordinate `handle_table_` and `inode_mu_` internally without holding
+  // `inode_mu_` across blocking I/O.
   switch (hdr.opcode) {
     case fuse::kOpRead:
       HandleRead(hdr, body, out_buf, max_out_bytes);
@@ -626,22 +234,40 @@ void FuseServer::HandleRequest(std::span<const uint8_t> in_bytes, std::vector<ui
       HandleFsync(hdr, body, out_buf, /*is_dir=*/true);
       break;
     case fuse::kOpSyncfs:
-      while (::fsync(root_fd_) != 0 && errno == EINTR) {
+      while (::fsync(inodes_.RootFd()) != 0 && errno == EINTR) {
       }
-      WriteErrorReply(out_buf, hdr.unique, 0);
+      fuse_codec::WriteErrorReply(out_buf, hdr.unique, 0);
       break;
     case fuse::kOpInterrupt:
-      WriteErrorReply(out_buf, hdr.unique, 0);
+      fuse_codec::WriteErrorReply(out_buf, hdr.unique, 0);
+      break;
+    case fuse::kOpFlush:
+      HandleFlush(hdr, body, out_buf);
+      break;
+    case fuse::kOpRelease:
+      HandleRelease(hdr, body, out_buf);
+      break;
+    case fuse::kOpReleasedir:
+      HandleReleasedir(hdr, body, out_buf);
+      break;
+    case fuse::kOpOpendir:
+      HandleOpendir(hdr, out_buf);
+      break;
+    case fuse::kOpReaddir:
+      HandleReaddir(hdr, body, out_buf, max_out_bytes, /*plus=*/false);
+      break;
+    case fuse::kOpReaddirplus:
+      HandleReaddir(hdr, body, out_buf, max_out_bytes, /*plus=*/true);
       break;
     default: {
-      std::lock_guard<std::mutex> lock(state_mu_);
+      std::lock_guard<std::mutex> lock(inode_mu_);
       switch (hdr.opcode) {
         case fuse::kOpInit:
           HandleInit(hdr, body, out_buf);
           break;
         case fuse::kOpDestroy:
           ResetLocked();
-          WriteErrorReply(out_buf, hdr.unique, 0);
+          fuse_codec::WriteErrorReply(out_buf, hdr.unique, 0);
           break;
         case fuse::kOpLookup:
           HandleLookup(hdr, body, out_buf);
@@ -685,24 +311,6 @@ void FuseServer::HandleRequest(std::span<const uint8_t> in_bytes, std::vector<ui
         case fuse::kOpCreate:
           HandleCreate(hdr, body, out_buf);
           break;
-        case fuse::kOpFlush:
-          HandleFlush(hdr, body, out_buf);
-          break;
-        case fuse::kOpRelease:
-          HandleRelease(hdr, body, out_buf);
-          break;
-        case fuse::kOpOpendir:
-          HandleOpendir(hdr, out_buf);
-          break;
-        case fuse::kOpReaddir:
-          HandleReaddir(hdr, body, out_buf, max_out_bytes, /*plus=*/false);
-          break;
-        case fuse::kOpReaddirplus:
-          HandleReaddir(hdr, body, out_buf, max_out_bytes, /*plus=*/true);
-          break;
-        case fuse::kOpReleasedir:
-          HandleReleasedir(hdr, body, out_buf);
-          break;
         case fuse::kOpStatfs:
           HandleStatfs(hdr, out_buf);
           break;
@@ -712,7 +320,7 @@ void FuseServer::HandleRequest(std::span<const uint8_t> in_bytes, std::vector<ui
         default:
           // Unsupported opcodes (xattrs, POSIX locks, DAX mappings, etc.) cleanly
           // return `-ENOSYS` so the Linux FUSE client disables them permanently.
-          WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEnosys);
+          fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEnosys);
           break;
       }
       break;
@@ -721,15 +329,15 @@ void FuseServer::HandleRequest(std::span<const uint8_t> in_bytes, std::vector<ui
 
   // Defensive guard: never exceed caller's writable virtqueue buffer capacity.
   if (out_buf.size() > max_out_bytes) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEio);
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEio);
   }
 }
 
 void FuseServer::HandleInit(const fuse::FuseInHeader& hdr, std::span<const uint8_t> body,
                             std::vector<uint8_t>& out_buf) {
   fuse::FuseInitIn in{};
-  if (!ReadPod(body, 0U, in)) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
+  if (!fuse_codec::ReadPod(body, 0U, in)) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
     return;
   }
 
@@ -738,7 +346,7 @@ void FuseServer::HandleInit(const fuse::FuseInHeader& hdr, std::span<const uint8
     fuse::FuseInitOut out{};
     out.major = fuse::kKernelVersion;
     out.minor = fuse::kKernelMinorVersion;
-    WriteStructReply(out_buf, hdr.unique, out);
+    fuse_codec::WriteStructReply(out_buf, hdr.unique, out);
     return;
   }
 
@@ -757,49 +365,49 @@ void FuseServer::HandleInit(const fuse::FuseInHeader& hdr, std::span<const uint8
   out.time_gran = 1U;
   out.max_pages = fuse::kMaxPages;
 
-  initialized_ = true;
-  WriteStructReply(out_buf, hdr.unique, out);
+  initialized_.store(true, std::memory_order_release);
+  fuse_codec::WriteStructReply(out_buf, hdr.unique, out);
 }
 
 void FuseServer::HandleLookup(const fuse::FuseInHeader& hdr, std::span<const uint8_t> body,
                               std::vector<uint8_t>& out_buf) {
   size_t off = 0U;
   std::string_view name;
-  if (!ExtractCString(body, off, name)) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
+  if (!fuse_codec::ExtractCString(body, off, name)) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
     return;
   }
 
   fuse::FuseEntryOut entry{};
-  const int32_t err = LookupOrInsertChild(hdr.nodeid, name, entry);
+  const int32_t err = inodes_.LookupOrInsertChild(hdr.nodeid, name, entry);
   if (err != 0) {
-    WriteErrorReply(out_buf, hdr.unique, err);
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, err);
     return;
   }
 
-  WriteStructReply(out_buf, hdr.unique, entry);
+  fuse_codec::WriteStructReply(out_buf, hdr.unique, entry);
 }
 
 void FuseServer::HandleForget(const fuse::FuseInHeader& hdr, std::span<const uint8_t> body) {
   fuse::FuseForgetIn in{};
-  if (ReadPod(body, 0U, in)) {
-    DecrementLookup(hdr.nodeid, in.nlookup);
+  if (fuse_codec::ReadPod(body, 0U, in)) {
+    inodes_.DecrementLookup(hdr.nodeid, in.nlookup);
   }
 }
 
 void FuseServer::HandleBatchForget(std::span<const uint8_t> body) {
   fuse::FuseBatchForgetIn in{};
-  if (!ReadPod(body, 0U, in)) {
+  if (!fuse_codec::ReadPod(body, 0U, in)) {
     return;
   }
 
   size_t off = sizeof(fuse::FuseBatchForgetIn);
   for (uint32_t i = 0U; i < in.count; ++i) {
     fuse::FuseForgetOne item{};
-    if (!ReadPod(body, off, item)) {
+    if (!fuse_codec::ReadPod(body, off, item)) {
       break;
     }
-    DecrementLookup(item.nodeid, item.nlookup);
+    inodes_.DecrementLookup(item.nodeid, item.nlookup);
     off += sizeof(fuse::FuseForgetOne);
   }
 }
@@ -807,14 +415,14 @@ void FuseServer::HandleBatchForget(std::span<const uint8_t> body) {
 void FuseServer::HandleGetattr(const fuse::FuseInHeader& hdr, std::span<const uint8_t> body,
                                std::vector<uint8_t>& out_buf) {
   fuse::FuseGetattrIn in{};
-  if (!ReadPod(body, 0U, in)) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
+  if (!fuse_codec::ReadPod(body, 0U, in)) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
     return;
   }
 
-  const InodeEntry* const inode = FindInode(hdr.nodeid);
+  const InodeEntry* const inode = inodes_.Find(hdr.nodeid);
   if (inode == nullptr) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEnoent);
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEnoent);
     return;
   }
 
@@ -822,94 +430,95 @@ void FuseServer::HandleGetattr(const fuse::FuseInHeader& hdr, std::span<const ui
   const bool use_fh = (in.getattr_flags & fuse::kGetattrFh) != 0U;
   const int32_t err = StatInode(*inode, in.fh, use_fh, st);
   if (err != 0) {
-    WriteErrorReply(out_buf, hdr.unique, err);
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, err);
     return;
   }
 
   fuse::FuseAttrOut out{};
-  out.attr_valid = kDefaultCacheTtlSec;
+  out.attr_valid = SandboxInodeTable::kDefaultCacheTtlSec;
   out.attr = fuse::HostStatToFuseAttr(st, inode->nodeid);
-  WriteStructReply(out_buf, hdr.unique, out);
+  fuse_codec::WriteStructReply(out_buf, hdr.unique, out);
 }
 
 void FuseServer::HandleSetattr(const fuse::FuseInHeader& hdr, std::span<const uint8_t> body,
                                std::vector<uint8_t>& out_buf) {
   if (cfg_.read_only) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxErofs);
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxErofs);
     return;
   }
 
   fuse::FuseSetattrIn in{};
-  if (!ReadPod(body, 0U, in)) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
+  if (!fuse_codec::ReadPod(body, 0U, in)) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
     return;
   }
 
-  const InodeEntry* const inode = FindInode(hdr.nodeid);
+  const InodeEntry* const inode = inodes_.Find(hdr.nodeid);
   if (inode == nullptr) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEnoent);
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEnoent);
     return;
   }
 
-  // Validate `FATTR_FH` strictly against `fh -> nodeid` ownership before mutating
-  // anything; directory handles live in `dir_handles_`, file handles in `file_handles_`.
+  // Validate and pin `FATTR_FH` once up front (`inode_mu_` -> `handle_table_.mu_`).
+  // Keeping `pinned_fh` alive across all attribute updates and the final `fstat`
+  // prevents any race with a concurrent lock-free `RELEASE`/`RELEASEDIR`.
+  std::shared_ptr<OwnedFd> pinned_fh;
   int fh_fd = -1;
   const bool has_fh = (in.valid & fuse::kFattrFh) != 0U;
   if (has_fh) {
     if (inode->is_dir) {
-      const auto it = dir_handles_.find(in.fh);
-      if (it == dir_handles_.end() || it->second.nodeid != inode->nodeid) {
-        WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEbadf);
+      pinned_fh = handle_table_.GetDirFd(in.fh, inode->nodeid);
+      if (pinned_fh == nullptr || pinned_fh->fd < 0) {
+        fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEbadf);
         return;
       }
     } else {
-      const auto it = file_handles_.find(in.fh);
-      if (it == file_handles_.end() || it->second.nodeid != inode->nodeid) {
-        WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEbadf);
+      pinned_fh = handle_table_.GetFileFd(in.fh, inode->nodeid);
+      if (pinned_fh == nullptr || pinned_fh->fd < 0) {
+        fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEbadf);
         return;
       }
-      fh_fd = it->second.RawFd();
-      if (fh_fd < 0) {
-        WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEbadf);
-        return;
-      }
+      fh_fd = pinned_fh->fd;
     }
   }
 
   int parent_fd = -1;
   std::string name;
-  const bool has_anchor = !inode->is_dir && ResolveNonDirAnchor(*inode, parent_fd, name);
+  const bool has_anchor = !inode->is_dir && inodes_.ResolveNonDirAnchor(*inode, parent_fd, name);
 
   // 1. Truncate (`FATTR_SIZE`).
   if ((in.valid & fuse::kFattrSize) != 0U) {
     if (inode->is_dir) {
-      WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEisdir);
+      fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEisdir);
       return;
     }
 
     if (fh_fd >= 0) {
       if (::ftruncate(fh_fd, static_cast<off_t>(in.size)) != 0) {
-        WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
+        fuse_codec::WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
         return;
       }
     } else if (has_anchor) {
       const int tmp_fd = ::openat(parent_fd, name.c_str(), O_WRONLY | O_NOFOLLOW | O_CLOEXEC);
       if (tmp_fd < 0) {
-        WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
+        fuse_codec::WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
         return;
       }
       const int rc = ::ftruncate(tmp_fd, static_cast<off_t>(in.size));
       const int saved_errno = errno;
       ::close(tmp_fd);
       if (rc != 0) {
-        WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(saved_errno));
+        fuse_codec::WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(saved_errno));
         return;
       }
     } else {
-      const int open_fd = FindOpenFdForNode(inode->nodeid);
-      if (open_fd < 0 || ::ftruncate(open_fd, static_cast<off_t>(in.size)) != 0) {
-        WriteErrorReply(out_buf, hdr.unique,
-                        open_fd < 0 ? -fuse::kLinuxEnoent : fuse::HostErrnoToLinux(errno));
+      const auto open_fd = handle_table_.FindOpenFdForNode(inode->nodeid);
+      if (open_fd == nullptr || open_fd->fd < 0 ||
+          ::ftruncate(open_fd->fd, static_cast<off_t>(in.size)) != 0) {
+        fuse_codec::WriteErrorReply(out_buf, hdr.unique,
+                                    (open_fd == nullptr || open_fd->fd < 0)
+                                        ? -fuse::kLinuxEnoent
+                                        : fuse::HostErrnoToLinux(errno));
         return;
       }
     }
@@ -922,12 +531,12 @@ void FuseServer::HandleSetattr(const fuse::FuseInHeader& hdr, std::span<const ui
     const auto mode = static_cast<mode_t>(in.mode & 07777U);
     if (fh_fd >= 0) {
       if (::fchmod(fh_fd, mode) != 0) {
-        WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
+        fuse_codec::WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
         return;
       }
     } else if (inode->is_dir) {
       if (::fchmod(inode->dir_fd, mode) != 0) {
-        WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
+        fuse_codec::WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
         return;
       }
     } else if (has_anchor) {
@@ -937,15 +546,15 @@ void FuseServer::HandleSetattr(const fuse::FuseInHeader& hdr, std::span<const ui
       // files can be chmodded without opening them.
       struct stat link_st{};
       if (::fstatat(parent_fd, name.c_str(), &link_st, AT_SYMLINK_NOFOLLOW) != 0) {
-        WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
+        fuse_codec::WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
         return;
       }
       if (S_ISLNK(link_st.st_mode)) {
-        WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEopnotsupp);
+        fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEopnotsupp);
         return;
       }
       if (::fchmodat(parent_fd, name.c_str(), mode, AT_SYMLINK_NOFOLLOW) != 0) {
-        WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
+        fuse_codec::WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
         return;
       }
 #elif defined(__linux__)
@@ -955,19 +564,19 @@ void FuseServer::HandleSetattr(const fuse::FuseInHeader& hdr, std::span<const ui
       // invoke `chmod` via `/proc/self/fd/<fd>`.
       const int path_fd = ::openat(parent_fd, name.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC);
       if (path_fd < 0) {
-        WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
+        fuse_codec::WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
         return;
       }
       struct stat path_st{};
       if (::fstat(path_fd, &path_st) != 0) {
         const int saved_errno = errno;
         ::close(path_fd);
-        WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(saved_errno));
+        fuse_codec::WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(saved_errno));
         return;
       }
       if (S_ISLNK(path_st.st_mode)) {
         ::close(path_fd);
-        WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEopnotsupp);
+        fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEopnotsupp);
         return;
       }
       const std::string proc_path = fmt::format("/proc/self/fd/{}", path_fd);
@@ -978,7 +587,7 @@ void FuseServer::HandleSetattr(const fuse::FuseInHeader& hdr, std::span<const ui
         // Fall back only when `/proc` is unavailable inside a stripped environment.
         const int tmp_fd = ::openat(parent_fd, name.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
         if (tmp_fd < 0) {
-          WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
+          fuse_codec::WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
           return;
         }
         rc = ::fchmod(tmp_fd, mode);
@@ -986,28 +595,30 @@ void FuseServer::HandleSetattr(const fuse::FuseInHeader& hdr, std::span<const ui
         ::close(tmp_fd);
       }
       if (rc != 0) {
-        WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(saved_errno));
+        fuse_codec::WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(saved_errno));
         return;
       }
 #else
       const int tmp_fd = ::openat(parent_fd, name.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
       if (tmp_fd < 0) {
-        WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
+        fuse_codec::WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
         return;
       }
       const int rc = ::fchmod(tmp_fd, mode);
       const int saved_errno = errno;
       ::close(tmp_fd);
       if (rc != 0) {
-        WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(saved_errno));
+        fuse_codec::WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(saved_errno));
         return;
       }
 #endif
     } else {
-      const int open_fd = FindOpenFdForNode(inode->nodeid);
-      if (open_fd < 0 || ::fchmod(open_fd, mode) != 0) {
-        WriteErrorReply(out_buf, hdr.unique,
-                        open_fd < 0 ? -fuse::kLinuxEnoent : fuse::HostErrnoToLinux(errno));
+      const auto open_fd = handle_table_.FindOpenFdForNode(inode->nodeid);
+      if (open_fd == nullptr || open_fd->fd < 0 || ::fchmod(open_fd->fd, mode) != 0) {
+        fuse_codec::WriteErrorReply(out_buf, hdr.unique,
+                                    (open_fd == nullptr || open_fd->fd < 0)
+                                        ? -fuse::kLinuxEnoent
+                                        : fuse::HostErrnoToLinux(errno));
         return;
       }
     }
@@ -1045,16 +656,16 @@ void FuseServer::HandleSetattr(const fuse::FuseInHeader& hdr, std::span<const ui
     } else if (has_anchor) {
       rc = ::utimensat(parent_fd, name.c_str(), ts, AT_SYMLINK_NOFOLLOW);
     } else {
-      const int open_fd = FindOpenFdForNode(inode->nodeid);
-      if (open_fd >= 0) {
-        rc = ::futimens(open_fd, ts);
+      const auto open_fd = handle_table_.FindOpenFdForNode(inode->nodeid);
+      if (open_fd != nullptr && open_fd->fd >= 0) {
+        rc = ::futimens(open_fd->fd, ts);
       } else {
         errno = ENOENT;
       }
     }
 
     if (rc != 0) {
-      WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
+      fuse_codec::WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
       return;
     }
   }
@@ -1063,35 +674,48 @@ void FuseServer::HandleSetattr(const fuse::FuseInHeader& hdr, std::span<const ui
   // for unprivileged hosts so guest `tar` / `cp -a` / `apk` succeed cleanly.
 
   struct stat st{};
-  const int32_t stat_err = StatInode(*inode, in.fh, has_fh, st);
+  int32_t stat_err = 0;
+  if (has_fh) {
+    // Stat our already-pinned `OwnedFd` (or `inode->dir_fd` for directories)
+    // directly instead of re-querying `handle_table_`.
+    const int stat_fd = inode->is_dir ? inode->dir_fd : pinned_fh->fd;
+    if (stat_fd < 0) {
+      stat_err = inode->is_dir ? -fuse::kLinuxEstale : -fuse::kLinuxEbadf;
+    } else if (::fstat(stat_fd, &st) != 0) {
+      stat_err = fuse::HostErrnoToLinux(errno);
+    }
+  } else {
+    stat_err = StatInode(*inode, 0ULL, /*use_fh=*/false, st);
+  }
+
   if (stat_err != 0) {
-    WriteErrorReply(out_buf, hdr.unique, stat_err);
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, stat_err);
     return;
   }
 
   fuse::FuseAttrOut out{};
-  out.attr_valid = kDefaultCacheTtlSec;
+  out.attr_valid = SandboxInodeTable::kDefaultCacheTtlSec;
   out.attr = fuse::HostStatToFuseAttr(st, inode->nodeid);
-  WriteStructReply(out_buf, hdr.unique, out);
+  fuse_codec::WriteStructReply(out_buf, hdr.unique, out);
 }
 
 void FuseServer::HandleReadlink(const fuse::FuseInHeader& hdr, std::vector<uint8_t>& out_buf,
                                 size_t max_out_bytes) {
-  const InodeEntry* const inode = FindInode(hdr.nodeid);
+  const InodeEntry* const inode = inodes_.Find(hdr.nodeid);
   if (inode == nullptr) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEnoent);
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEnoent);
     return;
   }
 
   if (inode->is_dir) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
     return;
   }
 
   int parent_fd = -1;
   std::string name;
-  if (!ResolveNonDirAnchor(*inode, parent_fd, name)) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEnoent);
+  if (!inodes_.ResolveNonDirAnchor(*inode, parent_fd, name)) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEnoent);
     return;
   }
 
@@ -1100,221 +724,229 @@ void FuseServer::HandleReadlink(const fuse::FuseInHeader& hdr, std::vector<uint8
   const ssize_t n =
       ::readlinkat(parent_fd, name.c_str(), reinterpret_cast<char*>(link_buf.data()), max_link);
   if (n < 0) {
-    WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
     return;
   }
 
-  WritePayloadReply(out_buf, hdr.unique,
-                    std::span<const uint8_t>(link_buf.data(), static_cast<size_t>(n)));
+  fuse_codec::WritePayloadReply(out_buf, hdr.unique,
+                                std::span<const uint8_t>(link_buf.data(), static_cast<size_t>(n)));
 }
 
 void FuseServer::HandleSymlink(const fuse::FuseInHeader& hdr, std::span<const uint8_t> body,
                                std::vector<uint8_t>& out_buf) {
   if (cfg_.read_only) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxErofs);
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxErofs);
     return;
   }
 
   size_t off = 0U;
   std::string_view name;
   std::string_view target;
-  if (!ExtractCString(body, off, name) || !ExtractCString(body, off, target) || target.empty()) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
+  if (!fuse_codec::ExtractCString(body, off, name) ||
+      !fuse_codec::ExtractCString(body, off, target) || target.empty()) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
     return;
   }
 
-  if (!IsValidSingleComponent(name)) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
+  if (!SandboxInodeTable::IsValidSingleComponent(name)) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
     return;
   }
 
   int32_t parent_err = 0;
-  InodeEntry* const parent = FindDirInode(hdr.nodeid, parent_err);
+  const InodeEntry* const parent = inodes_.FindDir(hdr.nodeid, parent_err);
   if (parent == nullptr) {
-    WriteErrorReply(out_buf, hdr.unique, parent_err);
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, parent_err);
     return;
   }
+  const int parent_dir_fd = parent->dir_fd;
 
   // Pre-check inode budget before creating on host so limit errors leave no orphan symlink.
-  if (const int32_t cap_err = CheckNewInodeCapacity(/*is_dir=*/false); cap_err != 0) {
-    WriteErrorReply(out_buf, hdr.unique, cap_err);
+  if (const int32_t cap_err = inodes_.CheckNewInodeCapacity(/*is_dir=*/false); cap_err != 0) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, cap_err);
     return;
   }
 
   const std::string name_str(name);
   const std::string target_str(target);
-  if (::symlinkat(target_str.c_str(), parent->dir_fd, name_str.c_str()) != 0) {
-    WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
+  if (::symlinkat(target_str.c_str(), parent_dir_fd, name_str.c_str()) != 0) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
     return;
   }
 
   fuse::FuseEntryOut entry{};
-  const int32_t err = LookupOrInsertChild(hdr.nodeid, name, entry);
+  const int32_t err = inodes_.LookupOrInsertChild(hdr.nodeid, name, entry);
   if (err != 0) {
-    WriteErrorReply(out_buf, hdr.unique, err);
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, err);
     return;
   }
 
-  WriteStructReply(out_buf, hdr.unique, entry);
+  fuse_codec::WriteStructReply(out_buf, hdr.unique, entry);
 }
 
 void FuseServer::HandleMknod(const fuse::FuseInHeader& hdr, std::span<const uint8_t> body,
                              std::vector<uint8_t>& out_buf) {
   if (cfg_.read_only) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxErofs);
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxErofs);
     return;
   }
 
   fuse::FuseMknodIn in{};
-  if (!ReadPod(body, 0U, in)) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
+  if (!fuse_codec::ReadPod(body, 0U, in)) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
     return;
   }
 
   size_t off = sizeof(fuse::FuseMknodIn);
   std::string_view name;
-  if (!ExtractCString(body, off, name) || !IsValidSingleComponent(name)) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
+  if (!fuse_codec::ExtractCString(body, off, name) ||
+      !SandboxInodeTable::IsValidSingleComponent(name)) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
     return;
   }
 
   // Only regular files are permitted via `MKNOD`; device nodes/FIFOs are refused.
   if ((in.mode & S_IFMT) != 0U && !S_ISREG(in.mode)) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEperm);
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEperm);
     return;
   }
 
   int32_t parent_err = 0;
-  InodeEntry* const parent = FindDirInode(hdr.nodeid, parent_err);
+  const InodeEntry* const parent = inodes_.FindDir(hdr.nodeid, parent_err);
   if (parent == nullptr) {
-    WriteErrorReply(out_buf, hdr.unique, parent_err);
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, parent_err);
     return;
   }
+  const int parent_dir_fd = parent->dir_fd;
 
   // Pre-check inode budget before `openat(O_CREAT)` so limit errors leave no orphan file.
-  if (const int32_t cap_err = CheckNewInodeCapacity(/*is_dir=*/false); cap_err != 0) {
-    WriteErrorReply(out_buf, hdr.unique, cap_err);
+  if (const int32_t cap_err = inodes_.CheckNewInodeCapacity(/*is_dir=*/false); cap_err != 0) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, cap_err);
     return;
   }
 
   const std::string name_str(name);
   const auto mode = static_cast<mode_t>((in.mode & 07777U) & ~in.umask);
-  const int fd = ::openat(parent->dir_fd, name_str.c_str(),
+  const int fd = ::openat(parent_dir_fd, name_str.c_str(),
                           O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, mode);
   if (fd < 0) {
-    WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
     return;
   }
   ::close(fd);
 
   fuse::FuseEntryOut entry{};
-  const int32_t err = LookupOrInsertChild(hdr.nodeid, name, entry);
+  const int32_t err = inodes_.LookupOrInsertChild(hdr.nodeid, name, entry);
   if (err != 0) {
-    WriteErrorReply(out_buf, hdr.unique, err);
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, err);
     return;
   }
 
-  WriteStructReply(out_buf, hdr.unique, entry);
+  fuse_codec::WriteStructReply(out_buf, hdr.unique, entry);
 }
 
 void FuseServer::HandleMkdir(const fuse::FuseInHeader& hdr, std::span<const uint8_t> body,
                              std::vector<uint8_t>& out_buf) {
   if (cfg_.read_only) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxErofs);
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxErofs);
     return;
   }
 
   fuse::FuseMkdirIn in{};
-  if (!ReadPod(body, 0U, in)) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
+  if (!fuse_codec::ReadPod(body, 0U, in)) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
     return;
   }
 
   size_t off = sizeof(fuse::FuseMkdirIn);
   std::string_view name;
-  if (!ExtractCString(body, off, name) || !IsValidSingleComponent(name)) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
+  if (!fuse_codec::ExtractCString(body, off, name) ||
+      !SandboxInodeTable::IsValidSingleComponent(name)) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
     return;
   }
 
   int32_t parent_err = 0;
-  InodeEntry* const parent = FindDirInode(hdr.nodeid, parent_err);
+  const InodeEntry* const parent = inodes_.FindDir(hdr.nodeid, parent_err);
   if (parent == nullptr) {
-    WriteErrorReply(out_buf, hdr.unique, parent_err);
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, parent_err);
     return;
   }
+  const int parent_dir_fd = parent->dir_fd;
 
   // Pre-check directory fd and inode caps before `mkdirat` so limit rejections
   // never leave an orphaned host directory.
-  if (const int32_t cap_err = CheckNewInodeCapacity(/*is_dir=*/true); cap_err != 0) {
-    WriteErrorReply(out_buf, hdr.unique, cap_err);
+  if (const int32_t cap_err = inodes_.CheckNewInodeCapacity(/*is_dir=*/true); cap_err != 0) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, cap_err);
     return;
   }
 
   const std::string name_str(name);
   const auto mode = static_cast<mode_t>((in.mode & 07777U) & ~in.umask);
-  if (::mkdirat(parent->dir_fd, name_str.c_str(), mode) != 0) {
-    WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
+  if (::mkdirat(parent_dir_fd, name_str.c_str(), mode) != 0) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
     return;
   }
 
   fuse::FuseEntryOut entry{};
-  const int32_t err = LookupOrInsertChild(hdr.nodeid, name, entry);
+  const int32_t err = inodes_.LookupOrInsertChild(hdr.nodeid, name, entry);
   if (err != 0) {
-    WriteErrorReply(out_buf, hdr.unique, err);
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, err);
     return;
   }
 
-  WriteStructReply(out_buf, hdr.unique, entry);
+  fuse_codec::WriteStructReply(out_buf, hdr.unique, entry);
 }
 
 void FuseServer::HandleUnlink(const fuse::FuseInHeader& hdr, std::span<const uint8_t> body,
                               std::vector<uint8_t>& out_buf, bool is_rmdir) {
   if (cfg_.read_only) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxErofs);
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxErofs);
     return;
   }
 
   size_t off = 0U;
   std::string_view name;
-  if (!ExtractCString(body, off, name) || !IsValidSingleComponent(name)) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
+  if (!fuse_codec::ExtractCString(body, off, name) ||
+      !SandboxInodeTable::IsValidSingleComponent(name)) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
     return;
   }
 
   int32_t parent_err = 0;
-  InodeEntry* const parent = FindDirInode(hdr.nodeid, parent_err);
+  const InodeEntry* const parent = inodes_.FindDir(hdr.nodeid, parent_err);
   if (parent == nullptr) {
-    WriteErrorReply(out_buf, hdr.unique, parent_err);
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, parent_err);
     return;
   }
+  const int parent_dir_fd = parent->dir_fd;
 
   const std::string name_str(name);
   struct stat rmdir_st{};
-  const bool have_rmdir_st = is_rmdir && (::fstatat(parent->dir_fd, name_str.c_str(), &rmdir_st,
-                                                    AT_SYMLINK_NOFOLLOW) == 0);
+  const bool have_rmdir_st =
+      is_rmdir && (::fstatat(parent_dir_fd, name_str.c_str(), &rmdir_st, AT_SYMLINK_NOFOLLOW) == 0);
 
   const int flags = is_rmdir ? AT_REMOVEDIR : 0;
-  if (::unlinkat(parent->dir_fd, name_str.c_str(), flags) != 0) {
-    WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
+  if (::unlinkat(parent_dir_fd, name_str.c_str(), flags) != 0) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
     return;
   }
 
   if (is_rmdir) {
     if (have_rmdir_st) {
-      host_ino_to_nodeid_.erase(HostInoKey{rmdir_st.st_dev, rmdir_st.st_ino});
+      inodes_.EraseDirHostMapping(HostInoKey{rmdir_st.st_dev, rmdir_st.st_ino});
     }
   } else {
-    DetachChildLink(hdr.nodeid, name);
+    inodes_.DetachChildLink(hdr.nodeid, name);
   }
 
-  WriteErrorReply(out_buf, hdr.unique, 0);
+  fuse_codec::WriteErrorReply(out_buf, hdr.unique, 0);
 }
 
 void FuseServer::HandleRename(const fuse::FuseInHeader& hdr, std::span<const uint8_t> body,
                               std::vector<uint8_t>& out_buf, bool is_rename2) {
   if (cfg_.read_only) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxErofs);
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxErofs);
     return;
   }
 
@@ -1324,8 +956,8 @@ void FuseServer::HandleRename(const fuse::FuseInHeader& hdr, std::span<const uin
 
   if (is_rename2) {
     fuse::FuseRename2In in{};
-    if (!ReadPod(body, 0U, in)) {
-      WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
+    if (!fuse_codec::ReadPod(body, 0U, in)) {
+      fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
       return;
     }
     newdir = in.newdir;
@@ -1333,13 +965,13 @@ void FuseServer::HandleRename(const fuse::FuseInHeader& hdr, std::span<const uin
     off = sizeof(fuse::FuseRename2In);
 
     if ((flags & ~fuse::kRenameNoReplace) != 0U) {
-      WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
+      fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
       return;
     }
   } else {
     fuse::FuseRenameIn in{};
-    if (!ReadPod(body, 0U, in)) {
-      WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
+    if (!fuse_codec::ReadPod(body, 0U, in)) {
+      fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
       return;
     }
     newdir = in.newdir;
@@ -1348,36 +980,40 @@ void FuseServer::HandleRename(const fuse::FuseInHeader& hdr, std::span<const uin
 
   std::string_view oldname;
   std::string_view newname;
-  if (!ExtractCString(body, off, oldname) || !ExtractCString(body, off, newname) ||
-      !IsValidSingleComponent(oldname) || !IsValidSingleComponent(newname)) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
+  if (!fuse_codec::ExtractCString(body, off, oldname) ||
+      !fuse_codec::ExtractCString(body, off, newname) ||
+      !SandboxInodeTable::IsValidSingleComponent(oldname) ||
+      !SandboxInodeTable::IsValidSingleComponent(newname)) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
     return;
   }
 
   int32_t old_err = 0;
-  InodeEntry* const old_parent = FindDirInode(hdr.nodeid, old_err);
+  const InodeEntry* const old_parent = inodes_.FindDir(hdr.nodeid, old_err);
   if (old_parent == nullptr) {
-    WriteErrorReply(out_buf, hdr.unique, old_err);
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, old_err);
     return;
   }
+  const int old_dir_fd = old_parent->dir_fd;
 
   int32_t new_err = 0;
-  InodeEntry* const new_parent = FindDirInode(newdir, new_err);
+  const InodeEntry* const new_parent = inodes_.FindDir(newdir, new_err);
   if (new_parent == nullptr) {
-    WriteErrorReply(out_buf, hdr.unique, new_err);
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, new_err);
     return;
   }
+  const int new_dir_fd = new_parent->dir_fd;
 
   const std::string old_str(oldname);
   const std::string new_str(newname);
 
   struct stat src_st{};
   const bool src_exists =
-      (::fstatat(old_parent->dir_fd, old_str.c_str(), &src_st, AT_SYMLINK_NOFOLLOW) == 0);
+      (::fstatat(old_dir_fd, old_str.c_str(), &src_st, AT_SYMLINK_NOFOLLOW) == 0);
 
   struct stat dst_st{};
   const bool dst_exists =
-      (::fstatat(new_parent->dir_fd, new_str.c_str(), &dst_st, AT_SYMLINK_NOFOLLOW) == 0);
+      (::fstatat(new_dir_fd, new_str.c_str(), &dst_st, AT_SYMLINK_NOFOLLOW) == 0);
 
   const bool same_path = (hdr.nodeid == newdir && oldname == newname);
   const bool same_inode = (src_exists && dst_exists && src_st.st_dev == dst_st.st_dev &&
@@ -1390,18 +1026,16 @@ void FuseServer::HandleRename(const fuse::FuseInHeader& hdr, std::span<const uin
   // match Linux `renameat2(..., RENAME_NOREPLACE)` semantics while still running
   // all cross-inode `RENAME_NOREPLACE` renames atomically in the kernel.
   if ((flags & fuse::kRenameNoReplace) != 0U && dst_exists && (same_path || same_inode)) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEexist);
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEexist);
     return;
   }
 #endif
 
-  const int rc =
-      ((flags & fuse::kRenameNoReplace) != 0U)
-          ? RenameNoReplaceAt(old_parent->dir_fd, old_str.c_str(), new_parent->dir_fd,
-                              new_str.c_str())
-          : ::renameat(old_parent->dir_fd, old_str.c_str(), new_parent->dir_fd, new_str.c_str());
+  const int rc = ((flags & fuse::kRenameNoReplace) != 0U)
+                     ? RenameNoReplaceAt(old_dir_fd, old_str.c_str(), new_dir_fd, new_str.c_str())
+                     : ::renameat(old_dir_fd, old_str.c_str(), new_dir_fd, new_str.c_str());
   if (rc != 0) {
-    WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
     return;
   }
 
@@ -1410,205 +1044,216 @@ void FuseServer::HandleRename(const fuse::FuseInHeader& hdr, std::span<const uin
   // Skip cache erasure and link rewriting in both cases so anchors remain intact.
   if (!same_path && !same_inode) {
     if (dst_exists && S_ISDIR(dst_st.st_mode)) {
-      host_ino_to_nodeid_.erase(HostInoKey{dst_st.st_dev, dst_st.st_ino});
+      inodes_.EraseDirHostMapping(HostInoKey{dst_st.st_dev, dst_st.st_ino});
     }
-    MoveChildLink(hdr.nodeid, oldname, newdir, newname);
+    inodes_.MoveChildLink(hdr.nodeid, oldname, newdir, newname);
   }
-  WriteErrorReply(out_buf, hdr.unique, 0);
+  fuse_codec::WriteErrorReply(out_buf, hdr.unique, 0);
 }
 
 void FuseServer::HandleLink(const fuse::FuseInHeader& hdr, std::span<const uint8_t> body,
                             std::vector<uint8_t>& out_buf) {
   if (cfg_.read_only) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxErofs);
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxErofs);
     return;
   }
 
   fuse::FuseLinkIn in{};
-  if (!ReadPod(body, 0U, in)) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
+  if (!fuse_codec::ReadPod(body, 0U, in)) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
     return;
   }
 
   size_t off = sizeof(fuse::FuseLinkIn);
   std::string_view newname;
-  if (!ExtractCString(body, off, newname) || !IsValidSingleComponent(newname)) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
+  if (!fuse_codec::ExtractCString(body, off, newname) ||
+      !SandboxInodeTable::IsValidSingleComponent(newname)) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
     return;
   }
 
-  const InodeEntry* const src = FindInode(in.oldnodeid);
+  const InodeEntry* const src = inodes_.Find(in.oldnodeid);
   if (src == nullptr) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEnoent);
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEnoent);
     return;
   }
 
   if (src->is_dir) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEperm);
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEperm);
     return;
   }
 
   int src_parent_fd = -1;
   std::string src_name;
-  if (!ResolveNonDirAnchor(*src, src_parent_fd, src_name)) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEnoent);
+  if (!inodes_.ResolveNonDirAnchor(*src, src_parent_fd, src_name)) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEnoent);
     return;
   }
 
   int32_t dst_err = 0;
-  InodeEntry* const dst_parent = FindDirInode(hdr.nodeid, dst_err);
+  const InodeEntry* const dst_parent = inodes_.FindDir(hdr.nodeid, dst_err);
   if (dst_parent == nullptr) {
-    WriteErrorReply(out_buf, hdr.unique, dst_err);
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, dst_err);
     return;
   }
+  const int dst_dir_fd = dst_parent->dir_fd;
 
   // If the link target's host inode is not already live in `host_ino_to_nodeid_`,
   // `LookupOrInsertChild` would require a new inode slot; enforce the cap before
   // creating a host hard link.
-  if (const int32_t cap_err = CheckNewInodeCapacity(/*is_dir=*/false); cap_err != 0) {
+  if (const int32_t cap_err = inodes_.CheckNewInodeCapacity(/*is_dir=*/false); cap_err != 0) {
     struct stat src_st{};
     if (::fstatat(src_parent_fd, src_name.c_str(), &src_st, AT_SYMLINK_NOFOLLOW) == 0 &&
-        !IsReusableCachedInode(src_st)) {
-      WriteErrorReply(out_buf, hdr.unique, cap_err);
+        !inodes_.IsReusableCachedInode(src_st)) {
+      fuse_codec::WriteErrorReply(out_buf, hdr.unique, cap_err);
       return;
     }
   }
 
   const std::string new_str(newname);
   // `flags = 0` explicitly avoids `AT_SYMLINK_FOLLOW`.
-  if (::linkat(src_parent_fd, src_name.c_str(), dst_parent->dir_fd, new_str.c_str(), 0) != 0) {
-    WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
+  if (::linkat(src_parent_fd, src_name.c_str(), dst_dir_fd, new_str.c_str(), 0) != 0) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
     return;
   }
 
   fuse::FuseEntryOut entry{};
-  const int32_t err = LookupOrInsertChild(hdr.nodeid, newname, entry);
+  const int32_t err = inodes_.LookupOrInsertChild(hdr.nodeid, newname, entry);
   if (err != 0) {
-    WriteErrorReply(out_buf, hdr.unique, err);
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, err);
     return;
   }
 
-  WriteStructReply(out_buf, hdr.unique, entry);
+  fuse_codec::WriteStructReply(out_buf, hdr.unique, entry);
 }
 
 void FuseServer::HandleOpen(const fuse::FuseInHeader& hdr, std::span<const uint8_t> body,
                             std::vector<uint8_t>& out_buf) {
   fuse::FuseOpenIn in{};
-  if (!ReadPod(body, 0U, in)) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
+  if (!fuse_codec::ReadPod(body, 0U, in)) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
     return;
   }
 
   if (cfg_.read_only && fuse::LinuxOpenRequestsWrite(in.flags)) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxErofs);
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxErofs);
     return;
   }
 
-  if (file_handles_.size() + dir_handles_.size() >= limits_.max_open_handles) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEmfile);
+  // Reserve a handle slot BEFORE invoking `::openat` (which may carry `O_TRUNC`)
+  // so `-EMFILE` never truncates a host file or leaks a descriptor.
+  HandleSlotReservation slot;
+  if (const int32_t slot_err = handle_table_.TryReserveSlot(slot); slot_err != 0) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, slot_err);
     return;
   }
 
-  const InodeEntry* const inode = FindInode(hdr.nodeid);
+  const InodeEntry* const inode = inodes_.Find(hdr.nodeid);
   if (inode == nullptr) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEnoent);
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEnoent);
     return;
   }
 
   if (inode->is_dir) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEisdir);
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEisdir);
     return;
   }
 
   int parent_fd = -1;
   std::string name;
-  if (!ResolveNonDirAnchor(*inode, parent_fd, name)) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEnoent);
+  if (!inodes_.ResolveNonDirAnchor(*inode, parent_fd, name)) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEnoent);
     return;
   }
 
   const int host_flags = fuse::LinuxOpenFlagsToHost(in.flags, /*allow_create=*/false);
   const int fd = ::openat(parent_fd, name.c_str(), host_flags);
   if (fd < 0) {
-    WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
     return;
   }
 
-  const uint64_t fh = next_fh_++;
-  file_handles_.emplace(fh, FileHandle{std::make_shared<OwnedFd>(fd), inode->nodeid});
+  const uint64_t fh =
+      handle_table_.CommitFileHandle(slot, std::make_shared<OwnedFd>(fd), inode->nodeid);
 
   fuse::FuseOpenOut out{};
   out.fh = fh;
   out.open_flags = 0U;
-  WriteStructReply(out_buf, hdr.unique, out);
+  fuse_codec::WriteStructReply(out_buf, hdr.unique, out);
 }
 
 void FuseServer::HandleCreate(const fuse::FuseInHeader& hdr, std::span<const uint8_t> body,
                               std::vector<uint8_t>& out_buf) {
   if (cfg_.read_only) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxErofs);
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxErofs);
     return;
   }
 
-  if (file_handles_.size() + dir_handles_.size() >= limits_.max_open_handles) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEmfile);
+  // Reserve a handle slot BEFORE `::openat(O_CREAT)` or `LookupOrInsertChild`
+  // so handle exhaustion never leaves an orphaned host file or leaked `nlookup`.
+  HandleSlotReservation slot;
+  if (const int32_t slot_err = handle_table_.TryReserveSlot(slot); slot_err != 0) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, slot_err);
     return;
   }
 
   fuse::FuseCreateIn in{};
-  if (!ReadPod(body, 0U, in)) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
+  if (!fuse_codec::ReadPod(body, 0U, in)) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
     return;
   }
 
   size_t off = sizeof(fuse::FuseCreateIn);
   std::string_view name;
-  if (!ExtractCString(body, off, name) || !IsValidSingleComponent(name)) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
+  if (!fuse_codec::ExtractCString(body, off, name) ||
+      !SandboxInodeTable::IsValidSingleComponent(name)) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
     return;
   }
 
   int32_t parent_err = 0;
-  InodeEntry* const parent = FindDirInode(hdr.nodeid, parent_err);
+  const InodeEntry* const parent = inodes_.FindDir(hdr.nodeid, parent_err);
   if (parent == nullptr) {
-    WriteErrorReply(out_buf, hdr.unique, parent_err);
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, parent_err);
     return;
   }
+  const int parent_dir_fd = parent->dir_fd;
 
   const std::string name_str(name);
 
   // Pre-check inode capacity when `FUSE_CREATE` would need a new inode slot
   // (target does not already exist as a live entry in `host_ino_to_nodeid_`).
-  if (const int32_t cap_err = CheckNewInodeCapacity(/*is_dir=*/false); cap_err != 0) {
+  if (const int32_t cap_err = inodes_.CheckNewInodeCapacity(/*is_dir=*/false); cap_err != 0) {
     struct stat pre_st{};
     const bool exists_and_reusable =
         ((in.flags & fuse::kLinuxOExcl) == 0U) &&
-        (::fstatat(parent->dir_fd, name_str.c_str(), &pre_st, AT_SYMLINK_NOFOLLOW) == 0) &&
-        IsReusableCachedInode(pre_st);
+        (::fstatat(parent_dir_fd, name_str.c_str(), &pre_st, AT_SYMLINK_NOFOLLOW) == 0) &&
+        inodes_.IsReusableCachedInode(pre_st);
     if (!exists_and_reusable) {
-      WriteErrorReply(out_buf, hdr.unique, cap_err);
+      fuse_codec::WriteErrorReply(out_buf, hdr.unique, cap_err);
       return;
     }
   }
+
   const int host_flags =
       fuse::LinuxOpenFlagsToHost(in.flags | fuse::kLinuxOCreat, /*allow_create=*/true);
   const auto mode = static_cast<mode_t>((in.mode & 07777U) & ~in.umask);
-  const int fd = ::openat(parent->dir_fd, name_str.c_str(), host_flags, mode);
+  const int fd = ::openat(parent_dir_fd, name_str.c_str(), host_flags, mode);
   if (fd < 0) {
-    WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
     return;
   }
 
   fuse::FuseEntryOut entry{};
-  const int32_t lookup_err = LookupOrInsertChild(hdr.nodeid, name, entry);
+  const int32_t lookup_err = inodes_.LookupOrInsertChild(hdr.nodeid, name, entry);
   if (lookup_err != 0) {
     ::close(fd);
-    WriteErrorReply(out_buf, hdr.unique, lookup_err);
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, lookup_err);
     return;
   }
 
-  const uint64_t fh = next_fh_++;
-  file_handles_.emplace(fh, FileHandle{std::make_shared<OwnedFd>(fd), entry.nodeid});
+  const uint64_t fh =
+      handle_table_.CommitFileHandle(slot, std::make_shared<OwnedFd>(fd), entry.nodeid);
 
   struct CreateReply {
     fuse::FuseEntryOut entry{};
@@ -1620,31 +1265,22 @@ void FuseServer::HandleCreate(const fuse::FuseInHeader& hdr, std::span<const uin
   reply.entry = entry;
   reply.open.fh = fh;
   reply.open.open_flags = 0U;
-  WriteStructReply(out_buf, hdr.unique, reply);
+  fuse_codec::WriteStructReply(out_buf, hdr.unique, reply);
 }
 
 void FuseServer::HandleRead(const fuse::FuseInHeader& hdr, std::span<const uint8_t> body,
                             std::vector<uint8_t>& out_buf, size_t max_out_bytes) {
   fuse::FuseReadIn in{};
-  if (!ReadPod(body, 0U, in)) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
+  if (!fuse_codec::ReadPod(body, 0U, in)) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
     return;
   }
 
-  // Acquire `state_mu_` only long enough to pin a reference to `OwnedFd`, then
-  // run blocking `::pread` outside the lock so concurrent workers run in parallel
-  // while `FUSE_RELEASE` cannot close the fd underneath us.
-  std::shared_ptr<OwnedFd> owned_fd;
-  {
-    std::lock_guard<std::mutex> lock(state_mu_);
-    const auto it = file_handles_.find(in.fh);
-    if (it != file_handles_.end() && it->second.nodeid == hdr.nodeid) {
-      owned_fd = it->second.fd;
-    }
-  }
-
+  // Pin `OwnedFd` via `handle_table_` without touching `inode_mu_`, then run
+  // blocking `::pread` completely unlocked so concurrent workers scale freely.
+  const auto owned_fd = handle_table_.GetFileFd(in.fh, hdr.nodeid);
   if (owned_fd == nullptr || owned_fd->fd < 0) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEbadf);
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEbadf);
     return;
   }
 
@@ -1665,7 +1301,7 @@ void FuseServer::HandleRead(const fuse::FuseInHeader& hdr, std::span<const uint8
       if (errno == EINTR) {
         continue;
       }
-      WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
+      fuse_codec::WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
       return;
     }
     if (n == 0) {
@@ -1685,33 +1321,24 @@ void FuseServer::HandleRead(const fuse::FuseInHeader& hdr, std::span<const uint8
 void FuseServer::HandleWrite(const fuse::FuseInHeader& hdr, std::span<const uint8_t> body,
                              std::vector<uint8_t>& out_buf) {
   if (cfg_.read_only) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxErofs);
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxErofs);
     return;
   }
 
   fuse::FuseWriteIn in{};
-  if (!ReadPod(body, 0U, in)) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
+  if (!fuse_codec::ReadPod(body, 0U, in)) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
     return;
   }
 
   if (body.size() - sizeof(fuse::FuseWriteIn) < in.size) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
     return;
   }
 
-  // Acquire `state_mu_` solely to retain `OwnedFd`, releasing it before `::pwrite`.
-  std::shared_ptr<OwnedFd> owned_fd;
-  {
-    std::lock_guard<std::mutex> lock(state_mu_);
-    const auto it = file_handles_.find(in.fh);
-    if (it != file_handles_.end() && it->second.nodeid == hdr.nodeid) {
-      owned_fd = it->second.fd;
-    }
-  }
-
+  const auto owned_fd = handle_table_.GetFileFd(in.fh, hdr.nodeid);
   if (owned_fd == nullptr || owned_fd->fd < 0) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEbadf);
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEbadf);
     return;
   }
 
@@ -1719,7 +1346,7 @@ void FuseServer::HandleWrite(const fuse::FuseInHeader& hdr, std::span<const uint
   // to POSIX `::pwrite`.
   constexpr auto kMaxOff = static_cast<uint64_t>(std::numeric_limits<off_t>::max());
   if (in.offset > kMaxOff || static_cast<uint64_t>(in.size) > kMaxOff - in.offset) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEfbig);
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEfbig);
     return;
   }
 
@@ -1732,12 +1359,12 @@ void FuseServer::HandleWrite(const fuse::FuseInHeader& hdr, std::span<const uint
       if (errno == EINTR) {
         continue;
       }
-      WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
+      fuse_codec::WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
       return;
     }
     if (n == 0) {
       if (total == 0U) {
-        WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEio);
+        fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEio);
         return;
       }
       break;
@@ -1747,73 +1374,53 @@ void FuseServer::HandleWrite(const fuse::FuseInHeader& hdr, std::span<const uint
 
   fuse::FuseWriteOut out{};
   out.size = static_cast<uint32_t>(total);
-  WriteStructReply(out_buf, hdr.unique, out);
+  fuse_codec::WriteStructReply(out_buf, hdr.unique, out);
 }
 
 void FuseServer::HandleFlush(const fuse::FuseInHeader& hdr, std::span<const uint8_t> body,
                              std::vector<uint8_t>& out_buf) {
   fuse::FuseFlushIn in{};
-  if (!ReadPod(body, 0U, in)) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
+  if (!fuse_codec::ReadPod(body, 0U, in)) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
     return;
   }
 
-  const auto it = file_handles_.find(in.fh);
-  if (it == file_handles_.end() || it->second.nodeid != hdr.nodeid) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEbadf);
+  if (!handle_table_.HasFileHandle(in.fh, hdr.nodeid)) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEbadf);
     return;
   }
 
-  WriteErrorReply(out_buf, hdr.unique, 0);
+  fuse_codec::WriteErrorReply(out_buf, hdr.unique, 0);
 }
 
 void FuseServer::HandleRelease(const fuse::FuseInHeader& hdr, std::span<const uint8_t> body,
                                std::vector<uint8_t>& out_buf) {
   fuse::FuseReleaseIn in{};
-  if (!ReadPod(body, 0U, in)) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
+  if (!fuse_codec::ReadPod(body, 0U, in)) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
     return;
   }
 
-  const auto it = file_handles_.find(in.fh);
-  if (it == file_handles_.end() || it->second.nodeid != hdr.nodeid) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEbadf);
+  if (!handle_table_.ReleaseFile(in.fh, hdr.nodeid)) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEbadf);
     return;
   }
 
-  // Erasing the map entry drops the server's reference to `OwnedFd`; the POSIX
-  // fd closes automatically as soon as any concurrent `READ`/`WRITE`/`FSYNC`
-  // releases its own `shared_ptr`.
-  file_handles_.erase(it);
-  WriteErrorReply(out_buf, hdr.unique, 0);
+  fuse_codec::WriteErrorReply(out_buf, hdr.unique, 0);
 }
 
 void FuseServer::HandleFsync(const fuse::FuseInHeader& hdr, std::span<const uint8_t> body,
                              std::vector<uint8_t>& out_buf, bool is_dir) {
   fuse::FuseFsyncIn in{};
-  if (!ReadPod(body, 0U, in)) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
+  if (!fuse_codec::ReadPod(body, 0U, in)) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
     return;
   }
 
-  std::shared_ptr<OwnedFd> owned_fd;
-  {
-    std::lock_guard<std::mutex> lock(state_mu_);
-    if (is_dir) {
-      const auto it = dir_handles_.find(in.fh);
-      if (it != dir_handles_.end() && it->second.nodeid == hdr.nodeid) {
-        owned_fd = it->second.dir_fd;
-      }
-    } else {
-      const auto it = file_handles_.find(in.fh);
-      if (it != file_handles_.end() && it->second.nodeid == hdr.nodeid) {
-        owned_fd = it->second.fd;
-      }
-    }
-  }
-
+  const auto owned_fd = is_dir ? handle_table_.GetDirFd(in.fh, hdr.nodeid)
+                               : handle_table_.GetFileFd(in.fh, hdr.nodeid);
   if (owned_fd == nullptr || owned_fd->fd < 0) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEbadf);
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEbadf);
     return;
   }
 
@@ -1821,60 +1428,77 @@ void FuseServer::HandleFsync(const fuse::FuseInHeader& hdr, std::span<const uint
     if (errno == EINTR) {
       continue;
     }
-    WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
     return;
   }
 
-  WriteErrorReply(out_buf, hdr.unique, 0);
+  fuse_codec::WriteErrorReply(out_buf, hdr.unique, 0);
 }
 
 void FuseServer::HandleOpendir(const fuse::FuseInHeader& hdr, std::vector<uint8_t>& out_buf) {
-  if (file_handles_.size() + dir_handles_.size() >= limits_.max_open_handles) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEmfile);
+  // Step 1: Reserve a handle slot and check directory snapshot headroom before
+  // touching `inode_mu_` or opening host fds.
+  HandleSlotReservation slot;
+  if (const int32_t slot_err =
+          handle_table_.TryReserveSlot(slot, /*require_dir_snapshot_headroom=*/true);
+      slot_err != 0) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, slot_err);
     return;
   }
 
-  int32_t dir_err = 0;
-  InodeEntry* const inode = FindDirInode(hdr.nodeid, dir_err);
-  if (inode == nullptr) {
-    WriteErrorReply(out_buf, hdr.unique, dir_err);
+  // Step 2: Acquire `inode_mu_` ONLY long enough to validate `hdr.nodeid`,
+  // capture `expected_gen` (strict lock order `inode_mu_` -> `handle_table_.mu_`),
+  // open an independent open file description for scanning, and duplicate a
+  // `keep_fd` retained for `fstatat` / `FUSE_FSYNCDIR`.
+  uint64_t expected_gen = 0ULL;
+  int scan_fd = -1;
+  int keep_fd = -1;
+  int32_t prep_err = 0;
+  {
+    std::lock_guard<std::mutex> lock(inode_mu_);
+    int32_t dir_err = 0;
+    const InodeEntry* const inode = inodes_.FindDir(hdr.nodeid, dir_err);
+    if (inode == nullptr) {
+      prep_err = dir_err;
+    } else {
+      expected_gen = handle_table_.ResetGen();
+
+      // Open an independent kernel open file description (`openat(dir_fd, ".")`)
+      // rather than `F_DUPFD_CLOEXEC` so concurrent `OPENDIR`s on the same
+      // directory never share or race on a single kernel directory stream offset.
+      scan_fd = ::openat(inode->dir_fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+      if (scan_fd < 0) {
+        prep_err = fuse::HostErrnoToLinux(errno);
+      } else {
+        keep_fd = ::fcntl(inode->dir_fd, F_DUPFD_CLOEXEC, 0);
+        if (keep_fd < 0) {
+          prep_err = fuse::HostErrnoToLinux(errno);
+          ::close(scan_fd);
+          scan_fd = -1;
+        }
+      }
+    }
+  }
+
+  if (prep_err != 0) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, prep_err);
     return;
   }
 
-  if (total_dir_snapshot_bytes_ >= limits_.max_total_dir_snapshot_bytes) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEnomem);
-    return;
-  }
-
-  // Duplicate `dir_fd` twice: one consumed by `fdopendir` to snapshot entries
-  // deterministically, and one retained for `FUSE_FSYNCDIR`.
-  const int scan_fd = ::fcntl(inode->dir_fd, F_DUPFD_CLOEXEC, 0);
-  if (scan_fd < 0) {
-    WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
-    return;
-  }
-
-  const int keep_fd = ::fcntl(inode->dir_fd, F_DUPFD_CLOEXEC, 0);
-  if (keep_fd < 0) {
-    const int saved_errno = errno;
-    ::close(scan_fd);
-    WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(saved_errno));
-    return;
-  }
-
-  ::lseek(scan_fd, 0, SEEK_SET);
+  // Step 3: Completely lock-free directory snapshot scan (`fdopendir` /
+  // `readdir` / `fstatat(keep_fd, ...)` / `closedir`).
+  auto owned_keep_fd = std::make_shared<OwnedFd>(keep_fd);
   DIR* const dir = ::fdopendir(scan_fd);
   if (dir == nullptr) {
     const int saved_errno = errno;
     ::close(scan_fd);
-    ::close(keep_fd);
-    WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(saved_errno));
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(saved_errno));
     return;
   }
 
-  DirHandle handle{};
-  handle.dir_fd = std::make_shared<OwnedFd>(keep_fd);
-  handle.nodeid = inode->nodeid;
+  std::vector<DirSnapEntry> entries;
+  size_t snapshot_bytes = 0U;
+  const size_t max_snap_bytes = limits_.max_total_dir_snapshot_bytes;
 
   while (true) {
     errno = 0;
@@ -1885,11 +1509,9 @@ void FuseServer::HandleOpendir(const fuse::FuseInHeader& hdr, std::vector<uint8_
 
     const std::string_view entry_name(de->d_name);
     const size_t entry_bytes = sizeof(DirSnapEntry) + entry_name.size();
-    const size_t used_bytes = total_dir_snapshot_bytes_ + handle.snapshot_bytes;
-    if (used_bytes >= limits_.max_total_dir_snapshot_bytes ||
-        entry_bytes > limits_.max_total_dir_snapshot_bytes - used_bytes) {
+    if (snapshot_bytes >= max_snap_bytes || entry_bytes > max_snap_bytes - snapshot_bytes) {
       ::closedir(dir);
-      WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEnomem);
+      fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEnomem);
       return;
     }
 
@@ -1901,45 +1523,55 @@ void FuseServer::HandleOpendir(const fuse::FuseInHeader& hdr, std::vector<uint8_
       // Never call `fstatat` on `.` or `..` (which would escape `root_fd_` on
       // `DT_UNKNOWN` filesystems), and confine root `.`/`..` `ino` to `kRootNodeId`.
       d_type = fuse::kLinuxDtDir;
-      if (inode->nodeid == fuse::kRootNodeId) {
+      if (hdr.nodeid == fuse::kRootNodeId) {
         host_ino = fuse::kRootNodeId;
       }
     } else {
-      d_type = HostDirentTypeToLinux(de->d_type);
+      d_type = fuse_codec::HostDirentTypeToLinux(de->d_type);
       if (d_type == fuse::kLinuxDtUnknown) {
         struct stat st{};
-        if (::fstatat(inode->dir_fd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (::fstatat(owned_keep_fd->fd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
           d_type = fuse::HostModeToLinuxDType(st.st_mode);
         }
       }
     }
 
-    handle.entries.push_back(DirSnapEntry{std::string(entry_name), host_ino, d_type});
-    handle.snapshot_bytes += entry_bytes;
+    entries.push_back(DirSnapEntry{std::string(entry_name), host_ino, d_type});
+    snapshot_bytes += entry_bytes;
   }
   ::closedir(dir);
 
-  total_dir_snapshot_bytes_ += handle.snapshot_bytes;
-  const uint64_t fh = next_fh_++;
-  dir_handles_.emplace(fh, std::move(handle));
+  // Step 4: Commit under `handle_table_.mu_`, rejecting stale post-reset scans
+  // (`-ESTALE`) and aggregate snapshot budget overflows (`-ENOMEM`).
+  uint64_t fh = 0ULL;
+  const int32_t commit_err =
+      handle_table_.CommitDirHandle(slot, expected_gen, std::move(owned_keep_fd), hdr.nodeid,
+                                    std::move(entries), snapshot_bytes, fh);
+  if (commit_err != 0) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, commit_err);
+    return;
+  }
 
   fuse::FuseOpenOut out{};
   out.fh = fh;
   out.open_flags = 0U;
-  WriteStructReply(out_buf, hdr.unique, out);
+  fuse_codec::WriteStructReply(out_buf, hdr.unique, out);
 }
 
 void FuseServer::HandleReaddir(const fuse::FuseInHeader& hdr, std::span<const uint8_t> body,
                                std::vector<uint8_t>& out_buf, size_t max_out_bytes, bool plus) {
   fuse::FuseReadIn in{};
-  if (!ReadPod(body, 0U, in)) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
+  if (!fuse_codec::ReadPod(body, 0U, in)) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
     return;
   }
 
-  const auto it = dir_handles_.find(in.fh);
-  if (it == dir_handles_.end() || it->second.nodeid != hdr.nodeid) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEbadf);
+  // Fetch immutable shared snapshot outside `inode_mu_` so plain `READDIR`
+  // runs completely free of `inode_mu_` and `READDIRPLUS` never nests
+  // `handle_table_.mu_` around `inode_mu_`.
+  const auto entries_ptr = handle_table_.GetDirSnapshot(in.fh, hdr.nodeid);
+  if (entries_ptr == nullptr) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEbadf);
     return;
   }
 
@@ -1949,94 +1581,85 @@ void FuseServer::HandleReaddir(const fuse::FuseInHeader& hdr, std::span<const ui
   std::vector<uint8_t> payload;
   payload.reserve(std::min<size_t>(max_payload, 4096U));
 
-  const auto& entries = it->second.entries;
-  const uint64_t dir_nodeid = it->second.nodeid;
-
-  for (size_t idx = static_cast<size_t>(in.offset); idx < entries.size(); ++idx) {
-    const DirSnapEntry& item = entries[idx];
-    const size_t hdr_size = plus ? sizeof(fuse::FuseDirentplus) : sizeof(fuse::FuseDirent);
-    const size_t record_size = fuse::DirentAlign(hdr_size + item.name.size());
-
-    // Check buffer fit BEFORE doing any `READDIRPLUS` lookup so we never leak
-    // an `nlookup` reference count for a truncated entry.
-    if (record_size > max_payload - payload.size()) {
-      break;
+  const auto& entries = *entries_ptr;
+  if (!plus) {
+    for (size_t idx = static_cast<size_t>(in.offset); idx < entries.size(); ++idx) {
+      const DirSnapEntry& item = entries[idx];
+      if (!fuse_codec::AppendDirent(payload, max_payload, item.host_ino,
+                                    static_cast<uint64_t>(idx + 1U), item.d_type, item.name)) {
+        break;
+      }
     }
+    fuse_codec::WritePayloadReply(out_buf, hdr.unique, payload);
+    return;
+  }
 
-    if (plus) {
-      fuse::FuseDirentplus dp{};
-      dp.dirent.off = static_cast<uint64_t>(idx + 1U);
-      dp.dirent.namelen = static_cast<uint32_t>(item.name.size());
-      dp.dirent.type = item.d_type;
+  {
+    std::lock_guard<std::mutex> lock(inode_mu_);
+    for (size_t idx = static_cast<size_t>(in.offset); idx < entries.size(); ++idx) {
+      const DirSnapEntry& item = entries[idx];
+
+      // Check buffer fit BEFORE `LookupOrInsertChild` so we never leak an
+      // `nlookup` reference count for a truncated entry.
+      if (fuse_codec::DirentplusRecordSize(item.name.size()) > max_payload - payload.size()) {
+        break;
+      }
+
+      fuse::FuseEntryOut entry_out{};
+      uint64_t dirent_ino = item.host_ino;
 
       if (item.name == "." || item.name == "..") {
         // Per Linux FUSE `READDIRPLUS` contract, `.` and `..` carry `nodeid = 0`
         // and must NOT increment `nlookup`.
-        dp.entry_out.nodeid = 0ULL;
-        dp.dirent.ino = item.host_ino;
+        entry_out.nodeid = 0ULL;
+        dirent_ino = item.host_ino;
       } else {
-        const int32_t err = LookupOrInsertChild(dir_nodeid, item.name, dp.entry_out);
+        const int32_t err = inodes_.LookupOrInsertChild(hdr.nodeid, item.name, entry_out);
         if (err == -fuse::kLinuxEmfile || err == -fuse::kLinuxEnomem) {
           // Standard Linux FUSE `READDIRPLUS` fallback when inode/dir_fd caps
           // saturate: emit `entry_out.nodeid = 0` so entries remain visible and
           // the kernel issues `FUSE_LOOKUP` on demand without inflating `nlookup`.
-          dp.entry_out = fuse::FuseEntryOut{};
-          dp.entry_out.nodeid = 0ULL;
-          dp.dirent.ino = item.host_ino;
+          entry_out = fuse::FuseEntryOut{};
+          entry_out.nodeid = 0ULL;
+          dirent_ino = item.host_ino;
         } else if (err != 0) {
           // Skip entries deleted concurrently since `OPENDIR`.
           continue;
         } else {
-          dp.dirent.ino = dp.entry_out.nodeid;
+          dirent_ino = entry_out.nodeid;
         }
       }
 
-      const size_t base = payload.size();
-      payload.resize(base + record_size, 0U);
-      std::memcpy(payload.data() + base, &dp, sizeof(dp));
-      std::memcpy(payload.data() + base + sizeof(dp), item.name.data(), item.name.size());
-    } else {
-      fuse::FuseDirent de{};
-      de.ino = item.host_ino;
-      de.off = static_cast<uint64_t>(idx + 1U);
-      de.namelen = static_cast<uint32_t>(item.name.size());
-      de.type = item.d_type;
-
-      const size_t base = payload.size();
-      payload.resize(base + record_size, 0U);
-      std::memcpy(payload.data() + base, &de, sizeof(de));
-      std::memcpy(payload.data() + base + sizeof(de), item.name.data(), item.name.size());
+      if (!fuse_codec::AppendDirentplus(payload, max_payload, entry_out, dirent_ino,
+                                        static_cast<uint64_t>(idx + 1U), item.d_type, item.name)) {
+        break;
+      }
     }
   }
 
-  WritePayloadReply(out_buf, hdr.unique, payload);
+  fuse_codec::WritePayloadReply(out_buf, hdr.unique, payload);
 }
 
 void FuseServer::HandleReleasedir(const fuse::FuseInHeader& hdr, std::span<const uint8_t> body,
                                   std::vector<uint8_t>& out_buf) {
   fuse::FuseReleaseIn in{};
-  if (!ReadPod(body, 0U, in)) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
+  if (!fuse_codec::ReadPod(body, 0U, in)) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
     return;
   }
 
-  const auto it = dir_handles_.find(in.fh);
-  if (it == dir_handles_.end() || it->second.nodeid != hdr.nodeid) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEbadf);
+  if (!handle_table_.ReleaseDir(in.fh, hdr.nodeid)) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEbadf);
     return;
   }
 
-  total_dir_snapshot_bytes_ = (it->second.snapshot_bytes <= total_dir_snapshot_bytes_)
-                                  ? (total_dir_snapshot_bytes_ - it->second.snapshot_bytes)
-                                  : 0U;
-  dir_handles_.erase(it);
-  WriteErrorReply(out_buf, hdr.unique, 0);
+  fuse_codec::WriteErrorReply(out_buf, hdr.unique, 0);
 }
 
 void FuseServer::HandleStatfs(const fuse::FuseInHeader& hdr, std::vector<uint8_t>& out_buf) {
   struct statvfs st{};
-  if (::fstatvfs(root_fd_, &st) != 0) {
-    WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
+  if (::fstatvfs(inodes_.RootFd(), &st) != 0) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, fuse::HostErrnoToLinux(errno));
     return;
   }
 
@@ -2049,29 +1672,29 @@ void FuseServer::HandleStatfs(const fuse::FuseInHeader& hdr, std::vector<uint8_t
   out.st.bsize = (st.f_bsize > 0) ? static_cast<uint32_t>(st.f_bsize) : 4096U;
   out.st.namelen = (st.f_namemax > 0) ? static_cast<uint32_t>(st.f_namemax) : 255U;
   out.st.frsize = (st.f_frsize > 0) ? static_cast<uint32_t>(st.f_frsize) : out.st.bsize;
-  WriteStructReply(out_buf, hdr.unique, out);
+  fuse_codec::WriteStructReply(out_buf, hdr.unique, out);
 }
 
 void FuseServer::HandleAccess(const fuse::FuseInHeader& hdr, std::span<const uint8_t> body,
                               std::vector<uint8_t>& out_buf) {
   fuse::FuseAccessIn in{};
-  if (!ReadPod(body, 0U, in)) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
+  if (!fuse_codec::ReadPod(body, 0U, in)) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEinval);
     return;
   }
 
-  if (FindInode(hdr.nodeid) == nullptr) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEnoent);
+  if (inodes_.Find(hdr.nodeid) == nullptr) {
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxEnoent);
     return;
   }
 
   // Linux `W_OK == 2`.
   if (cfg_.read_only && (in.mask & 2U) != 0U) {
-    WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxErofs);
+    fuse_codec::WriteErrorReply(out_buf, hdr.unique, -fuse::kLinuxErofs);
     return;
   }
 
-  WriteErrorReply(out_buf, hdr.unique, 0);
+  fuse_codec::WriteErrorReply(out_buf, hdr.unique, 0);
 }
 
 }  // namespace prism

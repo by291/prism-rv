@@ -15,6 +15,7 @@
 //   - Read-only (`:ro`) `-EROFS` enforcement
 // =============================================================================
 
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <algorithm>
@@ -27,6 +28,7 @@
 #include <fstream>
 #include <limits>
 #include <mutex>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -40,8 +42,11 @@
 #include "devices/virtio_fs.hpp"
 #include "devices/virtio_mmio.hpp"
 #include "fs/fuse_abi_translate.hpp"
+#include "fs/fuse_codec.hpp"
+#include "fs/fuse_handle_table.hpp"
 #include "fs/fuse_protocol.hpp"
 #include "fs/fuse_server.hpp"
+#include "fs/sandbox_inode_table.hpp"
 #include "fs/share_config.hpp"
 #include "mmu/address_space.hpp"
 
@@ -2366,6 +2371,530 @@ TEST(VirtioFsTest, ClampsHugeGuestReadAndResponseBuffers) {
 
     fs_raw->AttachAsyncIo(nullptr, nullptr);
     pool.Shutdown();
+  }
+}
+
+TEST(VirtioFsTest, SandboxInodeTableChildIndexAndEvictionInvariants) {
+  TempDir share("prism_fs_inode_tbl");
+  WriteHostFile(share.Path() / "a.txt", "alpha");
+  WriteHostFile(share.Path() / "b.txt", "beta");
+  WriteHostFile(share.Path() / "x.txt", "xray");
+  WriteHostFile(share.Path() / "y.txt", "yankee");
+  WriteHostFile(share.Path() / "rep.txt", "original");
+  ASSERT_TRUE(fs::create_directory(share.Path() / "sub"));
+
+  const int root_fd = ::open(share.Str().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  ASSERT_GE(root_fd, 0);
+  struct stat root_st{};
+  ASSERT_EQ(::fstat(root_fd, &root_st), 0);
+
+  SandboxInodeTable table(root_fd, HostInoKey{root_st.st_dev, root_st.st_ino}, FuseServerLimits{});
+  EXPECT_EQ(table.LiveInodeCount(), 1U);
+  EXPECT_EQ(table.ChildIndexSize(), 0U);
+  EXPECT_EQ(table.OpenDirInodeCount(), 0U);
+
+  // 1. Lookup files and a subdirectory: only non-dir entries populate `child_to_nodeid_`.
+  fuse::FuseEntryOut a_out{};
+  fuse::FuseEntryOut b_out{};
+  fuse::FuseEntryOut sub_out{};
+  ASSERT_EQ(table.LookupOrInsertChild(fuse::kRootNodeId, "a.txt", a_out), 0);
+  ASSERT_EQ(table.LookupOrInsertChild(fuse::kRootNodeId, "b.txt", b_out), 0);
+  ASSERT_EQ(table.LookupOrInsertChild(fuse::kRootNodeId, "sub", sub_out), 0);
+  EXPECT_EQ(table.LiveInodeCount(), 4U);
+  EXPECT_EQ(table.ChildIndexSize(), 2U);
+  EXPECT_EQ(table.OpenDirInodeCount(), 1U);
+
+  // 2. Hardlink + O(1) `DetachChildLink`: detaching one link keeps the second anchor intact;
+  //    detaching the final link clears both `links` and the `(dev, ino)` mapping.
+  ASSERT_EQ(::linkat(table.RootFd(), "a.txt", table.RootFd(), "a_hl.txt", 0), 0);
+  fuse::FuseEntryOut a_hl_out{};
+  ASSERT_EQ(table.LookupOrInsertChild(fuse::kRootNodeId, "a_hl.txt", a_hl_out), 0);
+  EXPECT_EQ(a_hl_out.nodeid, a_out.nodeid);
+  EXPECT_EQ(table.ChildIndexSize(), 3U);
+
+  table.DetachChildLink(fuse::kRootNodeId, "a.txt");
+  EXPECT_EQ(table.ChildIndexSize(), 2U);
+  int resolved_fd = -1;
+  std::string resolved_name;
+  ASSERT_NE(table.Find(a_out.nodeid), nullptr);
+  ASSERT_TRUE(table.ResolveNonDirAnchor(*table.Find(a_out.nodeid), resolved_fd, resolved_name));
+  EXPECT_EQ(resolved_name, "a_hl.txt");
+
+  table.DetachChildLink(fuse::kRootNodeId, "a_hl.txt");
+  EXPECT_EQ(table.ChildIndexSize(), 1U);
+  EXPECT_FALSE(table.ResolveNonDirAnchor(*table.Find(a_out.nodeid), resolved_fd, resolved_name));
+
+  // 3. O(1) `MoveChildLink`: same-inode hardlink rename is a POSIX no-op preserving both
+  //    anchors, whereas overwriting a distinct inode detaches the overwritten target.
+  ASSERT_EQ(::linkat(table.RootFd(), "x.txt", table.RootFd(), "x_hl.txt", 0), 0);
+  fuse::FuseEntryOut x_out{};
+  fuse::FuseEntryOut x_hl_out{};
+  fuse::FuseEntryOut y_out{};
+  ASSERT_EQ(table.LookupOrInsertChild(fuse::kRootNodeId, "x.txt", x_out), 0);
+  ASSERT_EQ(table.LookupOrInsertChild(fuse::kRootNodeId, "x_hl.txt", x_hl_out), 0);
+  ASSERT_EQ(table.LookupOrInsertChild(fuse::kRootNodeId, "y.txt", y_out), 0);
+  EXPECT_EQ(x_out.nodeid, x_hl_out.nodeid);
+  EXPECT_NE(x_out.nodeid, y_out.nodeid);
+  const size_t idx_before_noop = table.ChildIndexSize();
+
+  table.MoveChildLink(fuse::kRootNodeId, "x.txt", fuse::kRootNodeId, "x_hl.txt");
+  EXPECT_EQ(table.ChildIndexSize(), idx_before_noop);
+  EXPECT_EQ(table.Find(x_out.nodeid)->links.size(), 2U);
+
+  table.MoveChildLink(fuse::kRootNodeId, "x.txt", fuse::kRootNodeId, "y.txt");
+  EXPECT_EQ(table.ChildIndexSize(), idx_before_noop - 1U);
+  EXPECT_TRUE(table.Find(y_out.nodeid)->links.empty());
+  EXPECT_EQ(table.Find(x_out.nodeid)->links.size(), 2U);
+
+  // 4. External host replacement (file->new file, then file->directory) cleans stale links.
+  fuse::FuseEntryOut rep1{};
+  ASSERT_EQ(table.LookupOrInsertChild(fuse::kRootNodeId, "rep.txt", rep1), 0);
+  const size_t idx_with_rep = table.ChildIndexSize();
+
+  // Atomically replace `rep.txt` with a fresh host inode via `rename`.
+  WriteHostFile(share.Path() / "rep_fresh.txt", "replacement");
+  ASSERT_EQ(::renameat(table.RootFd(), "rep_fresh.txt", table.RootFd(), "rep.txt"), 0);
+
+  fuse::FuseEntryOut rep2{};
+  ASSERT_EQ(table.LookupOrInsertChild(fuse::kRootNodeId, "rep.txt", rep2), 0);
+  EXPECT_NE(rep2.nodeid, rep1.nodeid);
+  EXPECT_TRUE(table.Find(rep1.nodeid)->links.empty());
+  EXPECT_EQ(table.Find(rep2.nodeid)->links.size(), 1U);
+  EXPECT_EQ(table.ChildIndexSize(), idx_with_rep);
+
+  // Externally replace `rep.txt` with a directory.
+  ASSERT_EQ(::unlinkat(table.RootFd(), "rep.txt", 0), 0);
+  ASSERT_TRUE(fs::create_directory(share.Path() / "rep.txt"));
+  fuse::FuseEntryOut rep_dir{};
+  ASSERT_EQ(table.LookupOrInsertChild(fuse::kRootNodeId, "rep.txt", rep_dir), 0);
+  EXPECT_NE(rep_dir.nodeid, rep2.nodeid);
+  EXPECT_TRUE(table.Find(rep_dir.nodeid)->is_dir);
+  EXPECT_TRUE(table.Find(rep2.nodeid)->links.empty());
+  EXPECT_EQ(table.ChildIndexSize(), idx_with_rep - 1U);
+
+  // 5. `DecrementLookup` eviction removes remaining child index entries and closes dir fds.
+  const size_t idx_before_evict = table.ChildIndexSize();
+  table.DecrementLookup(b_out.nodeid, 1ULL);
+  EXPECT_EQ(table.Find(b_out.nodeid), nullptr);
+  EXPECT_EQ(table.ChildIndexSize(), idx_before_evict - 1U);
+
+  const size_t open_dirs_before = table.OpenDirInodeCount();
+  table.DecrementLookup(sub_out.nodeid, 1ULL);
+  EXPECT_EQ(table.Find(sub_out.nodeid), nullptr);
+  EXPECT_EQ(table.OpenDirInodeCount(), open_dirs_before - 1U);
+
+  // 6. `Reset()` clears all non-root state while preserving `root_fd_`.
+  table.Reset();
+  EXPECT_EQ(table.LiveInodeCount(), 1U);
+  EXPECT_EQ(table.ChildIndexSize(), 0U);
+  EXPECT_EQ(table.OpenDirInodeCount(), 0U);
+  EXPECT_GE(table.RootFd(), 0);
+  fuse::FuseEntryOut post_reset_out{};
+  ASSERT_EQ(table.LookupOrInsertChild(fuse::kRootNodeId, "b.txt", post_reset_out), 0);
+  EXPECT_EQ(table.LiveInodeCount(), 2U);
+  EXPECT_EQ(table.ChildIndexSize(), 1U);
+}
+
+TEST(VirtioFsTest, FuseHandleTableSlotReservationOwnershipAndResetGen) {
+  TempDir tmp("prism_fs_htbl");
+  const fs::path fpath = tmp.Path() / "sample.bin";
+  WriteHostFile(fpath, "payload");
+
+  auto open_sample_fd = [&]() -> int {
+    const int fd = ::open(fpath.c_str(), O_RDONLY | O_CLOEXEC);
+    EXPECT_GE(fd, 0);
+    return fd;
+  };
+
+  FuseServerLimits limits{};
+  limits.max_open_handles = 2U;
+  limits.max_total_dir_snapshot_bytes = 256U;
+  FuseHandleTable table(limits);
+
+  // 1. RAII `HandleSlotReservation` enforces `max_open_handles` and rolls back on scope exit.
+  {
+    HandleSlotReservation r1;
+    HandleSlotReservation r2;
+    HandleSlotReservation r3;
+    ASSERT_EQ(table.TryReserveSlot(r1), 0);
+    ASSERT_EQ(table.TryReserveSlot(r2), 0);
+    EXPECT_EQ(table.ReservedHandleCount(), 2U);
+    EXPECT_EQ(table.TryReserveSlot(r3), -fuse::kLinuxEmfile);
+    EXPECT_FALSE(r3.IsReserved());
+
+    r2.Release();
+    EXPECT_EQ(table.ReservedHandleCount(), 1U);
+    EXPECT_EQ(table.TryReserveSlot(r3), 0);
+    EXPECT_TRUE(r3.IsReserved());
+  }
+  EXPECT_EQ(table.ReservedHandleCount(), 0U);
+
+  // 2. `(fh, nodeid)` validation rejects mismatches without closing or mutating handles,
+  //    and `OwnedFd` keeps a pinned fd open even after `ReleaseFile`.
+  {
+    HandleSlotReservation slot;
+    ASSERT_EQ(table.TryReserveSlot(slot), 0);
+    const int raw_fd = open_sample_fd();
+    const uint64_t fh = table.CommitFileHandle(slot, std::make_shared<OwnedFd>(raw_fd), 42ULL);
+    EXPECT_FALSE(slot.IsReserved());
+    EXPECT_EQ(table.OpenFileHandleCount(), 1U);
+
+    EXPECT_EQ(table.GetFileFd(fh, 99ULL), nullptr);
+    EXPECT_FALSE(table.HasFileHandle(fh, 99ULL));
+    EXPECT_FALSE(table.ReleaseFile(fh, 99ULL));
+    EXPECT_EQ(table.OpenFileHandleCount(), 1U);
+
+    auto pinned = table.GetFileFd(fh, 42ULL);
+    ASSERT_NE(pinned, nullptr);
+    EXPECT_EQ(pinned->fd, raw_fd);
+    EXPECT_TRUE(table.HasFileHandle(fh, 42ULL));
+    EXPECT_NE(table.FindOpenFdForNode(42ULL), nullptr);
+
+    ASSERT_TRUE(table.ReleaseFile(fh, 42ULL));
+    EXPECT_EQ(table.OpenFileHandleCount(), 0U);
+    EXPECT_EQ(table.GetFileFd(fh, 42ULL), nullptr);
+
+    // Pinned `OwnedFd` remains open and usable until the last `shared_ptr` drops.
+    struct stat st{};
+    EXPECT_EQ(::fstat(pinned->fd, &st), 0);
+    pinned.reset();
+    errno = 0;
+    EXPECT_EQ(::fcntl(raw_fd, F_GETFD), -1);
+    EXPECT_EQ(errno, EBADF);
+  }
+
+  // 3. `Reset()` bumps `reset_gen_` without clobbering live reservations; stale
+  //    `CommitDirHandle` fails with `-ESTALE` and releases its reserved slot.
+  {
+    HandleSlotReservation stale_slot;
+    ASSERT_EQ(table.TryReserveSlot(stale_slot, /*require_dir_snapshot_headroom=*/true), 0);
+    const uint64_t gen_before = table.ResetGen();
+
+    table.Reset();
+    EXPECT_EQ(table.ResetGen(), gen_before + 1ULL);
+    EXPECT_EQ(table.ReservedHandleCount(), 1U);
+
+    uint64_t out_fh = 999ULL;
+    const int keep_fd = open_sample_fd();
+    std::vector<DirSnapEntry> snap{DirSnapEntry{".", 1ULL, fuse::kLinuxDtDir}};
+    EXPECT_EQ(table.CommitDirHandle(stale_slot, gen_before, std::make_shared<OwnedFd>(keep_fd),
+                                    1ULL, std::move(snap), 64U, out_fh),
+              -fuse::kLinuxEstale);
+    EXPECT_EQ(out_fh, 0ULL);
+    EXPECT_FALSE(stale_slot.IsReserved());
+    EXPECT_EQ(table.ReservedHandleCount(), 0U);
+    EXPECT_EQ(table.OpenDirHandleCount(), 0U);
+    EXPECT_EQ(table.TotalDirSnapshotBytes(), 0U);
+  }
+
+  // 4. Snapshot budget enforcement and `(fh, nodeid)` validation on directory handles.
+  {
+    const uint64_t gen = table.ResetGen();
+    HandleSlotReservation s1;
+    ASSERT_EQ(table.TryReserveSlot(s1, /*require_dir_snapshot_headroom=*/true), 0);
+    uint64_t dfh1 = 0ULL;
+    ASSERT_EQ(table.CommitDirHandle(s1, gen, std::make_shared<OwnedFd>(open_sample_fd()), 7ULL,
+                                    {DirSnapEntry{"a", 2ULL, fuse::kLinuxDtReg}}, 200U, dfh1),
+              0);
+    EXPECT_EQ(table.TotalDirSnapshotBytes(), 200U);
+    EXPECT_EQ(table.GetDirSnapshot(dfh1, 8ULL), nullptr);
+    EXPECT_EQ(table.GetDirFd(dfh1, 8ULL), nullptr);
+    EXPECT_FALSE(table.ReleaseDir(dfh1, 8ULL));
+
+    // Second commit overflows `max_total_dir_snapshot_bytes = 256` -> `-ENOMEM`.
+    HandleSlotReservation s2;
+    ASSERT_EQ(table.TryReserveSlot(s2, /*require_dir_snapshot_headroom=*/true), 0);
+    uint64_t dfh2 = 0ULL;
+    EXPECT_EQ(table.CommitDirHandle(s2, gen, std::make_shared<OwnedFd>(open_sample_fd()), 7ULL,
+                                    {DirSnapEntry{"b", 3ULL, fuse::kLinuxDtReg}}, 100U, dfh2),
+              -fuse::kLinuxEnomem);
+    EXPECT_EQ(table.ReservedHandleCount(), 0U);
+    EXPECT_EQ(table.TotalDirSnapshotBytes(), 200U);
+
+    ASSERT_TRUE(table.ReleaseDir(dfh1, 7ULL));
+    EXPECT_EQ(table.OpenDirHandleCount(), 0U);
+    EXPECT_EQ(table.TotalDirSnapshotBytes(), 0U);
+  }
+}
+
+TEST(VirtioFsTest, FuseServerConcurrentOpendirReadWriteLookupAndResetStress) {
+  TempDir share("prism_fs_conc_stress");
+  const fs::path sub = share.Path() / "shared_dir";
+  ASSERT_TRUE(fs::create_directory(sub));
+
+  constexpr int kNumDirFiles = 24;
+  std::set<std::string> expected_names{".", ".."};
+  for (int i = 0; i < kNumDirFiles; ++i) {
+    const std::string fname = "item_" + std::to_string(i) + ".txt";
+    WriteHostFile(sub / fname, "content_" + std::to_string(i));
+    expected_names.insert(fname);
+  }
+  WriteHostFile(share.Path() / "rw.bin", std::string(4096U, 'A'));
+
+  auto srv_res = FuseServer::Create(ShareConfig{share.Str(), "host", false});
+  ASSERT_TRUE(srv_res.IsOk()) << srv_res.GetStatus().Message();
+  FuseServer& srv = *srv_res.Value();
+
+  constexpr size_t kMaxOut = 65536U;
+
+  // Lookup `shared_dir` and `rw.bin`, and open `rw.bin` for concurrent READ/WRITE.
+  uint64_t dir_node = 0ULL;
+  uint64_t rw_node = 0ULL;
+  uint64_t rw_fh = 0ULL;
+  {
+    std::vector<uint8_t> out;
+    std::vector<uint8_t> body;
+    AppendCString(body, "shared_dir");
+    srv.HandleRequest(BuildFuseReq(fuse::kOpLookup, 1U, fuse::kRootNodeId, body), out, kMaxOut);
+    ASSERT_EQ(ParseOutHeader(out).error, 0);
+    dir_node = ParseOutBody<fuse::FuseEntryOut>(out).nodeid;
+
+    body.clear();
+    AppendCString(body, "rw.bin");
+    srv.HandleRequest(BuildFuseReq(fuse::kOpLookup, 2U, fuse::kRootNodeId, body), out, kMaxOut);
+    ASSERT_EQ(ParseOutHeader(out).error, 0);
+    rw_node = ParseOutBody<fuse::FuseEntryOut>(out).nodeid;
+
+    body.clear();
+    AppendPod(body, fuse::FuseOpenIn{fuse::kLinuxORdWr, 0U});
+    srv.HandleRequest(BuildFuseReq(fuse::kOpOpen, 3U, rw_node, body), out, kMaxOut);
+    ASSERT_EQ(ParseOutHeader(out).error, 0);
+    rw_fh = ParseOutBody<fuse::FuseOpenOut>(out).fh;
+  }
+
+  // Phase A: Concurrent `OPENDIR`+`READDIR`+`READDIRPLUS`+`RELEASEDIR` on the SAME
+  // directory alongside concurrent `READ`/`WRITE` and `LOOKUP`/`SETATTR(FATTR_FH)`.
+  // Verifies independent `scan_fd` open file descriptions produce exact snapshots.
+  {
+    std::atomic<int> failures{0};
+    std::vector<std::thread> workers;
+
+    for (int t = 0; t < 4; ++t) {
+      workers.emplace_back([&, t]() {
+        std::vector<uint8_t> out;
+        std::vector<uint8_t> body;
+        for (int iter = 0; iter < 25; ++iter) {
+          const uint64_t ubase = static_cast<uint64_t>((t + 1) * 10000 + iter * 10);
+          srv.HandleRequest(BuildFuseReq(fuse::kOpOpendir, ubase, dir_node), out, kMaxOut);
+          if (ParseOutHeader(out).error != 0) {
+            failures.fetch_add(1, std::memory_order_relaxed);
+            continue;
+          }
+          const uint64_t dfh = ParseOutBody<fuse::FuseOpenOut>(out).fh;
+
+          // Paginate plain `READDIR` and check exact entry set.
+          std::set<std::string> seen;
+          uint64_t offset = 0ULL;
+          while (true) {
+            fuse::FuseReadIn ri{};
+            ri.fh = dfh;
+            ri.offset = offset;
+            ri.size = 512U;
+            body.clear();
+            AppendPod(body, ri);
+            srv.HandleRequest(BuildFuseReq(fuse::kOpReaddir, ubase + 1U, dir_node, body), out,
+                              kMaxOut);
+            if (ParseOutHeader(out).error != 0) {
+              failures.fetch_add(1, std::memory_order_relaxed);
+              break;
+            }
+            if (out.size() == sizeof(fuse::FuseOutHeader)) {
+              break;
+            }
+            size_t pos = sizeof(fuse::FuseOutHeader);
+            while (pos < out.size()) {
+              fuse::FuseDirent de{};
+              std::memcpy(&de, out.data() + pos, sizeof(de));
+              seen.emplace(reinterpret_cast<const char*>(out.data() + pos + sizeof(de)),
+                           de.namelen);
+              offset = de.off;
+              pos += fuse::DirentAlign(sizeof(de) + de.namelen);
+            }
+          }
+          if (seen != expected_names) {
+            failures.fetch_add(1, std::memory_order_relaxed);
+          }
+
+          // Also exercise `READDIRPLUS` on the same open handle.
+          fuse::FuseReadIn rpi{};
+          rpi.fh = dfh;
+          rpi.offset = 0ULL;
+          rpi.size = 4096U;
+          body.clear();
+          AppendPod(body, rpi);
+          srv.HandleRequest(BuildFuseReq(fuse::kOpReaddirplus, ubase + 2U, dir_node, body), out,
+                            kMaxOut);
+          if (ParseOutHeader(out).error != 0) {
+            failures.fetch_add(1, std::memory_order_relaxed);
+          }
+
+          body.clear();
+          AppendPod(body, fuse::FuseReleaseIn{dfh, 0U, 0U, 0U});
+          srv.HandleRequest(BuildFuseReq(fuse::kOpReleasedir, ubase + 3U, dir_node, body), out,
+                            kMaxOut);
+          if (ParseOutHeader(out).error != 0) {
+            failures.fetch_add(1, std::memory_order_relaxed);
+          }
+        }
+      });
+    }
+
+    // Concurrent `READ` / `WRITE` workers hammering `rw.bin` (handle-only path).
+    for (int t = 0; t < 2; ++t) {
+      workers.emplace_back([&, t]() {
+        std::vector<uint8_t> out;
+        std::vector<uint8_t> body;
+        for (int iter = 0; iter < 50; ++iter) {
+          const uint64_t off = static_cast<uint64_t>((t * 1024) + (iter % 16) * 32);
+          fuse::FuseWriteIn wi{};
+          wi.fh = rw_fh;
+          wi.offset = off;
+          wi.size = 16U;
+          body.clear();
+          AppendPod(body, wi);
+          body.insert(body.end(), 16U, static_cast<uint8_t>('B' + t));
+          srv.HandleRequest(BuildFuseReq(fuse::kOpWrite, 50000U + iter, rw_node, body), out,
+                            kMaxOut);
+          if (ParseOutHeader(out).error != 0) {
+            failures.fetch_add(1, std::memory_order_relaxed);
+          }
+
+          fuse::FuseReadIn ri{};
+          ri.fh = rw_fh;
+          ri.offset = off;
+          ri.size = 16U;
+          body.clear();
+          AppendPod(body, ri);
+          srv.HandleRequest(BuildFuseReq(fuse::kOpRead, 60000U + iter, rw_node, body), out,
+                            kMaxOut);
+          if (ParseOutHeader(out).error != 0 || out.size() != sizeof(fuse::FuseOutHeader) + 16U) {
+            failures.fetch_add(1, std::memory_order_relaxed);
+          }
+        }
+      });
+    }
+
+    // Concurrent `LOOKUP` + `SETATTR(FATTR_FH)` metadata worker.
+    workers.emplace_back([&]() {
+      std::vector<uint8_t> out;
+      std::vector<uint8_t> body;
+      for (int iter = 0; iter < 50; ++iter) {
+        body.clear();
+        AppendCString(body, "item_" + std::to_string(iter % kNumDirFiles) + ".txt");
+        srv.HandleRequest(BuildFuseReq(fuse::kOpLookup, 70000U + iter, dir_node, body), out,
+                          kMaxOut);
+        if (ParseOutHeader(out).error != 0) {
+          failures.fetch_add(1, std::memory_order_relaxed);
+        }
+
+        fuse::FuseSetattrIn si{};
+        si.valid = fuse::kFattrFh | fuse::kFattrMtimeNow;
+        si.fh = rw_fh;
+        body.clear();
+        AppendPod(body, si);
+        srv.HandleRequest(BuildFuseReq(fuse::kOpSetattr, 80000U + iter, rw_node, body), out,
+                          kMaxOut);
+        if (ParseOutHeader(out).error != 0) {
+          failures.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+    });
+
+    for (std::thread& th : workers) {
+      th.join();
+    }
+    EXPECT_EQ(failures.load(std::memory_order_relaxed), 0);
+    EXPECT_EQ(srv.OpenDirHandleCount(), 0U);
+    EXPECT_EQ(srv.OpenFileHandleCount(), 1U);
+  }
+
+  // Phase B: Concurrent `OPENDIR`/`READDIR`/`LOOKUP`/`OPEN`/`READ`/`RELEASE`
+  // racing against repeated `Reset()` and `FUSE_DESTROY`.
+  {
+    std::atomic<bool> stop{false};
+    std::vector<std::thread> workers;
+
+    for (int t = 0; t < 2; ++t) {
+      workers.emplace_back([&]() {
+        std::vector<uint8_t> out;
+        std::vector<uint8_t> body;
+        while (!stop.load(std::memory_order_acquire)) {
+          srv.HandleRequest(BuildFuseReq(fuse::kOpOpendir, 1U, fuse::kRootNodeId), out, kMaxOut);
+          const int32_t err = ParseOutHeader(out).error;
+          if (err == 0) {
+            const uint64_t dfh = ParseOutBody<fuse::FuseOpenOut>(out).fh;
+            fuse::FuseReadIn ri{};
+            ri.fh = dfh;
+            ri.offset = 0ULL;
+            ri.size = 4096U;
+            body.clear();
+            AppendPod(body, ri);
+            srv.HandleRequest(BuildFuseReq(fuse::kOpReaddir, 2U, fuse::kRootNodeId, body), out,
+                              kMaxOut);
+
+            body.clear();
+            AppendPod(body, fuse::FuseReleaseIn{dfh, 0U, 0U, 0U});
+            srv.HandleRequest(BuildFuseReq(fuse::kOpReleasedir, 3U, fuse::kRootNodeId, body), out,
+                              kMaxOut);
+          } else {
+            EXPECT_TRUE(err == -fuse::kLinuxEstale || err == -fuse::kLinuxEnoent);
+          }
+        }
+      });
+    }
+
+    workers.emplace_back([&]() {
+      std::vector<uint8_t> out;
+      std::vector<uint8_t> body;
+      while (!stop.load(std::memory_order_acquire)) {
+        body.clear();
+        AppendCString(body, "rw.bin");
+        srv.HandleRequest(BuildFuseReq(fuse::kOpLookup, 10U, fuse::kRootNodeId, body), out,
+                          kMaxOut);
+        if (ParseOutHeader(out).error == 0) {
+          const uint64_t nid = ParseOutBody<fuse::FuseEntryOut>(out).nodeid;
+          body.clear();
+          AppendPod(body, fuse::FuseOpenIn{fuse::kLinuxORdOnly, 0U});
+          srv.HandleRequest(BuildFuseReq(fuse::kOpOpen, 11U, nid, body), out, kMaxOut);
+          if (ParseOutHeader(out).error == 0) {
+            const uint64_t fh = ParseOutBody<fuse::FuseOpenOut>(out).fh;
+            fuse::FuseReadIn ri{};
+            ri.fh = fh;
+            ri.offset = 0ULL;
+            ri.size = 64U;
+            body.clear();
+            AppendPod(body, ri);
+            srv.HandleRequest(BuildFuseReq(fuse::kOpRead, 12U, nid, body), out, kMaxOut);
+
+            body.clear();
+            AppendPod(body, fuse::FuseReleaseIn{fh, 0U, 0U, 0U});
+            srv.HandleRequest(BuildFuseReq(fuse::kOpRelease, 13U, nid, body), out, kMaxOut);
+          }
+        }
+      }
+    });
+
+    // Resetter thread interleaving `Reset()` and `FUSE_DESTROY`.
+    std::vector<uint8_t> destroy_out;
+    for (int i = 0; i < 25; ++i) {
+      if ((i % 2) == 0) {
+        srv.Reset();
+      } else {
+        srv.HandleRequest(BuildFuseReq(fuse::kOpDestroy, 900U + i, 0ULL), destroy_out, kMaxOut);
+        EXPECT_EQ(ParseOutHeader(destroy_out).error, 0);
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    stop.store(true, std::memory_order_release);
+    for (std::thread& th : workers) {
+      th.join();
+    }
+
+    srv.Reset();
+    EXPECT_EQ(srv.LiveInodeCount(), 1U);
+    EXPECT_EQ(srv.OpenFileHandleCount(), 0U);
+    EXPECT_EQ(srv.OpenDirHandleCount(), 0U);
   }
 }
 

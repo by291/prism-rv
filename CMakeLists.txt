@@ -137,12 +137,16 @@ target_compile_options(prism_mmu PRIVATE -fno-strict-aliasing)
 
 # Sandboxed cross-platform FUSE v7.31 server and VirtIO-fs share configuration.
 add_library(prism_fs STATIC
+  src/fs/fuse_codec.cpp
+  src/fs/fuse_handle_table.cpp
   src/fs/fuse_server.cpp
+  src/fs/sandbox_inode_table.cpp
   src/fs/share_config.cpp
 )
 target_link_libraries(prism_fs
   PUBLIC
     prism_core
+    unordered_dense::unordered_dense
   PRIVATE
     prism_warnings
 )
