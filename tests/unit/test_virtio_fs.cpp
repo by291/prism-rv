@@ -42,7 +42,6 @@
 #include "devices/virtio_fs.hpp"
 #include "devices/virtio_mmio.hpp"
 #include "fs/fuse_abi_translate.hpp"
-#include "fs/fuse_codec.hpp"
 #include "fs/fuse_handle_table.hpp"
 #include "fs/fuse_protocol.hpp"
 #include "fs/fuse_server.hpp"
@@ -2662,7 +2661,7 @@ TEST(VirtioFsTest, FuseServerConcurrentOpendirReadWriteLookupAndResetStress) {
     rw_fh = ParseOutBody<fuse::FuseOpenOut>(out).fh;
   }
 
-  // Phase A: Concurrent `OPENDIR`+`READDIR`+`READDIRPLUS`+`RELEASEDIR` on the SAME
+  // 1. Concurrent `OPENDIR`+`READDIR`+`READDIRPLUS`+`RELEASEDIR` on the SAME
   // directory alongside concurrent `READ`/`WRITE` and `LOOKUP`/`SETATTR(FATTR_FH)`.
   // Verifies independent `scan_fd` open file descriptions produce exact snapshots.
   {
@@ -2808,7 +2807,7 @@ TEST(VirtioFsTest, FuseServerConcurrentOpendirReadWriteLookupAndResetStress) {
     EXPECT_EQ(srv.OpenFileHandleCount(), 1U);
   }
 
-  // Phase B: Concurrent `OPENDIR`/`READDIR`/`LOOKUP`/`OPEN`/`READ`/`RELEASE`
+  // 2. Concurrent `OPENDIR`/`READDIR`/`LOOKUP`/`OPEN`/`READ`/`RELEASE`
   // racing against repeated `Reset()` and `FUSE_DESTROY`.
   {
     std::atomic<bool> stop{false};

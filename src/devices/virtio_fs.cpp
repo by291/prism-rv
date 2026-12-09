@@ -9,8 +9,6 @@
 #include <cstring>
 #include <utility>
 
-#include "fs/fuse_abi_translate.hpp"
-
 namespace prism {
 
 namespace {

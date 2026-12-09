@@ -167,13 +167,18 @@ void VirtioAsyncDispatcher::DrainQueue(
         }
       } guard{*this};
 
+      // Move `task` into a local declared after `guard` so any captures inside
+      // `worker_task` are destroyed strictly before `in_flight_` drops to zero
+      // and `Drain()` is allowed to return.
+      auto local_task = std::move(task);
+
       // Abort early if the device was already reset while this job sat queued.
       if (reset_gen_.load(std::memory_order_acquire) != gen) {
         return;
       }
 
-      if (task) {
-        task();
+      if (local_task) {
+        local_task();
       }
     });
   }

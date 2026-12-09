@@ -3044,6 +3044,7 @@ TEST(VirtioAsyncDispatcherTest, CapacityWatcherRedrainAndStaleResetGenDrop) {
               std::future_status::ready);
 
     // Issue guest `Status = 0` reset while chain 0 is in-flight and chain 1 is queued.
+    const uint32_t drained_before_reset = backend->on_drained_calls.load(std::memory_order_acquire);
     std::promise<void> reset_done;
     auto reset_done_fut = reset_done.get_future();
     std::thread reset_thread([&]() {
@@ -3064,7 +3065,7 @@ TEST(VirtioAsyncDispatcherTest, CapacityWatcherRedrainAndStaleResetGenDrop) {
     EXPECT_EQ(ReadDramU8(bus, kBuf0), 0xAAU);
     EXPECT_EQ(ReadDramU8(bus, kBuf1), 0xBBU);
     EXPECT_FALSE(plic.SeipPending());
-    EXPECT_GE(backend->on_drained_calls.load(std::memory_order_acquire), 1U);
+    EXPECT_EQ(backend->on_drained_calls.load(std::memory_order_acquire), drained_before_reset + 1U);
 
     backend->Attach(nullptr, nullptr);
     pool.Shutdown();
