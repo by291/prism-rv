@@ -6,7 +6,7 @@ Living gap tracker comparing `prism-rv` against `qemu-system-riscv64` across per
 
 ## 1. Performance Gaps
 
-**Reference Snapshot:** `a5c17c7` (2026-12-08, macOS Apple Silicon ARM64, `Release` `-O2`, default `--isa rv64gc_zba_zbb_zbc_zbs_zicond_zicboz_zicbom_zicntr_sstc_svnapot_svpbmt` with `Sv57` + 16-region `PMP` + async `VirtIO-blk`/`VirtIO-fs`, `--console uart --net none`) vs. `qemu-system-riscv64 11.1.4` (TCG / MTTCG) on OpenSBI + Linux 6.12.120 LTS + BusyBox 1.37.0 + ext4 `VirtIO-blk` (`256 MiB` RAM, 3-run median via `scripts/bench-qemu.sh`).
+**Reference Snapshot:** `a5c17c7` (2026-12-08, macOS Apple Silicon ARM64, `Release` `-O2`, default `--isa rv64gc_zba_zbb_zbc_zbs_zicond_zicboz_zicbom_zicntr_sstc_svnapot_svpbmt` with `Sv57` + 16-region `PMP` + async `VirtIO-blk`/`VirtIO-fs`, `--console uart --net none`) vs. `qemu-system-riscv64 11.1.4` (TCG / MTTCG) on OpenSBI + Linux 6.12.120 LTS + BusyBox 1.37.0 + ext4 `VirtIO-blk` (`256 MiB` RAM, 3-run median via `scripts/linux.py bench`).
 
 ### Open Minor Performance Gaps (Apple Silicon ARM64 vs. QEMU 11.1.4)
 

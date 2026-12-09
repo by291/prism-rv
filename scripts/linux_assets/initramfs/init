@@ -1,0 +1,80 @@
+#!/bin/busybox sh
+/bin/busybox --install -s /bin
+ln -sf /bin/busybox /sbin/init
+ln -sf /bin/busybox /sbin/poweroff
+ln -sf /bin/busybox /sbin/reboot
+ln -sf /bin/busybox /sbin/halt
+
+mount -t proc none /proc
+mount -t sysfs none /sys
+mount -t devtmpfs none /dev 2>/dev/null || mdev -s
+
+insmod /lib/modules/virtio_ring.ko
+insmod /lib/modules/virtio.ko
+insmod /lib/modules/virtio_mmio.ko
+insmod /lib/modules/virtio_blk.ko
+insmod /lib/modules/virtio-rng.ko 2>/dev/null || true
+insmod /lib/modules/virtio_console.ko 2>/dev/null || true
+insmod /lib/modules/af_packet.ko 2>/dev/null || true
+insmod /lib/modules/failover.ko 2>/dev/null || true
+insmod /lib/modules/net_failover.ko 2>/dev/null || true
+insmod /lib/modules/virtio_net.ko 2>/dev/null || true
+insmod /lib/modules/fuse.ko 2>/dev/null || true
+insmod /lib/modules/virtiofs.ko 2>/dev/null || true
+mdev -s
+
+CONSOLE_DEV="ttyS0"
+if [ -c /dev/hvc0 ]; then
+  CONSOLE_DEV="hvc0"
+fi
+
+# Optional persistent rootfs boot (`root=/dev/vda` on kernel cmdline):
+# mount the ext4 root filesystem and pivot into `/sbin/init` via `switch_root`.
+ROOT_DEV=""
+for arg in $(cat /proc/cmdline); do
+  case "$arg" in
+    root=*) ROOT_DEV="${arg#root=}" ;;
+  esac
+done
+
+if [ -n "$ROOT_DEV" ]; then
+  tries=0
+  while [ ! -b "$ROOT_DEV" ] && [ "$tries" -lt 40 ]; do
+    mdev -s
+    sleep 0.05 2>/dev/null || true
+    tries=$((tries + 1))
+  done
+  if [ -b "$ROOT_DEV" ] && mount -t ext4 -o rw "$ROOT_DEV" /newroot; then
+    if [ -f /newroot/etc/inittab ] && grep -q '# prism-rv-console' /newroot/etc/inittab; then
+      sed -i "s|^[^:]*::respawn:-/bin/sh # prism-rv-console|${CONSOLE_DEV}::respawn:-/bin/sh # prism-rv-console|" /newroot/etc/inittab
+    fi
+    umount /proc 2>/dev/null || true
+    umount /sys 2>/dev/null || true
+    umount /dev 2>/dev/null || true
+    exec switch_root /newroot /sbin/init
+  else
+    echo "prism-rv init: failed to mount persistent root '$ROOT_DEV', falling back to initramfs" >&2
+  fi
+fi
+
+ip link set lo up 2>/dev/null || true
+ip addr add 127.0.0.1/8 dev lo 2>/dev/null || true
+if [ -d /sys/class/net/eth0 ]; then
+  ip link set eth0 up
+  udhcpc -i eth0 -n -q -t 3 -T 1 -s /etc/udhcpc.script >/dev/null 2>&1 || true
+fi
+
+cat > /etc/profile <<'PROFILE'
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export PS1='# '
+export TERM=xterm-256color
+PROFILE
+
+cat > /etc/inittab <<INITTAB
+::sysinit:/bin/true
+${CONSOLE_DEV}::respawn:-/bin/sh
+::ctrlaltdel:/sbin/reboot
+::shutdown:/bin/umount -a -r
+INITTAB
+
+exec /sbin/init

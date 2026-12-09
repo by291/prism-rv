@@ -56,8 +56,8 @@ make -C /tmp/prism-rv-workloads/xv6-riscv -j"$(sysctl -n hw.ncpu)" TOOLPREFIX=ri
 ### Upstream OpenSBI + Linux 6.12 LTS
 
 ```bash
-./scripts/fetch-linux.sh           # Downloads Image, initramfs.cpio.gz, disk.ext4 into tmp/linux/
-./scripts/fetch-linux.sh --rootfs  # Optional: builds persistent Alpine ext4 rootfs.ext4
+./scripts/linux.py fetch           # Downloads Image, initramfs.cpio.gz, disk.ext4 into tmp/linux/
+./scripts/linux.py fetch --rootfs  # Optional: builds persistent Alpine ext4 rootfs.ext4
 ```
 
 ## 3. Running the Suites
@@ -89,7 +89,7 @@ XV6_DIR=/tmp/prism-rv-workloads/xv6-riscv .venv/bin/pytest tests/system/test_xv6
 Run the head-to-head Linux / `xv6` / compute benchmark harness against `qemu-system-riscv64`:
 
 ```bash
-./scripts/bench-qemu.sh
+./scripts/linux.py bench
 ```
 
 Or invoke `benchmark_qemu.py` directly for standalone compute or `xv6-riscv` workloads (requires `riscv64-elf-gcc`):

@@ -113,7 +113,7 @@ Directory enumeration (`fdopendir` / `readdir` / `fstatat`) never holds `inode_m
 
 ## 6. Persistent Alpine Rootfs Workflow
 
-`scripts/fetch-linux.sh` and `scripts/run-linux.sh` support both fast ephemeral initramfs boot (default) and persistent ext4 rootfs boot:
+`scripts/linux.py fetch` and `scripts/linux.py run` support both fast ephemeral initramfs boot (default) and persistent ext4 rootfs boot:
 
-- `scripts/fetch-linux.sh --rootfs` builds `tmp/linux/rootfs.ext4` from official `alpine-minirootfs` + kernel modules (`fuse.ko`, `virtiofs.ko`, `virtio_net.ko`, etc.). When host `mke2fs` is unavailable (e.g. stock macOS), it self-bootstraps `rootfs.ext4` inside `prism-rv` itself via `VirtIO-fs` + guest BusyBox `mkfs.ext4`.
-- `scripts/run-linux.sh --rootfs` passes `root=/dev/vda` on the kernel command line; `/init` mounts `/dev/vda` and performs `switch_root` into persistent Alpine while keeping `--share` available for live host directory mounts (`mount -t virtiofs <tag> /mnt/host`).
+- `scripts/linux.py fetch --rootfs` builds `tmp/linux/rootfs.ext4` from official `alpine-minirootfs` + kernel modules (`fuse.ko`, `virtiofs.ko`, `virtio_net.ko`, etc.). When host `mke2fs` is unavailable (e.g. stock macOS), it self-bootstraps `rootfs.ext4` inside `prism-rv` itself via `VirtIO-fs` + guest BusyBox `mkfs.ext4`.
+- `scripts/linux.py run --rootfs` passes `root=/dev/vda` on the kernel command line; `/init` mounts `/dev/vda` and performs `switch_root` into persistent Alpine while keeping `--share` available for live host directory mounts (`mount -t virtiofs <tag> /mnt/host`).

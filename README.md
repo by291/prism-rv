@@ -65,14 +65,14 @@ find src tests -type f \( -name '*.hpp' -o -name '*.cpp' \) -print0 | xargs -0 c
 
 ```bash
 # Fetch upstream Alpine Linux 6.12 Image + initramfs + ext4 test disk into tmp/linux/
-./scripts/fetch-linux.sh
+./scripts/linux.py fetch
 
 # Boot 3-hart SMP Linux with user-mode networking, host directory share, and exit stats
-./scripts/run-linux.sh --smp 3 --share ./src:src:ro --hostfwd tcp::8080-:80 --stats
+./scripts/linux.py run --smp 3 --share ./src:src:ro --hostfwd tcp::8080-:80 --stats
 
 # Optional: build and boot a persistent Alpine ext4 rootfs
-./scripts/fetch-linux.sh --rootfs
-./scripts/run-linux.sh --rootfs --smp 3
+./scripts/linux.py fetch --rootfs
+./scripts/linux.py run --rootfs --smp 3
 ```
 
 Inside interactive TTY mode: `Ctrl-A x` exits immediately, `Ctrl-A a` sends literal `0x01`, `Ctrl-A h` prints help, and `poweroff -f` / `reboot -f` trigger clean shutdown / warm reboot via OpenSBI SRST.
@@ -106,4 +106,4 @@ Detailed architectural and subsystem design references live under `docs/`:
 | [docs/debugging.md](docs/debugging.md) | Multi-hart all-stop GDB RSP stub, static-CSR-driven Target XML, breakpoints, pre-access hardware watchpoints (`Z2`–`Z4`) & `lr`/`sc` preservation, `Sdtrig` priority, and Capstone disassembly |
 | [docs/roadmap.md](docs/roadmap.md) | Completed engineering milestones & verification history |
 | [docs/qemu-gaps.md](docs/qemu-gaps.md) | Living benchmark & feature gap tracker vs. `qemu-system-riscv64` |
-| [tests/system/README.md](tests/system/README.md) | Running `riscv-tests`, `xv6-riscv` (1-hart / 3-hart SMP), Linux 6.12 boot/net/fs/rootfs suites, GDB system tests, and `scripts/bench-qemu.sh` |
+| [tests/system/README.md](tests/system/README.md) | Running `riscv-tests`, `xv6-riscv` (1-hart / 3-hart SMP), Linux 6.12 boot/net/fs/rootfs suites, GDB system tests, and `scripts/linux.py bench` |

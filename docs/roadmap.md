@@ -45,7 +45,7 @@ flowchart LR
 **Why here:** Delivered a full interactive Linux terminal experience (controlling TTY + job control, raw signal passthrough, live terminal resize), accurate host UTC time, hardware CSPRNG entropy, and true warm reboot on top of Phase 7's `VirtioMmioDevice` transport and `IoEventLoop`.
 
 - **Delivered:**
-  1. **Interactive Controlling TTY, Raw Signal Passthrough & `VirtioConsole` Resize (`src/devices/virtio_console.{hpp,cpp}`, `src/machine/host_console.{hpp,cpp}`, `scripts/fetch-linux.sh`)**
+  1. **Interactive Controlling TTY, Raw Signal Passthrough & `VirtioConsole` Resize (`src/devices/virtio_console.{hpp,cpp}`, `src/machine/host_console.{hpp,cpp}`, `scripts/linux.py`)**
      - Upgraded Linux initramfs `/init` to install BusyBox `/sbin/init`, `/sbin/reboot`, `/sbin/poweroff`, and `/etc/inittab` (`respawn:-/bin/sh` on `/dev/hvc0` with `/dev/ttyS0` fallback), eliminating `/bin/sh: can't access tty; job control turned off` and enabling full shell job control.
      - Cleared host `ISIG` in interactive raw TTY mode (matching QEMU `-nographic`) so `Ctrl+C`, `Ctrl+Z`, and `Ctrl+\` pass directly to guest foreground jobs, while preserving `Ctrl-A x` (exit), `Ctrl-A a` (literal `0x01`), and `Ctrl-A h`/`?` (help).
      - Implemented single-port `VirtioConsoleBackend` (Slot 2, `0x1000_3000`, IRQ 3, DeviceID `3`, `VIRTIO_CONSOLE_F_SIZE`), async-signal-safe `SIGWINCH` self-pipe + `TIOCGWINSZ` resize propagation via VirtIO config-change IRQ, and `--console <auto|uart|virtio>` input routing.
@@ -73,8 +73,8 @@ flowchart LR
      - Implemented `VirtioNetBackend` (Slot 3, `0x1000_4000`, PLIC IRQ 4, DeviceID `1`, RX queue `0` + TX queue `1`, `VIRTIO_NET_F_MAC`, `VIRTIO_NET_F_STATUS`, 12-byte `virtio_net_hdr_v1`, bounded `rx_pending_` tail-drop queue, SMC code-page notification, and NIC-only `OnReset()`).
   2. **Rootless `libslirp` `UserNetBackend` (`src/net/{net_config,user_net_backend}.{hpp,cpp}`)**
      - Implemented `prism_net` on upstream `libslirp` (replacing the initial vendored `lwIP` overlay): QEMU-compatible `--net user[,hostfwd=...]` and repeatable `--hostfwd tcp:[hostaddr]:<hostport>-[guestaddr]:<guestport>` parser (`net_config`), IPv4 DHCP (`10.0.2.15/24`, gateway `10.0.2.2`, DNS `10.0.2.3`), ARP/ICMP/UDP/TCP NAT, and eager `hostfwd` listeners preserved across warm reboot.
-  3. **Machine Integration, CLI & Linux Guest Bring-Up (`src/machine/virt_board.{hpp,cpp}`, `src/machine/machine.{hpp,cpp}`, `src/main.cpp`, `scripts/fetch-linux.sh`, `scripts/run-linux.sh`)**
-     - Wired `VirtioNetBackend` into Slot 3, `--net <none|user[,hostfwd=...]>` / `--hostfwd <spec>` CLI options (default `--net none` for `prism-rv`, default `--net user` for `scripts/run-linux.sh` with `--no-net` and `--hostfwd`), and warm-reboot `user_net_->Reset()` teardown.
+  3. **Machine Integration, CLI & Linux Guest Bring-Up (`src/machine/virt_board.{hpp,cpp}`, `src/machine/machine.{hpp,cpp}`, `src/main.cpp`, `scripts/linux.py`)**
+     - Wired `VirtioNetBackend` into Slot 3, `--net <none|user[,hostfwd=...]>` / `--hostfwd <spec>` CLI options (default `--net none` for `prism-rv`, default `--net user` for `scripts/linux.py run` with `--no-net` and `--hostfwd`), and warm-reboot `user_net_->Reset()` teardown.
      - Bundled Alpine `af_packet.ko`, `failover.ko`, `net_failover.ko`, and `virtio_net.ko`, `/tmp`, and `/etc/udhcpc.script` in `initramfs.cpio.gz` so Linux guests automatically bring up `eth0` via DHCP at boot.
 - **Verified Results (Apple Silicon ARM64):**
   - `clang-format --dry-run --Werror` clean across entire repo; zero compiler warnings.
@@ -96,9 +96,9 @@ flowchart LR
   2. **`VirtioFsBackend` & VirtIO-MMIO Slots `4..7` (`src/devices/virtio_fs.{hpp,cpp}`, `src/devices/virtio_async_dispatcher.{hpp,cpp}`, `src/core/virt_map.hpp`, `src/machine/virt_board.{hpp,cpp}`, `src/machine/machine.{hpp,cpp}`, `src/main.cpp`)**
      - Implemented VirtIO 1.2 §5.11 filesystem backend (`DeviceID = 26`, 40-byte config space, hiprio queue `0` + request queue `1`, bounded `VirtqChain` scatter-gather DMA with automatic SMC code-page notification, zero-writable-descriptor `FORGET` completion, and warm-reboot `OnReset()` cleanup).
      - Backed asynchronously by the shared `AsyncIoPool` + `VirtioAsyncDispatcher` (also shared by `VirtioBlkBackend`) with two-phase `ResetAndDrain` teardown.
-  3. **Linux `virtiofs` Bring-Up & Persistent Alpine Rootfs Mode (`scripts/fetch-linux.sh`, `scripts/run-linux.sh`)**
+  3. **Linux `virtiofs` Bring-Up & Persistent Alpine Rootfs Mode (`scripts/linux.py`, `scripts/linux_tools/`, `scripts/linux_assets/`)**
      - Bundled Alpine `fuse.ko` and `virtiofs.ko` into `initramfs.cpio.gz` and added `root=<dev>` → `switch_root` support in `/init` while preserving fast ephemeral initramfs boot by default.
-     - Added `scripts/fetch-linux.sh --rootfs` (official `alpine-minirootfs` + `apk-tools` + kernel modules -> `tmp/linux/rootfs.ext4`, with zero-host-dependency `prism-rv` + `VirtIO-fs` self-bootstrap fallback when host `mke2fs` is absent) and `scripts/run-linux.sh --rootfs` / `--share`.
+     - Added `scripts/linux.py fetch --rootfs` (official `alpine-minirootfs` + `apk-tools` + kernel modules -> `tmp/linux/rootfs.ext4`, with zero-host-dependency `prism-rv` + `VirtIO-fs` self-bootstrap fallback when host `mke2fs` is absent) and `scripts/linux.py run --rootfs` / `--share`.
 - **Verified Results (Apple Silicon ARM64):**
   - `clang-format --dry-run --Werror` clean across entire repo; zero compiler warnings.
   - CTest (`prism_unit_tests` + `prism_diff_tests`): **251 / 251 pass** across **Release** (`1.66 s`), **Debug** (`5.73 s`), and **ASan/UBSan** (`5.07 s`, zero leaks/UAF/UB).
