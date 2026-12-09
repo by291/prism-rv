@@ -98,11 +98,10 @@ class VirtioBlkBackend final : public VirtioDeviceBackend {
     uint64_t sector = 0ULL;
   };
 
-  // Pre-validated guest DMA segment for an asynchronous block read or write.
-  struct IoSlice {
+  // Pre-validated guest DMA segment for an asynchronous block write (`kReqOut`).
+  struct WriteSlice {
     uint64_t disk_offset = 0ULL;
-    uint64_t guest_paddr = 0ULL;
-    uint8_t* host_ptr = nullptr;
+    const uint8_t* host_ptr = nullptr;
     uint32_t len = 0U;
   };
 
@@ -112,10 +111,12 @@ class VirtioBlkBackend final : public VirtioDeviceBackend {
     uint16_t head_idx = 0U;
     uint32_t type = 0U;
     uint64_t status_addr = 0ULL;
+    uint64_t read_disk_offset = 0ULL;
     size_t total_read_bytes = 0U;
     uint64_t write_seq = 0ULL;
     uint64_t barrier_seq = 0ULL;
-    std::vector<IoSlice> slices;
+    std::vector<VirtqDesc> read_descs;
+    std::vector<WriteSlice> write_slices;
   };
 
   void CloseFileLocked() noexcept;
@@ -125,7 +126,7 @@ class VirtioBlkBackend final : public VirtioDeviceBackend {
   void ExecuteAsyncJob(AsyncBlkJob job);
 
   uint32_t ProcessChainSync(const VirtqChain& chain, VirtioTransportAccess& transport);
-  uint8_t ExecuteBlkIoSync(const BlkReqHeader& req, const std::vector<VirtqDesc>& chain,
+  uint8_t ExecuteBlkIoSync(const BlkReqHeader& req, const VirtqChain& chain,
                            VirtioTransportAccess& transport, uint32_t& bytes_written);
 
   bool ReadDisk(uint64_t offset, uint8_t* dst, size_t len) const;

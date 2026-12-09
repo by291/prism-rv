@@ -223,8 +223,7 @@ void VirtioBlkBackend::FlushDisk() const {
   }
 }
 
-uint8_t VirtioBlkBackend::ExecuteBlkIoSync(const BlkReqHeader& req,
-                                           const std::vector<VirtqDesc>& chain,
+uint8_t VirtioBlkBackend::ExecuteBlkIoSync(const BlkReqHeader& req, const VirtqChain& chain,
                                            VirtioTransportAccess& transport,
                                            uint32_t& bytes_written) {
   if (req.type == kReqFlush) {
@@ -242,30 +241,22 @@ uint8_t VirtioBlkBackend::ExecuteBlkIoSync(const BlkReqHeader& req,
     return kStatusIoErr;
   }
 
-  // Validate total request bytes upfront using overflow-safe subtraction so
-  // multi-descriptor chains aliasing DRAM cannot exceed `kMaxRequestBytes` or
-  // partially mutate disk/DRAM before failing.
+  // Validate descriptor directions and total request bytes upfront via
+  // overflow-safe summation so multi-descriptor chains aliasing DRAM cannot
+  // exceed `kMaxRequestBytes` or partially mutate disk/DRAM before failing.
   size_t total_bytes = 0U;
-  for (size_t i = 1U; i + 1U < chain.size(); ++i) {
-    const VirtqDesc& data_desc = chain[i];
-    if (total_bytes > kMaxRequestBytes || data_desc.len > kMaxRequestBytes - total_bytes) {
-      return kStatusIoErr;
-    }
-    total_bytes += data_desc.len;
+  if (!chain.SumBytes(1U, chain.descs.size() - 1U, is_read, kMaxRequestBytes, total_bytes)) {
+    return kStatusIoErr;
   }
 
   uint64_t disk_offset = req.sector * kSectorSize;
-  for (size_t i = 1U; i + 1U < chain.size(); ++i) {
-    const VirtqDesc& data_desc = chain[i];
-    const bool desc_writable = (data_desc.flags & VirtioMmioDevice::kDescFlagWrite) != 0U;
-    if (desc_writable != is_read) {
-      return kStatusIoErr;
-    }
+  if (disk_offset > disk_size_bytes_ || total_bytes > disk_size_bytes_ - disk_offset) {
+    return kStatusIoErr;
+  }
 
-    if (disk_offset > disk_size_bytes_ || data_desc.len > disk_size_bytes_ - disk_offset) {
-      return kStatusIoErr;
-    }
-
+  // Keep synchronous I/O zero-copy in-place directly against guest DRAM.
+  for (size_t i = 1U; i + 1U < chain.descs.size(); ++i) {
+    const VirtqDesc& data_desc = chain.descs[i];
     uint8_t* dram_ptr = transport.DramHostPtr(data_desc.addr, data_desc.len);
     if (dram_ptr == nullptr) {
       return kStatusIoErr;
@@ -309,7 +300,7 @@ uint32_t VirtioBlkBackend::ProcessChainSync(const VirtqChain& chain,
   BlkReqHeader req{};
   if ((hdr_desc.flags & VirtioMmioDevice::kDescFlagWrite) == 0U && hdr_desc.len >= 16U &&
       transport.DmaRead(hdr_desc.addr, &req, sizeof(req))) {
-    req_status = ExecuteBlkIoSync(req, chain.descs, transport, bytes_written);
+    req_status = ExecuteBlkIoSync(req, chain, transport, bytes_written);
   }
 
   if (transport.DmaWrite(status_desc.addr, &req_status, 1U)) {
@@ -404,51 +395,47 @@ void VirtioBlkBackend::OnQueueNotifyAsync(VirtioTransportAccess& transport) {
     if (req.type == kReqIn || req.type == kReqOut) {
       const bool is_read = (req.type == kReqIn);
       const uint64_t max_sectors = disk_size_bytes_ / kSectorSize;
-      if (!HasImage() || req.sector > max_sectors) {
+      size_t total_bytes = 0U;
+      if (!HasImage() || req.sector > max_sectors ||
+          !chain.SumBytes(1U, chain.descs.size() - 1U, is_read, kMaxRequestBytes, total_bytes)) {
+        complete_error_inline(/*has_status_desc=*/true, status_desc.addr, kStatusIoErr);
+        continue;
+      }
+
+      uint64_t disk_offset = req.sector * kSectorSize;
+      if (disk_offset > disk_size_bytes_ || total_bytes > disk_size_bytes_ - disk_offset) {
         complete_error_inline(/*has_status_desc=*/true, status_desc.addr, kStatusIoErr);
         continue;
       }
 
       bool valid_slices = true;
-      size_t total_bytes = 0U;
-      uint64_t disk_offset = req.sector * kSectorSize;
-      job.slices.reserve(chain.descs.size() - 2U);
+      const size_t data_count = chain.descs.size() - 2U;
+      if (is_read) {
+        job.read_disk_offset = disk_offset;
+        job.total_read_bytes = total_bytes;
+        job.read_descs.reserve(data_count);
+      } else {
+        job.write_slices.reserve(data_count);
+      }
 
       for (size_t i = 1U; i + 1U < chain.descs.size(); ++i) {
         const VirtqDesc& data_desc = chain.descs[i];
-        const bool desc_writable = (data_desc.flags & VirtioMmioDevice::kDescFlagWrite) != 0U;
-        if (desc_writable != is_read) {
-          valid_slices = false;
-          break;
-        }
-
-        // Enforce `kMaxRequestBytes` across both reads and writes with
-        // overflow-safe subtraction before touching `tls_read_buf` or disk I/O.
-        if (total_bytes > kMaxRequestBytes || data_desc.len > kMaxRequestBytes - total_bytes) {
-          valid_slices = false;
-          break;
-        }
-        total_bytes += data_desc.len;
-
-        if (disk_offset > disk_size_bytes_ || data_desc.len > disk_size_bytes_ - disk_offset) {
-          valid_slices = false;
-          break;
-        }
-
         uint8_t* const host_ptr = transport.DramHostPtr(data_desc.addr, data_desc.len);
         if (host_ptr == nullptr) {
           valid_slices = false;
           break;
         }
 
-        job.slices.push_back(IoSlice{
-            .disk_offset = disk_offset,
-            .guest_paddr = data_desc.addr,
-            .host_ptr = host_ptr,
-            .len = data_desc.len,
-        });
         if (is_read) {
-          job.total_read_bytes += data_desc.len;
+          if (data_desc.len > 0U) {
+            job.read_descs.push_back(data_desc);
+          }
+        } else {
+          job.write_slices.push_back(WriteSlice{
+              .disk_offset = disk_offset,
+              .host_ptr = host_ptr,
+              .len = data_desc.len,
+          });
         }
         disk_offset += data_desc.len;
       }
@@ -521,16 +508,11 @@ void VirtioBlkBackend::ExecuteAsyncJob(AsyncBlkJob job) {
 
   if (job.type == kReqIn) {
     tls_read_buf.resize(job.total_read_bytes);
-    size_t buf_off = 0U;
-    for (const IoSlice& slice : job.slices) {
-      if (!ReadDisk(slice.disk_offset, tls_read_buf.data() + buf_off, slice.len)) {
-        req_status = kStatusIoErr;
-        break;
-      }
-      buf_off += slice.len;
+    if (!ReadDisk(job.read_disk_offset, tls_read_buf.data(), job.total_read_bytes)) {
+      req_status = kStatusIoErr;
     }
   } else if (job.type == kReqOut) {
-    for (const IoSlice& slice : job.slices) {
+    for (const WriteSlice& slice : job.write_slices) {
       if (!WriteDisk(slice.disk_offset, slice.host_ptr, slice.len)) {
         req_status = kStatusIoErr;
         break;
@@ -568,15 +550,11 @@ void VirtioBlkBackend::ExecuteAsyncJob(AsyncBlkJob job) {
 
     uint32_t bytes_written = 0U;
     if (job.type == kReqIn && req_status == kStatusOk) {
-      size_t buf_off = 0U;
-      for (const IoSlice& slice : job.slices) {
-        if (!access.DmaWrite(slice.guest_paddr, tls_read_buf.data() + buf_off, slice.len)) {
-          req_status = kStatusIoErr;
-          break;
-        }
-        buf_off += slice.len;
-        bytes_written += slice.len;
+      size_t data_written = 0U;
+      if (!VirtqChain::ScatterToDescs(access, job.read_descs, tls_read_buf, data_written)) {
+        req_status = kStatusIoErr;
       }
+      bytes_written = static_cast<uint32_t>(data_written);
     }
 
     if (access.DmaWrite(job.status_addr, &req_status, 1U)) {

@@ -21,41 +21,6 @@ constexpr std::array<VirtqueueConfig, 2> kNetQueueConfigs = {{
     VirtqueueConfig{.max_size = VirtioNetBackend::kQueueNumMax},
 }};
 
-// Copies `src` sequentially across `chain`'s writable descriptors starting at
-// `(desc_idx, desc_off)`, advancing both cursors on success.
-bool WriteSpanToChain(const VirtqChain& chain, size_t& desc_idx, size_t& desc_off,
-                      std::span<const uint8_t> src, VirtioTransportAccess& transport) {
-  size_t remaining = src.size();
-  const uint8_t* ptr = src.data();
-
-  while (remaining > 0U) {
-    while (desc_idx < chain.descs.size() &&
-           ((chain.descs[desc_idx].flags & VirtioMmioDevice::kDescFlagWrite) == 0U ||
-            desc_off >= chain.descs[desc_idx].len)) {
-      ++desc_idx;
-      desc_off = 0U;
-    }
-
-    if (desc_idx >= chain.descs.size()) {
-      return false;
-    }
-
-    const VirtqDesc& desc = chain.descs[desc_idx];
-    const size_t avail = static_cast<size_t>(desc.len) - desc_off;
-    const size_t chunk = std::min(remaining, avail);
-
-    if (!transport.DmaWrite(desc.addr + desc_off, ptr, chunk)) {
-      return false;
-    }
-
-    ptr += chunk;
-    remaining -= chunk;
-    desc_off += chunk;
-  }
-
-  return true;
-}
-
 }  // namespace
 
 VirtioNetBackend::VirtioNetBackend(NetBackend* net_backend, std::array<uint8_t, 6> mac)
@@ -106,16 +71,8 @@ bool VirtioNetBackend::DeliverOneRxFrame(std::span<const uint8_t> frame,
     return false;
   }
 
-  // Compute total writable capacity across the popped RX descriptor chain.
-  size_t writable_bytes = 0U;
-  for (const VirtqDesc& desc : chain.descs) {
-    if ((desc.flags & VirtioMmioDevice::kDescFlagWrite) != 0U) {
-      writable_bytes += desc.len;
-    }
-  }
-
   const size_t total_len = kVirtioNetHdrSize + frame.size();
-  if (writable_bytes < total_len) {
+  if (chain.TotalWritableBytes() < total_len) {
     // Return undersized buffer unused so the guest does not leak descriptors.
     (void)transport.PushUsed(kQueueRx, chain.head_idx, 0U);
     return true;
@@ -126,13 +83,12 @@ bool VirtioNetBackend::DeliverOneRxFrame(std::span<const uint8_t> frame,
   hdr[10] = 1U;
   hdr[11] = 0U;
 
-  size_t desc_idx = 0U;
-  size_t desc_off = 0U;
-  const bool ok = WriteSpanToChain(chain, desc_idx, desc_off, hdr, transport) &&
-                  WriteSpanToChain(chain, desc_idx, desc_off, frame, transport);
+  const std::array<std::span<const uint8_t>, 2> spans = {hdr, frame};
+  size_t written = 0U;
+  const bool ok = chain.ScatterWritableSpans(transport, spans, written);
 
-  const uint32_t written = ok ? static_cast<uint32_t>(total_len) : 0U;
-  (void)transport.PushUsed(kQueueRx, chain.head_idx, written);
+  const uint32_t used_len = ok ? static_cast<uint32_t>(written) : 0U;
+  (void)transport.PushUsed(kQueueRx, chain.head_idx, used_len);
   return true;
 }
 
@@ -189,30 +145,10 @@ void VirtioNetBackend::ProcessTx(VirtioTransportAccess& transport) {
   chain.descs.reserve(4U);
   bool processed_any = false;
 
+  constexpr size_t kMaxTxBytes = kVirtioNetHdrSize + kMaxEthFrameSize;
+
   while (transport.PopAvail(kQueueTx, chain)) {
-    tx_scratch_.clear();
-    bool dma_ok = true;
-    const size_t max_bytes = kVirtioNetHdrSize + kMaxEthFrameSize;
-
-    for (const VirtqDesc& desc : chain.descs) {
-      if ((desc.flags & VirtioMmioDevice::kDescFlagWrite) != 0U || desc.len == 0U) {
-        continue;
-      }
-
-      if (tx_scratch_.size() + desc.len > max_bytes) {
-        // Drop oversized frames cleanly while still returning the TX chain.
-        dma_ok = false;
-        break;
-      }
-
-      const size_t prev_size = tx_scratch_.size();
-      tx_scratch_.resize(prev_size + desc.len);
-      if (!transport.DmaRead(desc.addr, tx_scratch_.data() + prev_size, desc.len)) {
-        dma_ok = false;
-        break;
-      }
-    }
-
+    const bool dma_ok = chain.GatherReadable(transport, tx_scratch_, kMaxTxBytes);
     if (dma_ok && net_backend_ != nullptr &&
         tx_scratch_.size() >= kVirtioNetHdrSize + kMinEthFrameSize) {
       const auto eth_frame = std::span<const uint8_t>(tx_scratch_).subspan(kVirtioNetHdrSize);

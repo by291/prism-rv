@@ -87,12 +87,6 @@ class VirtioFsBackend final : public VirtioDeviceBackend {
   void DrainAsync() override;
 
  private:
-  // Guest writable response segment captured prior to offloading a FUSE request.
-  struct OutDesc {
-    uint64_t addr = 0ULL;
-    uint32_t len = 0U;
-  };
-
   // Self-contained FUSE work item executed on an `AsyncIoPool` worker thread.
   struct AsyncFsJob {
     uint64_t gen = 0ULL;
@@ -100,7 +94,7 @@ class VirtioFsBackend final : public VirtioDeviceBackend {
     uint16_t head_idx = 0U;
     size_t total_out = 0U;
     std::vector<uint8_t> in_buf;
-    std::vector<OutDesc> out_descs;
+    std::vector<VirtqDesc> out_descs;
   };
 
   void DetachAsyncIo();

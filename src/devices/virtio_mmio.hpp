@@ -26,10 +26,13 @@
 //    backends must never execute blocking host syscalls while holding `mu_`.
 // =============================================================================
 
+#include <algorithm>
+#include <array>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -43,6 +46,7 @@
 namespace prism {
 
 class VirtioMmioDevice;
+class VirtioTransportAccess;
 
 // Per-virtqueue static capabilities declared by a `VirtioDeviceBackend`.
 struct VirtqueueConfig {
@@ -51,10 +55,23 @@ struct VirtqueueConfig {
 
 // Packed 16-byte split virtqueue descriptor (VirtIO 1.2 §2.7.5).
 struct VirtqDesc {
+  static constexpr uint16_t kFlagNext = 1U;
+  static constexpr uint16_t kFlagWrite = 2U;
+  static constexpr uint16_t kFlagIndirect = 4U;
+
   uint64_t addr = 0ULL;
   uint32_t len = 0U;
   uint16_t flags = 0U;
   uint16_t next = 0U;
+};
+
+// Result of partitioning a VirtIO descriptor chain into a device-readable
+// prefix `descs[0..write_start-1]` and device-writable suffix
+// `descs[write_start..size-1]` per VirtIO 1.2 §2.7.5.
+struct VirtqDescriptorPartition {
+  size_t write_start = 0U;
+  size_t total_readable = 0U;
+  size_t total_writable = 0U;
 };
 
 // Flattened descriptor chain popped from a virtqueue's available ring.
@@ -63,6 +80,66 @@ struct VirtqDesc {
 struct VirtqChain {
   uint16_t head_idx = 0U;
   std::vector<VirtqDesc> descs;
+
+  // Partitions `descs` into readable prefix `[0, write_start)` and writable
+  // suffix `[write_start, size)`. Enforces VirtIO 1.2 §2.7.5 ordering (no
+  // readable descriptor after a writable one), rejects readable byte sums
+  // exceeding `max_readable_bytes` using overflow-safe arithmetic, and
+  // saturates `out.total_writable` at `max_writable_bytes` to guard against
+  // host OOM on huge or wrapping guest writable descriptors.
+  bool Partition(size_t max_readable_bytes, size_t max_writable_bytes,
+                 VirtqDescriptorPartition& out) const noexcept;
+
+  // Computes the overflow-safe byte sum of `descs[start_idx..end_idx)`,
+  // verifying `start_idx <= end_idx <= descs.size()`, every descriptor's
+  // direction flag matching `expect_writable`, and total `<= max_bytes`.
+  bool SumBytes(size_t start_idx, size_t end_idx, bool expect_writable, size_t max_bytes,
+                size_t& out_total) const noexcept;
+
+  // Overflow-safe saturating sum of writable descriptor lengths starting at
+  // `start_idx` (saturating at `SIZE_MAX`).
+  size_t TotalWritableBytes(size_t start_idx = 0U) const noexcept;
+
+  // Gathers all non-empty readable descriptors in
+  // `[start_idx, min(end_idx, descs.size()))` into `dst` via
+  // `transport.DmaRead`, enforcing an overflow-safe `max_bytes` cap and
+  // `uint64_t` address-range overflow guard. Clears `dst` and returns `false`
+  // on cap violation or DMA error.
+  bool GatherReadable(const VirtioTransportAccess& transport, std::vector<uint8_t>& dst,
+                      size_t max_bytes, size_t start_idx = 0U,
+                      size_t end_idx = std::numeric_limits<size_t>::max()) const;
+
+  // Streams non-empty readable descriptors in 4 KiB stack chunks up to
+  // `max_bytes` with zero heap allocation, invoking `sink(std::span<const uint8_t>)`
+  // per chunk. Stops cleanly at `max_bytes` (`dma_ok == true`) or immediately on
+  // address-offset overflow / DMA failure (`dma_ok == false`), returning exact
+  // bytes delivered to `sink`.
+  template <typename SinkFn>
+  size_t StreamReadable(const VirtioTransportAccess& transport, size_t max_bytes, SinkFn&& sink,
+                        bool& dma_ok) const;
+
+  // Scatters `src` across non-empty writable descriptors in
+  // `[start_idx, min(end_idx, descs.size()))` via `transport.DmaWrite` with
+  // `uint64_t` address-offset overflow protection. Sets `out_written` to exact
+  // bytes committed before completion, descriptor exhaustion, or DMA failure.
+  bool ScatterWritable(VirtioTransportAccess& transport, std::span<const uint8_t> src,
+                       size_t& out_written, size_t start_idx = 0U,
+                       size_t end_idx = std::numeric_limits<size_t>::max()) const;
+
+  // Scatters multiple contiguous `spans` sequentially across non-empty writable
+  // descriptors in `[start_idx, min(end_idx, descs.size()))` without an
+  // intermediate copy, guarding against `uint64_t` address-offset overflow and
+  // reporting exact bytes committed in `out_written`.
+  bool ScatterWritableSpans(VirtioTransportAccess& transport,
+                            std::span<const std::span<const uint8_t>> spans, size_t& out_written,
+                            size_t start_idx = 0U,
+                            size_t end_idx = std::numeric_limits<size_t>::max()) const;
+
+  // Scatters `src` across a standalone descriptor slice (shared by
+  // `ScatterWritable` and async worker writebacks over pre-captured
+  // `std::vector<VirtqDesc>`).
+  static bool ScatterToDescs(VirtioTransportAccess& transport, std::span<const VirtqDesc> descs,
+                             std::span<const uint8_t> src, size_t& out_written);
 };
 
 // Lock-scoped transport facade passed into `VirtioDeviceBackend::OnQueueNotify`
@@ -101,6 +178,45 @@ class VirtioTransportAccess {
  private:
   VirtioMmioDevice& dev_;
 };
+
+template <typename SinkFn>
+size_t VirtqChain::StreamReadable(const VirtioTransportAccess& transport, size_t max_bytes,
+                                  SinkFn&& sink, bool& dma_ok) const {
+  dma_ok = true;
+  std::array<uint8_t, 4096U> buf{};
+  size_t total_streamed = 0U;
+
+  for (const VirtqDesc& desc : descs) {
+    if ((desc.flags & VirtqDesc::kFlagWrite) != 0U || desc.len == 0U) {
+      continue;
+    }
+    if (total_streamed >= max_bytes) {
+      break;
+    }
+
+    uint32_t offset = 0U;
+    while (offset < desc.len && total_streamed < max_bytes) {
+      const size_t remaining_desc = static_cast<size_t>(desc.len - offset);
+      const size_t remaining_cap = max_bytes - total_streamed;
+      const size_t chunk_len = std::min<size_t>({buf.size(), remaining_desc, remaining_cap});
+      constexpr uint64_t kMaxAddr = std::numeric_limits<uint64_t>::max();
+      const uint64_t off_u64 = static_cast<uint64_t>(offset);
+
+      if (desc.addr > kMaxAddr - off_u64 ||
+          desc.addr + off_u64 > kMaxAddr - static_cast<uint64_t>(chunk_len - 1U) ||
+          !transport.DmaRead(desc.addr + off_u64, buf.data(), chunk_len)) {
+        dma_ok = false;
+        return total_streamed;
+      }
+
+      sink(std::span<const uint8_t>(buf.data(), chunk_len));
+      offset += static_cast<uint32_t>(chunk_len);
+      total_streamed += chunk_len;
+    }
+  }
+
+  return total_streamed;
+}
 
 // Device-specific backend plugged into a `VirtioMmioDevice` slot.
 class VirtioDeviceBackend {
@@ -185,9 +301,9 @@ class VirtioMmioDevice final : public Device {
   static constexpr uint64_t kFeatureVersion1 = uint64_t{1} << 32;      // `VIRTIO_F_VERSION_1`.
 
   // Split virtqueue descriptor flags (VirtIO 1.2 §2.7.5).
-  static constexpr uint16_t kDescFlagNext = 1U;
-  static constexpr uint16_t kDescFlagWrite = 2U;
-  static constexpr uint16_t kDescFlagIndirect = 4U;
+  static constexpr uint16_t kDescFlagNext = VirtqDesc::kFlagNext;
+  static constexpr uint16_t kDescFlagWrite = VirtqDesc::kFlagWrite;
+  static constexpr uint16_t kDescFlagIndirect = VirtqDesc::kFlagIndirect;
 
   // Upper bound on entries inside a single indirect descriptor table.
   static constexpr uint32_t kMaxIndirectDescriptors = 1024U;

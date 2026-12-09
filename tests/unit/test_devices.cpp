@@ -2551,4 +2551,273 @@ TEST(DevicesTest, GuestBufferCapsPreventHostOomInConsoleBlkAndUart) {
   }
 }
 
+TEST(DevicesTest, VirtqChainBoundedScatterGatherPartitionAndOverflowGuards) {
+  constexpr uint64_t kDramBase = 0x8000'0000ULL;
+  constexpr size_t kDramSize = 64ULL * 1024ULL;
+  AddressSpace bus(kDramBase, kDramSize);
+  Plic plic;
+  VirtioMmioDevice dev(bus, plic, 1U, std::make_unique<VirtioBlkBackend>());
+
+  // 1. `Partition`: valid split, VirtIO 1.2 §2.7.5 ordering rejection, readable
+  //    cap rejection, and writable saturation on `UINT32_MAX` descriptors.
+  {
+    VirtqChain valid{};
+    valid.descs = {
+        VirtqDesc{.addr = kDramBase, .len = 16U, .flags = 0U},
+        VirtqDesc{.addr = kDramBase + 16ULL, .len = 32U, .flags = 0U},
+        VirtqDesc{.addr = kDramBase + 64ULL, .len = 128U, .flags = VirtqDesc::kFlagWrite},
+        VirtqDesc{.addr = kDramBase + 256ULL, .len = 256U, .flags = VirtqDesc::kFlagWrite},
+    };
+    prism::VirtqDescriptorPartition part{};
+    ASSERT_TRUE(valid.Partition(64U, 512U, part));
+    EXPECT_EQ(part.write_start, 2U);
+    EXPECT_EQ(part.total_readable, 48U);
+    EXPECT_EQ(part.total_writable, 384U);
+
+    // Readable descriptor following a writable descriptor must be rejected.
+    VirtqChain bad_order = valid;
+    bad_order.descs.push_back(VirtqDesc{.addr = kDramBase, .len = 4U, .flags = 0U});
+    EXPECT_FALSE(bad_order.Partition(1024U, 1024U, part));
+
+    // Readable sum exceeding `max_readable_bytes` must be rejected without overflow.
+    VirtqChain huge_read{};
+    huge_read.descs = {
+        VirtqDesc{.addr = kDramBase, .len = 0xFFFF'FFFFU, .flags = 0U},
+        VirtqDesc{.addr = kDramBase, .len = 0xFFFF'FFFFU, .flags = 0U},
+    };
+    EXPECT_FALSE(huge_read.Partition(1024U, 1024U, part));
+    EXPECT_FALSE(valid.Partition(47U, 512U, part));
+
+    // Huge writable descriptors saturate cleanly at `max_writable_bytes`.
+    VirtqChain huge_write{};
+    huge_write.descs = {
+        VirtqDesc{.addr = kDramBase, .len = 24U, .flags = 0U},
+        VirtqDesc{.addr = kDramBase, .len = 0xFFFF'FFFFU, .flags = VirtqDesc::kFlagWrite},
+        VirtqDesc{.addr = kDramBase, .len = 0xFFFF'FFFFU, .flags = VirtqDesc::kFlagWrite},
+    };
+    ASSERT_TRUE(huge_write.Partition(64U, 4096U, part));
+    EXPECT_EQ(part.write_start, 1U);
+    EXPECT_EQ(part.total_readable, 24U);
+    EXPECT_EQ(part.total_writable, 4096U);
+  }
+
+  // 2. `SumBytes` and `TotalWritableBytes`: direction mismatch, bounds, cap
+  //    overflow, and valid summation.
+  {
+    VirtqChain chain{};
+    chain.descs = {
+        VirtqDesc{.addr = kDramBase, .len = 16U, .flags = 0U},
+        VirtqDesc{.addr = kDramBase, .len = 512U, .flags = VirtqDesc::kFlagWrite},
+        VirtqDesc{.addr = kDramBase, .len = 1024U, .flags = VirtqDesc::kFlagWrite},
+        VirtqDesc{.addr = kDramBase, .len = 1U, .flags = VirtqDesc::kFlagWrite},
+    };
+    size_t total = 0U;
+    ASSERT_TRUE(chain.SumBytes(1U, 3U, /*expect_writable=*/true, 2048U, total));
+    EXPECT_EQ(total, 1536U);
+    EXPECT_FALSE(chain.SumBytes(1U, 3U, /*expect_writable=*/false, 2048U, total));
+    EXPECT_FALSE(chain.SumBytes(0U, 3U, /*expect_writable=*/true, 4096U, total));
+    EXPECT_FALSE(chain.SumBytes(1U, 3U, /*expect_writable=*/true, 1535U, total));
+    EXPECT_FALSE(chain.SumBytes(3U, 2U, /*expect_writable=*/true, 4096U, total));
+    EXPECT_FALSE(chain.SumBytes(1U, 5U, /*expect_writable=*/true, 4096U, total));
+
+    EXPECT_EQ(chain.TotalWritableBytes(0U), 1537U);
+    EXPECT_EQ(chain.TotalWritableBytes(2U), 1025U);
+    EXPECT_EQ(chain.TotalWritableBytes(10U), 0U);
+  }
+
+  // 3. `GatherReadable`, `StreamReadable`, `ScatterWritable`,
+  //    `ScatterWritableSpans`, and `ScatterToDescs` via `WithLockedAccess`.
+  dev.WithLockedAccess([&](VirtioTransportAccess& access) {
+    constexpr uint64_t kSrcA = kDramBase + 0x0000ULL;
+    constexpr uint64_t kSrcB = kDramBase + 0x2000ULL;
+    constexpr uint64_t kDstA = kDramBase + 0x8000ULL;
+    constexpr uint64_t kDstB = kDramBase + 0x9000ULL;
+    constexpr uint64_t kUnmapped = kDramBase + kDramSize + 0x1000ULL;
+
+    // Seed two source buffers: 5000 bytes at `kSrcA` (> 4 KiB chunk) and 1500 bytes at `kSrcB`.
+    std::vector<uint8_t> expected_stream(6500U);
+    for (size_t i = 0U; i < expected_stream.size(); ++i) {
+      expected_stream[i] = static_cast<uint8_t>((i * 29U + 7U) & 0xFFU);
+    }
+    ASSERT_TRUE(access.DmaWrite(kSrcA, expected_stream.data(), 5000U));
+    ASSERT_TRUE(access.DmaWrite(kSrcB, expected_stream.data() + 5000U, 1500U));
+
+    // `GatherReadable`: multi-descriptor gather skipping zero-len & writable descs.
+    VirtqChain gather_chain{};
+    gather_chain.descs = {
+        VirtqDesc{.addr = kSrcA, .len = 100U, .flags = 0U},
+        VirtqDesc{.addr = kUnmapped, .len = 0U, .flags = 0U},
+        VirtqDesc{.addr = kDstA, .len = 50U, .flags = VirtqDesc::kFlagWrite},
+        VirtqDesc{.addr = kSrcB, .len = 200U, .flags = 0U},
+    };
+    std::vector<uint8_t> gathered = {0xFFU};
+    ASSERT_TRUE(gather_chain.GatherReadable(access, gathered, 300U));
+    ASSERT_EQ(gathered.size(), 300U);
+    EXPECT_EQ(std::memcmp(gathered.data(), expected_stream.data(), 100U), 0);
+    EXPECT_EQ(std::memcmp(gathered.data() + 100U, expected_stream.data() + 5000U, 200U), 0);
+
+    // Cap violation clears `dst` and returns `false`.
+    EXPECT_FALSE(gather_chain.GatherReadable(access, gathered, 299U));
+    EXPECT_TRUE(gathered.empty());
+
+    // DMA error clears `dst` and returns `false`.
+    VirtqChain bad_dma_gather{};
+    bad_dma_gather.descs = {
+        VirtqDesc{.addr = kSrcA, .len = 16U, .flags = 0U},
+        VirtqDesc{.addr = kUnmapped, .len = 16U, .flags = 0U},
+    };
+    gathered = {0xAAU, 0xBBU};
+    EXPECT_FALSE(bad_dma_gather.GatherReadable(access, gathered, 64U));
+    EXPECT_TRUE(gathered.empty());
+
+    // `StreamReadable`: multi-chunk (> 4 KiB) across 2 descriptors.
+    VirtqChain stream_chain{};
+    stream_chain.descs = {
+        VirtqDesc{.addr = kSrcA, .len = 5000U, .flags = 0U},
+        VirtqDesc{.addr = kSrcB, .len = 1500U, .flags = 0U},
+    };
+    std::vector<uint8_t> streamed;
+    size_t chunk_calls = 0U;
+    bool dma_ok = false;
+    const size_t n_full = stream_chain.StreamReadable(
+        access, 16384U,
+        [&](std::span<const uint8_t> chunk) {
+          ++chunk_calls;
+          streamed.insert(streamed.end(), chunk.begin(), chunk.end());
+        },
+        dma_ok);
+    EXPECT_TRUE(dma_ok);
+    EXPECT_EQ(n_full, expected_stream.size());
+    EXPECT_GE(chunk_calls, 3U);  // 4096 + 904 + 1500.
+    EXPECT_EQ(streamed, expected_stream);
+
+    // `StreamReadable`: clean truncation at `max_bytes` with `dma_ok == true`.
+    streamed.clear();
+    const size_t n_trunc = stream_chain.StreamReadable(
+        access, 4500U,
+        [&](std::span<const uint8_t> chunk) {
+          streamed.insert(streamed.end(), chunk.begin(), chunk.end());
+        },
+        dma_ok);
+    EXPECT_TRUE(dma_ok);
+    EXPECT_EQ(n_trunc, 4500U);
+    EXPECT_EQ(std::memcmp(streamed.data(), expected_stream.data(), 4500U), 0);
+
+    // `StreamReadable`: `UINT64_MAX` address-offset overflow guard (`dma_ok == false`).
+    VirtqChain overflow_stream{};
+    overflow_stream.descs = {
+        VirtqDesc{.addr = std::numeric_limits<uint64_t>::max() - 4ULL, .len = 16U, .flags = 0U},
+    };
+    streamed.clear();
+    const size_t n_overflow = overflow_stream.StreamReadable(
+        access, 64U,
+        [&](std::span<const uint8_t> chunk) {
+          streamed.insert(streamed.end(), chunk.begin(), chunk.end());
+        },
+        dma_ok);
+    EXPECT_FALSE(dma_ok);
+    EXPECT_EQ(n_overflow, 0U);
+    EXPECT_TRUE(streamed.empty());
+
+    // `ScatterWritableSpans`: multi-span scatter crossing descriptor boundaries.
+    const std::array<uint8_t, 12> hdr = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    const std::array<uint8_t, 20> body = {21, 22, 23, 24, 25, 26, 27, 28, 29, 30,
+                                          31, 32, 33, 34, 35, 36, 37, 38, 39, 40};
+    const std::array<std::span<const uint8_t>, 2> spans = {hdr, body};
+
+    VirtqChain scatter_chain{};
+    scatter_chain.descs = {
+        VirtqDesc{.addr = kSrcA, .len = 64U, .flags = 0U},  // Readable (skipped).
+        VirtqDesc{.addr = kDstA, .len = 10U, .flags = VirtqDesc::kFlagWrite},
+        VirtqDesc{.addr = kUnmapped, .len = 0U, .flags = VirtqDesc::kFlagWrite},
+        VirtqDesc{.addr = kDstB, .len = 22U, .flags = VirtqDesc::kFlagWrite},
+    };
+    size_t written = 0U;
+    ASSERT_TRUE(scatter_chain.ScatterWritableSpans(access, spans, written));
+    EXPECT_EQ(written, 32U);
+
+    std::array<uint8_t, 10> out_a{};
+    std::array<uint8_t, 22> out_b{};
+    ASSERT_TRUE(access.DmaRead(kDstA, out_a.data(), out_a.size()));
+    ASSERT_TRUE(access.DmaRead(kDstB, out_b.data(), out_b.size()));
+    EXPECT_EQ(std::memcmp(out_a.data(), hdr.data(), 10U), 0);
+    EXPECT_EQ(std::memcmp(out_b.data(), hdr.data() + 10U, 2U), 0);
+    EXPECT_EQ(std::memcmp(out_b.data() + 2U, body.data(), 20U), 0);
+
+    // Partial DMA failure reports exact `out_written` committed before error.
+    VirtqChain partial_fail{};
+    partial_fail.descs = {
+        VirtqDesc{.addr = kDstA, .len = 8U, .flags = VirtqDesc::kFlagWrite},
+        VirtqDesc{.addr = kUnmapped, .len = 16U, .flags = VirtqDesc::kFlagWrite},
+    };
+    EXPECT_FALSE(partial_fail.ScatterWritable(access, body, written));
+    EXPECT_EQ(written, 8U);
+
+    // `UINT64_MAX` address-offset overflow guard in `ScatterToDescs`.
+    const std::array<VirtqDesc, 1> wrap_desc = {
+        VirtqDesc{.addr = std::numeric_limits<uint64_t>::max() - 2ULL,
+                  .len = 16U,
+                  .flags = VirtqDesc::kFlagWrite},
+    };
+    EXPECT_FALSE(VirtqChain::ScatterToDescs(access, wrap_desc, hdr, written));
+    EXPECT_EQ(written, 0U);
+
+    // Valid standalone `ScatterToDescs`.
+    const std::array<VirtqDesc, 2> good_descs = {
+        VirtqDesc{.addr = kDstA + 64ULL, .len = 5U, .flags = VirtqDesc::kFlagWrite},
+        VirtqDesc{.addr = kDstB + 64ULL, .len = 16U, .flags = VirtqDesc::kFlagWrite},
+    };
+    ASSERT_TRUE(VirtqChain::ScatterToDescs(access, good_descs, hdr, written));
+    EXPECT_EQ(written, hdr.size());
+  });
+
+  // 4. `VirtioConsoleBackend::DrainRx` partial-DMA rollback preserves unsent
+  //    bytes in exact FIFO order for the subsequent valid RX descriptor.
+  {
+    AddressSpace cbus(kDramBase, kDramSize);
+    Plic cplic;
+    auto console_ptr = std::make_unique<prism::VirtioConsoleBackend>();
+    prism::VirtioConsoleBackend* console = console_ptr.get();
+    VirtioMmioDevice cdev(cbus, cplic, 3U, std::move(console_ptr));
+
+    constexpr uint64_t kRxDesc = kDramBase + 0x0000ULL;
+    constexpr uint64_t kRxAvail = kDramBase + 0x1000ULL;
+    constexpr uint64_t kRxUsed = kDramBase + 0x2000ULL;
+    constexpr uint64_t kRxBuf1 = kDramBase + 0x4000ULL;
+    constexpr uint64_t kRxBuf2 = kDramBase + 0x5000ULL;
+    constexpr uint64_t kBadAddr = kDramBase + kDramSize + 0x1000ULL;
+
+    SetupVirtioV2Queue(cdev, 8U, kRxDesc, kRxAvail, kRxUsed, prism::VirtioConsoleBackend::kQueueRx);
+
+    // Queue "ABCDEFGH" into the console RX FIFO while no RX buffers are posted.
+    cdev.WithLockedAccess([&](VirtioTransportAccess& access) {
+      for (const char ch : std::string_view("ABCDEFGH")) {
+        console->PushRxByte(static_cast<uint8_t>(ch), access);
+      }
+    });
+
+    // Chain 0: 3 valid writable bytes followed by 5 unmapped bytes -> commits
+    // strictly "ABC" and retains "DEFGH" at the front of `rx_buffer_`.
+    WriteVirtqDesc(cbus, kRxDesc, 0U, kRxBuf1, 3U, kVirtqDescFlagNext | kVirtqDescFlagWrite, 1U);
+    WriteVirtqDesc(cbus, kRxDesc, 1U, kBadAddr, 5U, kVirtqDescFlagWrite, 0U);
+    WriteDramU16(cbus, kRxAvail + 4ULL, 0U);
+    WriteDramU16(cbus, kRxAvail + 2ULL, 1U);
+    cdev.Write(kVirtioQueueNotify, 4, prism::VirtioConsoleBackend::kQueueRx);
+
+    EXPECT_EQ(ReadDramU16(cbus, kRxUsed + 2ULL), 1U);
+    EXPECT_EQ(ReadDramU32(cbus, kRxUsed + 8ULL), 3U);
+    EXPECT_EQ(std::memcmp(cbus.DramHostPtr(kRxBuf1, 3U), "ABC", 3U), 0);
+
+    // Chain 1: valid 8-byte buffer receives the remaining "DEFGH" intact.
+    WriteVirtqDesc(cbus, kRxDesc, 2U, kRxBuf2, 8U, kVirtqDescFlagWrite, 0U);
+    WriteDramU16(cbus, kRxAvail + 6ULL, 2U);
+    WriteDramU16(cbus, kRxAvail + 2ULL, 2U);
+    cdev.Write(kVirtioQueueNotify, 4, prism::VirtioConsoleBackend::kQueueRx);
+
+    EXPECT_EQ(ReadDramU16(cbus, kRxUsed + 2ULL), 2U);
+    EXPECT_EQ(ReadDramU32(cbus, kRxUsed + 16ULL), 5U);
+    EXPECT_EQ(std::memcmp(cbus.DramHostPtr(kRxBuf2, 5U), "DEFGH", 5U), 0);
+  }
+}
+
 }  // namespace

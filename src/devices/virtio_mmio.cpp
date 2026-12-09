@@ -78,7 +78,214 @@ bool AtomicStoreRingU16Release(AddressSpace& bus, uint64_t paddr, uint16_t val) 
   return true;
 }
 
+// Scatters multiple contiguous `spans` sequentially across writable descriptors
+// in `descs` without an intermediate copy, guarding against `uint64_t` address
+// wraparound and reporting exact committed bytes in `out_written`.
+bool ScatterSpansToDescs(VirtioTransportAccess& transport, std::span<const VirtqDesc> descs,
+                         std::span<const std::span<const uint8_t>> spans, size_t& out_written) {
+  out_written = 0U;
+  size_t desc_idx = 0U;
+  size_t desc_off = 0U;
+
+  for (const std::span<const uint8_t> src : spans) {
+    size_t src_off = 0U;
+    while (src_off < src.size()) {
+      while (desc_idx < descs.size() && ((descs[desc_idx].flags & VirtqDesc::kFlagWrite) == 0U ||
+                                         desc_off >= static_cast<size_t>(descs[desc_idx].len))) {
+        ++desc_idx;
+        desc_off = 0U;
+      }
+
+      if (desc_idx >= descs.size()) {
+        return false;
+      }
+
+      const VirtqDesc& desc = descs[desc_idx];
+      const size_t avail = static_cast<size_t>(desc.len) - desc_off;
+      const size_t chunk = std::min(src.size() - src_off, avail);
+
+      uint64_t write_addr = 0ULL;
+      uint64_t end_addr = 0ULL;
+      if (!CheckedAddU64(desc.addr, static_cast<uint64_t>(desc_off), write_addr) ||
+          !CheckedAddU64(write_addr, static_cast<uint64_t>(chunk - 1U), end_addr) ||
+          !transport.DmaWrite(write_addr, src.data() + src_off, chunk)) {
+        return false;
+      }
+
+      src_off += chunk;
+      desc_off += chunk;
+      out_written += chunk;
+    }
+  }
+
+  return true;
+}
+
 }  // namespace
+
+// =============================================================================
+// VirtqChain
+// =============================================================================
+
+bool VirtqChain::Partition(size_t max_readable_bytes, size_t max_writable_bytes,
+                           VirtqDescriptorPartition& out) const noexcept {
+  out = {};
+  bool seen_writable = false;
+
+  for (size_t i = 0U; i < descs.size(); ++i) {
+    const VirtqDesc& desc = descs[i];
+    const bool is_write = (desc.flags & VirtqDesc::kFlagWrite) != 0U;
+    const size_t len = static_cast<size_t>(desc.len);
+
+    if (!is_write) {
+      if (seen_writable) {
+        // VirtIO 1.2 §2.7.5 forbids device-readable descriptors after writable ones.
+        out = {};
+        return false;
+      }
+      if (out.total_readable > max_readable_bytes ||
+          len > max_readable_bytes - out.total_readable) {
+        out = {};
+        return false;
+      }
+      out.total_readable += len;
+      out.write_start = i + 1U;
+    } else {
+      seen_writable = true;
+      // Saturate `total_writable` at `max_writable_bytes` via overflow-safe
+      // subtraction so huge or wrapping writable descriptors never force OOM.
+      if (out.total_writable >= max_writable_bytes ||
+          len >= max_writable_bytes - out.total_writable) {
+        out.total_writable = max_writable_bytes;
+      } else {
+        out.total_writable += len;
+      }
+    }
+  }
+
+  return true;
+}
+
+bool VirtqChain::SumBytes(size_t start_idx, size_t end_idx, bool expect_writable, size_t max_bytes,
+                          size_t& out_total) const noexcept {
+  out_total = 0U;
+  if (start_idx > end_idx || end_idx > descs.size()) {
+    return false;
+  }
+
+  for (size_t i = start_idx; i < end_idx; ++i) {
+    const VirtqDesc& desc = descs[i];
+    const bool is_write = (desc.flags & VirtqDesc::kFlagWrite) != 0U;
+    if (is_write != expect_writable) {
+      out_total = 0U;
+      return false;
+    }
+
+    const size_t len = static_cast<size_t>(desc.len);
+    if (out_total > max_bytes || len > max_bytes - out_total) {
+      out_total = 0U;
+      return false;
+    }
+    out_total += len;
+  }
+
+  return true;
+}
+
+size_t VirtqChain::TotalWritableBytes(size_t start_idx) const noexcept {
+  if (start_idx >= descs.size()) {
+    return 0U;
+  }
+
+  constexpr size_t kMaxSize = std::numeric_limits<size_t>::max();
+  size_t total = 0U;
+
+  for (size_t i = start_idx; i < descs.size(); ++i) {
+    const VirtqDesc& desc = descs[i];
+    if ((desc.flags & VirtqDesc::kFlagWrite) == 0U) {
+      continue;
+    }
+
+    const size_t len = static_cast<size_t>(desc.len);
+    if (len >= kMaxSize - total) {
+      return kMaxSize;
+    }
+    total += len;
+  }
+
+  return total;
+}
+
+bool VirtqChain::GatherReadable(const VirtioTransportAccess& transport, std::vector<uint8_t>& dst,
+                                size_t max_bytes, size_t start_idx, size_t end_idx) const {
+  dst.clear();
+  const size_t clamped_end = std::min(end_idx, descs.size());
+  if (start_idx > clamped_end) {
+    return false;
+  }
+
+  // First pass: validate total readable length against `max_bytes` before
+  // allocating or resizing `dst`.
+  size_t total = 0U;
+  for (size_t i = start_idx; i < clamped_end; ++i) {
+    const VirtqDesc& desc = descs[i];
+    if ((desc.flags & VirtqDesc::kFlagWrite) != 0U || desc.len == 0U) {
+      continue;
+    }
+
+    const size_t len = static_cast<size_t>(desc.len);
+    if (total > max_bytes || len > max_bytes - total) {
+      return false;
+    }
+    total += len;
+  }
+
+  dst.resize(total);
+  size_t offset = 0U;
+  for (size_t i = start_idx; i < clamped_end; ++i) {
+    const VirtqDesc& desc = descs[i];
+    if ((desc.flags & VirtqDesc::kFlagWrite) != 0U || desc.len == 0U) {
+      continue;
+    }
+
+    const size_t len = static_cast<size_t>(desc.len);
+    uint64_t end_addr = 0ULL;
+    if (!CheckedAddU64(desc.addr, static_cast<uint64_t>(len - 1U), end_addr) ||
+        !transport.DmaRead(desc.addr, dst.data() + offset, len)) {
+      dst.clear();
+      return false;
+    }
+    offset += len;
+  }
+
+  return true;
+}
+
+bool VirtqChain::ScatterWritable(VirtioTransportAccess& transport, std::span<const uint8_t> src,
+                                 size_t& out_written, size_t start_idx, size_t end_idx) const {
+  const std::array<std::span<const uint8_t>, 1> single = {src};
+  return ScatterWritableSpans(transport, single, out_written, start_idx, end_idx);
+}
+
+bool VirtqChain::ScatterWritableSpans(VirtioTransportAccess& transport,
+                                      std::span<const std::span<const uint8_t>> spans,
+                                      size_t& out_written, size_t start_idx, size_t end_idx) const {
+  out_written = 0U;
+  const size_t clamped_end = std::min(end_idx, descs.size());
+  if (start_idx > clamped_end) {
+    return false;
+  }
+
+  const std::span<const VirtqDesc> slice =
+      std::span<const VirtqDesc>(descs).subspan(start_idx, clamped_end - start_idx);
+  return ScatterSpansToDescs(transport, slice, spans, out_written);
+}
+
+bool VirtqChain::ScatterToDescs(VirtioTransportAccess& transport, std::span<const VirtqDesc> descs,
+                                std::span<const uint8_t> src, size_t& out_written) {
+  const std::array<std::span<const uint8_t>, 1> single = {src};
+  return ScatterSpansToDescs(transport, descs, single, out_written);
+}
 
 // =============================================================================
 // VirtioTransportAccess

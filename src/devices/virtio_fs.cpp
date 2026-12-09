@@ -24,47 +24,6 @@ constexpr std::array<VirtqueueConfig, 2> kFsQueues = {
 // Cap thread-local FUSE response buffer retention at 4 MiB per worker thread.
 constexpr size_t kMaxRetainedScratchBytes = 4U * 1024U * 1024U;
 
-// Partitions a VirtIO-FS descriptor chain into device-readable request prefix
-// and device-writable response suffix, enforcing `kMaxRequestBytes` and
-// saturating `out_total_out` at `kMaxResponseBytes` via overflow-safe math.
-bool PartitionDescriptors(const std::vector<VirtqDesc>& descs, size_t& out_write_start,
-                          size_t& out_total_in, size_t& out_total_out) noexcept {
-  out_write_start = 0U;
-  out_total_in = 0U;
-  out_total_out = 0U;
-  bool seen_writable = false;
-
-  for (size_t i = 0U; i < descs.size(); ++i) {
-    const VirtqDesc& desc = descs[i];
-    const bool is_write = (desc.flags & VirtioMmioDevice::kDescFlagWrite) != 0U;
-
-    if (!is_write) {
-      if (seen_writable) {
-        // VirtIO 1.2 §2.7.5 forbids device-readable descriptors after writable ones.
-        return false;
-      }
-      if (out_total_in > VirtioFsBackend::kMaxRequestBytes ||
-          desc.len > VirtioFsBackend::kMaxRequestBytes - out_total_in) {
-        return false;
-      }
-      out_total_in += desc.len;
-      out_write_start = i + 1U;
-    } else {
-      seen_writable = true;
-      // Saturate `total_out` at `kMaxResponseBytes` via overflow-safe subtraction
-      // so huge or wrapping writable descriptors never force unbounded allocation.
-      if (out_total_out >= VirtioFsBackend::kMaxResponseBytes ||
-          desc.len >= VirtioFsBackend::kMaxResponseBytes - out_total_out) {
-        out_total_out = VirtioFsBackend::kMaxResponseBytes;
-      } else {
-        out_total_out += desc.len;
-      }
-    }
-  }
-
-  return out_total_in >= sizeof(fuse::FuseInHeader);
-}
-
 }  // namespace
 
 VirtioFsBackend::VirtioFsBackend(std::unique_ptr<FuseServer> server) : server_(std::move(server)) {
@@ -200,10 +159,9 @@ void VirtioFsBackend::OnQueueNotifyAsync(uint32_t queue_idx, VirtioTransportAcce
       }
     };
 
-    size_t write_start = 0U;
-    size_t total_in = 0U;
-    size_t total_out = 0U;
-    if (!PartitionDescriptors(chain.descs, write_start, total_in, total_out)) {
+    VirtqDescriptorPartition part{};
+    if (!chain.Partition(kMaxRequestBytes, kMaxResponseBytes, part) ||
+        part.total_readable < sizeof(fuse::FuseInHeader)) {
       complete_invalid_inline();
       continue;
     }
@@ -212,33 +170,18 @@ void VirtioFsBackend::OnQueueNotifyAsync(uint32_t queue_idx, VirtioTransportAcce
     job.gen = reset_gen_.load(std::memory_order_acquire);
     job.queue_idx = queue_idx;
     job.head_idx = chain.head_idx;
-    job.total_out = total_out;
-    job.in_buf.resize(total_in);
+    job.total_out = part.total_writable;
 
-    size_t in_off = 0U;
-    bool dma_ok = true;
-    for (size_t i = 0U; i < write_start; ++i) {
-      const VirtqDesc& desc = chain.descs[i];
-      if (desc.len == 0U) {
-        continue;
-      }
-      if (!transport.DmaRead(desc.addr, job.in_buf.data() + in_off, desc.len)) {
-        dma_ok = false;
-        break;
-      }
-      in_off += desc.len;
-    }
-
-    if (!dma_ok) {
+    if (!chain.GatherReadable(transport, job.in_buf, kMaxRequestBytes, 0U, part.write_start)) {
       complete_invalid_inline();
       continue;
     }
 
-    job.out_descs.reserve(chain.descs.size() - write_start);
-    for (size_t i = write_start; i < chain.descs.size(); ++i) {
+    job.out_descs.reserve(chain.descs.size() - part.write_start);
+    for (size_t i = part.write_start; i < chain.descs.size(); ++i) {
       const VirtqDesc& desc = chain.descs[i];
       if (desc.len > 0U) {
-        job.out_descs.push_back(OutDesc{.addr = desc.addr, .len = desc.len});
+        job.out_descs.push_back(desc);
       }
     }
 
@@ -286,21 +229,12 @@ void VirtioFsBackend::ExecuteAsyncJob(AsyncFsJob job) {
       return;
     }
 
-    size_t out_off = 0U;
+    size_t out_written = 0U;
     if (!tls_out_buf.empty()) {
-      for (const OutDesc& desc : job.out_descs) {
-        if (out_off >= tls_out_buf.size()) {
-          break;
-        }
-        const size_t chunk = std::min<size_t>(desc.len, tls_out_buf.size() - out_off);
-        if (!access.DmaWrite(desc.addr, tls_out_buf.data() + out_off, chunk)) {
-          break;
-        }
-        out_off += chunk;
-      }
+      (void)VirtqChain::ScatterToDescs(access, job.out_descs, tls_out_buf, out_written);
     }
 
-    if (access.PushUsed(job.queue_idx, job.head_idx, static_cast<uint32_t>(out_off))) {
+    if (access.PushUsed(job.queue_idx, job.head_idx, static_cast<uint32_t>(out_written))) {
       access.RaiseUsedIrq();
     }
 
@@ -357,29 +291,19 @@ void VirtioFsBackend::DrainAsync() {
 
 uint32_t VirtioFsBackend::ProcessChainSync(const VirtqChain& chain,
                                            VirtioTransportAccess& transport) {
-  size_t write_start = 0U;
-  size_t total_in = 0U;
-  size_t total_out = 0U;
-  if (!PartitionDescriptors(chain.descs, write_start, total_in, total_out)) {
+  VirtqDescriptorPartition part{};
+  if (!chain.Partition(kMaxRequestBytes, kMaxResponseBytes, part) ||
+      part.total_readable < sizeof(fuse::FuseInHeader)) {
     return 0U;
   }
 
   // Gather all device-readable descriptors into `in_buf_`.
-  in_buf_.resize(total_in);
-  size_t in_off = 0U;
-  for (size_t i = 0U; i < write_start; ++i) {
-    const VirtqDesc& desc = chain.descs[i];
-    if (desc.len == 0U) {
-      continue;
-    }
-    if (!transport.DmaRead(desc.addr, in_buf_.data() + in_off, desc.len)) {
-      return 0U;
-    }
-    in_off += desc.len;
+  if (!chain.GatherReadable(transport, in_buf_, kMaxRequestBytes, 0U, part.write_start)) {
+    return 0U;
   }
 
   // Execute the FUSE request synchronously against the sandboxed `FuseServer`.
-  server_->HandleRequest(in_buf_, out_buf_, total_out);
+  server_->HandleRequest(in_buf_, out_buf_, part.total_writable);
 
   // No-reply opcodes (`FORGET` / `BATCH_FORGET`) leave `out_buf_` empty and
   // legitimately have zero device-writable descriptors.
@@ -389,20 +313,9 @@ uint32_t VirtioFsBackend::ProcessChainSync(const VirtqChain& chain,
 
   // Scatter-write `out_buf_` into device-writable descriptors. `DmaWrite`
   // automatically notifies JIT SMC code pages for every modified guest page.
-  size_t out_off = 0U;
-  for (size_t i = write_start; i < chain.descs.size() && out_off < out_buf_.size(); ++i) {
-    const VirtqDesc& desc = chain.descs[i];
-    if (desc.len == 0U) {
-      continue;
-    }
-    const size_t chunk = std::min<size_t>(desc.len, out_buf_.size() - out_off);
-    if (!transport.DmaWrite(desc.addr, out_buf_.data() + out_off, chunk)) {
-      return static_cast<uint32_t>(out_off);
-    }
-    out_off += chunk;
-  }
-
-  return static_cast<uint32_t>(out_off);
+  size_t out_written = 0U;
+  (void)chain.ScatterWritable(transport, out_buf_, out_written, part.write_start);
+  return static_cast<uint32_t>(out_written);
 }
 
 }  // namespace prism

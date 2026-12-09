@@ -8,9 +8,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
+#include <span>
 #include <utility>
-#include <vector>
 
 #include "core/types.hpp"
 
@@ -83,39 +82,25 @@ void VirtioConsoleBackend::DrainRx(VirtioTransportAccess& transport) {
 
   VirtqChain chain;
   chain.descs.reserve(4U);
-  std::vector<uint8_t> chunk;
+  std::array<uint8_t, kMaxRxBufferBytes> stage{};
   bool pushed_any = false;
 
   while (!rx_buffer_.empty() && transport.PopAvail(kQueueRx, chain)) {
-    uint32_t total_written = 0U;
-
-    for (const VirtqDesc& desc : chain.descs) {
-      if (rx_buffer_.empty()) {
-        break;
-      }
-      if ((desc.flags & VirtioMmioDevice::kDescFlagWrite) == 0U || desc.len == 0U) {
-        continue;
-      }
-
-      const size_t n = std::min<size_t>(static_cast<size_t>(desc.len), rx_buffer_.size());
-      chunk.resize(n);
-      for (size_t i = 0U; i < n; ++i) {
-        chunk[i] = rx_buffer_.front();
-        rx_buffer_.pop_front();
-      }
-
-      if (!transport.DmaWrite(desc.addr, chunk.data(), n)) {
-        // Restore unsent bytes to the front of the RX queue on invalid DMA address.
-        for (size_t i = n; i > 0U; --i) {
-          rx_buffer_.push_front(chunk[i - 1U]);
-        }
-        break;
-      }
-
-      total_written += static_cast<uint32_t>(n);
+    const size_t n = std::min({rx_buffer_.size(), stage.size(), chain.TotalWritableBytes()});
+    for (size_t i = 0U; i < n; ++i) {
+      stage[i] = rx_buffer_[i];
     }
 
-    if (!transport.PushUsed(kQueueRx, chain.head_idx, total_written)) {
+    size_t written = 0U;
+    (void)chain.ScatterWritable(transport, std::span<const uint8_t>(stage.data(), n), written);
+
+    // Pop strictly the bytes committed to guest DRAM so any unsent tail remains
+    // intact at the front of `rx_buffer_` on partial or failed DMA.
+    for (size_t i = 0U; i < written; ++i) {
+      rx_buffer_.pop_front();
+    }
+
+    if (!transport.PushUsed(kQueueRx, chain.head_idx, static_cast<uint32_t>(written))) {
       break;
     }
     pushed_any = true;
@@ -129,51 +114,23 @@ void VirtioConsoleBackend::DrainRx(VirtioTransportAccess& transport) {
 void VirtioConsoleBackend::ProcessTx(VirtioTransportAccess& transport) {
   VirtqChain chain;
   chain.descs.reserve(4U);
-
-  // Stream TX bytes through a fixed 4 KiB stack buffer instead of resizing a
-  // heap `std::vector` to `desc.len`, ensuring a malicious `len = 0xFFFF'FFFFU`
-  // descriptor can never trigger host OOM and excess chain bytes are dropped.
-  std::array<uint8_t, 4096U> buf{};
   bool processed_any = false;
 
   while (transport.PopAvail(kQueueTx, chain)) {
-    size_t chain_bytes = 0U;
-
-    for (const VirtqDesc& desc : chain.descs) {
-      if ((desc.flags & VirtioMmioDevice::kDescFlagWrite) != 0U || desc.len == 0U) {
-        continue;
-      }
-      if (chain_bytes >= kMaxTxBytesPerChain) {
-        break;
-      }
-
-      uint32_t offset = 0U;
-      bool dma_ok = true;
-      while (offset < desc.len && chain_bytes < kMaxTxBytesPerChain) {
-        const size_t remaining_desc = static_cast<size_t>(desc.len - offset);
-        const size_t remaining_cap = kMaxTxBytesPerChain - chain_bytes;
-        const size_t chunk_len = std::min<size_t>({buf.size(), remaining_desc, remaining_cap});
-
-        if (desc.addr > std::numeric_limits<uint64_t>::max() - offset ||
-            !transport.DmaRead(desc.addr + offset, buf.data(), chunk_len)) {
-          dma_ok = false;
-          break;
-        }
-
-        if (tx_callback_) {
-          for (size_t i = 0U; i < chunk_len; ++i) {
-            tx_callback_(buf[i]);
+    // Stream TX bytes through `VirtqChain::StreamReadable`'s fixed 4 KiB stack
+    // buffer capped at `kMaxTxBytesPerChain` so huge descriptors never trigger
+    // host OOM and excess chain bytes are dropped cleanly.
+    bool dma_ok = true;
+    (void)chain.StreamReadable(
+        transport, kMaxTxBytesPerChain,
+        [this](std::span<const uint8_t> chunk) {
+          if (tx_callback_) {
+            for (const uint8_t byte : chunk) {
+              tx_callback_(byte);
+            }
           }
-        }
-
-        offset += static_cast<uint32_t>(chunk_len);
-        chain_bytes += chunk_len;
-      }
-
-      if (!dma_ok) {
-        break;
-      }
-    }
+        },
+        dma_ok);
 
     if (!transport.PushUsed(kQueueTx, chain.head_idx, 0U)) {
       break;
