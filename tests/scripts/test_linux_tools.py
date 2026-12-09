@@ -1,14 +1,13 @@
-#!/usr/bin/env python3
 """Unit tests for `scripts/linux.py`, `scripts/linux_tools/`, and `scripts/linux_assets/`."""
 
 from __future__ import annotations
 
 import os
-from pathlib import Path
 import stat
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -16,8 +15,8 @@ SCRIPTS_DIR = REPO_ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-import linux  # noqa: E402
-from linux_tools import env, fetch  # noqa: E402
+import linux
+from linux_tools import env, fetch
 
 
 class TestLinuxAssets(unittest.TestCase):
@@ -84,7 +83,9 @@ class TestFetchParsers(unittest.TestCase):
 
     def test_parse_minirootfs_filename_raises_when_absent(self) -> None:
         with self.assertRaises(RuntimeError):
-            fetch.parse_minirootfs_filename("- flavor: alpine-standard\n  file: foo.iso\n")
+            fetch.parse_minirootfs_filename(
+                "- flavor: alpine-standard\n  file: foo.iso\n"
+            )
 
 
 class TestEnvAndCommandBuilders(unittest.TestCase):
@@ -100,7 +101,9 @@ class TestEnvAndCommandBuilders(unittest.TestCase):
             self.assertEqual(env.resolve_bios(explicit, linux_dir), explicit)
 
             with mock.patch.dict(os.environ, {"OPENSBI_BIOS": "/env/bios.bin"}):
-                self.assertEqual(env.resolve_bios(None, linux_dir), Path("/env/bios.bin"))
+                self.assertEqual(
+                    env.resolve_bios(None, linux_dir), Path("/env/bios.bin")
+                )
 
             with mock.patch.dict(os.environ, {}, clear=False):
                 os.environ.pop("OPENSBI_BIOS", None)
@@ -160,7 +163,18 @@ class TestCliParsing(unittest.TestCase):
         parser = linux.build_parser()
 
         args = parser.parse_args(
-            ["run", "--smp", "3", "--gdb", "--rootfs", "--share", "./src:src:ro", "--", "--exec", "ir-interp"]
+            [
+                "run",
+                "--smp",
+                "3",
+                "--gdb",
+                "--rootfs",
+                "--share",
+                "./src:src:ro",
+                "--",
+                "--exec",
+                "ir-interp",
+            ]
         )
         self.assertEqual(args.command, "run")
         self.assertEqual(args.smp, 3)
@@ -176,13 +190,17 @@ class TestCliParsing(unittest.TestCase):
     def test_fetch_and_bench_subcommands(self) -> None:
         parser = linux.build_parser()
 
-        f_args = parser.parse_args(["fetch", "--rootfs", "--rootfs-mb", "512", "--force"])
+        f_args = parser.parse_args(
+            ["fetch", "--rootfs", "--rootfs-mb", "512", "--force"]
+        )
         self.assertEqual(f_args.command, "fetch")
         self.assertTrue(f_args.rootfs)
         self.assertEqual(f_args.rootfs_mb, 512)
         self.assertTrue(f_args.force)
 
-        b_args = parser.parse_args(["bench", "--runs", "5", "--only", "boot1,sha256", "--prism-only"])
+        b_args = parser.parse_args(
+            ["bench", "--runs", "5", "--only", "boot1,sha256", "--prism-only"]
+        )
         self.assertEqual(b_args.command, "bench")
         self.assertEqual(b_args.runs, 5)
         self.assertEqual(b_args.only, "boot1,sha256")

@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 import pty
 import select
 import subprocess
 import time
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from typing import Self
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 ASSETS_DIR = Path(__file__).resolve().parent.parent / "linux_assets"
@@ -83,12 +87,18 @@ def build_prism_cmd(
     """Assemble a `prism-rv` CLI invocation from structured launch options."""
     cmd = [
         str(prism_bin),
-        "--bios", str(bios),
-        "--kernel", str(kernel),
-        "--initrd", str(initrd),
-        "--cmdline", cmdline,
-        "--ram-mb", str(ram_mb),
-        "--smp", str(smp),
+        "--bios",
+        str(bios),
+        "--kernel",
+        str(kernel),
+        "--initrd",
+        str(initrd),
+        "--cmdline",
+        cmdline,
+        "--ram-mb",
+        str(ram_mb),
+        "--smp",
+        str(smp),
     ]
 
     if disk is not None:
@@ -130,23 +140,35 @@ def build_qemu_cmd(
     """Assemble an equivalent `qemu-system-riscv64` virt-machine invocation."""
     cmd = [
         "qemu-system-riscv64",
-        "-machine", "virt",
-        "-cpu", "rv64",
-        "-m", f"{ram_mb}M",
-        "-smp", str(smp),
-        "-bios", str(bios),
-        "-kernel", str(kernel),
-        "-initrd", str(initrd),
-        "-append", cmdline,
+        "-machine",
+        "virt",
+        "-cpu",
+        "rv64",
+        "-m",
+        f"{ram_mb}M",
+        "-smp",
+        str(smp),
+        "-bios",
+        str(bios),
+        "-kernel",
+        str(kernel),
+        "-initrd",
+        str(initrd),
+        "-append",
+        cmdline,
         "-nographic",
         "-no-reboot",
     ]
 
     if disk is not None:
-        cmd.extend([
-            "-drive", f"file={disk},format=raw,id=hd0,if=none",
-            "-device", "virtio-blk-device,drive=hd0",
-        ])
+        cmd.extend(
+            [
+                "-drive",
+                f"file={disk},format=raw,id=hd0,if=none",
+                "-device",
+                "virtio-blk-device,drive=hd0",
+            ]
+        )
     if enable_net:
         netdev = "user,id=net0"
         if hostfwd:
@@ -172,7 +194,7 @@ class PtyRunner:
         self._mfd: int = -1
         self._proc: subprocess.Popen[bytes] | None = None
 
-    def __enter__(self) -> PtyRunner:
+    def __enter__(self) -> Self:
         self._mfd, sfd = pty.openpty()
         stderr_target = subprocess.PIPE if self.capture_stderr else sfd
         self._proc = subprocess.Popen(
@@ -194,7 +216,9 @@ class PtyRunner:
         except OSError:
             pass
 
-    def wait_for(self, marker: bytes, *, timeout: float = 45.0, start_pos: int = 0) -> int:
+    def wait_for(
+        self, marker: bytes, *, timeout: float = 45.0, start_pos: int = 0
+    ) -> int:
         """Block until `marker` appears at or after `start_pos`; return end offset."""
         assert self._proc is not None
         deadline = time.monotonic() + timeout
@@ -207,7 +231,9 @@ class PtyRunner:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 tail = self.buf[-1500:].decode("utf-8", "replace")
-                raise TimeoutError(f"Timed out waiting for {marker!r}\n--- tail ---\n{tail}")
+                raise TimeoutError(
+                    f"Timed out waiting for {marker!r}\n--- tail ---\n{tail}"
+                )
 
             ready, _, _ = select.select([self._mfd], [], [], min(0.02, remaining))
             if ready:

@@ -4,7 +4,7 @@ case "$1" in
     ip addr flush dev "$interface" 2>/dev/null || true
     ip link set "$interface" up
     ;;
-  bound|renew)
+  bound | renew)
     ip addr flush dev "$interface" 2>/dev/null || true
     ip addr add "$ip/${mask:-24}" dev "$interface"
     if [ -n "$router" ]; then
@@ -15,9 +15,9 @@ case "$1" in
       done
     fi
     if [ -n "$dns" ]; then
-      : > /etc/resolv.conf
+      : >/etc/resolv.conf
       for d in $dns; do
-        echo "nameserver $d" >> /etc/resolv.conf
+        echo "nameserver $d" >>/etc/resolv.conf
       done
     fi
     ;;

@@ -14,43 +14,70 @@ Static `detail::Pack*` bit-packing helpers live in `tests/common/rv64_asm.hpp`
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
 import os
-from pathlib import Path
 import re
 import sys
 import tempfile
+from dataclasses import dataclass
+from pathlib import Path
 
 VALID_GROUPS = frozenset({"RVI", "RVM", "RVA", "RVB", "RVF", "RVD", "ZICSR", "PRIV"})
 
 VALID_EXTS = frozenset(
     {
-        "I", "M", "A", "F", "D", "C",
-        "ZICSR", "ZIFENCEI", "ZICNTR", "SSTC",
-        "ZBA", "ZBB", "ZBC", "ZBS", "ZICOND", "ZICBOM", "ZICBOZ",
+        "I",
+        "M",
+        "A",
+        "F",
+        "D",
+        "C",
+        "ZICSR",
+        "ZIFENCEI",
+        "ZICNTR",
+        "SSTC",
+        "ZBA",
+        "ZBB",
+        "ZBC",
+        "ZBS",
+        "ZICOND",
+        "ZICBOM",
+        "ZICBOZ",
     }
 )
 
 VALID_FORMATS = frozenset(
     {
-        "R", "I", "I_SHAMT6", "I_SHAMT5", "S", "B", "U", "J",
-        "AMO", "CSR", "FENCE", "RS1_RS2", "R_RM", "R4", "NONE",
+        "R",
+        "I",
+        "I_SHAMT6",
+        "I_SHAMT5",
+        "S",
+        "B",
+        "U",
+        "J",
+        "AMO",
+        "CSR",
+        "FENCE",
+        "RS1_RS2",
+        "R_RM",
+        "R4",
+        "NONE",
     }
 )
 
 # Canonical RISC-V 32-bit instruction field masks (bit 0 = LSB, bit 31 = MSB).
 OPCODE_MASK = 0x0000007F  # [6:0]
-RD_MASK = 0x00000F80      # [11:7]
+RD_MASK = 0x00000F80  # [11:7]
 FUNCT3_MASK = 0x00007000  # [14:12] (also FP rounding mode `rm`)
-RS1_MASK = 0x000F8000     # [19:15]
-RS2_MASK = 0x01F00000     # [24:20] (also 5-bit `shamt`)
+RS1_MASK = 0x000F8000  # [19:15]
+RS2_MASK = 0x01F00000  # [24:20] (also 5-bit `shamt`)
 SHAMT6_MASK = 0x03F00000  # [25:20]
-AQRL_MASK = 0x06000000    # [26:25] (also R4 FP `fmt`)
+AQRL_MASK = 0x06000000  # [26:25] (also R4 FP `fmt`)
 FUNCT7_MASK = 0xFE000000  # [31:25]
 FUNCT6_MASK = 0xFC000000  # [31:26]
-IMM12_MASK = 0xFFF00000   # [31:20] (I-imm, CSR addr, FENCE {fm,pred,succ})
-IMM20_MASK = 0xFFFFF000   # [31:12] (U-imm, J-imm)
-RS3_MASK = 0xF8000000     # [31:27]
+IMM12_MASK = 0xFFF00000  # [31:20] (I-imm, CSR addr, FENCE {fm,pred,succ})
+IMM20_MASK = 0xFFFFF000  # [31:12] (U-imm, J-imm)
+RS3_MASK = 0xF8000000  # [31:27]
 
 _MNEMONIC_RE = re.compile(r"^[a-z][a-z0-9]*(?:\.[a-z0-9]+)*$")
 
@@ -58,7 +85,9 @@ _MNEMONIC_RE = re.compile(r"^[a-z][a-z0-9]*(?:\.[a-z0-9]+)*$")
 # Format "I" also enforces the standard-I vs. CBO (`cbo.*`) dual rule separately;
 # "NONE" allows both fully fixed words (`ecall`) and wildcard hint bits (`fence.i`).
 _Field = tuple[int, str]
-_FORMAT_RULES: dict[str, tuple[tuple[_Field, ...], tuple[_Field, ...], tuple[_Field, ...]]] = {
+_FORMAT_RULES: dict[
+    str, tuple[tuple[_Field, ...], tuple[_Field, ...], tuple[_Field, ...]]
+] = {
     "R": (
         ((RD_MASK, "rd[11:7]"), (RS1_MASK, "rs1[19:15]")),
         (),
@@ -66,7 +95,11 @@ _FORMAT_RULES: dict[str, tuple[tuple[_Field, ...], tuple[_Field, ...], tuple[_Fi
     ),
     "I": (((RS1_MASK, "rs1[19:15]"),), (), ()),
     "I_SHAMT6": (
-        ((RD_MASK, "rd[11:7]"), (RS1_MASK, "rs1[19:15]"), (SHAMT6_MASK, "shamt[25:20]")),
+        (
+            (RD_MASK, "rd[11:7]"),
+            (RS1_MASK, "rs1[19:15]"),
+            (SHAMT6_MASK, "shamt[25:20]"),
+        ),
         ((FUNCT6_MASK, "funct6[31:26]"),),
         (),
     ),
@@ -76,12 +109,22 @@ _FORMAT_RULES: dict[str, tuple[tuple[_Field, ...], tuple[_Field, ...], tuple[_Fi
         (),
     ),
     "S": (
-        ((RS1_MASK, "rs1[19:15]"), (RS2_MASK, "rs2[24:20]"), (FUNCT7_MASK, "imm[31:25]"), (RD_MASK, "imm[11:7]")),
+        (
+            (RS1_MASK, "rs1[19:15]"),
+            (RS2_MASK, "rs2[24:20]"),
+            (FUNCT7_MASK, "imm[31:25]"),
+            (RD_MASK, "imm[11:7]"),
+        ),
         (),
         (),
     ),
     "B": (
-        ((RS1_MASK, "rs1[19:15]"), (RS2_MASK, "rs2[24:20]"), (FUNCT7_MASK, "imm[31:25]"), (RD_MASK, "imm[11:7]")),
+        (
+            (RS1_MASK, "rs1[19:15]"),
+            (RS2_MASK, "rs2[24:20]"),
+            (FUNCT7_MASK, "imm[31:25]"),
+            (RD_MASK, "imm[11:7]"),
+        ),
         (),
         (),
     ),
@@ -92,9 +135,17 @@ _FORMAT_RULES: dict[str, tuple[tuple[_Field, ...], tuple[_Field, ...], tuple[_Fi
         (),
         ((RS2_MASK, "rs2[24:20]"),),
     ),
-    "CSR": (((RD_MASK, "rd[11:7]"), (RS1_MASK, "rs1[19:15]"), (IMM12_MASK, "csr[31:20]")), (), ()),
+    "CSR": (
+        ((RD_MASK, "rd[11:7]"), (RS1_MASK, "rs1[19:15]"), (IMM12_MASK, "csr[31:20]")),
+        (),
+        (),
+    ),
     "FENCE": (((IMM12_MASK, "{fm,pred,succ}[31:20]"),), (), ()),
-    "RS1_RS2": (((RS1_MASK, "rs1[19:15]"), (RS2_MASK, "rs2[24:20]")), ((RD_MASK, "rd[11:7]"),), ()),
+    "RS1_RS2": (
+        ((RS1_MASK, "rs1[19:15]"), (RS2_MASK, "rs2[24:20]")),
+        ((RD_MASK, "rd[11:7]"),),
+        (),
+    ),
     "R_RM": (
         ((RD_MASK, "rd[11:7]"), (RS1_MASK, "rs1[19:15]"), (FUNCT3_MASK, "rm[14:12]")),
         (),
@@ -102,8 +153,11 @@ _FORMAT_RULES: dict[str, tuple[tuple[_Field, ...], tuple[_Field, ...], tuple[_Fi
     ),
     "R4": (
         (
-            (RD_MASK, "rd[11:7]"), (RS1_MASK, "rs1[19:15]"), (RS2_MASK, "rs2[24:20]"),
-            (RS3_MASK, "rs3[31:27]"), (FUNCT3_MASK, "rm[14:12]"),
+            (RD_MASK, "rd[11:7]"),
+            (RS1_MASK, "rs1[19:15]"),
+            (RS2_MASK, "rs2[24:20]"),
+            (RS3_MASK, "rs3[31:27]"),
+            (FUNCT3_MASK, "rm[14:12]"),
         ),
         ((AQRL_MASK, "fmt[26:25]"),),
         (),
@@ -113,24 +167,66 @@ _FORMAT_RULES: dict[str, tuple[tuple[_Field, ...], tuple[_Field, ...], tuple[_Fi
 
 # Typed `prism::test_asm` encoder templates: (format, variant) -> (params, body_expr).
 _ASM_SPECS: dict[tuple[str, str], tuple[str, str]] = {
-    ("R", "binary"): ("RegIdx rd, RegIdx rs1, RegIdx rs2", "detail::PackR({m}, rd, rs1, rs2)"),
+    ("R", "binary"): (
+        "RegIdx rd, RegIdx rs1, RegIdx rs2",
+        "detail::PackR({m}, rd, rs1, rs2)",
+    ),
     ("R", "unary"): ("RegIdx rd, RegIdx rs1", "detail::PackRUnary({m}, rd, rs1)"),
-    ("I", "std"): ("RegIdx rd, RegIdx rs1, int32_t imm12", "detail::PackI({m}, rd, rs1, imm12)"),
+    ("I", "std"): (
+        "RegIdx rd, RegIdx rs1, int32_t imm12",
+        "detail::PackI({m}, rd, rs1, imm12)",
+    ),
     ("I", "cbo"): ("RegIdx rs1", "detail::PackRs1Only({m}, rs1)"),
-    ("I_SHAMT6", ""): ("RegIdx rd, RegIdx rs1, uint32_t shamt", "detail::PackIShamt6({m}, rd, rs1, shamt)"),
-    ("I_SHAMT5", ""): ("RegIdx rd, RegIdx rs1, uint32_t shamt", "detail::PackIShamt5({m}, rd, rs1, shamt)"),
-    ("S", ""): ("RegIdx rs2, RegIdx rs1, int32_t imm12", "detail::PackS({m}, rs2, rs1, imm12)"),
-    ("B", ""): ("RegIdx rs1, RegIdx rs2, int32_t offset", "detail::PackB({m}, rs1, rs2, offset)"),
+    ("I_SHAMT6", ""): (
+        "RegIdx rd, RegIdx rs1, uint32_t shamt",
+        "detail::PackIShamt6({m}, rd, rs1, shamt)",
+    ),
+    ("I_SHAMT5", ""): (
+        "RegIdx rd, RegIdx rs1, uint32_t shamt",
+        "detail::PackIShamt5({m}, rd, rs1, shamt)",
+    ),
+    ("S", ""): (
+        "RegIdx rs2, RegIdx rs1, int32_t imm12",
+        "detail::PackS({m}, rs2, rs1, imm12)",
+    ),
+    ("B", ""): (
+        "RegIdx rs1, RegIdx rs2, int32_t offset",
+        "detail::PackB({m}, rs1, rs2, offset)",
+    ),
     ("U", ""): ("RegIdx rd, uint32_t imm20", "detail::PackU({m}, rd, imm20)"),
     ("J", ""): ("RegIdx rd, int32_t offset", "detail::PackJ({m}, rd, offset)"),
-    ("AMO", "lr"): ("RegIdx rd, RegIdx rs1, bool aq = false, bool rl = false", "detail::PackLr({m}, rd, rs1, aq, rl)"),
-    ("AMO", "amo"): ("RegIdx rd, RegIdx rs1, RegIdx rs2, bool aq = false, bool rl = false", "detail::PackAmo({m}, rd, rs1, rs2, aq, rl)"),
-    ("CSR", ""): ("RegIdx rd, uint16_t csr, RegIdx rs1_or_zimm", "detail::PackCsr({m}, rd, csr, rs1_or_zimm)"),
-    ("FENCE", ""): ("uint32_t pred = 0xFU, uint32_t succ = 0xFU, uint32_t fm = 0U", "detail::PackFence({m}, pred, succ, fm)"),
-    ("RS1_RS2", ""): ("RegIdx rs1 = 0, RegIdx rs2 = 0", "detail::PackRs1Rs2({m}, rs1, rs2)"),
-    ("R_RM", "binary"): ("RegIdx rd, RegIdx rs1, RegIdx rs2, uint32_t rm = 7U", "detail::PackRRm({m}, rd, rs1, rs2, rm)"),
-    ("R_RM", "unary"): ("RegIdx rd, RegIdx rs1, uint32_t rm = 7U", "detail::PackRRmUnary({m}, rd, rs1, rm)"),
-    ("R4", ""): ("RegIdx rd, RegIdx rs1, RegIdx rs2, RegIdx rs3, uint32_t rm = 7U", "detail::PackR4({m}, rd, rs1, rs2, rs3, rm)"),
+    ("AMO", "lr"): (
+        "RegIdx rd, RegIdx rs1, bool aq = false, bool rl = false",
+        "detail::PackLr({m}, rd, rs1, aq, rl)",
+    ),
+    ("AMO", "amo"): (
+        "RegIdx rd, RegIdx rs1, RegIdx rs2, bool aq = false, bool rl = false",
+        "detail::PackAmo({m}, rd, rs1, rs2, aq, rl)",
+    ),
+    ("CSR", ""): (
+        "RegIdx rd, uint16_t csr, RegIdx rs1_or_zimm",
+        "detail::PackCsr({m}, rd, csr, rs1_or_zimm)",
+    ),
+    ("FENCE", ""): (
+        "uint32_t pred = 0xFU, uint32_t succ = 0xFU, uint32_t fm = 0U",
+        "detail::PackFence({m}, pred, succ, fm)",
+    ),
+    ("RS1_RS2", ""): (
+        "RegIdx rs1 = 0, RegIdx rs2 = 0",
+        "detail::PackRs1Rs2({m}, rs1, rs2)",
+    ),
+    ("R_RM", "binary"): (
+        "RegIdx rd, RegIdx rs1, RegIdx rs2, uint32_t rm = 7U",
+        "detail::PackRRm({m}, rd, rs1, rs2, rm)",
+    ),
+    ("R_RM", "unary"): (
+        "RegIdx rd, RegIdx rs1, uint32_t rm = 7U",
+        "detail::PackRRmUnary({m}, rd, rs1, rm)",
+    ),
+    ("R4", ""): (
+        "RegIdx rd, RegIdx rs1, RegIdx rs2, RegIdx rs3, uint32_t rm = 7U",
+        "detail::PackR4({m}, rd, rs1, rs2, rs3, rm)",
+    ),
     ("NONE", ""): ("", "{m}"),
 }
 
@@ -196,7 +292,9 @@ def parse_isa_def(path: Path) -> list[IsaEntry]:
     entries: list[IsaEntry] = []
     errors: list[str] = []
 
-    for line_no, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+    for line_no, raw_line in enumerate(
+        path.read_text(encoding="utf-8").splitlines(), 1
+    ):
         code = raw_line.split("#", 1)[0].strip()
         if not code:
             continue
@@ -213,7 +311,9 @@ def parse_isa_def(path: Path) -> list[IsaEntry]:
         mnemonic, raw_pattern, group, ext, inst_format = tokens
 
         if not _MNEMONIC_RE.match(mnemonic):
-            errors.append(f"{loc}: invalid mnemonic '{mnemonic}' (must match ^[a-z][a-z0-9.]*$)")
+            errors.append(
+                f"{loc}: invalid mnemonic '{mnemonic}' (must match ^[a-z][a-z0-9.]*$)"
+            )
             continue
 
         for label, value, allowed in (
@@ -323,7 +423,9 @@ def validate_entries(entries: list[IsaEntry]) -> None:
             )
 
         if entry.opcode_name == "ILLEGAL":
-            errors.append(f"{loc}: '{entry.mnemonic}' collides with reserved RvOpcode::ILLEGAL")
+            errors.append(
+                f"{loc}: '{entry.mnemonic}' collides with reserved RvOpcode::ILLEGAL"
+            )
 
         for kind, key, table in (
             ("mnemonic", entry.mnemonic, seen_mnemonics),
@@ -381,35 +483,37 @@ def render_opcodes_header(entries: list[IsaEntry]) -> str:
         "frontend/rv64_opcodes_gen.hpp — Generated RV64 Opcode Enum & Name Table",
         "Included at global scope by `src/frontend/decoded_inst.hpp`.",
     )
-    lines.extend([
-        "",
-        "#include <array>",
-        "#include <cstddef>",
-        "#include <cstdint>",
-        "#include <string_view>",
-        "",
-        "namespace prism {",
-        "",
-        "enum class RvOpcode : uint16_t {",
-        "  ILLEGAL = 0,",
-        *(f"  {e.opcode_name}," for e in entries),
-        "};",
-        "",
-        f"inline constexpr std::size_t kRvOpcodeCount = {len(entries) + 1};",
-        "",
-        "inline constexpr std::array<std::string_view, kRvOpcodeCount> kRvOpcodeNames = {{",
-        '    "illegal",',
-        *(f'    "{e.mnemonic}",' for e in entries),
-        "}};",
-        "",
-        "constexpr std::string_view RvOpcodeName(RvOpcode op) noexcept {",
-        "  const auto idx = static_cast<std::size_t>(op);",
-        '  return (idx < kRvOpcodeNames.size()) ? kRvOpcodeNames[idx] : std::string_view{"unknown"};',
-        "}",
-        "",
-        "}  // namespace prism",
-        "",
-    ])
+    lines.extend(
+        [
+            "",
+            "#include <array>",
+            "#include <cstddef>",
+            "#include <cstdint>",
+            "#include <string_view>",
+            "",
+            "namespace prism {",
+            "",
+            "enum class RvOpcode : uint16_t {",
+            "  ILLEGAL = 0,",
+            *(f"  {e.opcode_name}," for e in entries),
+            "};",
+            "",
+            f"inline constexpr std::size_t kRvOpcodeCount = {len(entries) + 1};",
+            "",
+            "inline constexpr std::array<std::string_view, kRvOpcodeCount> kRvOpcodeNames = {{",
+            '    "illegal",',
+            *(f'    "{e.mnemonic}",' for e in entries),
+            "}};",
+            "",
+            "constexpr std::string_view RvOpcodeName(RvOpcode op) noexcept {",
+            "  const auto idx = static_cast<std::size_t>(op);",
+            '  return (idx < kRvOpcodeNames.size()) ? kRvOpcodeNames[idx] : std::string_view{"unknown"};',
+            "}",
+            "",
+            "}  // namespace prism",
+            "",
+        ]
+    )
     return "\n".join(lines)
 
 
@@ -419,23 +523,25 @@ def render_decode_table_header(entries: list[IsaEntry]) -> str:
         "frontend/rv64_decode_table_gen.hpp — Generated 32-Bit RV64 Decode Table",
         "Included by `src/frontend/decode_table.hpp` after `DecodeEntry` is declared.",
     )
-    lines.extend([
-        "",
-        "#include <array>",
-        "",
-        "namespace prism {",
-        "",
-        f"inline constexpr std::array<DecodeEntry, {len(entries)}> kAllDecodeEntries = {{{{",
-        *(
-            f"    {{0x{e.mask:08X}U, 0x{e.match:08X}U, RvOpcode::{e.opcode_name}, "
-            f"InstGroup::{e.group}, IsaExt::{e.ext}, InstFormat::{e.inst_format}}},"
-            for e in entries
-        ),
-        "}};",
-        "",
-        "}  // namespace prism",
-        "",
-    ])
+    lines.extend(
+        [
+            "",
+            "#include <array>",
+            "",
+            "namespace prism {",
+            "",
+            f"inline constexpr std::array<DecodeEntry, {len(entries)}> kAllDecodeEntries = {{{{",
+            *(
+                f"    {{0x{e.mask:08X}U, 0x{e.match:08X}U, RvOpcode::{e.opcode_name}, "
+                f"InstGroup::{e.group}, IsaExt::{e.ext}, InstFormat::{e.inst_format}}},"
+                for e in entries
+            ),
+            "}};",
+            "",
+            "}  // namespace prism",
+            "",
+        ]
+    )
     return "\n".join(lines)
 
 
@@ -445,7 +551,11 @@ def _asm_variant(entry: IsaEntry) -> str:
     if fmt in ("R", "R_RM"):
         return "binary" if (mask & RS2_MASK) == 0 else "unary"
     if fmt == "I":
-        return "cbo" if (mask & RD_MASK) == RD_MASK and (mask & IMM12_MASK) == IMM12_MASK else "std"
+        return (
+            "cbo"
+            if (mask & RD_MASK) == RD_MASK and (mask & IMM12_MASK) == IMM12_MASK
+            else "std"
+        )
     if fmt == "AMO":
         return "lr" if (mask & RS2_MASK) == RS2_MASK else "amo"
     return ""
@@ -457,28 +567,34 @@ def render_asm_header(entries: list[IsaEntry]) -> str:
         "tests/rv64_asm_gen.hpp — Generated Typed RV64 Test Instruction Encoders",
         "Included by `tests/common/rv64_asm.hpp` after `detail::Pack*` helpers.",
     )
-    lines.extend([
-        "",
-        "#include <cstdint>",
-        "",
-        '#include "core/types.hpp"',
-        "",
-        "namespace prism::test_asm {",
-        "",
-    ])
+    lines.extend(
+        [
+            "",
+            "#include <cstdint>",
+            "",
+            '#include "core/types.hpp"',
+            "",
+            "namespace prism::test_asm {",
+            "",
+        ]
+    )
 
     for entry in entries:
         key = (entry.inst_format, _asm_variant(entry))
         if key not in _ASM_SPECS:
-            raise ValidationError(f"Unsupported InstFormat '{entry.inst_format}' for '{entry.mnemonic}'")
+            raise ValidationError(
+                f"Unsupported InstFormat '{entry.inst_format}' for '{entry.mnemonic}'"
+            )
         params, expr_tmpl = _ASM_SPECS[key]
         body = expr_tmpl.format(m=f"0x{entry.match:08X}U")
-        lines.extend([
-            f"constexpr uint32_t {entry.asm_name}({params}) noexcept {{",
-            f"  return {body};",
-            "}",
-            "",
-        ])
+        lines.extend(
+            [
+                f"constexpr uint32_t {entry.asm_name}({params}) noexcept {{",
+                f"  return {body};",
+                "}",
+                "",
+            ]
+        )
 
     lines.extend(["}  // namespace prism::test_asm", ""])
     return "\n".join(lines)
@@ -497,8 +613,12 @@ def write_if_changed(path: Path, content: str) -> bool:
     tmp_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=path.parent,
-            prefix=f".{path.name}.", suffix=".tmp", delete=False,
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
         ) as tmp:
             tmp_path = Path(tmp.name)
             tmp.write(content)
@@ -517,17 +637,32 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Validate rv64_isa.def and generate RV64 C++20 headers."
     )
-    parser.add_argument("--input", type=Path, required=True, help="Path to rv64_isa.def.")
-    parser.add_argument("--out-opcodes", type=Path, help="Output path for rv64_opcodes_gen.hpp.")
-    parser.add_argument("--out-table", type=Path, help="Output path for rv64_decode_table_gen.hpp.")
-    parser.add_argument("--out-asm", type=Path, help="Output path for rv64_asm_gen.hpp.")
-    parser.add_argument("--validate-only", action="store_true", help="Validate without writing.")
+    parser.add_argument(
+        "--input", type=Path, required=True, help="Path to rv64_isa.def."
+    )
+    parser.add_argument(
+        "--out-opcodes", type=Path, help="Output path for rv64_opcodes_gen.hpp."
+    )
+    parser.add_argument(
+        "--out-table", type=Path, help="Output path for rv64_decode_table_gen.hpp."
+    )
+    parser.add_argument(
+        "--out-asm", type=Path, help="Output path for rv64_asm_gen.hpp."
+    )
+    parser.add_argument(
+        "--validate-only", action="store_true", help="Validate without writing."
+    )
     args = parser.parse_args(argv)
 
     if not args.input.is_file():
-        print(f"error: --input '{args.input}' does not exist or is not a file", file=sys.stderr)
+        print(
+            f"error: --input '{args.input}' does not exist or is not a file",
+            file=sys.stderr,
+        )
         return 2
-    if not args.validate_only and not (args.out_opcodes or args.out_table or args.out_asm):
+    if not args.validate_only and not (
+        args.out_opcodes or args.out_table or args.out_asm
+    ):
         print(
             "error: specify at least one of --out-opcodes, --out-table, --out-asm, or --validate-only",
             file=sys.stderr,
@@ -542,7 +677,9 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     if args.validate_only:
-        print(f"ISA table OK: {len(entries)} 32-bit instructions validated ({args.input}).")
+        print(
+            f"ISA table OK: {len(entries)} 32-bit instructions validated ({args.input})."
+        )
         return 0
 
     for out_path, renderer in (

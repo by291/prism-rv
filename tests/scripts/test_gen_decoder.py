@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Unit tests for `scripts/gen_decoder.py` and `src/frontend/rv64_isa.def`.
 
 Covers:
@@ -18,15 +17,15 @@ Covers:
 
 from __future__ import annotations
 
-from collections import Counter
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from collections import Counter
+from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 SCRIPTS_DIR = REPO_ROOT / "scripts"
@@ -36,7 +35,7 @@ GEN_SCRIPT_PATH = SCRIPTS_DIR / "gen_decoder.py"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-import gen_decoder  # noqa: E402
+import gen_decoder
 
 
 def _write_temp_def(tmpdir: Path, content: str, name: str = "test.def") -> Path:
@@ -123,7 +122,14 @@ class TestLiveIsaDef(unittest.TestCase):
             "fmadd.d": (0x0600007F, 0x02000043, "FMADD_D", "RVD", "D", "R4"),
             "csrrw": (0x0000707F, 0x00001073, "CSRRW", "ZICSR", "ZICSR", "CSR"),
             "cbo.zero": (0xFFF07FFF, 0x0040200F, "CBO_ZERO", "PRIV", "ZICBOZ", "I"),
-            "sfence.vma": (0xFE007FFF, 0x12000073, "SFENCE_VMA", "PRIV", "I", "RS1_RS2"),
+            "sfence.vma": (
+                0xFE007FFF,
+                0x12000073,
+                "SFENCE_VMA",
+                "PRIV",
+                "I",
+                "RS1_RS2",
+            ),
             "zext.h": (0xFFF0707F, 0x0800403B, "ZEXT_H", "RVB", "ZBB", "R"),
             "rev8": (0xFFF0707F, 0x6B805013, "REV8", "RVB", "ZBB", "R"),
             "czero.eqz": (0xFE00707F, 0x0E005033, "CZERO_EQZ", "RVI", "ZICOND", "R"),
@@ -132,7 +138,9 @@ class TestLiveIsaDef(unittest.TestCase):
             self.assertIn(mnemonic, by_mnemonic)
             e = by_mnemonic[mnemonic]
             actual = (e.mask, e.match, e.opcode_name, e.group, e.ext, e.inst_format)
-            self.assertEqual(actual, expected, msg=f"Unexpected encoding for '{mnemonic}'")
+            self.assertEqual(
+                actual, expected, msg=f"Unexpected encoding for '{mnemonic}'"
+            )
 
 
 class TestOverlapDetection(unittest.TestCase):
@@ -157,7 +165,9 @@ bar  000000._....._....._000_....._0110011  RVI  I  R
             self.assertIn("line 3", msg)
 
             witness_match = re.search(r"0x([0-9A-Fa-f]{8})", msg)
-            self.assertIsNotNone(witness_match, f"Expected 32-bit hex witness in: {msg}")
+            self.assertIsNotNone(
+                witness_match, f"Expected 32-bit hex witness in: {msg}"
+            )
             witness = int(witness_match.group(1), 16)
             self.assertEqual(witness & entries[0].mask, entries[0].match)
             self.assertEqual(witness & entries[1].mask, entries[1].match)
@@ -426,7 +436,9 @@ class TestConditionalWriteAndCodegen(unittest.TestCase):
             for path in (opcodes_hpp, table_hpp, asm_hpp):
                 os.utime(path, (old_mtime, old_mtime))
 
-            before = {p: p.stat().st_mtime_ns for p in (opcodes_hpp, table_hpp, asm_hpp)}
+            before = {
+                p: p.stat().st_mtime_ns for p in (opcodes_hpp, table_hpp, asm_hpp)
+            }
 
             res2 = subprocess.run(cmd, capture_output=True, text=True, check=False)
             self.assertEqual(res2.returncode, 0, msg=res2.stderr)
@@ -442,7 +454,7 @@ class TestConditionalWriteAndCodegen(unittest.TestCase):
         self.assertIn("enum class RvOpcode : uint16_t", opcodes_hpp)
         self.assertIn("ILLEGAL = 0,", opcodes_hpp)
         self.assertIn("kRvOpcodeCount = 210;", opcodes_hpp)
-        self.assertIn('RvOpcodeName(RvOpcode op) noexcept', opcodes_hpp)
+        self.assertIn("RvOpcodeName(RvOpcode op) noexcept", opcodes_hpp)
         self.assertIn('"unknown"', opcodes_hpp)
         self.assertIn('"czero.eqz"', opcodes_hpp)
         self.assertIn('"cbo.zero"', opcodes_hpp)

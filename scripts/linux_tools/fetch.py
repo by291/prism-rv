@@ -5,11 +5,11 @@ from __future__ import annotations
 import argparse
 import gzip
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 from .env import (
     ASSETS_DIR,
@@ -21,7 +21,9 @@ from .env import (
     resolve_bios,
 )
 
-DEFAULT_MIRROR = os.environ.get("ALPINE_MIRROR", "https://dl-cdn.alpinelinux.org/alpine")
+DEFAULT_MIRROR = os.environ.get(
+    "ALPINE_MIRROR", "https://dl-cdn.alpinelinux.org/alpine"
+)
 DEFAULT_BRANCH = os.environ.get("ALPINE_BRANCH", "v3.21")
 
 ALPINE_PACKAGES = (
@@ -59,8 +61,13 @@ _HOST_MKE2FS_CANDIDATES = (
 )
 
 _ALPINE_METADATA_PATTERNS = (
-    ".SIGN.*", ".PKGINFO", ".pre-install", ".post-install",
-    ".pre-upgrade", ".post-upgrade", ".trigger",
+    ".SIGN.*",
+    ".PKGINFO",
+    ".pre-install",
+    ".post-install",
+    ".pre-upgrade",
+    ".post-upgrade",
+    ".trigger",
 )
 
 
@@ -169,7 +176,12 @@ def _pack_initramfs(root_dir: Path, out_gz: Path) -> None:
 
 
 def _resolve_apks(
-    apks_dir: Path, work_dir: Path, repo_url: str, *, rebuild_initramfs: bool, force: bool
+    apks_dir: Path,
+    work_dir: Path,
+    repo_url: str,
+    *,
+    rebuild_initramfs: bool,
+    force: bool,
 ) -> dict[str, Path]:
     """Download or locate cached Alpine APKs for every required package."""
     resolved: dict[str, Path] = {}
@@ -194,7 +206,9 @@ def _resolve_apks(
     print(f"==> Fetching Alpine APKINDEX from {repo_url}")
     index_tar = work_dir / "APKINDEX.tar.gz"
     _download(f"{repo_url}/APKINDEX.tar.gz", index_tar)
-    subprocess.run(["tar", "-xzf", str(index_tar), "-C", str(work_dir), "APKINDEX"], check=True)
+    subprocess.run(
+        ["tar", "-xzf", str(index_tar), "-C", str(work_dir), "APKINDEX"], check=True
+    )
     filenames = parse_apkindex(
         (work_dir / "APKINDEX").read_text(encoding="utf-8", errors="replace"),
         ALPINE_PACKAGES,
@@ -220,23 +234,43 @@ def _assemble_kernel_and_initramfs(
     initramfs_root = work_dir / "initramfs_root"
     kernel_stage.mkdir()
 
-    for sub in ("bin", "dev", "etc", "lib/modules", "mnt", "mnt/host", "newroot", "proc", "sbin", "sys", "tmp"):
+    for sub in (
+        "bin",
+        "dev",
+        "etc",
+        "lib/modules",
+        "mnt",
+        "mnt/host",
+        "newroot",
+        "proc",
+        "sbin",
+        "sys",
+        "tmp",
+    ):
         (initramfs_root / sub).mkdir(parents=True, exist_ok=True)
     (initramfs_root / "tmp").chmod(0o1777)
 
     _extract_apk(apks["linux-lts"], kernel_stage)
     vmlinuz = kernel_stage / "boot" / "vmlinuz-lts"
     if not vmlinuz.is_file():
-        raise RuntimeError(f"failed to extract boot/vmlinuz-lts from {apks['linux-lts']}")
+        raise RuntimeError(
+            f"failed to extract boot/vmlinuz-lts from {apks['linux-lts']}"
+        )
     # Alpine ships `vmlinuz-lts` as gzipped `Image.gz`; OpenSBI expects raw `Image`.
     _decompress_or_copy(vmlinuz, out_dir / "Image")
 
     modules_root = kernel_stage / "lib" / "modules"
     for mod in VIRTIO_MODULES:
-        candidates = list(modules_root.rglob(f"{mod}.ko.gz")) + list(modules_root.rglob(f"{mod}.ko"))
+        candidates = list(modules_root.rglob(f"{mod}.ko.gz")) + list(
+            modules_root.rglob(f"{mod}.ko")
+        )
         if not candidates:
-            raise RuntimeError(f"kernel module '{mod}' not found in {apks['linux-lts']}")
-        _decompress_or_copy(candidates[0], initramfs_root / "lib" / "modules" / f"{mod}.ko")
+            raise RuntimeError(
+                f"kernel module '{mod}' not found in {apks['linux-lts']}"
+            )
+        _decompress_or_copy(
+            candidates[0], initramfs_root / "lib" / "modules" / f"{mod}.ko"
+        )
 
     print("==> Assembling initramfs.cpio.gz")
     bb_stage = work_dir / "busybox"
@@ -271,7 +305,11 @@ def _assemble_kernel_and_initramfs(
 
 
 def _build_disk_ext4(
-    work_dir: Path, out_dir: Path, disk_mb: int, host_mke2fs: str | None, bios: Path | None
+    work_dir: Path,
+    out_dir: Path,
+    disk_mb: int,
+    host_mke2fs: str | None,
+    bios: Path | None,
 ) -> None:
     """Create and seed `disk.ext4` using host `mke2fs` or guest self-bootstrap."""
     print(f"==> Creating {disk_mb} MiB ext4 disk image ({out_dir / 'disk.ext4'})")
@@ -282,7 +320,10 @@ def _build_disk_ext4(
         seed_dir = work_dir / "ext4_seed"
         seed_dir.mkdir()
         (seed_dir / "seed.txt").write_text("prism-ext4-seed\n", encoding="utf-8")
-        subprocess.run([host_mke2fs, "-q", "-t", "ext4", "-d", str(seed_dir), "-F", str(disk_tmp)], check=True)
+        subprocess.run(
+            [host_mke2fs, "-q", "-t", "ext4", "-d", str(seed_dir), "-F", str(disk_tmp)],
+            check=True,
+        )
     else:
         resolved_bios = resolve_bios(bios, out_dir)
         if resolved_bios is None or not resolved_bios.is_file():
@@ -294,19 +335,27 @@ def _build_disk_ext4(
         prism_bin = default_prism_bin()
         if prism_bin.is_file() and os.access(prism_bin, os.X_OK):
             cmd = build_prism_cmd(
-                prism_bin=prism_bin, bios=resolved_bios,
-                kernel=out_dir / "Image", initrd=out_dir / "initramfs.cpio.gz",
-                disk=disk_tmp, net_mode=None,
+                prism_bin=prism_bin,
+                bios=resolved_bios,
+                kernel=out_dir / "Image",
+                initrd=out_dir / "initramfs.cpio.gz",
+                disk=disk_tmp,
+                net_mode=None,
             )
             print("  -> Formatting disk.ext4 via guest Linux in prism-rv")
         elif shutil.which("qemu-system-riscv64"):
             cmd = build_qemu_cmd(
-                bios=resolved_bios, kernel=out_dir / "Image",
-                initrd=out_dir / "initramfs.cpio.gz", disk=disk_tmp, enable_net=False,
+                bios=resolved_bios,
+                kernel=out_dir / "Image",
+                initrd=out_dir / "initramfs.cpio.gz",
+                disk=disk_tmp,
+                enable_net=False,
             )
             print("  -> Formatting disk.ext4 via guest Linux in qemu-system-riscv64")
         else:
-            raise RuntimeError("build prism-rv or install e2fsprogs to format disk.ext4")
+            raise RuntimeError(
+                "build prism-rv or install e2fsprogs to format disk.ext4"
+            )
 
         with PtyRunner(cmd) as runner:
             pos = runner.wait_for(b"\n# ", timeout=30.0)
@@ -320,7 +369,9 @@ def _build_disk_ext4(
             runner.wait_for(b"\n__MKFS_OK__", timeout=30.0, start_pos=pos)
             rc = runner.shutdown(timeout=10.0)
             if rc != 0:
-                raise RuntimeError(f"guest exited with status {rc} while formatting disk.ext4")
+                raise RuntimeError(
+                    f"guest exited with status {rc} while formatting disk.ext4"
+                )
 
     shutil.move(str(disk_tmp), str(out_dir / "disk.ext4"))
 
@@ -340,10 +391,14 @@ def _build_rootfs_ext4(
 ) -> None:
     """Download Alpine minirootfs and assemble persistent `rootfs.ext4`."""
     releases_url = f"{mirror.rstrip('/')}/{branch}/releases/riscv64"
-    print(f"==> Resolving official Alpine {branch} (riscv64) minirootfs from {releases_url}")
+    print(
+        f"==> Resolving official Alpine {branch} (riscv64) minirootfs from {releases_url}"
+    )
     latest_yaml = work_dir / "latest-releases.yaml"
     _download(f"{releases_url}/latest-releases.yaml", latest_yaml)
-    tar_name = parse_minirootfs_filename(latest_yaml.read_text(encoding="utf-8", errors="replace"))
+    tar_name = parse_minirootfs_filename(
+        latest_yaml.read_text(encoding="utf-8", errors="replace")
+    )
 
     minirootfs_tar = apks_dir / tar_name
     if force or not minirootfs_tar.is_file():
@@ -352,7 +407,9 @@ def _build_rootfs_ext4(
     else:
         print(f"  -> Using cached {tar_name}")
 
-    print(f"==> Staging persistent Alpine rootfs ({rootfs_mb} MiB -> {out_dir / 'rootfs.ext4'})")
+    print(
+        f"==> Staging persistent Alpine rootfs ({rootfs_mb} MiB -> {out_dir / 'rootfs.ext4'})"
+    )
     stage = work_dir / "rootfs_stage"
     stage.mkdir()
     subprocess.run(["tar", "-xzf", str(minirootfs_tar), "-C", str(stage)], check=True)
@@ -380,20 +437,31 @@ def _build_rootfs_ext4(
     _create_zero_image(rootfs_tmp, rootfs_mb)
 
     if host_mke2fs:
-        subprocess.run([host_mke2fs, "-q", "-t", "ext4", "-d", str(stage), "-F", str(rootfs_tmp)], check=True)
+        subprocess.run(
+            [host_mke2fs, "-q", "-t", "ext4", "-d", str(stage), "-F", str(rootfs_tmp)],
+            check=True,
+        )
     else:
         resolved_bios = resolve_bios(bios, out_dir)
         prism_bin = default_prism_bin()
-        if resolved_bios is None or not resolved_bios.is_file() or not (prism_bin.is_file() and os.access(prism_bin, os.X_OK)):
+        if (
+            resolved_bios is None
+            or not resolved_bios.is_file()
+            or not (prism_bin.is_file() and os.access(prism_bin, os.X_OK))
+        ):
             raise RuntimeError(
                 "host mke2fs not found and prism-rv/OpenSBI unavailable for VirtIO-fs rootfs bootstrap"
             )
 
         print("  -> Formatting and populating rootfs.ext4 via prism-rv + VirtIO-fs")
         cmd = build_prism_cmd(
-            prism_bin=prism_bin, bios=resolved_bios,
-            kernel=out_dir / "Image", initrd=out_dir / "initramfs.cpio.gz",
-            disk=rootfs_tmp, net_mode=None, shares=[f"{stage}:stage:ro"],
+            prism_bin=prism_bin,
+            bios=resolved_bios,
+            kernel=out_dir / "Image",
+            initrd=out_dir / "initramfs.cpio.gz",
+            disk=rootfs_tmp,
+            net_mode=None,
+            shares=[f"{stage}:stage:ro"],
         )
         with PtyRunner(cmd) as runner:
             pos = runner.wait_for(b"\n# ", timeout=90.0)
@@ -408,7 +476,9 @@ def _build_rootfs_ext4(
             runner.wait_for(b"\n__ROOTFS_OK__", timeout=90.0, start_pos=pos)
             rc = runner.shutdown(timeout=15.0)
             if rc != 0:
-                raise RuntimeError(f"guest exited with status {rc} while building rootfs.ext4")
+                raise RuntimeError(
+                    f"guest exited with status {rc} while building rootfs.ext4"
+                )
 
     shutil.move(str(rootfs_tmp), str(out_dir / "rootfs.ext4"))
 
@@ -432,9 +502,18 @@ def run_fetch(
             print(f"error: required tool '{tool}' not found in PATH.", file=sys.stderr)
             return 1
 
-    base_ready = all((out_dir / f).is_file() for f in ("Image", "initramfs.cpio.gz", "disk.ext4"))
-    if not force and not rebuild_initramfs and base_ready and (not rootfs or (out_dir / "rootfs.ext4").is_file()):
-        print(f"==> Linux artifacts already present in {out_dir} (pass --rebuild-initramfs or --force to rebuild).")
+    base_ready = all(
+        (out_dir / f).is_file() for f in ("Image", "initramfs.cpio.gz", "disk.ext4")
+    )
+    if (
+        not force
+        and not rebuild_initramfs
+        and base_ready
+        and (not rootfs or (out_dir / "rootfs.ext4").is_file())
+    ):
+        print(
+            f"==> Linux artifacts already present in {out_dir} (pass --rebuild-initramfs or --force to rebuild)."
+        )
         return 0
 
     apks_dir = out_dir / "apks"
@@ -444,10 +523,21 @@ def run_fetch(
 
     with tempfile.TemporaryDirectory(prefix="prism-rv-fetch-linux.") as td:
         work_dir = Path(td)
-        apks = _resolve_apks(apks_dir, work_dir, repo_url, rebuild_initramfs=rebuild_initramfs, force=force)
+        apks = _resolve_apks(
+            apks_dir,
+            work_dir,
+            repo_url,
+            rebuild_initramfs=rebuild_initramfs,
+            force=force,
+        )
         initramfs_root = _assemble_kernel_and_initramfs(apks, work_dir, out_dir)
 
-        if rebuild_initramfs and not force and not rootfs and (out_dir / "disk.ext4").is_file():
+        if (
+            rebuild_initramfs
+            and not force
+            and not rootfs
+            and (out_dir / "disk.ext4").is_file()
+        ):
             print(f"==> Preserving existing {out_dir / 'disk.ext4'}")
         else:
             host_mke2fs = find_host_mke2fs()
@@ -455,9 +545,16 @@ def run_fetch(
                 _build_disk_ext4(work_dir, out_dir, disk_mb, host_mke2fs, bios)
             if rootfs and (force or not (out_dir / "rootfs.ext4").is_file()):
                 _build_rootfs_ext4(
-                    work_dir, out_dir, apks_dir, initramfs_root,
-                    mirror=mirror, branch=branch, rootfs_mb=rootfs_mb,
-                    force=force, host_mke2fs=host_mke2fs, bios=bios,
+                    work_dir,
+                    out_dir,
+                    apks_dir,
+                    initramfs_root,
+                    mirror=mirror,
+                    branch=branch,
+                    rootfs_mb=rootfs_mb,
+                    force=force,
+                    host_mke2fs=host_mke2fs,
+                    bios=bios,
                 )
 
     print("==> Ready:")
@@ -466,7 +563,9 @@ def run_fetch(
         if p.is_file():
             print(f"  {p} ({p.stat().st_size / (1024 * 1024):.1f} MiB)")
     if (out_dir / "rootfs.ext4").is_file():
-        print("==> Launch persistent Alpine rootfs with: ./scripts/linux.py run --rootfs")
+        print(
+            "==> Launch persistent Alpine rootfs with: ./scripts/linux.py run --rootfs"
+        )
     print("==> Launch interactive Linux with: ./scripts/linux.py run")
     return 0
 
@@ -476,16 +575,43 @@ def add_fetch_parser(subparsers: argparse._SubParsersAction) -> None:
         "fetch",
         help="Download & assemble upstream Alpine RISC-V Linux + BusyBox + ext4 images.",
     )
-    p.add_argument("--out-dir", type=Path, default=default_linux_dir(prefer_existing=False),
-                   help="Output directory (default: tmp/linux).")
+    p.add_argument(
+        "--out-dir",
+        type=Path,
+        default=default_linux_dir(prefer_existing=False),
+        help="Output directory (default: tmp/linux).",
+    )
     p.add_argument("--mirror", default=DEFAULT_MIRROR, help="Alpine mirror base URL.")
-    p.add_argument("--branch", default=DEFAULT_BRANCH, help="Alpine branch (default: v3.21).")
-    p.add_argument("--disk-mb", type=int, default=8, help="Size of disk.ext4 in MiB (default: 8).")
-    p.add_argument("--rootfs", action="store_true", help="Also build persistent Alpine rootfs.ext4.")
-    p.add_argument("--rootfs-mb", type=int, default=256, help="Size of rootfs.ext4 in MiB (default: 256).")
-    p.add_argument("--bios", type=Path, help="OpenSBI firmware for guest ext4 self-bootstrap.")
-    p.add_argument("--rebuild-initramfs", action="store_true", help="Rebuild initramfs offline from cached APKs.")
-    p.add_argument("--force", action="store_true", help="Re-download APKs and rebuild all artifacts.")
+    p.add_argument(
+        "--branch", default=DEFAULT_BRANCH, help="Alpine branch (default: v3.21)."
+    )
+    p.add_argument(
+        "--disk-mb", type=int, default=8, help="Size of disk.ext4 in MiB (default: 8)."
+    )
+    p.add_argument(
+        "--rootfs",
+        action="store_true",
+        help="Also build persistent Alpine rootfs.ext4.",
+    )
+    p.add_argument(
+        "--rootfs-mb",
+        type=int,
+        default=256,
+        help="Size of rootfs.ext4 in MiB (default: 256).",
+    )
+    p.add_argument(
+        "--bios", type=Path, help="OpenSBI firmware for guest ext4 self-bootstrap."
+    )
+    p.add_argument(
+        "--rebuild-initramfs",
+        action="store_true",
+        help="Rebuild initramfs offline from cached APKs.",
+    )
+    p.add_argument(
+        "--force",
+        action="store_true",
+        help="Re-download APKs and rebuild all artifacts.",
+    )
     p.set_defaults(handler=cmd_fetch)
 
 

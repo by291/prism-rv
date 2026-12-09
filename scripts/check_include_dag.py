@@ -12,9 +12,9 @@ Enforces three architectural invariants across every `.hpp` and `.cpp` under
 from __future__ import annotations
 
 import argparse
-from pathlib import Path
 import re
 import sys
+from pathlib import Path
 
 # Strict 6-layer module allowlist. Every top-level directory under `src/` (plus
 # `"."` for `src/main.cpp`) must be registered here; values list allowed deps.
@@ -37,8 +37,17 @@ ALLOWED_EDGES: dict[str, set[str]] = {
     "net": {"core", "devices", "io"},
     # Layer 4: Full virtual machine composition and hart orchestration.
     "machine": {
-        "core", "debug", "devices", "frontend", "fs", "io",
-        "ir", "jit", "loader", "mmu", "net",
+        "core",
+        "debug",
+        "devices",
+        "frontend",
+        "fs",
+        "io",
+        "ir",
+        "jit",
+        "loader",
+        "mmu",
+        "net",
     },
     # Layer 5: CLI entrypoint (`src/main.cpp`).
     ".": {"core", "fs", "machine", "net"},
@@ -242,8 +251,13 @@ def run_checks(
         for line_no, target, is_quoted, raw_syntax in includes:
             violations.extend(
                 check_third_party_hygiene(
-                    display_path, rel_posix, from_dir,
-                    file_path.suffix, line_no, target, raw_syntax,
+                    display_path,
+                    rel_posix,
+                    from_dir,
+                    file_path.suffix,
+                    line_no,
+                    target,
+                    raw_syntax,
                 )
             )
 

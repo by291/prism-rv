@@ -64,13 +64,13 @@ if [ -d /sys/class/net/eth0 ]; then
   udhcpc -i eth0 -n -q -t 3 -T 1 -s /etc/udhcpc.script >/dev/null 2>&1 || true
 fi
 
-cat > /etc/profile <<'PROFILE'
+cat >/etc/profile <<'PROFILE'
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 export PS1='# '
 export TERM=xterm-256color
 PROFILE
 
-cat > /etc/inittab <<INITTAB
+cat >/etc/inittab <<INITTAB
 ::sysinit:/bin/true
 ${CONSOLE_DEV}::respawn:-/bin/sh
 ::ctrlaltdel:/sbin/reboot
