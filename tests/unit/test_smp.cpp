@@ -124,10 +124,10 @@ TEST(SmpTest, ConfigValidationRejectsOutOfRangeHarts) {
   // `--smp 0` must fail with `INVALID_ARGUMENT`.
   {
     MachineConfig cfg{};
-    cfg.kernel_path = elf.Path();
-    cfg.ram_mb = 4;
-    cfg.num_harts = 0;
-    cfg.enable_stdin = false;
+    cfg.boot.kernel_path = elf.Path();
+    cfg.platform.ram_mb = 4;
+    cfg.platform.num_harts = 0;
+    cfg.runtime.enable_stdin = false;
     auto res = Machine::Create(cfg);
     ASSERT_FALSE(res.IsOk());
     EXPECT_EQ(res.GetStatus().Code(), ErrorCode::INVALID_ARGUMENT);
@@ -136,10 +136,10 @@ TEST(SmpTest, ConfigValidationRejectsOutOfRangeHarts) {
   // `--smp 9` (exceeds `Clint::kMaxHarts == 8`) must fail with `INVALID_ARGUMENT`.
   {
     MachineConfig cfg{};
-    cfg.kernel_path = elf.Path();
-    cfg.ram_mb = 4;
-    cfg.num_harts = 9;
-    cfg.enable_stdin = false;
+    cfg.boot.kernel_path = elf.Path();
+    cfg.platform.ram_mb = 4;
+    cfg.platform.num_harts = 9;
+    cfg.runtime.enable_stdin = false;
     auto res = Machine::Create(cfg);
     ASSERT_FALSE(res.IsOk());
     EXPECT_EQ(res.GetStatus().Code(), ErrorCode::INVALID_ARGUMENT);
@@ -226,11 +226,11 @@ TEST_P(SmpModeTest, FourHartAtomicContentionExactness) {
   TempElfFile elf(tag, kCodeBase, {{kCodeBase, code}});
 
   MachineConfig cfg{};
-  cfg.kernel_path = elf.Path();
-  cfg.ram_mb = 4;
-  cfg.num_harts = kNumHarts;
-  cfg.exec_mode = GetParam();
-  cfg.enable_stdin = false;
+  cfg.boot.kernel_path = elf.Path();
+  cfg.platform.ram_mb = 4;
+  cfg.platform.num_harts = kNumHarts;
+  cfg.platform.exec_mode = GetParam();
+  cfg.runtime.enable_stdin = false;
 
   auto machine_res = Machine::Create(cfg);
   ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
@@ -333,11 +333,11 @@ TEST_P(SmpModeTest, ThreeHartClintIpiWakesWfiHarts) {
   TempElfFile elf(tag, kCodeBase, {{kCodeBase, code}});
 
   MachineConfig cfg{};
-  cfg.kernel_path = elf.Path();
-  cfg.ram_mb = 4;
-  cfg.num_harts = kNumHarts;
-  cfg.exec_mode = GetParam();
-  cfg.enable_stdin = false;
+  cfg.boot.kernel_path = elf.Path();
+  cfg.platform.ram_mb = 4;
+  cfg.platform.num_harts = kNumHarts;
+  cfg.platform.exec_mode = GetParam();
+  cfg.runtime.enable_stdin = false;
 
   auto machine_res = Machine::Create(cfg);
   ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
@@ -434,11 +434,11 @@ TEST(SmpTest, CrossHartLiveSmcInvalidatesHotLoop) {
   TempElfFile elf("live_smc", kCodeBase, {{kCodeBase, main_code}, {kHotCodePage, hot_page_code}});
 
   MachineConfig cfg{};
-  cfg.kernel_path = elf.Path();
-  cfg.ram_mb = 4;
-  cfg.num_harts = 2;
-  cfg.exec_mode = MachineConfig::ExecMode::JIT;
-  cfg.enable_stdin = false;
+  cfg.boot.kernel_path = elf.Path();
+  cfg.platform.ram_mb = 4;
+  cfg.platform.num_harts = 2;
+  cfg.platform.exec_mode = MachineConfig::ExecMode::JIT;
+  cfg.runtime.enable_stdin = false;
 
   auto machine_res = Machine::Create(cfg);
   ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
@@ -532,12 +532,12 @@ TEST(SmpTest, Hart0WfiPollsStdinWhileSiblingHartRemainsActive) {
   TempElfFile elf("wfi_stdin_smp", kCodeBase, {{kCodeBase, code}});
 
   MachineConfig cfg{};
-  cfg.kernel_path = elf.Path();
-  cfg.ram_mb = 4;
-  cfg.num_harts = 2;
-  cfg.exec_mode = prism::HostHasJitBackend() ? MachineConfig::ExecMode::JIT
-                                             : MachineConfig::ExecMode::IR_INTERP;
-  cfg.enable_stdin = true;
+  cfg.boot.kernel_path = elf.Path();
+  cfg.platform.ram_mb = 4;
+  cfg.platform.num_harts = 2;
+  cfg.platform.exec_mode = prism::HostHasJitBackend() ? MachineConfig::ExecMode::JIT
+                                                      : MachineConfig::ExecMode::IR_INTERP;
+  cfg.runtime.enable_stdin = true;
 
   auto machine_res = Machine::Create(cfg);
   ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
@@ -762,12 +762,12 @@ TEST(SmpTest, SharedTinyCodeCacheSafepointFlushWfiAndSmcStress) {
                   {{kCodeBase, code}, {kSmcPage, smc_page}, {kStressPagesBase, stress_pages}});
 
   MachineConfig cfg{};
-  cfg.kernel_path = elf.Path();
-  cfg.ram_mb = 8;
-  cfg.num_harts = 4;
-  cfg.exec_mode = MachineConfig::ExecMode::JIT;
-  cfg.enable_stdin = false;
-  cfg.shared_code_cache_bytes = kTinySharedCacheBytes;
+  cfg.boot.kernel_path = elf.Path();
+  cfg.platform.ram_mb = 8;
+  cfg.platform.num_harts = 4;
+  cfg.platform.exec_mode = MachineConfig::ExecMode::JIT;
+  cfg.runtime.enable_stdin = false;
+  cfg.runtime.shared_code_cache_bytes = kTinySharedCacheBytes;
 
   auto machine_res = Machine::Create(cfg);
   ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
@@ -887,11 +887,11 @@ TEST(SmpTest, SdtrigPerHartIsolationAcrossSharedCodeAndDataPages) {
                   {{kCodeBase, main_code}, {kSharedFnPage, shared_fn}, {kTrapPage, trap_fn}});
 
   MachineConfig cfg{};
-  cfg.kernel_path = elf.Path();
-  cfg.ram_mb = 4;
-  cfg.num_harts = 2;
-  cfg.exec_mode = MachineConfig::ExecMode::JIT;
-  cfg.enable_stdin = false;
+  cfg.boot.kernel_path = elf.Path();
+  cfg.platform.ram_mb = 4;
+  cfg.platform.num_harts = 2;
+  cfg.platform.exec_mode = MachineConfig::ExecMode::JIT;
+  cfg.runtime.enable_stdin = false;
 
   auto machine_res = Machine::Create(cfg);
   ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();

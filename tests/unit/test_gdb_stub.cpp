@@ -885,12 +885,12 @@ TEST_P(GdbMachineTest, EntryPauseInspectStepBreakpointStepOverAndDetach) {
   const std::string elf_path = WriteTempRv64Elf("bp_loop", kEntry, insns);
 
   prism::MachineConfig cfg;
-  cfg.kernel_path = elf_path;
-  cfg.ram_mb = 8;
-  cfg.exec_mode = GetParam();
-  cfg.enable_stdin = false;
-  cfg.gdb_listen = "127.0.0.1:0";
-  cfg.gdb_wait = true;
+  cfg.boot.kernel_path = elf_path;
+  cfg.platform.ram_mb = 8;
+  cfg.platform.exec_mode = GetParam();
+  cfg.runtime.enable_stdin = false;
+  cfg.debug.gdb_listen = "127.0.0.1:0";
+  cfg.debug.gdb_wait = true;
 
   auto machine_res = prism::Machine::Create(cfg);
   ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
@@ -976,12 +976,12 @@ TEST_P(GdbMachineTest, CtrlCInterruptsWfiAndSpinLoopAndKillExits) {
   const std::string elf_path = WriteTempRv64Elf("ctrlc_wfi", kEntry, insns);
 
   prism::MachineConfig cfg;
-  cfg.kernel_path = elf_path;
-  cfg.ram_mb = 8;
-  cfg.exec_mode = GetParam();
-  cfg.enable_stdin = false;
-  cfg.gdb_listen = "127.0.0.1:0";
-  cfg.gdb_wait = true;
+  cfg.boot.kernel_path = elf_path;
+  cfg.platform.ram_mb = 8;
+  cfg.platform.exec_mode = GetParam();
+  cfg.runtime.enable_stdin = false;
+  cfg.debug.gdb_listen = "127.0.0.1:0";
+  cfg.debug.gdb_wait = true;
 
   auto machine_res = prism::Machine::Create(cfg);
   ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
@@ -1056,13 +1056,13 @@ TEST_P(GdbMachineTest, SmpEntryFreezeSecondaryBreakpointCrossHartStepAndContinue
   const std::string elf_path = WriteTempRv64Elf("smp_bp_step", kEntry, insns);
 
   prism::MachineConfig cfg;
-  cfg.kernel_path = elf_path;
-  cfg.ram_mb = 8;
-  cfg.num_harts = 2U;
-  cfg.exec_mode = GetParam();
-  cfg.enable_stdin = false;
-  cfg.gdb_listen = "127.0.0.1:0";
-  cfg.gdb_wait = true;
+  cfg.boot.kernel_path = elf_path;
+  cfg.platform.ram_mb = 8;
+  cfg.platform.num_harts = 2U;
+  cfg.platform.exec_mode = GetParam();
+  cfg.runtime.enable_stdin = false;
+  cfg.debug.gdb_listen = "127.0.0.1:0";
+  cfg.debug.gdb_wait = true;
 
   auto machine_res = prism::Machine::Create(cfg);
   ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
@@ -1159,13 +1159,13 @@ TEST_P(GdbMachineTest, SmpCtrlCInterruptsWfiAndSpinningHartsAndAbruptDisconnectC
   const std::string elf_path = WriteTempRv64Elf("smp_wfi_ctrlc", kEntry, insns);
 
   prism::MachineConfig cfg;
-  cfg.kernel_path = elf_path;
-  cfg.ram_mb = 8;
-  cfg.num_harts = 2U;
-  cfg.exec_mode = GetParam();
-  cfg.enable_stdin = false;
-  cfg.gdb_listen = "127.0.0.1:0";
-  cfg.gdb_wait = false;  // Exercise `--gdb-nowait` late attach on SMP!
+  cfg.boot.kernel_path = elf_path;
+  cfg.platform.ram_mb = 8;
+  cfg.platform.num_harts = 2U;
+  cfg.platform.exec_mode = GetParam();
+  cfg.runtime.enable_stdin = false;
+  cfg.debug.gdb_listen = "127.0.0.1:0";
+  cfg.debug.gdb_wait = false;  // Exercise `--gdb-nowait` late attach on SMP!
 
   auto machine_res = prism::Machine::Create(cfg);
   ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
@@ -1263,12 +1263,12 @@ TEST_P(GdbMachineTest, WatchpointsWriteReadAccessAmoCboZeroAndColocatedBreakpoin
   const std::string elf_path = WriteTempRv64Elf("gdb_watchpoints_all", kEntry, insns);
 
   prism::MachineConfig cfg;
-  cfg.kernel_path = elf_path;
-  cfg.ram_mb = 8;
-  cfg.exec_mode = GetParam();
-  cfg.enable_stdin = false;
-  cfg.gdb_listen = "127.0.0.1:0";
-  cfg.gdb_wait = true;
+  cfg.boot.kernel_path = elf_path;
+  cfg.platform.ram_mb = 8;
+  cfg.platform.exec_mode = GetParam();
+  cfg.runtime.enable_stdin = false;
+  cfg.debug.gdb_listen = "127.0.0.1:0";
+  cfg.debug.gdb_wait = true;
 
   auto machine_res = prism::Machine::Create(cfg);
   ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
@@ -1412,13 +1412,13 @@ TEST_P(GdbMachineTest, SmpSecondaryHartWatchpointLrScReservationAndAbruptDisconn
   const std::string elf_path = WriteTempRv64Elf("smp_gdb_watchpoint", kEntry, insns);
 
   prism::MachineConfig cfg;
-  cfg.kernel_path = elf_path;
-  cfg.ram_mb = 8;
-  cfg.num_harts = 2U;
-  cfg.exec_mode = GetParam();
-  cfg.enable_stdin = false;
-  cfg.gdb_listen = "127.0.0.1:0";
-  cfg.gdb_wait = true;
+  cfg.boot.kernel_path = elf_path;
+  cfg.platform.ram_mb = 8;
+  cfg.platform.num_harts = 2U;
+  cfg.platform.exec_mode = GetParam();
+  cfg.runtime.enable_stdin = false;
+  cfg.debug.gdb_listen = "127.0.0.1:0";
+  cfg.debug.gdb_wait = true;
 
   auto machine_res = prism::Machine::Create(cfg);
   ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
@@ -1523,12 +1523,12 @@ TEST(GdbMachineReviewFixesTest, WarmedJumpCacheEvictedOnIndirectTargetBreakpoint
   const std::string elf_path = WriteTempRv64Elf("warm_jumpcache_bp", kEntry, insns);
 
   prism::MachineConfig cfg;
-  cfg.kernel_path = elf_path;
-  cfg.ram_mb = 8;
-  cfg.exec_mode = prism::MachineConfig::ExecMode::JIT;
-  cfg.enable_stdin = false;
-  cfg.gdb_listen = "127.0.0.1:0";
-  cfg.gdb_wait = true;
+  cfg.boot.kernel_path = elf_path;
+  cfg.platform.ram_mb = 8;
+  cfg.platform.exec_mode = prism::MachineConfig::ExecMode::JIT;
+  cfg.runtime.enable_stdin = false;
+  cfg.debug.gdb_listen = "127.0.0.1:0";
+  cfg.debug.gdb_wait = true;
 
   auto machine = prism::Machine::Create(cfg).Value();
   const uint16_t port = machine->GdbBoundPort();
@@ -1570,13 +1570,13 @@ TEST(GdbMachineReviewFixesTest, NowaitLateAttachWakesWfiWithoutUnsolicitedStop) 
   const std::string elf_path = WriteTempRv64Elf("nowait_wfi", kEntry, insns);
 
   prism::MachineConfig cfg;
-  cfg.kernel_path = elf_path;
-  cfg.ram_mb = 8;
-  cfg.exec_mode = prism::HostHasJitBackend() ? prism::MachineConfig::ExecMode::JIT
-                                             : prism::MachineConfig::ExecMode::IR_INTERP;
-  cfg.enable_stdin = false;
-  cfg.gdb_listen = "127.0.0.1:0";
-  cfg.gdb_wait = false;  // `--gdb-nowait`: enter WFI immediately before client attaches.
+  cfg.boot.kernel_path = elf_path;
+  cfg.platform.ram_mb = 8;
+  cfg.platform.exec_mode = prism::HostHasJitBackend() ? prism::MachineConfig::ExecMode::JIT
+                                                      : prism::MachineConfig::ExecMode::IR_INTERP;
+  cfg.runtime.enable_stdin = false;
+  cfg.debug.gdb_listen = "127.0.0.1:0";
+  cfg.debug.gdb_wait = false;  // `--gdb-nowait`: enter WFI immediately before client attaches.
 
   auto machine = prism::Machine::Create(cfg).Value();
   const uint16_t port = machine->GdbBoundPort();
@@ -1647,13 +1647,13 @@ TEST(GdbMachineReviewFixesTest, GdbWriteFrmInvalidFlushesVaddrCacheAndTrapsDynam
   const std::string elf_path = WriteTempRv64Elf("gdb_frm_flush", kEntry, insns);
 
   prism::MachineConfig cfg;
-  cfg.kernel_path = elf_path;
-  cfg.ram_mb = 8;
-  cfg.exec_mode = prism::MachineConfig::ExecMode::JIT;
-  cfg.enable_stdin = false;
-  cfg.gdb_listen = "127.0.0.1:0";
-  cfg.gdb_wait = true;
-  cfg.max_insns = 50'000'000ULL;  // Bounds test runtime if stale TB fails to trap.
+  cfg.boot.kernel_path = elf_path;
+  cfg.platform.ram_mb = 8;
+  cfg.platform.exec_mode = prism::MachineConfig::ExecMode::JIT;
+  cfg.runtime.enable_stdin = false;
+  cfg.debug.gdb_listen = "127.0.0.1:0";
+  cfg.debug.gdb_wait = true;
+  cfg.runtime.max_insns = 50'000'000ULL;  // Bounds test runtime if stale TB fails to trap.
 
   auto machine = prism::Machine::Create(cfg).Value();
   const uint16_t port = machine->GdbBoundPort();
@@ -2068,13 +2068,13 @@ TEST(GdbMachineReviewFixesTest, WatchpointFiresAcrossSubPagePmpExecuteBoundaryIn
         WriteTempRv64Elf("pmp_subpage_watch_" + std::to_string(num_harts), kEntry, insns);
 
     prism::MachineConfig cfg;
-    cfg.kernel_path = elf_path;
-    cfg.ram_mb = 8;
-    cfg.num_harts = num_harts;
-    cfg.exec_mode = prism::MachineConfig::ExecMode::JIT;
-    cfg.enable_stdin = false;
-    cfg.gdb_listen = "127.0.0.1:0";
-    cfg.gdb_wait = true;
+    cfg.boot.kernel_path = elf_path;
+    cfg.platform.ram_mb = 8;
+    cfg.platform.num_harts = num_harts;
+    cfg.platform.exec_mode = prism::MachineConfig::ExecMode::JIT;
+    cfg.runtime.enable_stdin = false;
+    cfg.debug.gdb_listen = "127.0.0.1:0";
+    cfg.debug.gdb_wait = true;
 
     auto machine_res = prism::Machine::Create(cfg);
     ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
@@ -2170,13 +2170,13 @@ TEST(GdbMachineReviewFixesTest, MultiHartContinueStepsOverWatchpointOnNonCurrent
     const std::string elf_path = WriteTempRv64Elf("smp_sibling_watch_stepover", kEntry, insns);
 
     prism::MachineConfig cfg;
-    cfg.kernel_path = elf_path;
-    cfg.ram_mb = 8;
-    cfg.num_harts = 2U;
-    cfg.exec_mode = mode;
-    cfg.enable_stdin = false;
-    cfg.gdb_listen = "127.0.0.1:0";
-    cfg.gdb_wait = true;
+    cfg.boot.kernel_path = elf_path;
+    cfg.platform.ram_mb = 8;
+    cfg.platform.num_harts = 2U;
+    cfg.platform.exec_mode = mode;
+    cfg.runtime.enable_stdin = false;
+    cfg.debug.gdb_listen = "127.0.0.1:0";
+    cfg.debug.gdb_wait = true;
 
     auto machine_res = prism::Machine::Create(cfg);
     ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();

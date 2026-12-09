@@ -36,9 +36,6 @@
 #include "mmu/address_space.hpp"
 
 namespace prism {
-
-HartContext::~HartContext() = default;
-
 namespace {
 
 constexpr uint32_t kMaxJitHopsPerSlice = 256U;

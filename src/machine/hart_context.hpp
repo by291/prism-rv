@@ -23,7 +23,6 @@
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <utility>
 #include <vector>
 
 #include "core/cpu_state.hpp"
@@ -31,6 +30,7 @@
 #include "core/isa_config.hpp"
 #include "core/runtime_helpers.hpp"
 #include "core/stats.hpp"
+#include "core/types.hpp"
 #include "frontend/translator.hpp"
 #include "mmu/address_space.hpp"
 #include "mmu/mmu.hpp"
@@ -39,6 +39,14 @@
 namespace prism {
 
 class ExecutionEngine;
+
+// RISC-V M-mode power-on / boot ABI register values applied uniformly on cold
+// boot and warm reboot (`a0 = hart_id`, `a1 = dtb_addr`, `a2 = fw_dynamic_info`).
+struct HartBootParams {
+  Addr entry_pc = 0;
+  Addr dtb_addr = 0;
+  Addr fw_dynamic_info_addr = 0;
+};
 
 // Per-hart isolated execution context owned by `Machine`.
 struct HartContext {
@@ -64,16 +72,23 @@ struct HartContext {
   uint64_t last_instret = 0;
   uint64_t tick_remainder = 0;
 
+  // Out-of-line constructor and destructor keep `ExecutionEngine`
+  // forward-declared here so callers do not need `execution_engine.hpp`.
   HartContext(uint32_t id, const IsaConfig& isa, const RuntimeHelperTable& helpers,
-              AddressSpace& bus, std::function<void(uint64_t)> on_code_page_write, bool smp_mode)
-      : hart_id(id),
-        tlb(),
-        csrs(isa),
-        translator(isa, helpers),
-        mmu(bus, tlb, std::move(on_code_page_write), smp_mode) {}
-
-  // Out-of-line destructor keeps `ExecutionEngine` forward-declared here.
+              AddressSpace& bus, std::function<void(uint64_t)> on_code_page_write, bool smp_mode);
   ~HartContext();
+
+  // Resets per-hart architectural state to the standard RISC-V M-mode boot ABI
+  // (`a0 = hart_id`, `a1 = boot.dtb_addr`, `a2 = boot.fw_dynamic_info_addr`,
+  // `pc = boot.entry_pc`, `priv = MACHINE`), synchronizing `Mmu`'s active
+  // SoftTLB bank and the execution engine's privilege-keyed caches.
+  //
+  // When `is_warm_reboot` is `true`, also drains `pending_smc_pages` under
+  // `smc_mu`, calls `mmu.FlushAllTlb()` (clearing all 4 SoftTLB banks, cached
+  // per-bank `(satp, MXR)` contexts, and `Svnapot` tracking), resets `csrs` and
+  // `cpu` (preserving inline JIT counters and `jump_cache_ptr`), and resets
+  // `env` and retired-instruction/tick slice bookkeeping.
+  void ResetToBoot(const HartBootParams& boot, bool is_warm_reboot);
 
   HartContext(const HartContext&) = delete;
   HartContext& operator=(const HartContext&) = delete;

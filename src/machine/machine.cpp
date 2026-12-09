@@ -52,8 +52,8 @@ Machine::Machine(const MachineConfig& cfg, const IsaConfig& isa)
           "prism-rv", std::make_shared<spdlog::sinks::stderr_color_sink_mt>())),
       isa_(isa),
       helpers_(MakeDefaultRuntimeHelpers()),
-      console_(std::make_unique<HostConsole>(cfg.enable_stdin)),
-      insns_per_tick_(std::max<uint64_t>(1ULL, cfg.insns_per_tick)) {}
+      console_(std::make_unique<HostConsole>(cfg.runtime.enable_stdin)),
+      insns_per_tick_(std::max<uint64_t>(1ULL, cfg.runtime.insns_per_tick)) {}
 
 Machine::~Machine() {
   // Shut down `VirtBoard`'s async VirtIO worker pool strictly BEFORE `smp_`,
@@ -66,28 +66,28 @@ Machine::~Machine() {
 
 Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
   // 1. Validate CLI / embedding configuration before allocating any hardware.
-  if (cfg.kernel_path.empty()) {
+  if (cfg.boot.kernel_path.empty()) {
     return Status::Error(ErrorCode::INVALID_ARGUMENT,
-                         "MachineConfig::kernel_path must not be empty");
+                         "MachineConfig::boot.kernel_path must not be empty");
   }
 
-  if (cfg.num_harts == 0U || cfg.num_harts > kMaxHarts) {
+  if (cfg.platform.num_harts == 0U || cfg.platform.num_harts > kMaxHarts) {
     return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
-                          "MachineConfig::num_harts must be in range 1..{} (got {})", kMaxHarts,
-                          cfg.num_harts);
+                          "MachineConfig::platform.num_harts must be in range 1..{} (got {})",
+                          kMaxHarts, cfg.platform.num_harts);
   }
 
-  if (cfg.bios_path.empty() && !cfg.initrd_path.empty()) {
+  if (cfg.boot.bios_path.empty() && !cfg.boot.initrd_path.empty()) {
     return Status::Error(ErrorCode::INVALID_ARGUMENT,
                          "Machine: --initrd requires --bios (OpenSBI firmware)");
   }
 
-  if (cfg.bios_path.empty() && !cfg.dtb_dump_path.empty()) {
+  if (cfg.boot.bios_path.empty() && !cfg.boot.dtb_dump_path.empty()) {
     return Status::Error(ErrorCode::INVALID_ARGUMENT,
                          "Machine: --dtb-dump requires --bios (OpenSBI firmware)");
   }
 
-  auto isa_res = IsaConfig::Parse(cfg.isa_str);
+  auto isa_res = IsaConfig::Parse(cfg.platform.isa_str);
   if (!isa_res.IsOk()) {
     return isa_res.GetStatus();
   }
@@ -105,9 +105,9 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
   machine->ConfigureTracing();
 
   // 2. Optionally initialize user-mode networking (`libslirp` NAT + eager `hostfwd` bind).
-  if (cfg.net_mode == MachineConfig::NetMode::USER) {
+  if (cfg.platform.net_mode == MachineConfig::NetMode::USER) {
     UserNetConfig net_cfg{};
-    net_cfg.hostfwd_rules = cfg.hostfwd_rules;
+    net_cfg.hostfwd_rules = cfg.platform.hostfwd_rules;
     auto net_res = UserNetBackend::Create(net_cfg);
     if (!net_res.IsOk()) {
       return net_res.GetStatus();
@@ -117,20 +117,20 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
 
   // 3. Assemble the QEMU `virt` board (DRAM, MMIO devices, disk, NIC, and boot images).
   VirtBoardConfig board_cfg{};
-  board_cfg.ram_mb = cfg.ram_mb;
-  board_cfg.num_harts = cfg.num_harts;
+  board_cfg.ram_mb = cfg.platform.ram_mb;
+  board_cfg.num_harts = cfg.platform.num_harts;
   board_cfg.isa = machine->isa_;
-  board_cfg.bios_path = cfg.bios_path;
-  board_cfg.kernel_path = cfg.kernel_path;
-  board_cfg.initrd_path = cfg.initrd_path;
-  board_cfg.cmdline = cfg.cmdline;
-  board_cfg.dtb_dump_path = cfg.dtb_dump_path;
-  board_cfg.disk_path = cfg.disk_path;
-  board_cfg.enable_virtio_rng = cfg.enable_virtio_rng;
-  board_cfg.enable_virtio_console = (cfg.console_mode != MachineConfig::ConsoleMode::UART);
+  board_cfg.bios_path = cfg.boot.bios_path;
+  board_cfg.kernel_path = cfg.boot.kernel_path;
+  board_cfg.initrd_path = cfg.boot.initrd_path;
+  board_cfg.cmdline = cfg.boot.cmdline;
+  board_cfg.dtb_dump_path = cfg.boot.dtb_dump_path;
+  board_cfg.disk_path = cfg.boot.disk_path;
+  board_cfg.enable_virtio_rng = cfg.platform.enable_virtio_rng;
+  board_cfg.enable_virtio_console = (cfg.platform.console_mode != MachineConfig::ConsoleMode::UART);
   board_cfg.net_backend = machine->user_net_.get();
-  board_cfg.shares = cfg.shares;
-  board_cfg.uart_tx_callback = cfg.uart_tx_callback;
+  board_cfg.shares = cfg.platform.shares;
+  board_cfg.uart_tx_callback = cfg.runtime.uart_tx_callback;
   board_cfg.on_poweroff = [raw = machine.get()](int exit_code) {
     if (raw->smp_ != nullptr) {
       raw->smp_->RequestStop(exit_code);
@@ -138,7 +138,7 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
   };
   board_cfg.on_reset = [raw = machine.get()]() {
     if (raw->smp_ != nullptr) {
-      if (raw->cfg_.no_reboot) {
+      if (raw->cfg_.platform.no_reboot) {
         raw->smp_->RequestStop(0);
       } else {
         raw->smp_->RequestReboot();
@@ -191,14 +191,20 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
 
   // 4. Construct shared SMP `CodeCache` (when `--smp > 1`), per-hart contexts,
   //    pluggable execution engines, and runtime hooks.
-  const bool smp_mode = (cfg.num_harts > 1U);
+  const bool smp_mode = (cfg.platform.num_harts > 1U);
   const VirtBootInfo& boot = machine->board_->BootInfo();
+  const HartBootParams hart_boot{
+      .entry_pc = boot.entry_pc,
+      .dtb_addr = boot.dtb_addr,
+      .fw_dynamic_info_addr = boot.fw_dynamic_info_addr,
+  };
 
-  if (smp_mode && cfg.exec_mode == MachineConfig::ExecMode::JIT) {
-    const size_t shared_bytes =
-        (cfg.shared_code_cache_bytes > 0U) ? cfg.shared_code_cache_bytes : kSmpCodeCacheBytes;
+  if (smp_mode && cfg.platform.exec_mode == MachineConfig::ExecMode::JIT) {
+    const size_t shared_bytes = (cfg.runtime.shared_code_cache_bytes > 0U)
+                                    ? cfg.runtime.shared_code_cache_bytes
+                                    : kSmpCodeCacheBytes;
     auto shared_res = CreateSharedTbStore(shared_bytes, machine->board_->Bus(), machine->helpers_,
-                                          cfg.enable_inline_stats);
+                                          cfg.debug.enable_inline_stats);
     if (!shared_res.IsOk()) {
       return shared_res.GetStatus();
     }
@@ -207,11 +213,11 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
   }
 
   ExecutionOptions exec_opts{};
-  exec_opts.dump_ir = cfg.dump_ir;
-  exec_opts.dump_asm = cfg.dump_asm;
+  exec_opts.dump_ir = cfg.debug.dump_ir;
+  exec_opts.dump_asm = cfg.debug.dump_asm;
   exec_opts.trace_tb = machine->trace_tb_;
   exec_opts.trace_trap = machine->trace_trap_;
-  exec_opts.enable_inline_stats = cfg.enable_inline_stats;
+  exec_opts.enable_inline_stats = cfg.debug.enable_inline_stats;
   exec_opts.code_cache_bytes = 0U;
   exec_opts.logger = machine->logger_;
 
@@ -233,8 +239,8 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
     raw->smp_->RequestSharedFlush();
   };
 
-  machine->harts_.reserve(cfg.num_harts);
-  for (uint32_t h = 0; h < cfg.num_harts; ++h) {
+  machine->harts_.reserve(cfg.platform.num_harts);
+  for (uint32_t h = 0; h < cfg.platform.num_harts; ++h) {
     auto code_page_cb = [raw = machine.get(), h](uint64_t paddr) {
       raw->smp_->BroadcastCodePageWrite(paddr, static_cast<int32_t>(h));
     };
@@ -242,7 +248,7 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
     auto hart = std::make_unique<HartContext>(h, machine->isa_, machine->helpers_,
                                               machine->board_->Bus(), code_page_cb, smp_mode);
 
-    if (cfg.exec_mode == MachineConfig::ExecMode::JIT) {
+    if (cfg.platform.exec_mode == MachineConfig::ExecMode::JIT) {
       auto eng_res =
           CreateJitExecutionEngine(*hart, machine->isa_, machine->board_->Bus(), machine->helpers_,
                                    exec_opts, exec_cbs, machine->shared_tb_store_.get());
@@ -276,21 +282,13 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
       raw->smp_->DrainPendingSmc(*raw->harts_[h]);
     };
 
-    // Standard RISC-V boot ABI: `a0 = hartid`, `a1 = dtb_paddr`, `a2 = fw_dynamic_info`.
-    hart->cpu.pc = boot.entry_pc;
-    hart->cpu.priv = PrivMode::MACHINE;
-    hart->cpu.mhartid = h;
-    hart->cpu.gpr[10] = h;
-    hart->cpu.gpr[11] = boot.dtb_addr;
-    hart->cpu.gpr[12] = boot.fw_dynamic_info_addr;
-    hart->cpu.tlb_ptr = hart->tlb.Data();
-    hart->cpu.machine_ptr = &hart->env;
+    hart->ResetToBoot(hart_boot, /*is_warm_reboot=*/false);
 
     machine->harts_.push_back(std::move(hart));
   }
 
   // 5. Optionally bind the all-stop multi-hart GDB RSP server across all harts.
-  if (!cfg.gdb_listen.empty()) {
+  if (!cfg.debug.gdb_listen.empty()) {
     machine->gdb_adapter_ = std::make_unique<MachineGdbAdapter>(
         machine->harts_, machine->isa_,
         [raw = machine.get()]() {
@@ -318,7 +316,7 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
       h->env.gdb_watchpoints = watchpoints;
     }
 
-    auto stub_res = GdbStub::Create(cfg.gdb_listen, *machine->gdb_adapter_, machine->logger_);
+    auto stub_res = GdbStub::Create(cfg.debug.gdb_listen, *machine->gdb_adapter_, machine->logger_);
     if (!stub_res.IsOk()) {
       return stub_res.GetStatus();
     }
@@ -357,11 +355,11 @@ AddressSpace& Machine::Bus() noexcept {
 }
 
 void Machine::ConfigureTracing() {
-  if (cfg_.trace_channels.empty()) {
+  if (cfg_.debug.trace_channels.empty()) {
     return;
   }
 
-  std::stringstream ss(cfg_.trace_channels);
+  std::stringstream ss(cfg_.debug.trace_channels);
   std::string token;
   while (std::getline(ss, token, ',')) {
     if (token == "all") {
@@ -436,7 +434,7 @@ bool Machine::SyncAfterSlice(HartContext& hart, uint64_t max_expected_delta, int
   }
 
   const auto& tohost_addr = board_->BootInfo().tohost_addr;
-  if (cfg_.enable_htif && tohost_addr.has_value()) {
+  if (cfg_.runtime.enable_htif && tohost_addr.has_value()) {
     if (uint8_t* ptr = board_->Bus().DramHostPtr(*tohost_addr, sizeof(uint64_t))) {
       uint64_t tohost = 0;
       if ((reinterpret_cast<uintptr_t>(ptr) & 7ULL) == 0ULL) {
@@ -459,7 +457,7 @@ bool Machine::SyncAfterSlice(HartContext& hart, uint64_t max_expected_delta, int
     }
   }
 
-  if (cfg_.max_insns > 0ULL && smp_->TotalGuestInsns() >= cfg_.max_insns) {
+  if (cfg_.runtime.max_insns > 0ULL && smp_->TotalGuestInsns() >= cfg_.runtime.max_insns) {
     smp_->RequestStop(0);
     exit_code = smp_->FinalExitCode();
     return true;
@@ -547,49 +545,14 @@ Status Machine::PerformWarmReboot() {
   }
 
   const VirtBootInfo& boot = board_->BootInfo();
+  const HartBootParams hart_boot{
+      .entry_pc = boot.entry_pc,
+      .dtb_addr = boot.dtb_addr,
+      .fw_dynamic_info_addr = boot.fw_dynamic_info_addr,
+  };
   for (auto& hart : harts_) {
     smp_->FlushAllHartJit(*hart);
-
-    {
-      std::lock_guard<std::mutex> lock(hart->smc_mu);
-      hart->pending_smc_pages.clear();
-      hart->has_pending_smc.store(false, std::memory_order_release);
-    }
-
-    hart->tlb.FlushAll();
-    hart->tlb.SetActiveBank(TlbBank::MACHINE);
-    hart->csrs.Reset();
-
-    // Preserve accumulated inline JIT counters (`tlb_hits`, `indirect_cache_hits`)
-    // and the engine-owned `jump_cache_ptr` while restoring architectural CPU
-    // state to the standard RISC-V power-on / boot ABI.
-    const uint64_t saved_tlb_hits = hart->cpu.tlb_hits;
-    const uint64_t saved_indirect_hits = hart->cpu.indirect_cache_hits;
-    void* const saved_jump_cache = hart->cpu.jump_cache_ptr;
-
-    hart->cpu = CpuState{};
-    hart->cpu.pc = boot.entry_pc;
-    hart->cpu.priv = PrivMode::MACHINE;
-    hart->cpu.mhartid = hart->hart_id;
-    hart->cpu.gpr[10] = hart->hart_id;
-    hart->cpu.gpr[11] = boot.dtb_addr;
-    hart->cpu.gpr[12] = boot.fw_dynamic_info_addr;
-    hart->cpu.tlb_ptr = hart->tlb.Data();
-    hart->cpu.jump_cache_ptr = saved_jump_cache;
-    hart->cpu.machine_ptr = &hart->env;
-    hart->cpu.tlb_hits = saved_tlb_hits;
-    hart->cpu.indirect_cache_hits = saved_indirect_hits;
-
-    hart->cpu.debug_exit_pending = false;
-    hart->env.wfi_requested = false;
-    hart->env.suppress_gdb_watchpoints_once = false;
-    hart->env.gdb_watch_info = {};
-    hart->last_instret = 0ULL;
-    hart->tick_remainder = 0ULL;
-
-    if (hart->engine != nullptr) {
-      hart->engine->SyncPriv(*hart, PrivMode::MACHINE);
-    }
+    hart->ResetToBoot(hart_boot, /*is_warm_reboot=*/true);
   }
 
   gdb_wake_requested_.store(false, std::memory_order_release);
@@ -603,8 +566,8 @@ bool Machine::ShouldNotifyGdbExit() const noexcept {
   // Keep the GDB TCP session and breakpoints alive across warm reboots; only
   // report process exit (`W<exit_code>`) when the machine is terminating.
   const bool reached_insn_limit =
-      (cfg_.max_insns > 0ULL && smp_->TotalGuestInsns() >= cfg_.max_insns);
-  return !(smp_->RebootRequested() && !cfg_.no_reboot && !console_->SigintReceived() &&
+      (cfg_.runtime.max_insns > 0ULL && smp_->TotalGuestInsns() >= cfg_.runtime.max_insns);
+  return !(smp_->RebootRequested() && !cfg_.platform.no_reboot && !console_->SigintReceived() &&
            !reached_insn_limit);
 }
 
@@ -938,8 +901,9 @@ Status Machine::RunHartLoop(HartContext& hart, bool is_primary) {
 
   int exit_code = 0;
   const uint64_t base_slice_budget =
-      (cfg_.enable_htif && board_->BootInfo().tohost_addr.has_value()) ? kHtifSliceBudget
-                                                                       : kDefaultSliceBudget;
+      (cfg_.runtime.enable_htif && board_->BootInfo().tohost_addr.has_value())
+          ? kHtifSliceBudget
+          : kDefaultSliceBudget;
 
   // `all_breakpoints_` is mutated strictly while all harts are parked at GDB's
   // all-stop safepoint, so every hart can probe it lock-free while running.
@@ -1015,13 +979,13 @@ Status Machine::RunHartLoop(HartContext& hart, bool is_primary) {
     }
 
     uint64_t slice_budget = base_slice_budget;
-    if (cfg_.max_insns > 0ULL) {
+    if (cfg_.runtime.max_insns > 0ULL) {
       const uint64_t retired = smp_->TotalGuestInsns();
-      if (retired >= cfg_.max_insns) {
+      if (retired >= cfg_.runtime.max_insns) {
         smp_->RequestStop(0);
         break;
       }
-      slice_budget = std::min(slice_budget, cfg_.max_insns - retired);
+      slice_budget = std::min(slice_budget, cfg_.runtime.max_insns - retired);
     }
 
     const uint64_t slice_stop_epoch = gdb_stop_epoch_.load(std::memory_order_acquire);
@@ -1104,8 +1068,8 @@ Result<int> Machine::Run() {
       VirtioMmioDevice* vcon_dev = board_->VirtioConsoleDev();
       VirtioConsoleBackend* vcon = board_->VirtioConsole();
       const bool use_virtio = (vcon_dev != nullptr && vcon != nullptr) &&
-                              (cfg_.console_mode == MachineConfig::ConsoleMode::VIRTIO ||
-                               (cfg_.console_mode == MachineConfig::ConsoleMode::AUTO &&
+                              (cfg_.platform.console_mode == MachineConfig::ConsoleMode::VIRTIO ||
+                               (cfg_.platform.console_mode == MachineConfig::ConsoleMode::AUTO &&
                                 vcon_dev->IsDriverOkAndQueueReady(VirtioConsoleBackend::kQueueRx)));
       if (use_virtio) {
         vcon_dev->WithLockedAccess(
@@ -1159,7 +1123,7 @@ Result<int> Machine::Run() {
 
   Status primary_st = Status::Ok();
   for (size_t boot_idx = 0;; ++boot_idx) {
-    const bool initial_gdb_wait = (boot_idx == 0U && cfg_.gdb_wait);
+    const bool initial_gdb_wait = (boot_idx == 0U && cfg_.debug.gdb_wait);
     gdb_exit_notified_.store(false, std::memory_order_release);
 
     // Serve initial `--gdb` entry pause strictly BEFORE spawning secondary hart
@@ -1202,10 +1166,10 @@ Result<int> Machine::Run() {
     detach_io_and_stop();
 
     const bool reached_insn_limit =
-        (cfg_.max_insns > 0ULL && smp_->TotalGuestInsns() >= cfg_.max_insns);
+        (cfg_.runtime.max_insns > 0ULL && smp_->TotalGuestInsns() >= cfg_.runtime.max_insns);
     const bool should_reboot = primary_st.IsOk() && !smp_->HasWorkerError() &&
                                !console_->SigintReceived() && !reached_insn_limit &&
-                               smp_->RebootRequested() && !cfg_.no_reboot;
+                               smp_->RebootRequested() && !cfg_.platform.no_reboot;
     if (!should_reboot) {
       if (gdb_stub_ != nullptr && !gdb_exit_notified_.exchange(true, std::memory_order_acq_rel)) {
         gdb_stub_->NotifyExit(smp_->FinalExitCode());
@@ -1245,7 +1209,7 @@ Result<int> Machine::Run() {
     stats_.page_invalidations += shared_tb_store_->PageInvalidationCount();
   }
 
-  if (cfg_.print_stats) {
+  if (cfg_.debug.print_stats) {
     PrintStatsSummary();
   }
 

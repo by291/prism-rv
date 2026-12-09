@@ -24,30 +24,30 @@ int main(int argc, char** argv) {
   std::vector<std::string> hostfwd_specs;
   std::vector<std::string> share_specs;
 
-  app.add_option("--bios", cfg.bios_path,
+  app.add_option("--bios", cfg.boot.bios_path,
                  "Path to M-mode firmware (OpenSBI fw_dynamic.bin / fw_jump.bin)")
       ->check(CLI::ExistingFile);
-  app.add_option("--kernel", cfg.kernel_path,
+  app.add_option("--kernel", cfg.boot.kernel_path,
                  "Path to RV64 ELF64 binary or raw Linux Image (with --bios)")
       ->required()
       ->check(CLI::ExistingFile);
-  app.add_option("--initrd", cfg.initrd_path,
+  app.add_option("--initrd", cfg.boot.initrd_path,
                  "Path to Linux initramfs archive (cpio / cpio.gz, requires --bios)")
       ->check(CLI::ExistingFile);
   app.add_option(
-      "--cmdline", cfg.cmdline,
+      "--cmdline", cfg.boot.cmdline,
       "Kernel command line for DTB /chosen/bootargs (default: console=ttyS0 earlycon=sbi)");
-  app.add_option("--dtb-dump", cfg.dtb_dump_path,
+  app.add_option("--dtb-dump", cfg.boot.dtb_dump_path,
                  "Optional output path to dump generated DTB binary for inspection");
-  app.add_option("--drive", cfg.disk_path, "Path to VirtIO-blk raw disk image")
+  app.add_option("--drive", cfg.boot.disk_path, "Path to VirtIO-blk raw disk image")
       ->check(CLI::ExistingFile);
-  app.add_option("--ram-mb", cfg.ram_mb, "Guest DRAM size in MiB (default: 128)")
+  app.add_option("--ram-mb", cfg.platform.ram_mb, "Guest DRAM size in MiB (default: 128)")
       ->default_val(128)
       ->check(CLI::PositiveNumber);
-  app.add_option("--smp", cfg.num_harts, "Number of RISC-V harts (1..8, default: 1)")
+  app.add_option("--smp", cfg.platform.num_harts, "Number of RISC-V harts (1..8, default: 1)")
       ->default_val(1U)
       ->check(CLI::Range(1U, prism::Machine::kMaxHarts));
-  app.add_option("--isa", cfg.isa_str, "RV64 ISA string")
+  app.add_option("--isa", cfg.platform.isa_str, "RV64 ISA string")
       ->default_val("rv64gc_zba_zbb_zbc_zbs_zicond_zicboz_zicbom_zicntr_sstc_svnapot_svpbmt");
   app.add_option("--exec", exec_mode, "Execution mode: jit or ir-interp")
       ->default_val("jit")
@@ -66,46 +66,48 @@ int main(int argc, char** argv) {
   app.add_option("--share", share_specs,
                  "Host directory to share via VirtIO-fs (repeatable, max 4): "
                  "<host_dir>[:<tag>][:ro|:rw]");
-  app.add_flag("--no-reboot", cfg.no_reboot,
+  app.add_flag("--no-reboot", cfg.platform.no_reboot,
                "Exit cleanly on guest reboot (SiFive Test reset) instead of warm rebooting");
-  app.add_flag("--htif", cfg.enable_htif, "Enable HTIF tohost exit handling for riscv-tests");
-  app.add_flag("--dump-ir", cfg.dump_ir, "Dump translated flat IR blocks to stderr");
-  app.add_flag("--dump-asm", cfg.dump_asm, "Dump compiled ARM64 machine code to stderr");
-  app.add_option("--trace", cfg.trace_channels, "Comma-separated trace channels (tb,trap,irq,all)");
-  app.add_flag("--stats", cfg.print_stats, "Print execution statistics summary to stderr");
-  app.add_flag("--inline-stats", cfg.enable_inline_stats,
+  app.add_flag("--htif", cfg.runtime.enable_htif,
+               "Enable HTIF tohost exit handling for riscv-tests");
+  app.add_flag("--dump-ir", cfg.debug.dump_ir, "Dump translated flat IR blocks to stderr");
+  app.add_flag("--dump-asm", cfg.debug.dump_asm, "Dump compiled ARM64 machine code to stderr");
+  app.add_option("--trace", cfg.debug.trace_channels,
+                 "Comma-separated trace channels (tb,trap,irq,all)");
+  app.add_flag("--stats", cfg.debug.print_stats, "Print execution statistics summary to stderr");
+  app.add_flag("--inline-stats", cfg.debug.enable_inline_stats,
                "Emit inline JIT SoftTLB/JumpCache hit counters (implies --stats)");
-  app.add_option("--max-insns", cfg.max_insns,
+  app.add_option("--max-insns", cfg.runtime.max_insns,
                  "Maximum guest instructions to execute before halting (0 = unlimited)")
       ->default_val(0);
 
   bool gdb_nowait = false;
-  app.add_option("--gdb", cfg.gdb_listen,
+  app.add_option("--gdb", cfg.debug.gdb_listen,
                  "Enable GDB remote stub on <port> or <host>:<port> (pauses at entry by default)");
   app.add_flag("--gdb-nowait", gdb_nowait,
                "Start running immediately when --gdb is enabled instead of pausing at entry");
 
   CLI11_PARSE(app, argc, argv);
 
-  cfg.gdb_wait = !gdb_nowait;
+  cfg.debug.gdb_wait = !gdb_nowait;
 
-  if (cfg.enable_inline_stats) {
-    cfg.print_stats = true;
+  if (cfg.debug.enable_inline_stats) {
+    cfg.debug.print_stats = true;
   }
 
-  cfg.exec_mode = (exec_mode == "ir-interp") ? prism::MachineConfig::ExecMode::IR_INTERP
-                                             : prism::MachineConfig::ExecMode::JIT;
+  cfg.platform.exec_mode = (exec_mode == "ir-interp") ? prism::MachineConfig::ExecMode::IR_INTERP
+                                                      : prism::MachineConfig::ExecMode::JIT;
   if (console_mode == "uart") {
-    cfg.console_mode = prism::MachineConfig::ConsoleMode::UART;
+    cfg.platform.console_mode = prism::MachineConfig::ConsoleMode::UART;
   } else if (console_mode == "virtio") {
-    cfg.console_mode = prism::MachineConfig::ConsoleMode::VIRTIO;
+    cfg.platform.console_mode = prism::MachineConfig::ConsoleMode::VIRTIO;
   } else {
-    cfg.console_mode = prism::MachineConfig::ConsoleMode::AUTO;
+    cfg.platform.console_mode = prism::MachineConfig::ConsoleMode::AUTO;
   }
 
   bool enable_user_net = false;
   if (const prism::Status net_st =
-          prism::ParseNetOption(net_spec, enable_user_net, cfg.hostfwd_rules);
+          prism::ParseNetOption(net_spec, enable_user_net, cfg.platform.hostfwd_rules);
       !net_st.IsOk()) {
     fmt::print(stderr, "Error: {}\n", net_st.Message());
     return 1;
@@ -117,7 +119,7 @@ int main(int argc, char** argv) {
       fmt::print(stderr, "Error: {}\n", rule_res.GetStatus().Message());
       return 1;
     }
-    cfg.hostfwd_rules.push_back(std::move(rule_res).Value());
+    cfg.platform.hostfwd_rules.push_back(std::move(rule_res).Value());
   }
 
   if (!hostfwd_specs.empty()) {
@@ -127,7 +129,7 @@ int main(int argc, char** argv) {
     }
     enable_user_net = true;
   }
-  cfg.net_mode =
+  cfg.platform.net_mode =
       enable_user_net ? prism::MachineConfig::NetMode::USER : prism::MachineConfig::NetMode::NONE;
 
   for (const std::string& spec : share_specs) {
@@ -136,11 +138,12 @@ int main(int argc, char** argv) {
       fmt::print(stderr, "Error: {}\n", share_res.GetStatus().Message());
       return 1;
     }
-    cfg.shares.push_back(std::move(share_res).Value());
+    cfg.platform.shares.push_back(std::move(share_res).Value());
   }
 
-  if (!cfg.shares.empty()) {
-    if (const prism::Status share_st = prism::ValidateShareConfigs(cfg.shares); !share_st.IsOk()) {
+  if (!cfg.platform.shares.empty()) {
+    if (const prism::Status share_st = prism::ValidateShareConfigs(cfg.platform.shares);
+        !share_st.IsOk()) {
       fmt::print(stderr, "Error: {}\n", share_st.Message());
       return 1;
     }

@@ -386,6 +386,7 @@ target_link_libraries(prism_net
 add_library(prism_machine STATIC
   src/machine/execution_engine.cpp
   src/machine/gdb_adapter.cpp
+  src/machine/hart_context.cpp
   src/machine/host_console.cpp
   src/machine/machine.cpp
   src/machine/smp_coordinator.cpp

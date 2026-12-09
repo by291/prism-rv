@@ -21,13 +21,17 @@
 #include "common/rv64_asm.hpp"
 #include "core/cpu_state.hpp"
 #include "core/csr.hpp"
+#include "core/isa_config.hpp"
+#include "core/runtime_helpers.hpp"
 #include "core/status.hpp"
 #include "core/types.hpp"
 #include "devices/uart16550.hpp"
 #include "jit/jit_target.hpp"
 #include "loader/elf_loader.hpp"
+#include "machine/hart_context.hpp"
 #include "machine/machine.hpp"
 #include "mmu/address_space.hpp"
+#include "mmu/soft_tlb.hpp"
 
 namespace {
 
@@ -251,12 +255,14 @@ TEST(MachineElfTest, HelloUartAndHtifPassInIrInterpAndJit) {
   for (const auto mode : SupportedExecModes()) {
     std::string uart_out;
     MachineConfig cfg;
-    cfg.kernel_path = elf_file.path.string();
-    cfg.ram_mb = 4;
-    cfg.exec_mode = mode;
-    cfg.enable_htif = true;
-    cfg.enable_stdin = false;
-    cfg.uart_tx_callback = [&uart_out](uint8_t b) { uart_out.push_back(static_cast<char>(b)); };
+    cfg.boot.kernel_path = elf_file.path.string();
+    cfg.platform.ram_mb = 4;
+    cfg.platform.exec_mode = mode;
+    cfg.runtime.enable_htif = true;
+    cfg.runtime.enable_stdin = false;
+    cfg.runtime.uart_tx_callback = [&uart_out](uint8_t b) {
+      uart_out.push_back(static_cast<char>(b));
+    };
 
     auto machine_res = Machine::Create(cfg);
     ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
@@ -388,12 +394,14 @@ TEST(MachineElfTest, SupervisorSstcTimerInterruptViaWfiInIrInterpAndJit) {
   for (const auto mode : SupportedExecModes()) {
     std::string uart_out;
     MachineConfig cfg;
-    cfg.kernel_path = elf_file.path.string();
-    cfg.ram_mb = 4;
-    cfg.exec_mode = mode;
-    cfg.enable_htif = true;
-    cfg.enable_stdin = false;
-    cfg.uart_tx_callback = [&uart_out](uint8_t b) { uart_out.push_back(static_cast<char>(b)); };
+    cfg.boot.kernel_path = elf_file.path.string();
+    cfg.platform.ram_mb = 4;
+    cfg.platform.exec_mode = mode;
+    cfg.runtime.enable_htif = true;
+    cfg.runtime.enable_stdin = false;
+    cfg.runtime.uart_tx_callback = [&uart_out](uint8_t b) {
+      uart_out.push_back(static_cast<char>(b));
+    };
 
     auto machine_res = Machine::Create(cfg);
     ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
@@ -420,11 +428,11 @@ TEST(MachineElfTest, HtifFailureCodeAndMaxInsnsTermination) {
 
   for (const auto mode : SupportedExecModes()) {
     MachineConfig cfg;
-    cfg.kernel_path = fail_elf.path.string();
-    cfg.ram_mb = 4;
-    cfg.exec_mode = mode;
-    cfg.enable_htif = true;
-    cfg.enable_stdin = false;
+    cfg.boot.kernel_path = fail_elf.path.string();
+    cfg.platform.ram_mb = 4;
+    cfg.platform.exec_mode = mode;
+    cfg.runtime.enable_htif = true;
+    cfg.runtime.enable_stdin = false;
 
     auto machine_res = Machine::Create(cfg);
     ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
@@ -443,12 +451,12 @@ TEST(MachineElfTest, HtifFailureCodeAndMaxInsnsTermination) {
 
   for (const auto mode : SupportedExecModes()) {
     MachineConfig cfg;
-    cfg.kernel_path = spin_elf.path.string();
-    cfg.ram_mb = 4;
-    cfg.exec_mode = mode;
-    cfg.enable_htif = false;
-    cfg.enable_stdin = false;
-    cfg.max_insns = 150;
+    cfg.boot.kernel_path = spin_elf.path.string();
+    cfg.platform.ram_mb = 4;
+    cfg.platform.exec_mode = mode;
+    cfg.runtime.enable_htif = false;
+    cfg.runtime.enable_stdin = false;
+    cfg.runtime.max_insns = 150;
 
     auto machine_res = Machine::Create(cfg);
     ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
@@ -556,12 +564,14 @@ TEST(MachineElfTest, UartRxInterruptViaPlicInSupervisorMode) {
   for (const auto mode : SupportedExecModes()) {
     std::string uart_out;
     MachineConfig cfg;
-    cfg.kernel_path = elf_file.path.string();
-    cfg.ram_mb = 4;
-    cfg.exec_mode = mode;
-    cfg.enable_htif = true;
-    cfg.enable_stdin = false;
-    cfg.uart_tx_callback = [&uart_out](uint8_t b) { uart_out.push_back(static_cast<char>(b)); };
+    cfg.boot.kernel_path = elf_file.path.string();
+    cfg.platform.ram_mb = 4;
+    cfg.platform.exec_mode = mode;
+    cfg.runtime.enable_htif = true;
+    cfg.runtime.enable_stdin = false;
+    cfg.runtime.uart_tx_callback = [&uart_out](uint8_t b) {
+      uart_out.push_back(static_cast<char>(b));
+    };
 
     auto machine_res = Machine::Create(cfg);
     ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
@@ -663,12 +673,14 @@ TEST(MachineElfTest, Sv39PagingSmcAndFenceIInIrInterpAndJit) {
   for (const auto mode : SupportedExecModes()) {
     std::string uart_out;
     MachineConfig cfg;
-    cfg.kernel_path = elf_file.path.string();
-    cfg.ram_mb = 4;
-    cfg.exec_mode = mode;
-    cfg.enable_htif = true;
-    cfg.enable_stdin = false;
-    cfg.uart_tx_callback = [&uart_out](uint8_t b) { uart_out.push_back(static_cast<char>(b)); };
+    cfg.boot.kernel_path = elf_file.path.string();
+    cfg.platform.ram_mb = 4;
+    cfg.platform.exec_mode = mode;
+    cfg.runtime.enable_htif = true;
+    cfg.runtime.enable_stdin = false;
+    cfg.runtime.uart_tx_callback = [&uart_out](uint8_t b) {
+      uart_out.push_back(static_cast<char>(b));
+    };
 
     auto machine_res = Machine::Create(cfg);
     ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
@@ -716,12 +728,12 @@ TEST(MachineElfTest, FenceIWithoutSmcPreservesCodeCacheAndTracksTlbHits) {
   WriteRv64Elf(elf_file.path, kDramBase, kDramBase, kDramBase, code, 0x4000, kTohostAddr);
 
   MachineConfig cfg;
-  cfg.kernel_path = elf_file.path.string();
-  cfg.ram_mb = 4;
-  cfg.exec_mode = MachineConfig::ExecMode::JIT;
-  cfg.enable_inline_stats = true;
-  cfg.enable_htif = true;
-  cfg.enable_stdin = false;
+  cfg.boot.kernel_path = elf_file.path.string();
+  cfg.platform.ram_mb = 4;
+  cfg.platform.exec_mode = MachineConfig::ExecMode::JIT;
+  cfg.debug.enable_inline_stats = true;
+  cfg.runtime.enable_htif = true;
+  cfg.runtime.enable_stdin = false;
 
   if (!prism::HostHasJitBackend()) {
     GTEST_SKIP() << "Host JIT backend not yet implemented for this architecture";
@@ -817,11 +829,11 @@ TEST(MachineElfTest, ClosedStdinHaltsCleanlyOnWfi) {
   for (const auto mode : SupportedExecModes()) {
     {
       MachineConfig cfg;
-      cfg.kernel_path = closed_from_start_elf.path.string();
-      cfg.ram_mb = 4;
-      cfg.exec_mode = mode;
-      cfg.enable_htif = false;
-      cfg.enable_stdin = true;
+      cfg.boot.kernel_path = closed_from_start_elf.path.string();
+      cfg.platform.ram_mb = 4;
+      cfg.platform.exec_mode = mode;
+      cfg.runtime.enable_htif = false;
+      cfg.runtime.enable_stdin = true;
 
       auto machine_res = Machine::Create(cfg);
       ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
@@ -840,12 +852,12 @@ TEST(MachineElfTest, ClosedStdinHaltsCleanlyOnWfi) {
       bool closed = false;
 
       MachineConfig cfg;
-      cfg.kernel_path = closed_before_wfi_elf.path.string();
-      cfg.ram_mb = 4;
-      cfg.exec_mode = mode;
-      cfg.enable_htif = false;
-      cfg.enable_stdin = true;
-      cfg.uart_tx_callback = [&stdin_guard, &closed](uint8_t b) {
+      cfg.boot.kernel_path = closed_before_wfi_elf.path.string();
+      cfg.platform.ram_mb = 4;
+      cfg.platform.exec_mode = mode;
+      cfg.runtime.enable_htif = false;
+      cfg.runtime.enable_stdin = true;
+      cfg.runtime.uart_tx_callback = [&stdin_guard, &closed](uint8_t b) {
         if (b == 'W' && !closed) {
           closed = true;
           // Close the pipe write end to deliver standard POSIX POLLHUP/EOF to
@@ -877,12 +889,12 @@ TEST(MachineElfTest, DirectUnchainedAtMaxInsnsDoesNotSpeculativelyFaultNextPc) {
 
   for (const auto mode : SupportedExecModes()) {
     MachineConfig cfg;
-    cfg.kernel_path = elf_file.path.string();
-    cfg.ram_mb = 4;
-    cfg.exec_mode = mode;
-    cfg.enable_htif = false;
-    cfg.enable_stdin = false;
-    cfg.max_insns = 2;
+    cfg.boot.kernel_path = elf_file.path.string();
+    cfg.platform.ram_mb = 4;
+    cfg.platform.exec_mode = mode;
+    cfg.runtime.enable_htif = false;
+    cfg.runtime.enable_stdin = false;
+    cfg.runtime.max_insns = 2;
 
     auto machine_res = Machine::Create(cfg);
     ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
@@ -909,16 +921,16 @@ TEST(MachineElfTest, RejectsInvalidMachineConfigWithoutExceptions) {
   }
   {
     MachineConfig cfg;
-    cfg.kernel_path = "/nonexistent/kernel.elf";
-    cfg.ram_mb = 0;
+    cfg.boot.kernel_path = "/nonexistent/kernel.elf";
+    cfg.platform.ram_mb = 0;
     const auto res = Machine::Create(cfg);
     EXPECT_FALSE(res.IsOk());
     EXPECT_EQ(res.GetStatus().Code(), prism::ErrorCode::INVALID_ARGUMENT);
   }
   {
     MachineConfig cfg;
-    cfg.kernel_path = "/nonexistent/kernel.elf";
-    cfg.isa_str = "rv32i";
+    cfg.boot.kernel_path = "/nonexistent/kernel.elf";
+    cfg.platform.isa_str = "rv32i";
     const auto res = Machine::Create(cfg);
     EXPECT_FALSE(res.IsOk());
     EXPECT_EQ(res.GetStatus().Code(), prism::ErrorCode::INVALID_ARGUMENT);
@@ -928,8 +940,8 @@ TEST(MachineElfTest, RejectsInvalidMachineConfigWithoutExceptions) {
     // at machine creation rather than silently advertised in `misa`/DTB.
     for (const char* isa : {"rv64gcv", "rv64gcv_zbb"}) {
       MachineConfig cfg;
-      cfg.kernel_path = "/nonexistent/kernel.elf";
-      cfg.isa_str = isa;
+      cfg.boot.kernel_path = "/nonexistent/kernel.elf";
+      cfg.platform.isa_str = isa;
       const auto res = Machine::Create(cfg);
       EXPECT_FALSE(res.IsOk()) << "Expected rejection for unimplemented ISA: " << isa;
       EXPECT_EQ(res.GetStatus().Code(), prism::ErrorCode::INVALID_ARGUMENT);
@@ -937,7 +949,7 @@ TEST(MachineElfTest, RejectsInvalidMachineConfigWithoutExceptions) {
   }
   {
     MachineConfig cfg;
-    cfg.kernel_path = "/nonexistent/kernel.elf";
+    cfg.boot.kernel_path = "/nonexistent/kernel.elf";
     const auto res = Machine::Create(cfg);
     EXPECT_FALSE(res.IsOk());
     EXPECT_EQ(res.GetStatus().Code(), prism::ErrorCode::IO_ERROR);
@@ -1024,14 +1036,14 @@ TEST(MachineElfTest, DefaultIsaRv64gcExecutesFpAndDynamicFrmAndFsTbCacheInvalida
 
   for (const auto mode : SupportedExecModes()) {
     MachineConfig cfg;
-    cfg.kernel_path = elf_file.path.string();
-    cfg.ram_mb = 4;
-    cfg.exec_mode = mode;
-    cfg.enable_htif = true;
-    cfg.enable_stdin = false;
-    cfg.max_insns = 10000;
+    cfg.boot.kernel_path = elf_file.path.string();
+    cfg.platform.ram_mb = 4;
+    cfg.platform.exec_mode = mode;
+    cfg.runtime.enable_htif = true;
+    cfg.runtime.enable_stdin = false;
+    cfg.runtime.max_insns = 10000;
 
-    EXPECT_EQ(cfg.isa_str,
+    EXPECT_EQ(cfg.platform.isa_str,
               "rv64gc_zba_zbb_zbc_zbs_zicond_zicboz_zicbom_zicntr_sstc_svnapot_svpbmt");
     auto machine_res = Machine::Create(cfg);
     ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
@@ -1078,13 +1090,13 @@ TEST(MachineElfTest, Rv64imacIsaStrictlyTrapsFpInstructionsEndToEnd) {
 
   for (const auto mode : SupportedExecModes()) {
     MachineConfig cfg;
-    cfg.kernel_path = elf_file.path.string();
-    cfg.isa_str = "rv64imac_zicsr_zifencei_zicntr_sstc";
-    cfg.ram_mb = 4;
-    cfg.exec_mode = mode;
-    cfg.enable_htif = true;
-    cfg.enable_stdin = false;
-    cfg.max_insns = 10000;
+    cfg.boot.kernel_path = elf_file.path.string();
+    cfg.platform.isa_str = "rv64imac_zicsr_zifencei_zicntr_sstc";
+    cfg.platform.ram_mb = 4;
+    cfg.platform.exec_mode = mode;
+    cfg.runtime.enable_htif = true;
+    cfg.runtime.enable_stdin = false;
+    cfg.runtime.max_insns = 10000;
 
     auto machine_res = Machine::Create(cfg);
     ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
@@ -1149,12 +1161,12 @@ TEST(MachineElfTest, SingleHartWfiWakesImmediatelyOnAsyncUartIrq) {
     std::thread sender;
 
     MachineConfig cfg;
-    cfg.kernel_path = elf_file.path.string();
-    cfg.ram_mb = 4;
-    cfg.exec_mode = mode;
-    cfg.enable_htif = false;
-    cfg.enable_stdin = true;
-    cfg.uart_tx_callback = [&](uint8_t b) {
+    cfg.boot.kernel_path = elf_file.path.string();
+    cfg.platform.ram_mb = 4;
+    cfg.platform.exec_mode = mode;
+    cfg.runtime.enable_htif = false;
+    cfg.runtime.enable_stdin = true;
+    cfg.runtime.uart_tx_callback = [&](uint8_t b) {
       if (b == 'R' && !sender_started.exchange(true, std::memory_order_acq_rel)) {
         sender = std::thread([write_fd]() {
           std::this_thread::sleep_for(std::chrono::milliseconds(15));
@@ -1270,12 +1282,12 @@ TEST(MachineElfTest, WarmRebootReloadsGuestAndRespectsNoRebootAndMaxInsns) {
       Machine* raw_machine = nullptr;
 
       MachineConfig cfg;
-      cfg.kernel_path = elf_file.path.string();
-      cfg.ram_mb = 4;
-      cfg.exec_mode = mode;
-      cfg.enable_stdin = false;
-      cfg.no_reboot = false;
-      cfg.uart_tx_callback = [&](uint8_t b) {
+      cfg.boot.kernel_path = elf_file.path.string();
+      cfg.platform.ram_mb = 4;
+      cfg.platform.exec_mode = mode;
+      cfg.runtime.enable_stdin = false;
+      cfg.platform.no_reboot = false;
+      cfg.runtime.uart_tx_callback = [&](uint8_t b) {
         tx_log.push_back(static_cast<char>(b));
         if (tx_log.size() == 2U && raw_machine != nullptr) {
           raw_machine->Uart().PushRxByte('S');
@@ -1297,12 +1309,12 @@ TEST(MachineElfTest, WarmRebootReloadsGuestAndRespectsNoRebootAndMaxInsns) {
     {
       std::string tx_log;
       MachineConfig cfg;
-      cfg.kernel_path = elf_file.path.string();
-      cfg.ram_mb = 4;
-      cfg.exec_mode = mode;
-      cfg.enable_stdin = false;
-      cfg.no_reboot = true;
-      cfg.uart_tx_callback = [&](uint8_t b) { tx_log.push_back(static_cast<char>(b)); };
+      cfg.boot.kernel_path = elf_file.path.string();
+      cfg.platform.ram_mb = 4;
+      cfg.platform.exec_mode = mode;
+      cfg.runtime.enable_stdin = false;
+      cfg.platform.no_reboot = true;
+      cfg.runtime.uart_tx_callback = [&](uint8_t b) { tx_log.push_back(static_cast<char>(b)); };
 
       auto machine_res = Machine::Create(cfg);
       ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
@@ -1316,13 +1328,13 @@ TEST(MachineElfTest, WarmRebootReloadsGuestAndRespectsNoRebootAndMaxInsns) {
     {
       std::string tx_log;
       MachineConfig cfg;
-      cfg.kernel_path = elf_file.path.string();
-      cfg.ram_mb = 4;
-      cfg.exec_mode = mode;
-      cfg.enable_stdin = false;
-      cfg.no_reboot = false;
-      cfg.max_insns = 200ULL;
-      cfg.uart_tx_callback = [&](uint8_t b) { tx_log.push_back(static_cast<char>(b)); };
+      cfg.boot.kernel_path = elf_file.path.string();
+      cfg.platform.ram_mb = 4;
+      cfg.platform.exec_mode = mode;
+      cfg.runtime.enable_stdin = false;
+      cfg.platform.no_reboot = false;
+      cfg.runtime.max_insns = 200ULL;
+      cfg.runtime.uart_tx_callback = [&](uint8_t b) { tx_log.push_back(static_cast<char>(b)); };
 
       auto machine_res = Machine::Create(cfg);
       ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
@@ -1478,12 +1490,12 @@ TEST(MachineElfTest, PmpSubPageExecAndMidPageCsrwRevocationInIrInterpAndJit) {
 
   for (const auto mode : SupportedExecModes()) {
     MachineConfig cfg;
-    cfg.kernel_path = elf_file.path.string();
-    cfg.ram_mb = 4;
-    cfg.exec_mode = mode;
-    cfg.enable_htif = true;
-    cfg.enable_stdin = false;
-    cfg.max_insns = 10000;
+    cfg.boot.kernel_path = elf_file.path.string();
+    cfg.platform.ram_mb = 4;
+    cfg.platform.exec_mode = mode;
+    cfg.runtime.enable_htif = true;
+    cfg.runtime.enable_stdin = false;
+    cfg.runtime.max_insns = 10000;
 
     auto machine_res = Machine::Create(cfg);
     ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
@@ -1677,12 +1689,12 @@ TEST(MachineElfTest, SdtrigExecLoadStoreAmoCboZeroAndMedelegInIrAndJit) {
 
   for (const auto mode : SupportedExecModes()) {
     MachineConfig cfg;
-    cfg.kernel_path = elf_file.path.string();
-    cfg.ram_mb = 4;
-    cfg.exec_mode = mode;
-    cfg.enable_htif = true;
-    cfg.enable_stdin = false;
-    cfg.max_insns = 20000;
+    cfg.boot.kernel_path = elf_file.path.string();
+    cfg.platform.ram_mb = 4;
+    cfg.platform.exec_mode = mode;
+    cfg.runtime.enable_htif = true;
+    cfg.runtime.enable_stdin = false;
+    cfg.runtime.max_insns = 20000;
 
     auto machine_res = Machine::Create(cfg);
     ASSERT_TRUE(machine_res.IsOk()) << machine_res.GetStatus().Message();
@@ -1715,6 +1727,146 @@ TEST(MachineElfTest, SdtrigExecLoadStoreAmoCboZeroAndMedelegInIrAndJit) {
     ASSERT_TRUE(machine.Bus().ReadPhys(kDataPage + 0x40ULL, 8, sdata_val));
     EXPECT_EQ(sdata_val, 0ULL);
   }
+}
+
+TEST(MachineElfTest, HartContextResetToBootWarmRebootFlushesMmuBankAndNapotState) {
+  constexpr size_t kTestDramSize = 512ULL * 1024ULL;
+  AddressSpace bus(kDramBase, kTestDramSize);
+
+  const prism::IsaConfig isa = prism::IsaConfig::Parse("rv64gc_zicntr_sstc_svnapot_svpbmt").Value();
+  const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
+
+  constexpr uint32_t kHartId = 2U;
+  prism::HartContext hart(kHartId, isa, helpers, bus, /*on_code_page_write=*/{},
+                          /*smp_mode=*/false);
+
+  // Page tables at `+0x0000..+0x2FFF` and two 64 KiB-aligned physical blocks at
+  // `+0x10000` (pre-reboot NAPOT target) and `+0x20000` (post-reboot remapped target).
+  constexpr Addr kL2Pt = kDramBase + 0x0000ULL;
+  constexpr Addr kL1Pt = kDramBase + 0x1000ULL;
+  constexpr Addr kL0Pt = kDramBase + 0x2000ULL;
+  constexpr Addr kOldPhysBase = kDramBase + 0x10000ULL;
+  constexpr Addr kNewPhysBase = kDramBase + 0x20000ULL;
+  constexpr Addr kVaBase = 0x0001'0000ULL;
+
+  constexpr uint64_t kPteV = 1ULL << 0;
+  constexpr uint64_t kPteR = 1ULL << 1;
+  constexpr uint64_t kPteW = 1ULL << 2;
+  constexpr uint64_t kPteA = 1ULL << 6;
+  constexpr uint64_t kPteD = 1ULL << 7;
+  constexpr uint64_t kPteNapot = 1ULL << 63;
+  constexpr uint64_t kRwAd = kPteV | kPteR | kPteW | kPteA | kPteD;
+
+  auto write_u64 = [&](Addr paddr, uint64_t v) { ASSERT_TRUE(bus.WritePhys(paddr, 8U, v)); };
+
+  // Wire Sv39 L2 -> L1 -> L0 for `kVaBase` (`vpn2 = 0`, `vpn1 = 0`, `vpn0 = 16..31`).
+  write_u64(kL2Pt + (0ULL * 8ULL), ((kL1Pt >> 12) << 10) | kPteV);
+  write_u64(kL1Pt + (0ULL * 8ULL), ((kL0Pt >> 12) << 10) | kPteV);
+  const uint64_t napot_pte = (((kOldPhysBase >> 12) | 0x8ULL) << 10) | kRwAd | kPteNapot;
+  for (uint64_t pg = 0ULL; pg < 16ULL; ++pg) {
+    const uint64_t vpn0 = ((kVaBase + pg * prism::kPageSize) >> 12) & 0x1FFULL;
+    write_u64(kL0Pt + (vpn0 * 8ULL), napot_pte);
+  }
+
+  constexpr uint64_t kOldValue = 0x1122'3344'5566'7788ULL;
+  constexpr uint64_t kNewValue0 = 0x99AA'BBCC'DDEE'FF00ULL;
+  constexpr uint64_t kNewValue1 = 0xCAFE'BABE'DEAD'BEEFULL;
+  write_u64(kOldPhysBase, kOldValue);
+  write_u64(kNewPhysBase, kNewValue0);
+  write_u64(kNewPhysBase + prism::kPageSize, kNewValue1);
+
+  // 1. Cold boot, then switch to S-mode Sv39 and populate a 64 KiB `Svnapot` SoftTLB entry.
+  const prism::HartBootParams boot_params{
+      .entry_pc = kDramBase + 0x4000ULL,
+      .dtb_addr = kDramBase + 0x8000ULL,
+      .fw_dynamic_info_addr = kDramBase + 0x9000ULL,
+  };
+  hart.ResetToBoot(boot_params, /*is_warm_reboot=*/false);
+  EXPECT_EQ(hart.tlb.ActiveBank(), prism::TlbBank::MACHINE);
+
+  const uint64_t sv39_satp =
+      (prism::csr::kSatpModeSv39 << prism::csr::kSatpModeShift) | (kL2Pt >> 12);
+  hart.cpu.priv = PrivMode::SUPERVISOR;
+  ASSERT_TRUE(hart.csrs.WriteWithChanges(prism::csr::kSatp, hart.cpu, sv39_satp).ok);
+
+  uint64_t loaded = 0ULL;
+  ASSERT_TRUE(hart.mmu.Load(hart.cpu, hart.csrs, kVaBase, 8U, loaded));
+  EXPECT_EQ(loaded, kOldValue);
+  EXPECT_EQ(hart.tlb.ActiveBank(), prism::TlbBank::SUPERVISOR);
+  EXPECT_EQ(hart.tlb.EntryFor(prism::TlbBank::SUPERVISOR, kVaBase).read_tag, kVaBase);
+
+  // Dirty preserved counters/pointers and volatile runtime state before warm reboot.
+  int jump_cache_sentinel = 0;
+  hart.cpu.tlb_hits = 42ULL;
+  hart.cpu.indirect_cache_hits = 77ULL;
+  hart.cpu.jump_cache_ptr = &jump_cache_sentinel;
+  hart.cpu.trap_pending = true;
+  hart.cpu.debug_exit_pending = true;
+  hart.env.wfi_requested = true;
+  hart.env.suppress_gdb_watchpoints_once = true;
+  hart.env.gdb_watch_info = prism::WatchpointHit{prism::WatchpointType::WRITE, kVaBase};
+  hart.last_instret = 1234ULL;
+  hart.tick_remainder = 9ULL;
+  {
+    std::lock_guard<std::mutex> lock(hart.smc_mu);
+    hart.pending_smc_pages.push_back(kOldPhysBase);
+    hart.has_pending_smc.store(true, std::memory_order_release);
+  }
+
+  // 2. Warm reboot must flush all 4 SoftTLB banks, clear `Mmu::bank_ctx_` and
+  //    `has_napot_tlb_entry_`, drain SMC queues, preserve JIT counters/pointers,
+  //    and restore M-mode boot ABI registers.
+  hart.ResetToBoot(boot_params, /*is_warm_reboot=*/true);
+
+  EXPECT_EQ(hart.cpu.pc, boot_params.entry_pc);
+  EXPECT_EQ(hart.cpu.priv, PrivMode::MACHINE);
+  EXPECT_EQ(hart.cpu.mhartid, kHartId);
+  EXPECT_EQ(hart.cpu.gpr[10], kHartId);
+  EXPECT_EQ(hart.cpu.gpr[11], boot_params.dtb_addr);
+  EXPECT_EQ(hart.cpu.gpr[12], boot_params.fw_dynamic_info_addr);
+  EXPECT_EQ(hart.cpu.tlb_ptr, hart.tlb.Data());
+  EXPECT_EQ(hart.cpu.machine_ptr, &hart.env);
+  EXPECT_EQ(hart.cpu.tlb_hits, 42ULL);
+  EXPECT_EQ(hart.cpu.indirect_cache_hits, 77ULL);
+  EXPECT_EQ(hart.cpu.jump_cache_ptr, &jump_cache_sentinel);
+  EXPECT_FALSE(hart.cpu.trap_pending);
+  EXPECT_FALSE(hart.cpu.debug_exit_pending);
+  EXPECT_FALSE(hart.env.wfi_requested);
+  EXPECT_FALSE(hart.env.suppress_gdb_watchpoints_once);
+  EXPECT_EQ(hart.env.gdb_watch_info.addr, 0ULL);
+  EXPECT_EQ(hart.last_instret, 0ULL);
+  EXPECT_EQ(hart.tick_remainder, 0ULL);
+  EXPECT_FALSE(hart.has_pending_smc.load(std::memory_order_acquire));
+  EXPECT_TRUE(hart.pending_smc_pages.empty());
+  EXPECT_EQ(hart.csrs.Satp(), 0ULL);
+  EXPECT_EQ(hart.tlb.ActiveBank(), prism::TlbBank::MACHINE);
+  EXPECT_EQ(hart.tlb.EntryFor(prism::TlbBank::SUPERVISOR, kVaBase).read_tag, prism::kInvalidTlbTag);
+
+  // 3. Re-enable Sv39 with the SAME `satp` after remapping `kVaBase` and
+  //    `kVaBase + 4 KiB` as plain 4 KiB pages: no stale TLB hit occurs, and
+  //    `FlushTlbVaddr(kVaBase)` flushes only the single 4 KiB slot (proving
+  //    `has_napot_tlb_entry_` was cleared by `mmu.FlushAllTlb()`).
+  const uint64_t vpn0_page0 = (kVaBase >> 12) & 0x1FFULL;
+  const uint64_t vpn0_page1 = ((kVaBase + prism::kPageSize) >> 12) & 0x1FFULL;
+  write_u64(kL0Pt + (vpn0_page0 * 8ULL), ((kNewPhysBase >> 12) << 10) | kRwAd);
+  write_u64(kL0Pt + (vpn0_page1 * 8ULL), (((kNewPhysBase + prism::kPageSize) >> 12) << 10) | kRwAd);
+
+  hart.cpu.priv = PrivMode::SUPERVISOR;
+  ASSERT_TRUE(hart.csrs.WriteWithChanges(prism::csr::kSatp, hart.cpu, sv39_satp).ok);
+
+  loaded = 0ULL;
+  ASSERT_TRUE(hart.mmu.Load(hart.cpu, hart.csrs, kVaBase, 8U, loaded));
+  EXPECT_EQ(loaded, kNewValue0);
+  ASSERT_TRUE(hart.mmu.Load(hart.cpu, hart.csrs, kVaBase + prism::kPageSize, 8U, loaded));
+  EXPECT_EQ(loaded, kNewValue1);
+  EXPECT_EQ(hart.tlb.EntryFor(prism::TlbBank::SUPERVISOR, kVaBase).read_tag, kVaBase);
+  EXPECT_EQ(hart.tlb.EntryFor(prism::TlbBank::SUPERVISOR, kVaBase + prism::kPageSize).read_tag,
+            kVaBase + prism::kPageSize);
+
+  hart.mmu.FlushTlbVaddr(kVaBase);
+  EXPECT_EQ(hart.tlb.EntryFor(prism::TlbBank::SUPERVISOR, kVaBase).read_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(hart.tlb.EntryFor(prism::TlbBank::SUPERVISOR, kVaBase + prism::kPageSize).read_tag,
+            kVaBase + prism::kPageSize);
 }
 
 }  // namespace

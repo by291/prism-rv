@@ -60,61 +60,75 @@ class Uart16550;
 class UserNetBackend;
 class VirtBoard;
 
-// Configuration parameters controlling `Machine` instantiation and execution.
+// Configuration parameters controlling `Machine` instantiation and execution,
+// grouped into four semantic sub-structs (`boot`, `platform`, `debug`,
+// `runtime`).
 struct MachineConfig {
-  std::string bios_path;    // Optional M-mode firmware (`opensbi-...-fw_dynamic.bin` / `fw_jump`).
-  std::string kernel_path;  // RV64 ELF64 executable or raw Linux `Image` (with `--bios`).
-  std::string initrd_path;  // Optional Linux `initramfs` (`cpio` / `cpio.gz`, requires `--bios`).
-  std::string
-      cmdline;  // Optional Linux `/chosen/bootargs` (defaults to `console=ttyS0 earlycon=sbi`).
-  std::string dtb_dump_path;  // Optional path to write the generated DTB for inspection.
-  std::string disk_path;
-  std::string isa_str = "rv64gc_zba_zbb_zbc_zbs_zicond_zicboz_zicbom_zicntr_sstc_svnapot_svpbmt";
-  size_t ram_mb = 128;
-  uint32_t num_harts = 1U;  // Number of guest RISC-V harts (`1..kMaxHarts`, default `1`).
-
   enum class ExecMode {
     JIT,
     IR_INTERP,
-  } exec_mode = ExecMode::JIT;
+  };
 
   enum class ConsoleMode {
     AUTO,    // Mount VirtIO-console; route stdin to UART until guest activates hvc0.
     UART,    // Omit VirtIO-console; keep 100% of stdin/stdout on NS16550A UART.
     VIRTIO,  // Mount VirtIO-console; route all host stdin unconditionally to hvc0.
-  } console_mode = ConsoleMode::AUTO;
+  };
 
   enum class NetMode {
     NONE,  // Omit VirtIO-net (zero extra sockets/timers for bare-metal / xv6 / riscv-tests).
     USER,  // Mount VirtIO-net (Slot 3) backed by rootless `libslirp` user-mode NAT & `hostfwd`.
-  } net_mode = NetMode::NONE;
+  };
 
-  std::vector<HostFwdRule> hostfwd_rules;
-  std::vector<ShareConfig> shares;  // Up to 4 VirtIO-fs shares (`--share`, Slots 4..7).
+  // Boot images, guest command line, DTB dump path, and backing disk image.
+  struct BootConfig {
+    std::string bios_path;  // Optional M-mode firmware (`opensbi-...-fw_dynamic.bin` / `fw_jump`).
+    std::string kernel_path;  // RV64 ELF64 executable or raw Linux `Image` (with `--bios`).
+    std::string initrd_path;  // Optional Linux `initramfs` (`cpio` / `cpio.gz`, requires `--bios`).
+    std::string
+        cmdline;  // Optional Linux `/chosen/bootargs` (default: `console=ttyS0 earlycon=sbi`).
+    std::string dtb_dump_path;  // Optional path to write the generated DTB for inspection.
+    std::string disk_path;      // Optional raw disk image backing VirtIO-blk.
+  } boot;
 
-  bool enable_virtio_rng = true;
-  bool no_reboot = false;  // Treat `SifiveTest` reset (`0x7777`) as clean poweroff (`exit 0`).
-  bool dump_ir = false;
-  bool dump_asm = false;
-  bool print_stats = false;
-  bool enable_inline_stats = false;  // Emit inline SoftTLB/JumpCache hit counters in JIT code.
-  bool enable_htif = false;
-  uint64_t max_insns = 0;
-  std::string trace_channels;
+  // Virtual hardware topology, ISA profile, execution engine, and host I/O backends.
+  struct PlatformConfig {
+    std::string isa_str = "rv64gc_zba_zbb_zbc_zbs_zicond_zicboz_zicbom_zicntr_sstc_svnapot_svpbmt";
+    size_t ram_mb = 128;
+    uint32_t num_harts = 1U;  // Number of guest RISC-V harts (`1..kMaxHarts`, default `1`).
+    ExecMode exec_mode = ExecMode::JIT;
+    ConsoleMode console_mode = ConsoleMode::AUTO;
+    NetMode net_mode = NetMode::NONE;
+    std::vector<HostFwdRule> hostfwd_rules;
+    std::vector<ShareConfig> shares;  // Up to 4 VirtIO-fs shares (`--share`, Slots 4..7).
+    bool enable_virtio_rng = true;
+    bool no_reboot = false;  // Treat `SifiveTest` reset (`0x7777`) as clean poweroff (`exit 0`).
+  } platform;
 
-  // Optional GDB Remote Serial Protocol (RSP) TCP server configuration:
-  // non-empty `gdb_listen` (`<port>` or `<host>:<port>`) enables the stub, and
-  // `gdb_wait` pauses all harts at the entry PC until a debugger attaches.
-  // Supported across both single-hart and multi-hart (`--smp 1..kMaxHarts`).
-  std::string gdb_listen;
-  bool gdb_wait = true;
+  // GDB Remote Serial Protocol (RSP) stub, IR/ASM dumps, stats, and tracing channels.
+  struct DebugConfig {
+    // Non-empty `gdb_listen` (`<port>` or `<host>:<port>`) enables the all-stop
+    // multi-hart GDB stub; `gdb_wait` pauses all harts at the entry PC until a
+    // debugger attaches.
+    std::string gdb_listen;
+    bool gdb_wait = true;
+    bool dump_ir = false;
+    bool dump_asm = false;
+    bool print_stats = false;
+    bool enable_inline_stats = false;  // Emit inline SoftTLB/JumpCache hit counters in JIT code.
+    std::string trace_channels;
+  } debug;
 
-  // Optional runtime knobs used by tests and custom embeddings (safe defaults
-  // match production CLI behavior).
-  bool enable_stdin = true;
-  uint64_t insns_per_tick = 1;
-  size_t shared_code_cache_bytes = 0;  // 0 selects `SharedTbStore::kDefaultCapacityBytes` (64 MiB).
-  std::function<void(uint8_t)> uart_tx_callback;
+  // Runtime execution controls and embedding/test hooks (defaults match CLI behavior).
+  struct RuntimeConfig {
+    bool enable_htif = false;
+    uint64_t max_insns = 0;
+    bool enable_stdin = true;
+    uint64_t insns_per_tick = 1;
+    size_t shared_code_cache_bytes =
+        0;  // 0 selects `SharedTbStore::kDefaultCapacityBytes` (64 MiB).
+    std::function<void(uint8_t)> uart_tx_callback;
+  } runtime;
 };
 
 // Full-system RV64 machine owning 1..kMaxHarts harts, `VirtBoard`, and runtime orchestration.

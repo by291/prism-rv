@@ -564,20 +564,20 @@ TEST(FdtBootTest, MachineFirmwareBootHandsOffA0A1A2AndExecutesKernel) {
   // 1. `--initrd` or `--dtb-dump` without `--bios` must fail cleanly with `INVALID_ARGUMENT`.
   {
     prism::MachineConfig bad_cfg{};
-    bad_cfg.kernel_path = kernel_path.string();
-    bad_cfg.initrd_path = initrd_path.string();
-    bad_cfg.ram_mb = 16;
-    bad_cfg.enable_stdin = false;
+    bad_cfg.boot.kernel_path = kernel_path.string();
+    bad_cfg.boot.initrd_path = initrd_path.string();
+    bad_cfg.platform.ram_mb = 16;
+    bad_cfg.runtime.enable_stdin = false;
     auto bad_res = prism::Machine::Create(bad_cfg);
     ASSERT_FALSE(bad_res.IsOk());
     EXPECT_EQ(bad_res.GetStatus().Code(), ErrorCode::INVALID_ARGUMENT);
   }
   {
     prism::MachineConfig bad_cfg{};
-    bad_cfg.kernel_path = kernel_path.string();
-    bad_cfg.dtb_dump_path = (tmp_dir / ("prism_unused_dtb_" + suffix + ".dtb")).string();
-    bad_cfg.ram_mb = 16;
-    bad_cfg.enable_stdin = false;
+    bad_cfg.boot.kernel_path = kernel_path.string();
+    bad_cfg.boot.dtb_dump_path = (tmp_dir / ("prism_unused_dtb_" + suffix + ".dtb")).string();
+    bad_cfg.platform.ram_mb = 16;
+    bad_cfg.runtime.enable_stdin = false;
     auto bad_res = prism::Machine::Create(bad_cfg);
     ASSERT_FALSE(bad_res.IsOk());
     EXPECT_EQ(bad_res.GetStatus().Code(), ErrorCode::INVALID_ARGUMENT);
@@ -587,15 +587,15 @@ TEST(FdtBootTest, MachineFirmwareBootHandsOffA0A1A2AndExecutesKernel) {
   //    and hands off cleanly to the mock kernel.
   {
     prism::MachineConfig cfg{};
-    cfg.bios_path = bios_path.string();
-    cfg.kernel_path = kernel_path.string();
-    cfg.initrd_path = initrd_path.string();
-    cfg.cmdline = "console=ttyS0";
-    cfg.ram_mb = 16;
-    cfg.num_harts = 2U;
-    cfg.exec_mode = prism::HostHasJitBackend() ? prism::MachineConfig::ExecMode::JIT
-                                               : prism::MachineConfig::ExecMode::IR_INTERP;
-    cfg.enable_stdin = false;
+    cfg.boot.bios_path = bios_path.string();
+    cfg.boot.kernel_path = kernel_path.string();
+    cfg.boot.initrd_path = initrd_path.string();
+    cfg.boot.cmdline = "console=ttyS0";
+    cfg.platform.ram_mb = 16;
+    cfg.platform.num_harts = 2U;
+    cfg.platform.exec_mode = prism::HostHasJitBackend() ? prism::MachineConfig::ExecMode::JIT
+                                                        : prism::MachineConfig::ExecMode::IR_INTERP;
+    cfg.runtime.enable_stdin = false;
 
     auto mach_res = prism::Machine::Create(cfg);
     ASSERT_TRUE(mach_res.IsOk()) << mach_res.GetStatus().Message();
