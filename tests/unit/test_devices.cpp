@@ -3044,6 +3044,7 @@ TEST(VirtioAsyncDispatcherTest, CapacityWatcherRedrainAndStaleResetGenDrop) {
               std::future_status::ready);
 
     // Issue guest `Status = 0` reset while chain 0 is in-flight and chain 1 is queued.
+    const uint64_t gen_before_reset = backend->Dispatcher().ResetGen();
     const uint32_t drained_before_reset = backend->on_drained_calls.load(std::memory_order_acquire);
     std::promise<void> reset_done;
     auto reset_done_fut = reset_done.get_future();
@@ -3052,7 +3053,8 @@ TEST(VirtioAsyncDispatcherTest, CapacityWatcherRedrainAndStaleResetGenDrop) {
       reset_done.set_value();
     });
 
-    ASSERT_TRUE(prism::test::WaitUntil([&]() { return backend->Dispatcher().ResetGen() >= 1ULL; }));
+    ASSERT_TRUE(prism::test::WaitUntil(
+        [&]() { return backend->Dispatcher().ResetGen() > gen_before_reset; }));
 
     // Unblock chain 0; both chain 0's `CompleteOnTransport` and queued chain 1 must drop cleanly.
     allow_chain0_finish.set_value();
