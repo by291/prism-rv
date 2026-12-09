@@ -152,8 +152,8 @@ TEST(MmuTlbTest, SoftTlbLayoutAndTagInvalidation) {
   const uintptr_t reconstructed = static_cast<uintptr_t>(high_vaddr) + entry.host_addend;
   EXPECT_EQ(reinterpret_cast<uint8_t*>(reconstructed), page_ptr + 0x234);
 
-  // `invalidate_write_tag` clears only `write_tag` while preserving `read_tag`/`exec_tag`.
-  tlb.InvalidateWriteTag(high_vaddr);
+  // `ClearWriteTagAtomic` clears only `write_tag` while preserving `read_tag`/`exec_tag`.
+  tlb.ClearWriteTagAtomic(high_vaddr);
   EXPECT_EQ(entry.read_tag, high_page);
   EXPECT_EQ(entry.write_tag, prism::kInvalidTlbTag);
   EXPECT_EQ(entry.exec_tag, high_page);
@@ -253,8 +253,9 @@ TEST(MmuTlbTest, Sv39FourKibMegapageAndGigapageWithHardwareAdBits) {
   const auto giga_res = mmu.Translate(cpu, csrs, va_giga, AccessType::FETCH);
   ASSERT_TRUE(giga_res.ok);
   EXPECT_EQ(giga_res.paddr, kDramBase + 0x6040ULL);
-  ASSERT_TRUE(mmu.Fetch(cpu, csrs, va_giga, 4, loaded));
-  EXPECT_EQ(loaded, 0x4B5A'6978ULL);
+  const auto giga_fetch = mmu.FetchNoTrap(cpu, csrs, va_giga, 4);
+  ASSERT_TRUE(giga_fetch.ok);
+  EXPECT_EQ(giga_fetch.value, 0x4B5A'6978ULL);
 
   // Misaligned 1 GiB gigapage (`ppn[1:0] != 0`) must raise LoadPageFault.
   WriteU64Dram(bus, l2_pt + 2 * 8, MakePte(kDramBase + (1ULL << 21), kPteV | kPteR));
@@ -272,10 +273,11 @@ TEST(MmuTlbTest, Sv39FourKibMegapageAndGigapageWithHardwareAdBits) {
   EXPECT_EQ(cpu.pending_trap.tval, non_canon_pos);
 
   cpu.trap_pending = false;
-  EXPECT_FALSE(mmu.Fetch(cpu, csrs, non_canon_neg, 4, loaded));
-  EXPECT_TRUE(cpu.trap_pending);
-  EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::INSTRUCTION_PAGE_FAULT));
-  EXPECT_EQ(cpu.pending_trap.tval, non_canon_neg);
+  const auto bad_fetch = mmu.FetchNoTrap(cpu, csrs, non_canon_neg, 4);
+  EXPECT_FALSE(bad_fetch.ok);
+  EXPECT_FALSE(cpu.trap_pending);
+  EXPECT_EQ(bad_fetch.fault.code, static_cast<uint64_t>(ExceptionCode::INSTRUCTION_PAGE_FAULT));
+  EXPECT_EQ(bad_fetch.fault.tval, non_canon_neg);
 
   // 5. Reserved PTE encodings (`R=0, W=1` and reserved bits [63:54] non-zero) must page-fault.
   WriteU64Dram(bus, l0_pt + 10 * 8, MakePte(data_paddr, kPteV | kPteW));
@@ -332,8 +334,9 @@ TEST(MmuTlbTest, Sv39PermissionsSumMxrAndMprv) {
   ASSERT_TRUE(mmu.Load(cpu, csrs, va_u, 8, val));
   EXPECT_EQ(val, 0xAAAA'BBBB'CCCC'DDDDULL);
 
-  EXPECT_FALSE(mmu.Fetch(cpu, csrs, va_u, 4, val));
-  EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::INSTRUCTION_PAGE_FAULT));
+  const auto sum_fetch = mmu.FetchNoTrap(cpu, csrs, va_u, 4);
+  EXPECT_FALSE(sum_fetch.ok);
+  EXPECT_EQ(sum_fetch.fault.code, static_cast<uint64_t>(ExceptionCode::INSTRUCTION_PAGE_FAULT));
 
   // Disabling `SUM` again must re-deny S-mode access (no stale SoftTLB hit!).
   ASSERT_TRUE(csrs.Write(prism::csr::kSstatus, cpu, 0ULL, ctx_changed));
@@ -342,8 +345,9 @@ TEST(MmuTlbTest, Sv39PermissionsSumMxrAndMprv) {
 
   // X-only page: fetch works, load fails unless `sstatus.MXR == 1`, store always fails.
   cpu.trap_pending = false;
-  ASSERT_TRUE(mmu.Fetch(cpu, csrs, va_x, 4, val));
-  EXPECT_EQ(val, 0x0000'0013ULL);
+  const auto x_fetch = mmu.FetchNoTrap(cpu, csrs, va_x, 4);
+  ASSERT_TRUE(x_fetch.ok);
+  EXPECT_EQ(x_fetch.value, 0x0000'0013ULL);
   EXPECT_FALSE(mmu.Load(cpu, csrs, va_x, 8, val));
   EXPECT_EQ(cpu.pending_trap.code, static_cast<uint64_t>(ExceptionCode::LOAD_PAGE_FAULT));
 
@@ -384,8 +388,9 @@ TEST(MmuTlbTest, Sv39PermissionsSumMxrAndMprv) {
 
   // Bare fetch at `kDramBase + 0x8000` still succeeds physically in M-mode despite `MPRV == 1`.
   cpu.trap_pending = false;
-  ASSERT_TRUE(mmu.Fetch(cpu, csrs, s_paddr, 4, val));
-  EXPECT_EQ(val, 0x7777'8888ULL);
+  const auto bare_fetch = mmu.FetchNoTrap(cpu, csrs, s_paddr, 4);
+  ASSERT_TRUE(bare_fetch.ok);
+  EXPECT_EQ(bare_fetch.value, 0x7777'8888ULL);
 }
 
 TEST(MmuTlbTest, MmioRoutesToDeviceWithoutInstallingSoftTlbTag) {
@@ -526,9 +531,9 @@ TEST(MmuTlbTest, CrossPageUnalignedLoadStoreAndSecondPageFaultTval) {
   // Cross-page 4-byte fetch at 0x1ffe splits 2 bytes + 2 bytes across discontiguous pages.
   ASSERT_TRUE(bus.WritePhys(phys_page1 + 0xFFEULL, 2, 0xABCDULL));
   ASSERT_TRUE(bus.WritePhys(phys_page2 + 0x000ULL, 2, 0x1234ULL));
-  uint64_t fetched = 0;
-  ASSERT_TRUE(mmu.Fetch(cpu, csrs, 0x1FFEULL, 4, fetched));
-  EXPECT_EQ(fetched, 0x1234'ABCDULL);
+  const auto cross_fetch = mmu.FetchNoTrap(cpu, csrs, 0x1FFEULL, 4);
+  ASSERT_TRUE(cross_fetch.ok);
+  EXPECT_EQ(cross_fetch.value, 0x1234'ABCDULL);
 
   // Snapshot page 1 bytes before unmapping page 2 to verify precise-trap non-mutation on store
   // fault.
@@ -1319,9 +1324,9 @@ TEST(MmuTlbTest, Sv48AndSv57MultiLevelWalkSuperpagesCanonicalAndMprv) {
   uint64_t mprv_data = 0;
   ASSERT_TRUE(mmu.Load(cpu, csrs, va_sv48, 8, mprv_data));
   EXPECT_EQ(mprv_data, 0xCAFE'BABE'1234'5678ULL);
-  uint64_t mprv_insn = 0;
-  ASSERT_TRUE(mmu.Fetch(cpu, csrs, bare_code_pa, 4, mprv_insn));
-  EXPECT_EQ(mprv_insn, 0x0000'0013ULL);
+  const auto mprv_insn = mmu.FetchNoTrap(cpu, csrs, bare_code_pa, 4);
+  ASSERT_TRUE(mprv_insn.ok);
+  EXPECT_EQ(mprv_insn.value, 0x0000'0013ULL);
 
   // 2. Sv57 (5-level walk): negative canonical VA (bits [63:57] == 0x7F, bit 56 == 1).
   ASSERT_TRUE(csrs.Write(prism::csr::kMstatus, cpu, 0ULL, ctx_changed));
@@ -1420,7 +1425,7 @@ TEST(MmuTlbTest, CboZeroAndCheckCboMPermissionsSmcAndMmioFaults) {
 
   // Code page SMC: `CboZero` fires `on_code_page_write` and leaves `write_tag` invalid.
   bus.MarkCodePage(rw_pa);
-  tlb.InvalidateWriteTag(va_rw);
+  tlb.ClearWriteTagAtomic(va_rw);
   smc_pages.clear();
   ASSERT_TRUE(mmu.CboZero(cpu, csrs, va_rw + 0x08ULL, &zeroed_pa));
   ASSERT_EQ(smc_pages.size(), 1U);

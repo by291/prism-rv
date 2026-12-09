@@ -948,6 +948,26 @@ TEST(MachineElfTest, RejectsInvalidMachineConfigWithoutExceptions) {
     }
   }
   {
+    // Unknown or empty `--trace` channel tokens must be rejected at machine
+    // creation instead of being silently ignored.
+    for (const char* bad_trace : {"foo", "tb,", ",irq", "tb,,trap", "tb,bogus"}) {
+      MachineConfig cfg;
+      cfg.boot.kernel_path = "/nonexistent/kernel.elf";
+      cfg.debug.trace_channels = bad_trace;
+      const auto res = Machine::Create(cfg);
+      EXPECT_FALSE(res.IsOk()) << "Expected rejection for invalid --trace: " << bad_trace;
+      EXPECT_EQ(res.GetStatus().Code(), prism::ErrorCode::INVALID_ARGUMENT);
+    }
+
+    // Valid `--trace` channels pass validation and proceed to kernel loading.
+    MachineConfig cfg;
+    cfg.boot.kernel_path = "/nonexistent/kernel.elf";
+    cfg.debug.trace_channels = "tb,trap,irq";
+    const auto res = Machine::Create(cfg);
+    EXPECT_FALSE(res.IsOk());
+    EXPECT_EQ(res.GetStatus().Code(), prism::ErrorCode::IO_ERROR);
+  }
+  {
     MachineConfig cfg;
     cfg.boot.kernel_path = "/nonexistent/kernel.elf";
     const auto res = Machine::Create(cfg);

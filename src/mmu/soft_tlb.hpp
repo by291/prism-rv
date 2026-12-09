@@ -102,10 +102,6 @@ class SoftTlb {
   // `vaddr` across the Sv39 banks (and the `MACHINE` bank if currently active).
   void FlushVaddr(uint64_t vaddr) noexcept;
 
-  // Clears `write_tag` for the 4 KiB virtual page containing `vaddr` across all
-  // 4 banks while preserving `read_tag` and `exec_tag`.
-  void InvalidateWriteTag(uint64_t vaddr) noexcept;
-
   // Unconditionally stores `kInvalidTlbTag` into the `write_tag` slot indexed
   // by `vaddr` across all 4 banks using `std::atomic_ref<uint64_t>` (`release`),
   // preserving `read_tag`, `exec_tag`, and `host_addend`.

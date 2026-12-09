@@ -11,8 +11,8 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
-#include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 
@@ -123,7 +123,9 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
 
   std::unique_ptr<Machine> machine(new Machine(cfg, isa_res.Value()));
   machine->logger_->set_pattern("%v");
-  machine->ConfigureTracing();
+  if (const Status trace_st = machine->ConfigureTracing(); !trace_st.IsOk()) {
+    return trace_st;
+  }
 
   // 2. Optionally initialize user-mode networking (`libslirp` NAT + eager `hostfwd` bind).
   if (cfg.platform.net_mode == MachineConfig::NetMode::USER) {
@@ -373,14 +375,18 @@ AddressSpace& Machine::Bus() noexcept {
   return board_->Bus();
 }
 
-void Machine::ConfigureTracing() {
-  if (cfg_.debug.trace_channels.empty()) {
-    return;
+Status Machine::ConfigureTracing() {
+  const std::string_view spec(cfg_.debug.trace_channels);
+  if (spec.empty()) {
+    return Status::Ok();
   }
 
-  std::stringstream ss(cfg_.debug.trace_channels);
-  std::string token;
-  while (std::getline(ss, token, ',')) {
+  size_t pos = 0U;
+  while (true) {
+    const size_t comma = spec.find(',', pos);
+    const std::string_view token =
+        (comma == std::string_view::npos) ? spec.substr(pos) : spec.substr(pos, comma - pos);
+
     if (token == "all") {
       trace_tb_ = true;
       trace_trap_ = true;
@@ -391,8 +397,20 @@ void Machine::ConfigureTracing() {
       trace_trap_ = true;
     } else if (token == "irq") {
       trace_irq_ = true;
+    } else {
+      return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
+                            "Machine: invalid --trace channel '{}' (valid channels: tb, trap, "
+                            "irq, all)",
+                            token);
     }
+
+    if (comma == std::string_view::npos) {
+      break;
+    }
+    pos = comma + 1U;
   }
+
+  return Status::Ok();
 }
 
 void Machine::AdvanceClintFromRetired(HartContext& hart, uint64_t max_expected_delta) {

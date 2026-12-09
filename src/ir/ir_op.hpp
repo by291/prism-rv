@@ -227,12 +227,6 @@ constexpr bool IrOpIsMemSlow(IrOp op) noexcept {
   return (GetIrOpDesc(op).flags & ir_op_flag::kMemSlow) != 0U;
 }
 
-// True for ops that MUST define a non-`kInvalidTemp` destination temporary.
-// (`CALL_HELPER` optionally defines `dst` when `dst != kInvalidTemp`.)
-constexpr bool IrOpRequiresDst(IrOp op) noexcept {
-  return GetIrOpDesc(op).dst_kind == IrOpDstKind::REQUIRED;
-}
-
 // True for ops that can raise a synchronous trap or invoke C++ runtime code.
 constexpr bool IrOpCanTrap(IrOp op) noexcept {
   return (GetIrOpDesc(op).flags & ir_op_flag::kCanTrap) != 0U;

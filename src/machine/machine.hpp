@@ -168,7 +168,7 @@ class Machine {
  private:
   Machine(const MachineConfig& cfg, const IsaConfig& isa);
 
-  void ConfigureTracing();
+  Status ConfigureTracing();
   Status PerformWarmReboot();
   Status RunHartLoop(HartContext& hart, bool is_primary);
   bool SyncAfterSlice(HartContext& hart, uint64_t max_expected_delta, int& exit_code);

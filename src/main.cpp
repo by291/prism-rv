@@ -71,7 +71,8 @@ int main(int argc, char** argv) {
   app.add_flag("--htif", cfg.runtime.enable_htif,
                "Enable HTIF tohost exit handling for riscv-tests");
   app.add_flag("--dump-ir", cfg.debug.dump_ir, "Dump translated flat IR blocks to stderr");
-  app.add_flag("--dump-asm", cfg.debug.dump_asm, "Dump compiled ARM64 machine code to stderr");
+  app.add_flag("--dump-asm", cfg.debug.dump_asm,
+               "Dump compiled host machine code (ARM64/x86_64) to stderr");
   app.add_option("--trace", cfg.debug.trace_channels,
                  "Comma-separated trace channels (tb,trap,irq,all)");
   app.add_flag("--stats", cfg.debug.print_stats, "Print execution statistics summary to stderr");

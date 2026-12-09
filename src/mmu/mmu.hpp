@@ -85,14 +85,12 @@ class Mmu {
   TranslateResult Translate(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr,
                             AccessType type, size_t access_len = 1U) const;
 
-  // Performs a `size`-byte (`1`, `2`, `4`, or `8`) guest load, store, or
-  // instruction fetch, splitting across 4 KiB page boundaries when unaligned.
-  // On failure, sets `cpu.trap_pending = true` and `cpu.pending_trap` and
-  // returns `false`.
+  // Performs a `size`-byte (`1`, `2`, `4`, or `8`) guest load or store,
+  // splitting across 4 KiB page boundaries when unaligned. On failure, sets
+  // `cpu.trap_pending = true` and `cpu.pending_trap` and returns `false`.
   bool Load(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size, uint64_t& out);
   bool Store(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size, uint64_t val,
              StorePhysInfo* phys_out = nullptr);
-  bool Fetch(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size, uint64_t& out);
 
   // Zeroes the 64-byte cache block containing `vaddr` (`Zicboz` `cbo.zero`).
   // Enforces store permission (updating PTE `A`/`D`), rejects non-DRAM MMIO

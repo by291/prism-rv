@@ -923,8 +923,7 @@ TEST(TranslatorTbTest, SstatusSieToggleAndSamePrivSretPreserveTlbAndVaddrCache) 
 
   // 4. Same-privilege `sret` (S -> S): preserves SoftTLB & vaddr cache, zeroes exec_budget.
   // Sync MMU's cached TLB context for `SUM == 1` before installing the probe entry.
-  uint64_t ignored_fetch = 0;
-  ASSERT_TRUE(h.mmu.Fetch(h.cpu, h.csrs, h.cpu.pc, 4, ignored_fetch));
+  ASSERT_TRUE(h.mmu.FetchNoTrap(h.cpu, h.csrs, h.cpu.pc, 4).ok);
   h.tlb.InstallRead(kDataPage, dummy_page);
   const int flushes_before_sret = h.vaddr_cache_flushes;
   h.cpu.exec_budget = 100;

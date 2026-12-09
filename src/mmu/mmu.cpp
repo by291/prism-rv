@@ -396,10 +396,6 @@ bool Mmu::Load(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size,
   return ReadMem(cpu, csrs, vaddr, size, AccessType::LOAD, out);
 }
 
-bool Mmu::Fetch(CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size, uint64_t& out) {
-  return ReadMem(cpu, csrs, vaddr, size, AccessType::FETCH, out);
-}
-
 FetchResult Mmu::FetchNoTrap(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr,
                              uint8_t size) {
   FetchResult res{};

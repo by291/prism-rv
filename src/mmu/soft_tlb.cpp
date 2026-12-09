@@ -73,23 +73,6 @@ void SoftTlb::FlushVaddr(uint64_t vaddr) noexcept {
   }
 }
 
-void SoftTlb::InvalidateWriteTag(uint64_t vaddr) noexcept {
-  const uint64_t page_vaddr = vaddr & ~kPageMask;
-  const size_t slot_idx = IndexFor(vaddr);
-
-  for (size_t b = 0U; b < kNumBanks; ++b) {
-    if (!dirty_[b]) {
-      continue;
-    }
-
-    SoftTlbEntry& entry = banks_[b][slot_idx];
-    std::atomic_ref<uint64_t> write_tag_atom(entry.write_tag);
-    if (write_tag_atom.load(std::memory_order_relaxed) == page_vaddr) {
-      write_tag_atom.store(kInvalidTlbTag, std::memory_order_release);
-    }
-  }
-}
-
 void SoftTlb::ClearWriteTagAtomic(uint64_t vaddr) noexcept {
   const size_t slot_idx = IndexFor(vaddr);
 
