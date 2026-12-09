@@ -97,13 +97,13 @@ Detailed architectural and subsystem design references live under `docs/`:
 
 | Document | Scope |
 |---|---|
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 6-layer include DAG & header hygiene, `Machine`/`VirtBoard`/`HartContext` lifecycle, warm reboot & teardown order, `libuv` `IoEventLoop` & `HostConsole`, `libfdt` & OpenSBI boot ABI, build/CI matrix |
-| [docs/ISA_AND_MMU.md](docs/ISA_AND_MMU.md) | RV64 extension matrix, `rv64_isa.def` declarative decoder codegen, static `CsrBank`/`PmpUnit`/`TriggerUnit`, `Sv39`/`Sv48`/`Sv57` + `Svnapot` + `Svpbmt` + CMO, 4-bank `SoftTLB` & `AddressSpace` |
-| [docs/JIT_COMPILER.md](docs/JIT_COMPILER.md) | `ir_ops.def` flat SSA IR, 4-pass optimizer & verifier, shared folding / linear-scan `RegAlloc` / trampoline ABI, native ARM64 & SysV `x86_64` lowering, W^X `CodeCache` |
-| [docs/SMP_AND_CONCURRENCY.md](docs/SMP_AND_CONCURRENCY.md) | Unified `TbKey` & `JitExecutionEngine<StorePolicy>`, `SharedTbStore`, wait-free Dekker SMC shootdown, `SmpCoordinator` safepoint barrier, unified WFI scheduling, and global lock-ordering table |
-| [docs/DEVICES_AND_NETWORKING.md](docs/DEVICES_AND_NETWORKING.md) | QEMU `virt` memory/IRQ map, platform MMIO peripherals, `VirtioMmioDevice` v2 & `VirtqChain`, `AsyncIoPool` & `VirtioAsyncDispatcher`, `VirtioBlk`/`Rng`/`Console`, and rootless `libslirp` networking |
-| [docs/VIRTIO_FS.md](docs/VIRTIO_FS.md) | Embedded sandboxed FUSE v7.31 server (`FuseCodec`, O(1) `SandboxInodeTable`, lock-split `FuseHandleTable`), `dir_fd` + `O_NOFOLLOW` confinement, lock-free `OPENDIR`, ABI translation, and persistent Alpine rootfs |
-| [docs/DEBUGGING.md](docs/DEBUGGING.md) | Multi-hart all-stop GDB RSP stub, static-CSR-driven Target XML, breakpoints, pre-access hardware watchpoints (`Z2`–`Z4`) & `lr`/`sc` preservation, `Sdtrig` priority, and Capstone disassembly |
-| [docs/ROADMAP.md](docs/ROADMAP.md) | Completed engineering milestones & verification history |
-| [docs/QEMU_GAPS.md](docs/QEMU_GAPS.md) | Living benchmark & feature gap tracker vs. `qemu-system-riscv64` |
+| [docs/architecture.md](docs/architecture.md) | 6-layer include DAG & header hygiene, `Machine`/`VirtBoard`/`HartContext` lifecycle, warm reboot & teardown order, `libuv` `IoEventLoop` & `HostConsole`, `libfdt` & OpenSBI boot ABI, build/CI matrix |
+| [docs/isa-and-mmu.md](docs/isa-and-mmu.md) | RV64 extension matrix, `rv64_isa.def` declarative decoder codegen, static `CsrBank`/`PmpUnit`/`TriggerUnit`, `Sv39`/`Sv48`/`Sv57` + `Svnapot` + `Svpbmt` + CMO, 4-bank `SoftTLB` & `AddressSpace` |
+| [docs/jit-compiler.md](docs/jit-compiler.md) | `ir_ops.def` flat SSA IR, 4-pass optimizer & verifier, shared folding / linear-scan `RegAlloc` / trampoline ABI, native ARM64 & SysV `x86_64` lowering, W^X `CodeCache` |
+| [docs/smp-and-concurrency.md](docs/smp-and-concurrency.md) | Unified `TbKey` & `JitExecutionEngine<StorePolicy>`, `SharedTbStore`, wait-free Dekker SMC shootdown, `SmpCoordinator` safepoint barrier, unified WFI scheduling, and global lock-ordering table |
+| [docs/devices-and-networking.md](docs/devices-and-networking.md) | QEMU `virt` memory/IRQ map, platform MMIO peripherals, `VirtioMmioDevice` v2 & `VirtqChain`, `AsyncIoPool` & `VirtioAsyncDispatcher`, `VirtioBlk`/`Rng`/`Console`, and rootless `libslirp` networking |
+| [docs/virtio-fs.md](docs/virtio-fs.md) | Embedded sandboxed FUSE v7.31 server (`FuseCodec`, O(1) `SandboxInodeTable`, lock-split `FuseHandleTable`), `dir_fd` + `O_NOFOLLOW` confinement, lock-free `OPENDIR`, ABI translation, and persistent Alpine rootfs |
+| [docs/debugging.md](docs/debugging.md) | Multi-hart all-stop GDB RSP stub, static-CSR-driven Target XML, breakpoints, pre-access hardware watchpoints (`Z2`–`Z4`) & `lr`/`sc` preservation, `Sdtrig` priority, and Capstone disassembly |
+| [docs/roadmap.md](docs/roadmap.md) | Completed engineering milestones & verification history |
+| [docs/qemu-gaps.md](docs/qemu-gaps.md) | Living benchmark & feature gap tracker vs. `qemu-system-riscv64` |
 | [tests/system/README.md](tests/system/README.md) | Running `riscv-tests`, `xv6-riscv` (1-hart / 3-hart SMP), Linux 6.12 boot/net/fs/rootfs suites, GDB system tests, and `scripts/bench-qemu.sh` |
