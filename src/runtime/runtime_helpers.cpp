@@ -63,10 +63,11 @@ uint64_t RaiseTrap(CpuState* cpu, const TrapCause& trap, uint64_t pc,
 //
 // Priority matches RISC-V Privileged Spec Table 3.7 (Host GDB > Guest `Sdtrig`
 // Load/Store/AMO Address Breakpoint > Address Misaligned > Access/Page Fault):
-//   - On host GDB watchpoint hit: sets `env->gdb_watch_hit` and reuses
-//     `cpu->trap_pending = true` to abort the TB cleanly with exact `pc` and
-//     `instret` while PRESERVING `cpu->reservation_valid` so `sc.w`/`sc.d`
-//     succeeds across GDB's remove-step-reinsert cycle.
+//   - On host GDB watchpoint hit: sets `cpu->debug_exit_pending = true` and
+//     records `env->gdb_watch_info`, aborting the TB cleanly with exact `pc`
+//     and `instret` while leaving `cpu->trap_pending`, `cpu->pending_trap`,
+//     and `cpu->reservation_valid` untouched so `sc.w`/`sc.d` succeeds across
+//     GDB's remove-step-reinsert cycle.
 //   - On guest `Sdtrig` hit: raises architectural `ExceptionCode::BREAKPOINT`
 //     (`cause = 3`, `tval = matched_addr`).
 bool CheckDataWatchOrTrigger(CpuState* cpu, RuntimeEnv* env, Addr vaddr, uint64_t len, bool is_read,
@@ -75,10 +76,8 @@ bool CheckDataWatchOrTrigger(CpuState* cpu, RuntimeEnv* env, Addr vaddr, uint64_
       !env->gdb_watchpoints->empty()) {
     WatchpointHit hit{};
     if (MatchWatchpoint(*env->gdb_watchpoints, vaddr, len, is_read, is_write, hit)) {
-      env->gdb_watch_hit = true;
+      cpu->debug_exit_pending = true;
       env->gdb_watch_info = hit;
-      cpu->trap_pending = true;
-      cpu->pending_trap = {};
       cpu->pc = pc;
       cpu->instret += insns;
       return true;

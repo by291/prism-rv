@@ -258,11 +258,16 @@ void EmitHelperBlrAndTrapCheck(EmitCtx& ctx, uint64_t fn_addr) {
       ctx.a.str(asmjit::a64::x20, asmjit::a64::ptr(asmjit::a64::x19, kSliceStartBudgetOffset)),
       "sync slice_start_budget after helper");
 
-  // Exit immediately on any helper-raised trap BEFORE checking the non-trapping
-  // `x21` TLB-bank invariant, since trapping paths leave JIT directly without
-  // executing any further inline SoftTLB probes in this TB.
+  // Exit immediately on any helper-raised architectural trap OR host debugger
+  // watchpoint stop BEFORE checking the non-trapping `x21` TLB-bank invariant,
+  // since aborting paths leave JIT directly without executing any further
+  // inline SoftTLB probes in this TB.
   ctx.Check(ctx.a.ldrb(asmjit::a64::w16, asmjit::a64::ptr(asmjit::a64::x19, kTrapPendingOffset)),
             "ldrb trap_pending");
+  ctx.Check(
+      ctx.a.ldrb(asmjit::a64::w17, asmjit::a64::ptr(asmjit::a64::x19, kDebugExitPendingOffset)),
+      "ldrb debug_exit_pending");
+  ctx.Check(ctx.a.orr(asmjit::a64::w16, asmjit::a64::w16, asmjit::a64::w17), "orr pending_exit");
   ctx.Check(ctx.a.cbnz(asmjit::a64::w16, ctx.exit_trap_label), "cbnz exit_trap");
 
 #ifndef NDEBUG

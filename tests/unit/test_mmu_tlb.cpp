@@ -21,7 +21,9 @@
 #include "devices/plic.hpp"
 #include "devices/uart16550.hpp"
 #include "mmu/address_space.hpp"
+#include "mmu/guest_memory_inspector.hpp"
 #include "mmu/mmu.hpp"
+#include "mmu/page_table_walker.hpp"
 #include "mmu/soft_tlb.hpp"
 
 namespace {
@@ -2038,6 +2040,199 @@ TEST(MmuTlbTest, StoreTranslatedPhysPropagatesSvnapotFlagForVaddrFlush) {
         << "sub-page " << pg;
   }
   EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_other).read_tag, va_other);
+}
+
+TEST(MmuTlbTest, PageTableWalkerCheckCboMPoliciesAndPmpPermissions) {
+  AddressSpace bus(kDramBase, kDramSize);
+  SoftTlb tlb;
+  const std::function<void(uint64_t)> no_smc_cb;
+  prism::PageTableWalker walker(bus, no_smc_cb);
+
+  const IsaConfig isa = IsaConfig::Parse("rv64gc_zicboz_zicbom").Value();
+  CsrBank csrs(isa);
+  CpuState cpu{};
+
+  const uint64_t l2_pt = kDramBase + 0x1000ULL;
+  const uint64_t l1_pt = kDramBase + 0x2000ULL;
+  const uint64_t l0_pt = kDramBase + 0x3000ULL;
+  const uint64_t ro_pa = kDramBase + 0x4000ULL;
+  const uint64_t rw_pa = kDramBase + 0x5000ULL;
+  const uint64_t xo_pa = kDramBase + 0x6000ULL;
+  const uint64_t ro_pmp_pa = kDramBase + 0x7000ULL;
+  const uint64_t xo_pmp_pa = kDramBase + 0x8000ULL;
+  const uint64_t unmapped_pa = 0x5000'0000ULL;
+
+  const uint64_t va_ro = 0x1000ULL;
+  const uint64_t va_rw = 0x2000ULL;
+  const uint64_t va_xo = 0x3000ULL;
+  const uint64_t va_unmapped = 0x4000ULL;
+
+  // Map pages with `A=0, D=0` to verify `CheckCboM` never mutates PTE `A`/`D`.
+  MapSv394k(bus, l2_pt, l1_pt, l0_pt, va_ro, ro_pa, kPteV | kPteR);
+  MapSv394k(bus, l2_pt, l1_pt, l0_pt, va_rw, rw_pa, kPteV | kPteR | kPteW);
+  MapSv394k(bus, l2_pt, l1_pt, l0_pt, va_xo, xo_pa, kPteV | kPteX);
+  MapSv394k(bus, l2_pt, l1_pt, l0_pt, va_unmapped, unmapped_pa, kPteV | kPteR | kPteW);
+
+  const uint64_t pte_ro_addr = l0_pt + (((va_ro >> 12) & 0x1FFULL) * 8ULL);
+  const uint64_t pte_rw_addr = l0_pt + (((va_rw >> 12) & 0x1FFULL) * 8ULL);
+  const uint64_t pte_ro_before = ReadU64Dram(bus, pte_ro_addr);
+  const uint64_t pte_rw_before = ReadU64Dram(bus, pte_rw_addr);
+
+  // Configure PMP in S-mode:
+  //   - Entry 0: `ro_pmp_pa` is `R`-only (`kPmpR`).
+  //   - Entry 1: `xo_pmp_pa` is `X`-only (`kPmpX`).
+  //   - Entry 2: rest of DRAM (`[kDramBase, kDramBase + 128 KiB)`) is `R|W|X`.
+  cpu.priv = PrivMode::MACHINE;
+  constexpr uint16_t kPmpaddr1 = static_cast<uint16_t>(prism::csr::kPmpaddr0 + 1U);
+  constexpr uint16_t kPmpaddr2 = static_cast<uint16_t>(prism::csr::kPmpaddr0 + 2U);
+  ASSERT_TRUE(csrs.WriteWithChanges(prism::csr::kPmpaddr0, cpu, (ro_pmp_pa >> 2) | 0x1FFULL).ok);
+  ASSERT_TRUE(csrs.WriteWithChanges(kPmpaddr1, cpu, (xo_pmp_pa >> 2) | 0x1FFULL).ok);
+  ASSERT_TRUE(csrs.WriteWithChanges(kPmpaddr2, cpu, (kDramBase >> 2) | 0x3FFFULL).ok);
+  const uint64_t pmpcfg0 =
+      (static_cast<uint64_t>(prism::csr::kPmpModeNapot | prism::csr::kPmpR) << 0) |
+      (static_cast<uint64_t>(prism::csr::kPmpModeNapot | prism::csr::kPmpX) << 8) |
+      (static_cast<uint64_t>(prism::csr::kPmpModeNapot | prism::csr::kPmpR | prism::csr::kPmpW |
+                             prism::csr::kPmpX)
+       << 16);
+  ASSERT_TRUE(csrs.WriteWithChanges(prism::csr::kPmpcfg0, cpu, pmpcfg0).ok);
+
+  // 1. S-mode Bare:
+  //    - `R`-only PMP region passes `!require_write` and faults `require_write`.
+  //    - `X`-only PMP region faults both `!require_write` and `require_write`.
+  //    - `R|W|X` PMP region (`rw_pa`) passes both.
+  //    - Unmapped PA faults with `STORE_AMO_ACCESS_FAULT` and exact `tval`.
+  cpu.priv = PrivMode::SUPERVISOR;
+  EXPECT_FALSE(
+      walker.CheckCboM(cpu, csrs, ro_pmp_pa + 0x2BULL, /*require_write=*/false).has_value());
+  const auto bare_ro_write =
+      walker.CheckCboM(cpu, csrs, ro_pmp_pa + 0x2BULL, /*require_write=*/true);
+  ASSERT_TRUE(bare_ro_write.has_value());
+  EXPECT_EQ(bare_ro_write->code, static_cast<uint64_t>(ExceptionCode::STORE_AMO_ACCESS_FAULT));
+  EXPECT_EQ(bare_ro_write->tval, ro_pmp_pa + 0x2BULL);
+
+  const auto bare_xo = walker.CheckCboM(cpu, csrs, xo_pmp_pa + 0x11ULL, /*require_write=*/false);
+  ASSERT_TRUE(bare_xo.has_value());
+  EXPECT_EQ(bare_xo->code, static_cast<uint64_t>(ExceptionCode::STORE_AMO_ACCESS_FAULT));
+  EXPECT_EQ(bare_xo->tval, xo_pmp_pa + 0x11ULL);
+
+  EXPECT_FALSE(walker.CheckCboM(cpu, csrs, rw_pa + 0x07ULL, /*require_write=*/true).has_value());
+
+  const auto bare_unmapped =
+      walker.CheckCboM(cpu, csrs, unmapped_pa + 0x19ULL, /*require_write=*/false);
+  ASSERT_TRUE(bare_unmapped.has_value());
+  EXPECT_EQ(bare_unmapped->code, static_cast<uint64_t>(ExceptionCode::STORE_AMO_ACCESS_FAULT));
+  EXPECT_EQ(bare_unmapped->tval, unmapped_pa + 0x19ULL);
+
+  // 2. Sv39 paged mode:
+  //    - `R`-only page passes `!require_write`, faults on `require_write` with
+  //      `STORE_AMO_PAGE_FAULT` and exact unmasked `tval`.
+  //    - `X`-only page fails when `MXR=0`, passes `!require_write` when `MXR=1`,
+  //      and still faults on `require_write` when `MXR=1`.
+  //    - `R|W` page passes both without setting PTE `A`/`D` bits.
+  //    - Mapped VA pointing to unmapped PA raises `STORE_AMO_ACCESS_FAULT`.
+  bool ctx_changed = false;
+  ASSERT_TRUE(csrs.Write(prism::csr::kSatp, cpu, MakeSv39Satp(l2_pt), ctx_changed));
+
+  EXPECT_FALSE(walker.CheckCboM(cpu, csrs, va_ro + 0x17ULL, /*require_write=*/false).has_value());
+  const auto ro_write_fault = walker.CheckCboM(cpu, csrs, va_ro + 0x17ULL, /*require_write=*/true);
+  ASSERT_TRUE(ro_write_fault.has_value());
+  EXPECT_EQ(ro_write_fault->code, static_cast<uint64_t>(ExceptionCode::STORE_AMO_PAGE_FAULT));
+  EXPECT_EQ(ro_write_fault->tval, va_ro + 0x17ULL);
+
+  const auto xo_fault = walker.CheckCboM(cpu, csrs, va_xo + 0x05ULL, /*require_write=*/false);
+  ASSERT_TRUE(xo_fault.has_value());
+  EXPECT_EQ(xo_fault->code, static_cast<uint64_t>(ExceptionCode::STORE_AMO_PAGE_FAULT));
+  EXPECT_EQ(xo_fault->tval, va_xo + 0x05ULL);
+
+  ASSERT_TRUE(csrs.Write(prism::csr::kSstatus, cpu, prism::csr::kSstatusMxr, ctx_changed));
+  EXPECT_FALSE(walker.CheckCboM(cpu, csrs, va_xo + 0x05ULL, /*require_write=*/false).has_value());
+  const auto xo_write_fault = walker.CheckCboM(cpu, csrs, va_xo + 0x05ULL, /*require_write=*/true);
+  ASSERT_TRUE(xo_write_fault.has_value());
+  EXPECT_EQ(xo_write_fault->code, static_cast<uint64_t>(ExceptionCode::STORE_AMO_PAGE_FAULT));
+
+  EXPECT_FALSE(walker.CheckCboM(cpu, csrs, va_rw + 0x3FULL, /*require_write=*/true).has_value());
+
+  const auto paged_unmapped =
+      walker.CheckCboM(cpu, csrs, va_unmapped + 0x0CULL, /*require_write=*/false);
+  ASSERT_TRUE(paged_unmapped.has_value());
+  EXPECT_EQ(paged_unmapped->code, static_cast<uint64_t>(ExceptionCode::STORE_AMO_ACCESS_FAULT));
+  EXPECT_EQ(paged_unmapped->tval, va_unmapped + 0x0CULL);
+
+  // Verify zero side effects on PTE `A`/`D` bits, `CpuState`, and `SoftTlb`.
+  EXPECT_EQ(ReadU64Dram(bus, pte_ro_addr), pte_ro_before);
+  EXPECT_EQ(ReadU64Dram(bus, pte_rw_addr), pte_rw_before);
+  EXPECT_FALSE(cpu.trap_pending);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_rw).read_tag, prism::kInvalidTlbTag);
+}
+
+TEST(MmuTlbTest, GuestMemoryInspectorIsSideEffectFreeAndNotifiesCodePageWrites) {
+  AddressSpace bus(kDramBase, kDramSize);
+  SoftTlb tlb;
+  std::vector<uint64_t> smc_pages;
+  Mmu mmu(bus, tlb, [&](uint64_t page) { smc_pages.push_back(page); });
+
+  const prism::GuestMemoryInspector& inspector = mmu.Inspector();
+  CsrBank csrs(MakePhase1Isa());
+  CpuState cpu{};
+
+  const uint64_t l2_pt = kDramBase + 0x1000ULL;
+  const uint64_t l1_pt = kDramBase + 0x2000ULL;
+  const uint64_t l0_pt = kDramBase + 0x3000ULL;
+  const uint64_t code_pa = kDramBase + 0x4000ULL;
+  const uint64_t data_pa = kDramBase + 0x5000ULL;
+
+  const uint64_t va_code = 0x1000ULL;
+  const uint64_t va_data = 0x2000ULL;
+
+  // Map `va_code` as `U=1, X=1` (`R=0, W=0, A=0, D=0`) and `va_data` as `R=1` (`W=0, A=0, D=0`).
+  MapSv394k(bus, l2_pt, l1_pt, l0_pt, va_code, code_pa, kPteV | kPteU | kPteX);
+  MapSv394k(bus, l2_pt, l1_pt, l0_pt, va_data, data_pa, kPteV | kPteR);
+  WriteU64Dram(bus, code_pa + 0xFF8ULL, 0x1122'3344'5566'7788ULL);
+  WriteU64Dram(bus, data_pa, 0x99AA'BBCC'DDEE'FF00ULL);
+  bus.MarkCodePage(code_pa);
+
+  const uint64_t pte_code_addr = l0_pt + (((va_code >> 12) & 0x1FFULL) * 8ULL);
+  const uint64_t pte_data_addr = l0_pt + (((va_data >> 12) & 0x1FFULL) * 8ULL);
+  const uint64_t pte_code_before = ReadU64Dram(bus, pte_code_addr);
+  const uint64_t pte_data_before = ReadU64Dram(bus, pte_data_addr);
+
+  cpu.priv = PrivMode::SUPERVISOR;
+  bool ctx_changed = false;
+  ASSERT_TRUE(csrs.Write(prism::csr::kSatp, cpu, MakeSv39Satp(l2_pt), ctx_changed));
+
+  // 1. `TranslateDebug` resolves `U=1, X=1` page in S-mode (`SUM=0`) without
+  //    touching PTE `A`/`D`, `trap_pending`, or `SoftTlb`.
+  const auto translated = inspector.TranslateDebug(cpu, csrs, va_code + 0xFFCU);
+  ASSERT_TRUE(translated.has_value());
+  EXPECT_EQ(*translated, code_pa + 0xFFCU);
+
+  // 2. `DebugRead` spans `va_code + 0xFFE .. va_data + 0x001` cleanly.
+  uint8_t read_buf[4] = {};
+  ASSERT_TRUE(inspector.DebugRead(cpu, csrs, va_code + 0xFFEULL, sizeof(read_buf), read_buf));
+  EXPECT_EQ(read_buf[0], 0x22U);
+  EXPECT_EQ(read_buf[1], 0x11U);
+  EXPECT_EQ(read_buf[2], 0x00U);
+  EXPECT_EQ(read_buf[3], 0xFFU);
+
+  // 3. `DebugWrite` writes across both pages (bypassing `W=0` and `U=1`),
+  //    fires `on_code_page_write` for `code_pa` ONLY, and leaves PTE `A`/`D`,
+  //    `trap_pending`, and `SoftTlb` untouched.
+  const uint8_t patch[4] = {0xAAU, 0xBBU, 0xCCU, 0xDDU};
+  ASSERT_TRUE(inspector.DebugWrite(cpu, csrs, va_code + 0xFFEULL, sizeof(patch), patch));
+
+  uint8_t verify_buf[4] = {};
+  ASSERT_TRUE(inspector.DebugRead(cpu, csrs, va_code + 0xFFEULL, sizeof(verify_buf), verify_buf));
+  EXPECT_EQ(std::memcmp(verify_buf, patch, sizeof(patch)), 0);
+
+  ASSERT_EQ(smc_pages.size(), 1U);
+  EXPECT_EQ(smc_pages[0], code_pa);
+  EXPECT_EQ(ReadU64Dram(bus, pte_code_addr), pte_code_before);
+  EXPECT_EQ(ReadU64Dram(bus, pte_data_addr), pte_data_before);
+  EXPECT_FALSE(cpu.trap_pending);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_code).read_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_code).write_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_data).read_tag, prism::kInvalidTlbTag);
+  EXPECT_EQ(tlb.EntryFor(prism::TlbBank::SUPERVISOR, va_data).write_tag, prism::kInvalidTlbTag);
 }
 
 }  // namespace

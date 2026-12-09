@@ -120,7 +120,9 @@ target_link_libraries(prism_ir
 # Physical address space, SoftTLB, and RISC-V Sv39/Sv48/Sv57 MMU.
 add_library(prism_mmu STATIC
   src/mmu/address_space.cpp
+  src/mmu/guest_memory_inspector.cpp
   src/mmu/mmu.cpp
+  src/mmu/page_table_walker.cpp
   src/mmu/soft_tlb.cpp
 )
 target_link_libraries(prism_mmu

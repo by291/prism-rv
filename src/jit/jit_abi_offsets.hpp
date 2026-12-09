@@ -7,12 +7,12 @@
 // Single source of truth consumed by both ARM64 and x86_64 JIT emitters and
 // trampolines so every emitted struct-field offset and alignment invariant is
 // enforced identically across architectures:
-//   - All 15 `CpuState` byte offsets accessed from JIT machine code
+//   - All 16 `CpuState` byte offsets accessed from JIT machine code
 //     (`[x19, #off]` on ARM64; `[r12 + off]` on x86_64).
 //   - All 3 `SoftTlbEntry` byte offsets accessed by inline SoftTLB fast paths.
 //   - Complete `static_assert`s verifying `SoftTlbEntry`, `JumpCacheEntry`,
 //     8-byte alignment and ARM64 single-instruction range (`+ 8 <= 4096`) on
-//     all 13 8-byte `CpuState` fields, and `<= 4095` on both `bool` fields.
+//     all 13 8-byte `CpuState` fields, and `<= 4095` on all 3 `bool` fields.
 //   - Shared `MakeJitAsmError(...)` formatter for AsmJit emission failures.
 // =============================================================================
 
@@ -39,6 +39,8 @@ inline constexpr int32_t kReservationValidOffset =
     static_cast<int32_t>(offsetof(CpuState, reservation_valid));
 inline constexpr int32_t kTrapPendingOffset =
     static_cast<int32_t>(offsetof(CpuState, trap_pending));
+inline constexpr int32_t kDebugExitPendingOffset =
+    static_cast<int32_t>(offsetof(CpuState, debug_exit_pending));
 inline constexpr int32_t kTlbPtrOffset = static_cast<int32_t>(offsetof(CpuState, tlb_ptr));
 inline constexpr int32_t kJumpCachePtrOffset =
     static_cast<int32_t>(offsetof(CpuState, jump_cache_ptr));
@@ -99,11 +101,13 @@ static_assert(kFprOffset % 8 == 0 && kFprOffset + 8 <= 4096 &&
                   kFprOffset + static_cast<int32_t>(kNumFprs) * 8 <= 4096,
               "CpuState::fpr must be 8-byte aligned and fit single-insn [x19, #off]");
 
-// Both 1-byte `bool` flags must fit ARM64's unsigned 12-bit byte-offset `ldrb`/`strb`.
+// All 3 1-byte `bool` flags must fit ARM64's unsigned 12-bit byte-offset `ldrb`/`strb`.
 static_assert(kReservationValidOffset <= 4095,
               "CpuState::reservation_valid must fit ARM64 single-insn ldrb/strb [x19, #off]");
 static_assert(kTrapPendingOffset <= 4095,
               "CpuState::trap_pending must fit ARM64 single-insn ldrb/strb [x19, #off]");
+static_assert(kDebugExitPendingOffset <= 4095,
+              "CpuState::debug_exit_pending must fit ARM64 single-insn ldrb/strb [x19, #off]");
 
 // Formats a consistent `Status` for any AsmJit assembly or code-buffer error.
 inline Status MakeJitAsmError(const char* component, asmjit::Error err, const char* op) {

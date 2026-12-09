@@ -49,16 +49,16 @@ const IrRuntimeHooks& SharedIrRuntimeHooks() {
     h.guest_load = [](CpuState& cpu, Addr vaddr, MemWidth width, Addr pc, uint16_t insns,
                       uint64_t& out) -> bool {
       out = HelperLoadSlow(&cpu, vaddr, PackMemArg(width, insns), pc, 0);
-      return !cpu.trap_pending;
+      return !cpu.HasPendingExit();
     };
     h.guest_store = [](CpuState& cpu, Addr vaddr, uint64_t val, MemWidth width, Addr pc,
                        uint16_t insns) -> bool {
       (void)HelperStoreSlow(&cpu, vaddr, val, PackMemArg(width, insns), pc);
-      return !cpu.trap_pending;
+      return !cpu.HasPendingExit();
     };
     h.cbo_zero = [](CpuState& cpu, Addr vaddr, uint16_t insns, Addr pc) -> bool {
       (void)HelperCboZero(&cpu, vaddr, insns, pc, 0);
-      return !cpu.trap_pending;
+      return !cpu.HasPendingExit();
     };
     return h;
   }();
@@ -69,8 +69,8 @@ const IrRuntimeHooks& SharedIrRuntimeHooks() {
 // `Sdtrig` `execute=1` trigger BEFORE fetching/translating `pc` (RISC-V
 // Privileged Spec Table 3.7 priority) and delivering any pending architectural
 // trap via `DeliverTrapToHart`. Returns `true` if a host GDB watchpoint stopped
-// the block (leaving `hart.env.gdb_watch_hit == true` without delivering a
-// guest trap).
+// the block (consuming `cpu.debug_exit_pending` without touching `trap_pending`
+// or delivering a guest trap).
 bool RunIrInterpBlock(HartContext& hart, const ExecutionOptions& opts,
                       const std::unordered_set<Addr>* breakpoints, uint32_t max_insns_override) {
   Addr trigger_tval = 0;
@@ -96,15 +96,15 @@ bool RunIrInterpBlock(HartContext& hart, const ExecutionOptions& opts,
   hart.cpu.pc_page_base = hart.cpu.pc & ~kPageMask;
   RunIrBlock(block, hart.cpu, SharedIrRuntimeHooks());
 
-  if (hart.cpu.trap_pending) {
-    if (hart.env.gdb_watch_hit) {
-      // Host GDB watchpoint fired pre-access: clear `trap_pending` cleanly and
-      // return control to the debugger without raising a guest trap.
-      hart.cpu.trap_pending = false;
-      hart.cpu.pending_trap = {};
-      return true;
-    }
+  if (hart.cpu.debug_exit_pending) {
+    // Host GDB watchpoint fired pre-access: consume `debug_exit_pending`
+    // cleanly so no caller observes an armed abort flag, leaving architectural
+    // `trap_pending` and `pending_trap` untouched.
+    hart.cpu.debug_exit_pending = false;
+    return true;
+  }
 
+  if (hart.cpu.trap_pending) {
     const TrapCause trap = hart.cpu.pending_trap;
     hart.cpu.trap_pending = false;
     hart.cpu.pending_trap = {};
@@ -144,8 +144,8 @@ class IrInterpExecutionEngine final : public ExecutionEngine {
     };
   }
 
-  void StepOne(HartContext& hart, const std::unordered_set<Addr>* breakpoints) override {
-    (void)RunIrInterpBlock(hart, opts_, breakpoints, /*max_insns_override=*/1U);
+  bool StepOne(HartContext& hart, const std::unordered_set<Addr>* breakpoints) override {
+    return RunIrInterpBlock(hart, opts_, breakpoints, /*max_insns_override=*/1U);
   }
 
   void InvalidatePhysPage(HartContext& /*hart*/, Addr /*page_base*/) override {}
@@ -804,14 +804,13 @@ class JitExecutionEngine final : public ExecutionEngine {
         return enter_st;
       }
 
-      if (hart.cpu.trap_pending) {
-        if (hart.env.gdb_watch_hit) {
-          hart.cpu.trap_pending = false;
-          hart.cpu.pending_trap = {};
-          hit_watch = true;
-          break;
-        }
+      if (hart.cpu.debug_exit_pending) {
+        hart.cpu.debug_exit_pending = false;
+        hit_watch = true;
+        break;
+      }
 
+      if (hart.cpu.trap_pending) {
         const TrapCause trap = hart.cpu.pending_trap;
         hart.cpu.trap_pending = false;
         hart.cpu.pending_trap = {};
@@ -927,8 +926,8 @@ class JitExecutionEngine final : public ExecutionEngine {
     };
   }
 
-  void StepOne(HartContext& hart, const std::unordered_set<Addr>* breakpoints) override {
-    (void)RunIrInterpBlock(hart, opts_, breakpoints, /*max_insns_override=*/1U);
+  bool StepOne(HartContext& hart, const std::unordered_set<Addr>* breakpoints) override {
+    return RunIrInterpBlock(hart, opts_, breakpoints, /*max_insns_override=*/1U);
   }
 
   void InvalidatePhysPage(HartContext& /*hart*/, Addr page_base) override {

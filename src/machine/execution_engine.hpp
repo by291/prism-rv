@@ -84,7 +84,8 @@ class ExecutionEngine {
 
   // Retires exactly one guest instruction via the shared frontend IR without
   // inserting a throwaway 1-insn TB into the JIT cache (used by GDB step).
-  virtual void StepOne(HartContext& hart, const std::unordered_set<Addr>* breakpoints) = 0;
+  // Returns `true` iff a pre-access host GDB watchpoint aborted execution.
+  virtual bool StepOne(HartContext& hart, const std::unordered_set<Addr>* breakpoints) = 0;
 
   // Cache invalidation and privilege-bank synchronization hooks (no-ops on IR).
   virtual void InvalidatePhysPage(HartContext& hart, Addr page_base) = 0;

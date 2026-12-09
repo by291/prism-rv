@@ -4,39 +4,33 @@
 // mmu/mmu.hpp — RISC-V Sv39/Sv48/Sv57 Virtual Memory MMU & Cross-Page Engine
 // =============================================================================
 //
-// Implements RISC-V Sv39 (3-level), Sv48 (4-level), and Sv57 (5-level) address
-// translation (`Translate`), SoftTLB-accelerated `Load`/`Store`/`Fetch`,
-// precise cross-page unaligned access splitting, MMIO passthrough, and
-// self-modifying code (SMC) page tracking:
-//
-// PAGED VIRTUAL ADDRESS & PTE BIT LAYOUT (RISC-V Privileged Spec §4.4–§4.6):
-//   - Virtual Address (`va_bits` = 39 for Sv39, 48 for Sv48, 57 for Sv57):
-//       [63:va_bits] Sign-extension of bit `va_bits - 1` (else PageFault)
-//       9-bit VPN slices per level (`VPN[root_level..0]`, root = 2/3/4)
-//       [11:0]       Page offset (12 bits)
-//   - Page Table Entry (64-bit, identical across Sv39/Sv48/Sv57):
-//       [63:54] Reserved (MUST be 0; non-zero triggers PageFault)
-//       [53:10] 44-bit PPN
-//       [9:8]   RSW (ignored by hardware)
-//       [7]     D (Dirty)    [6] A (Accessed)  [5] G (Global)   [4] U (User)
-//       [3]     X (Execute)  [2] W (Write)     [1] R (Read)     [0] V (Valid)
+// Coordinates SoftTLB-accelerated `Load`/`Store`/`Fetch`/`CboZero`, precise
+// cross-page unaligned access splitting, MMIO passthrough, and self-modifying
+// code (SMC) page tracking by composing:
+//   - `PageTableWalker`:      Pure multi-level Sv39/Sv48/Sv57 PTE walking,
+//                             leaf PTE validation (`Svpbmt`/`Svnapot`),
+//                             atomic hardware `A`/`D` writeback, and `Zicbom`
+//                             permission validation (`CheckCboM`).
+//   - `GuestMemoryInspector`: Side-effect-free debugger translation, peek
+//                             reads, and atomic multi-page writes.
 //
 // ARCHITECTURAL INVARIANTS:
-// 1. Hardware `A`/`D` updates follow QEMU's default Sv39 hardware A/D behavior:
-//    once all checks (`V`, `R/W/X`, `U`/`SUM`/`MXR`, superpage alignment,
-//    reserved bits) pass, `A` (and `D` on `Store`) are written back to guest
-//    DRAM PTEs if not already set.
+// 1. Hardware `A`/`D` updates follow RISC-V Sv39/Sv48/Sv57 hardware A/D
+//    behavior: once all PTE and final physical PMP checks pass, `A` (and `D`
+//    on `Store`) are committed atomically to guest DRAM PTEs.
 // 2. Effective privilege honors `mstatus.MPRV == 1` (`MPP`) for `Load`/`Store`,
 //    while `Fetch` ALWAYS uses `cpu.priv` (`MPRV` never applies to fetches).
 // 3. Cross-page accesses (`(vaddr & 0xFFF) + size > 0x1000`) split cleanly
-//    across both virtual pages; both translations and physical bounds are
-//    verified before committing `Store` bytes so a second-page fault never
-//    leaves partial writes and reports `tval == second_page_vaddr`.
+//    across both virtual pages; both translations, physical bounds, and both
+//    PTE PMP write permissions are verified before committing either `A`/`D`
+//    update or `Store` byte so a second-page fault leaves guest state cleanly
+//    unmodified and reports `tval == second_page_vaddr`.
 // 4. Guest RAM pages marked via `bus.IsCodePage(paddr)` NEVER receive a
 //    SoftTLB `write_tag`; stores into them invoke `on_code_page_write(page)`.
 // =============================================================================
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -48,24 +42,11 @@
 #include "core/types.hpp"
 #include "core/watchpoint.hpp"
 #include "mmu/address_space.hpp"
+#include "mmu/guest_memory_inspector.hpp"
+#include "mmu/page_table_walker.hpp"
 #include "mmu/soft_tlb.hpp"
 
 namespace prism {
-
-// Memory operation class governing Sv39 permission checks and fault codes.
-enum class AccessType : uint8_t {
-  FETCH,
-  LOAD,
-  STORE,
-};
-
-// Output of a single-page virtual-to-physical translation (`Mmu::translate`).
-struct TranslateResult {
-  bool ok = false;
-  uint64_t paddr = 0;
-  TrapCause fault{};
-  bool is_napot = false;
-};
 
 // Output of a side-effect-free instruction fetch (`Mmu::FetchNoTrap`).
 struct FetchResult {
@@ -85,11 +66,16 @@ struct StorePhysInfo {
   uint8_t len2 = 0;
 };
 
-// RISC-V Sv39 MMU coordinating `AddressSpace`, `SoftTlb`, and SMC callbacks.
+// RISC-V Sv39/Sv48/Sv57 MMU coordinating `AddressSpace`, `SoftTlb`,
+// `PageTableWalker`, `GuestMemoryInspector`, and SMC callbacks.
 class Mmu {
  public:
   Mmu(AddressSpace& bus, SoftTlb& tlb, std::function<void(uint64_t paddr)> on_code_page_write = {},
       bool smp_mode = false);
+
+  // Accessors exposing the composed page-table walker and debugger inspector.
+  const PageTableWalker& Walker() const noexcept { return walker_; }
+  const GuestMemoryInspector& Inspector() const noexcept { return inspector_; }
 
   // Translates `vaddr` under current architectural state (`cpu.priv`, `satp`,
   // `mstatus.MPRV`/`MPP`, `sstatus.SUM`/`MXR`, `menvcfg.PBMTE`, and active PMP
@@ -97,7 +83,7 @@ class Mmu {
   // and final `[paddr, paddr + access_len)` PMP checks succeed. Does not
   // populate `SoftTlb` or set `cpu.trap_pending`.
   TranslateResult Translate(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr,
-                            AccessType type, size_t access_len = 1U);
+                            AccessType type, size_t access_len = 1U) const;
 
   // Performs a `size`-byte (`1`, `2`, `4`, or `8`) guest load, store, or
   // instruction fetch, splitting across 4 KiB page boundaries when unaligned.
@@ -134,24 +120,13 @@ class Mmu {
   // while still leveraging SoftTLB exec-tag acceleration and Sv39 A-bit updates.
   FetchResult FetchNoTrap(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, uint8_t size);
 
-  // Side-effect-free Sv39 debugger translation: bypasses `R/W/X/U/SUM/MXR`
-  // permission traps, never mutates PTE `A`/`D` bits, never populates `SoftTlb`,
-  // and never sets `cpu.trap_pending`.
+  // Side-effect-free debugger memory inspection forwarding to `inspector_`.
   std::optional<uint64_t> TranslateDebug(const CpuState& cpu, const CsrBank& csrs,
                                          uint64_t vaddr) const noexcept;
-
-  // Side-effect-free debugger memory read spanning arbitrary 4 KiB Sv39 pages.
-  // Returns `false` if any byte in `[vaddr, vaddr + len)` fails translation or
-  // maps to an unmapped physical region.
   bool DebugRead(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, size_t len,
                  uint8_t* dst) const;
-
-  // Side-effect-free debugger memory write spanning arbitrary 4 KiB Sv39 pages.
-  // Validates every page translation and physical mapping atomically before
-  // committing any byte, and invokes `on_code_page_write_` for touched DRAM
-  // code pages so JIT caches stay coherent.
   bool DebugWrite(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr, size_t len,
-                  const uint8_t* src);
+                  const uint8_t* src) const;
 
   // Binds an optional read-only host GDB watchpoint list (mutated strictly at
   // global safepoints). Pages covered by active watchpoints skip `SoftTlb`
@@ -191,23 +166,6 @@ class Mmu {
     bool operator==(const BankContext&) const = default;
   };
 
-  struct WalkResult {
-    TranslateResult translate;
-    uint64_t pte_addr = 0;
-    uint64_t original_pte = 0;
-    uint64_t required_ad = 0;
-    bool needs_ad_write = false;
-  };
-
-  // Shared 3/4/5-level Sv39/Sv48/Sv57 page-table walker backing both
-  // architectural `WalkPaged` (`debug_mode == false`) and side-effect-free
-  // `TranslateDebug` (`debug_mode == true`).
-  WalkResult WalkPagedCore(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr,
-                           AccessType type, bool debug_mode) const;
-  WalkResult WalkPaged(const CpuState& cpu, const CsrBank& csrs, uint64_t vaddr,
-                       AccessType type) const;
-  bool CommitAdUpdate(const CsrBank& csrs, const WalkResult& walk, bool& retry_walk);
-
   // Selects the `TlbBank` matching `(cpu.priv, satp, mstatus.MPRV/MPP,
   // sstatus.SUM/MXR)` and flushes that bank if its cached `(satp, MXR)` drifted.
   TlbBank PrepareTlbBank(const CpuState& cpu, const CsrBank& csrs) noexcept;
@@ -229,9 +187,7 @@ class Mmu {
                                AccessType type, uint8_t* dst, TrapCause& fault_out,
                                CpuState* mutable_cpu);
 
-  // Reads `len` physical bytes from DRAM or MMIO (`peek == true` dispatches
-  // side-effect-free `AddressSpace::PeekPhys` for debugger reads).
-  bool ReadPhysBytes(uint64_t paddr, size_t len, uint8_t* dst, bool peek = false) const;
+  bool ReadPhysBytes(uint64_t paddr, size_t len, uint8_t* dst) const;
   bool WritePhysBytes(uint64_t paddr, size_t len, const uint8_t* src);
   void HandleStoreTlbAndSmc(uint64_t vaddr, uint64_t paddr, bool use_tlb, bool can_install_tlb,
                             bool is_napot);
@@ -242,6 +198,9 @@ class Mmu {
   bool IsPageWatchedForData(const CsrBank& csrs, uint64_t vaddr, PrivMode eff_priv,
                             bool is_write) const noexcept;
 
+  // Declaration order invariant: `bus_`, `on_code_page_write_`, and `smp_mode_`
+  // MUST precede `walker_`, and `walker_` MUST precede `inspector_`, because
+  // both sub-objects bind `const` references to these members at construction.
   AddressSpace& bus_;
   SoftTlb& tlb_;
   std::function<void(uint64_t paddr)> on_code_page_write_;
@@ -249,6 +208,8 @@ class Mmu {
   bool smp_mode_ = false;
   bool has_napot_tlb_entry_ = false;
   std::array<BankContext, SoftTlb::kNumBanks> bank_ctx_{};
+  PageTableWalker walker_;
+  GuestMemoryInspector inspector_;
 };
 
 }  // namespace prism

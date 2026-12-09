@@ -419,9 +419,9 @@ bool Machine::DeliverPendingIrq(HartContext& hart) {
   return true;
 }
 
-bool Machine::StepOneInstruction(HartContext& hart, int& exit_code) {
+bool Machine::StepOneInstruction(HartContext& hart, int& exit_code, bool& hit_watchpoint) {
   const auto* bps = gdb_adapter_ ? &gdb_adapter_->AllBreakpoints() : nullptr;
-  hart.engine->StepOne(hart, bps);
+  hit_watchpoint = hart.engine->StepOne(hart, bps);
   return SyncAfterSlice(hart, 1ULL, exit_code);
 }
 
@@ -580,9 +580,9 @@ Status Machine::PerformWarmReboot() {
     hart->cpu.tlb_hits = saved_tlb_hits;
     hart->cpu.indirect_cache_hits = saved_indirect_hits;
 
+    hart->cpu.debug_exit_pending = false;
     hart->env.wfi_requested = false;
     hart->env.suppress_gdb_watchpoints_once = false;
-    hart->env.gdb_watch_hit = false;
     hart->env.gdb_watch_info = {};
     hart->last_instret = 0ULL;
     hart->tick_remainder = 0ULL;
@@ -689,9 +689,9 @@ void Machine::ServeGdbSession(uint32_t initial_stop_hart, GdbStopReason initial_
       reported_watch_pc[hid].reset();
       reported_bp_harts[hid] = false;
       target.env.wfi_requested = false;
-      target.env.gdb_watch_hit = false;
       target.env.suppress_gdb_watchpoints_once = true;
-      const bool exited = StepOneInstruction(target, exit_code);
+      bool step_hit_watch = false;
+      const bool exited = StepOneInstruction(target, exit_code, step_hit_watch);
       target.env.suppress_gdb_watchpoints_once = false;
       if (exited) {
         notify_exit_once(exit_code);
@@ -706,11 +706,10 @@ void Machine::ServeGdbSession(uint32_t initial_stop_hart, GdbStopReason initial_
 
     reported_bp_harts[hid] = false;
     target.env.wfi_requested = false;
-    target.env.gdb_watch_hit = false;
-    const bool exited = StepOneInstruction(target, exit_code);
-    if (target.env.gdb_watch_hit) {
+    bool step_hit_watch = false;
+    const bool exited = StepOneInstruction(target, exit_code, step_hit_watch);
+    if (step_hit_watch) {
       new_watch = target.env.gdb_watch_info;
-      target.env.gdb_watch_hit = false;
       hit_new_watch = true;
       return false;
     }
@@ -758,14 +757,13 @@ void Machine::ServeGdbSession(uint32_t initial_stop_hart, GdbStopReason initial_
       }
 
       target.env.wfi_requested = false;
-      target.env.gdb_watch_hit = false;
       target.env.suppress_gdb_watchpoints_once = stepping_reported_watch;
-      const bool exited = StepOneInstruction(target, exit_code);
+      bool step_hit_watch = false;
+      const bool exited = StepOneInstruction(target, exit_code, step_hit_watch);
       target.env.suppress_gdb_watchpoints_once = false;
 
-      if (target.env.gdb_watch_hit) {
+      if (step_hit_watch) {
         const WatchpointHit hit = target.env.gdb_watch_info;
-        target.env.gdb_watch_hit = false;
         cur_hart = target_id;
         reason = watch_reason_for(hit.type);
         watch_addr = hit.addr;
@@ -1027,7 +1025,6 @@ Status Machine::RunHartLoop(HartContext& hart, bool is_primary) {
     }
 
     const uint64_t slice_stop_epoch = gdb_stop_epoch_.load(std::memory_order_acquire);
-    hart.env.gdb_watch_hit = false;
 
     auto slice_res = hart.engine->RunSlice(hart, slice_budget, active_bps);
     if (!slice_res.IsOk()) {
@@ -1043,9 +1040,8 @@ Status Machine::RunHartLoop(HartContext& hart, bool is_primary) {
       break;
     }
 
-    if (gdb_stub_ != nullptr && slice_res.Value().hit_watchpoint && hart.env.gdb_watch_hit) {
+    if (gdb_stub_ != nullptr && slice_res.Value().hit_watchpoint) {
       const WatchpointHit hit = hart.env.gdb_watch_info;
-      hart.env.gdb_watch_hit = false;
       // If a sibling hart ran a GDB session while we were parked at
       // `CheckSafepoint()`, drop this potentially stale hit and let `pc`
       // re-execute cleanly on the next loop iteration.

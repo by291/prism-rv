@@ -62,10 +62,10 @@ struct RuntimeEnv {
   bool wfi_requested = false;
 
   // Read-only pointer to active host GDB watchpoints (mutated strictly at global
-  // safepoints) plus per-hart pre-access watchpoint hit handoff fields.
+  // safepoints) plus per-hart pre-access watchpoint metadata (paired with
+  // `CpuState::debug_exit_pending`).
   const std::vector<Watchpoint>* gdb_watchpoints = nullptr;
   bool suppress_gdb_watchpoints_once = false;
-  bool gdb_watch_hit = false;
   WatchpointHit gdb_watch_info{};
 };
 

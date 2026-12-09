@@ -98,8 +98,8 @@ void RunIrBlock(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hooks
 
         uint64_t loaded = 0;
         const bool ok = hooks.guest_load(cpu, vaddr, width, fault_pc, inst.insns_so_far, loaded);
-        if (!ok || cpu.trap_pending) {
-          if (!cpu.trap_pending) {
+        if (!ok || cpu.HasPendingExit()) {
+          if (!cpu.HasPendingExit()) {
             cpu.trap_pending = true;
           }
           return;
@@ -123,8 +123,8 @@ void RunIrBlock(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hooks
         }
 
         const bool ok = hooks.guest_store(cpu, vaddr, val, width, fault_pc, inst.insns_so_far);
-        if (!ok || cpu.trap_pending) {
-          if (!cpu.trap_pending) {
+        if (!ok || cpu.HasPendingExit()) {
+          if (!cpu.HasPendingExit()) {
             cpu.trap_pending = true;
           }
           return;
@@ -145,8 +145,8 @@ void RunIrBlock(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hooks
         }
 
         const bool ok = hooks.cbo_zero(cpu, vaddr, inst.insns_so_far, fault_pc);
-        if (!ok || cpu.trap_pending) {
-          if (!cpu.trap_pending) {
+        if (!ok || cpu.HasPendingExit()) {
+          if (!cpu.HasPendingExit()) {
             cpu.trap_pending = true;
           }
           return;
@@ -195,7 +195,7 @@ void RunIrBlock(const IrBlock& block, CpuState& cpu, const IrRuntimeHooks& hooks
 
         void* fn = reinterpret_cast<void*>(inst.imm);
         const uint64_t ret = InvokeHelperDefault(fn, cpu, args, hooks);
-        if (cpu.trap_pending) {
+        if (cpu.HasPendingExit()) {
           return;
         }
         if (inst.dst != kInvalidTemp) {

@@ -49,22 +49,27 @@ struct CpuState {
 
   bool reservation_valid = false;     // Active LR/SC reservation valid flag
   uint64_t reservation_paddr = 0;     // Physical address reserved by `lr.w`/`lr.d`
-  uint64_t reservation_value = 0;  // Value atomically loaded by `lr.w`/`lr.d` for CAS verification
-  uint8_t reservation_size = 0;    // Width in bytes (`4` or `8`) of active `lr` reservation
+  uint64_t reservation_value = 0;   // Value atomically loaded by `lr.w`/`lr.d` for CAS verification
+  uint8_t reservation_size = 0;     // Width in bytes (`4` or `8`) of active `lr` reservation
 
-  bool trap_pending = false;       // Set by slow-path/helper on synchronous trap
-  TrapCause pending_trap{};        // Trap cause/tval handed off to dispatcher
+  bool trap_pending = false;        // Set by slow-path/helper on synchronous architectural trap
+  bool debug_exit_pending = false;  // Set by helper on host GDB pre-access watchpoint hit
+  TrapCause pending_trap{};         // Trap cause/tval handed off to dispatcher
 
-  void* tlb_ptr = nullptr;         // `SoftTlbEntry*` direct-mapped SoftTLB table
-  void* jump_cache_ptr = nullptr;  // `JumpCacheEntry*` indirect-branch jump cache
-  void* machine_ptr = nullptr;     // Owning `RuntimeEnv*` for C-ABI helpers
+  // Returns `true` when either a synchronous architectural trap or a host
+  // debugger watchpoint stop requires immediate exit from the active IR/JIT block.
+  constexpr bool HasPendingExit() const noexcept { return trap_pending || debug_exit_pending; }
 
-  uint64_t exit_reason = 0;        // `JitExitReason` written by TB exit stub
-  uint64_t exit_slot_addr = 0;     // Host addr of patchable `B` slot for direct chaining
-  uint64_t next_pc = 0;            // Guest target PC to resume or chain toward
-  uint64_t pc_page_base = 0;       // Active 4 KiB virtual page base (`pc & ~0xFFF`) for pcrel TBs
+  void* tlb_ptr = nullptr;           // `SoftTlbEntry*` direct-mapped SoftTLB table
+  void* jump_cache_ptr = nullptr;    // `JumpCacheEntry*` indirect-branch jump cache
+  void* machine_ptr = nullptr;       // Owning `RuntimeEnv*` for C-ABI helpers
 
-  uint64_t tlb_hits = 0;           // Inline ARM64 SoftTLB fast-path hit counter
+  uint64_t exit_reason = 0;          // `JitExitReason` written by TB exit stub
+  uint64_t exit_slot_addr = 0;       // Host addr of patchable `B` slot for direct chaining
+  uint64_t next_pc = 0;              // Guest target PC to resume or chain toward
+  uint64_t pc_page_base = 0;         // Active 4 KiB virtual page base (`pc & ~0xFFF`) for pcrel TBs
+
+  uint64_t tlb_hits = 0;             // Inline ARM64 SoftTLB fast-path hit counter
   uint64_t indirect_cache_hits = 0;  // Inline ARM64 `JumpCache` fast-path hit counter
 
   uint64_t fpr[kNumFprs]{};          // RISC-V FP registers f0..f31 (F values NaN-boxed)

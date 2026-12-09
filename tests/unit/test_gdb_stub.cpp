@@ -39,6 +39,8 @@
 #include "debug/gdb_stub.hpp"
 #include "debug/gdb_target.hpp"
 #include "debug/gdb_target_xml.hpp"
+#include "ir/ir_builder.hpp"
+#include "ir/ir_interpreter.hpp"
 #include "jit/jit_target.hpp"
 #include "machine/execution_engine.hpp"
 #include "machine/gdb_adapter.hpp"
@@ -2367,6 +2369,243 @@ TEST(GdbTargetXmlTest, MachineGdbAdapterInitCsrListAvoidsLiveDebugReadCallbacks)
   std::vector<uint8_t> time_bytes;
   ASSERT_TRUE(adapter.ReadReg(0U, prism::kGdbRegCsrBase + prism::csr::kTime, time_bytes));
   EXPECT_EQ(mtime_calls, 1ULL);
+}
+
+TEST(GdbWatchpointTest, WatchpointSetsDebugExitPendingWithoutTouchingTrapOrReservation) {
+  constexpr prism::Addr kDramBase = 0x8000'0000ULL;
+  constexpr size_t kDramSize = 64ULL * 1024ULL;
+  constexpr prism::Addr kWatchedAddr = kDramBase + 0x2000ULL;
+  constexpr prism::Addr kTestPc = kDramBase + 0x100ULL;
+  const prism::TrapCause kSentinelTrap =
+      prism::TrapCause::Exception(prism::ExceptionCode::ILLEGAL_INSTRUCTION, 0xCAFE'BABEULL);
+
+  const auto isa = prism::IsaConfig::Parse("rv64gc_zicboz").Value();
+  prism::AddressSpace bus(kDramBase, kDramSize);
+  prism::SoftTlb tlb;
+  prism::Mmu mmu(bus, tlb);
+  prism::CsrBank csrs(isa);
+
+  ASSERT_TRUE(bus.WritePhys(kWatchedAddr, 8U, 0x1122'3344'5566'7788ULL));
+
+  const std::vector<prism::Watchpoint> watchpoints = {
+      prism::Watchpoint{.addr = kWatchedAddr, .len = 8ULL, .type = prism::WatchpointType::ACCESS},
+  };
+  mmu.SetWatchpoints(&watchpoints);
+
+  prism::RuntimeEnv env{};
+  env.csrs = &csrs;
+  env.mmu = &mmu;
+  env.tlb = &tlb;
+  env.bus = &bus;
+  env.gdb_watchpoints = &watchpoints;
+
+  auto reset_cpu = [&]() {
+    prism::CpuState cpu{};
+    cpu.priv = prism::PrivMode::MACHINE;
+    cpu.pc = kTestPc;
+    cpu.instret = 100ULL;
+    cpu.machine_ptr = &env;
+    cpu.tlb_ptr = tlb.Data();
+    cpu.trap_pending = false;
+    cpu.debug_exit_pending = false;
+    cpu.pending_trap = kSentinelTrap;
+    cpu.reservation_valid = true;
+    cpu.reservation_paddr = kDramBase + 0x3000ULL;
+    cpu.reservation_value = 0xABCDULL;
+    cpu.reservation_size = 8U;
+    return cpu;
+  };
+
+  auto expect_watch_state = [&](const prism::CpuState& cpu, uint64_t expected_instret) {
+    EXPECT_TRUE(cpu.debug_exit_pending);
+    EXPECT_TRUE(cpu.HasPendingExit());
+    EXPECT_FALSE(cpu.trap_pending);
+    EXPECT_EQ(cpu.pending_trap.is_interrupt, kSentinelTrap.is_interrupt);
+    EXPECT_EQ(cpu.pending_trap.code, kSentinelTrap.code);
+    EXPECT_EQ(cpu.pending_trap.tval, kSentinelTrap.tval);
+    EXPECT_TRUE(cpu.reservation_valid);
+    EXPECT_EQ(cpu.reservation_paddr, kDramBase + 0x3000ULL);
+    EXPECT_EQ(cpu.reservation_value, 0xABCDULL);
+    EXPECT_EQ(cpu.reservation_size, 8U);
+    EXPECT_EQ(cpu.pc, kTestPc);
+    EXPECT_EQ(cpu.instret, expected_instret);
+    EXPECT_EQ(env.gdb_watch_info.type, prism::WatchpointType::ACCESS);
+    EXPECT_EQ(env.gdb_watch_info.addr, kWatchedAddr);
+  };
+
+  // 1. Direct `HelperLoadSlow` watchpoint hit.
+  {
+    prism::CpuState cpu = reset_cpu();
+    (void)prism::HelperLoadSlow(&cpu, kWatchedAddr, prism::PackMemArg(prism::MemWidth::U64, 3U),
+                                kTestPc, 0ULL);
+    expect_watch_state(cpu, 103ULL);
+  }
+
+  // 2. Direct `HelperStoreSlow` watchpoint hit (pre-access: DRAM untouched).
+  {
+    prism::CpuState cpu = reset_cpu();
+    (void)prism::HelperStoreSlow(&cpu, kWatchedAddr, 0xDEAD'BEEF'0000'1111ULL,
+                                 prism::PackMemArg(prism::MemWidth::U64, 5U), kTestPc);
+    expect_watch_state(cpu, 105ULL);
+    uint64_t mem_after = 0ULL;
+    ASSERT_TRUE(bus.ReadPhys(kWatchedAddr, 8U, mem_after));
+    EXPECT_EQ(mem_after, 0x1122'3344'5566'7788ULL);
+  }
+
+  // 3. `RunIrBlock` with `SharedIrRuntimeHooks`-equivalent hooks (`!cpu.HasPendingExit()`):
+  //    verify BOTH outer and inner abort guards in `GUEST_LOAD`, `GUEST_STORE`,
+  //    `CBO_ZERO`, and `CALL_HELPER` never re-set `cpu.trap_pending = true` and
+  //    abort before any trailing `WRITE_GPR` / `EXIT_DIRECT` executes.
+  prism::IrRuntimeHooks hooks{};
+  hooks.guest_load = [](prism::CpuState& cpu, prism::Addr vaddr, prism::MemWidth width,
+                        prism::Addr pc, uint16_t insns, uint64_t& out) -> bool {
+    out = prism::HelperLoadSlow(&cpu, vaddr, prism::PackMemArg(width, insns), pc, 0ULL);
+    return !cpu.HasPendingExit();
+  };
+  hooks.guest_store = [](prism::CpuState& cpu, prism::Addr vaddr, uint64_t val,
+                         prism::MemWidth width, prism::Addr pc, uint16_t insns) -> bool {
+    (void)prism::HelperStoreSlow(&cpu, vaddr, val, prism::PackMemArg(width, insns), pc);
+    return !cpu.HasPendingExit();
+  };
+  hooks.cbo_zero = [](prism::CpuState& cpu, prism::Addr vaddr, uint16_t insns,
+                      prism::Addr pc) -> bool {
+    (void)prism::HelperCboZero(&cpu, vaddr, insns, pc, 0ULL);
+    return !cpu.HasPendingExit();
+  };
+
+  // 3a. `GUEST_LOAD` watchpoint abort.
+  {
+    prism::IrBuilder b(kTestPc);
+    b.SetCurrentGuestPc(kTestPc, 2U);
+    const prism::IrTemp addr_t = b.EmitConst(kWatchedAddr);
+    const prism::IrTemp loaded_t = b.EmitGuestLoad(prism::MemWidth::U64, addr_t);
+    b.EmitWriteGpr(10U, loaded_t);
+    b.EmitExitDirect(0U, kTestPc + 4ULL, 3U);
+
+    prism::CpuState cpu = reset_cpu();
+    cpu.gpr[10] = 0x9999ULL;
+    prism::RunIrBlock(b.Block(), cpu, hooks);
+    expect_watch_state(cpu, 102ULL);
+    EXPECT_EQ(cpu.gpr[10], 0x9999ULL);
+  }
+
+  // 3b. `GUEST_STORE` watchpoint abort.
+  {
+    prism::IrBuilder b(kTestPc);
+    b.SetCurrentGuestPc(kTestPc, 4U);
+    const prism::IrTemp addr_t = b.EmitConst(kWatchedAddr);
+    const prism::IrTemp val_t = b.EmitConst(0xAAAA'BBBB'CCCC'DDDDULL);
+    b.EmitGuestStore(prism::MemWidth::U64, addr_t, val_t);
+    const prism::IrTemp marker_t = b.EmitConst(1U);
+    b.EmitWriteGpr(11U, marker_t);
+    b.EmitExitDirect(0U, kTestPc + 4ULL, 5U);
+
+    prism::CpuState cpu = reset_cpu();
+    cpu.gpr[11] = 0ULL;
+    prism::RunIrBlock(b.Block(), cpu, hooks);
+    expect_watch_state(cpu, 104ULL);
+    EXPECT_EQ(cpu.gpr[11], 0ULL);
+  }
+
+  // 3c. `CBO_ZERO` watchpoint abort.
+  {
+    prism::IrBuilder b(kTestPc);
+    b.SetCurrentGuestPc(kTestPc, 6U);
+    const prism::IrTemp addr_t = b.EmitConst(kWatchedAddr);
+    b.EmitCboZero(addr_t);
+    const prism::IrTemp marker_t = b.EmitConst(1U);
+    b.EmitWriteGpr(12U, marker_t);
+    b.EmitExitDirect(0U, kTestPc + 4ULL, 7U);
+
+    prism::CpuState cpu = reset_cpu();
+    cpu.gpr[12] = 0ULL;
+    prism::RunIrBlock(b.Block(), cpu, hooks);
+    expect_watch_state(cpu, 106ULL);
+    EXPECT_EQ(cpu.gpr[12], 0ULL);
+  }
+
+  // 3d. `CALL_HELPER` (`HelperLoadSlow`) watchpoint abort.
+  {
+    prism::IrBuilder b(kTestPc);
+    b.SetCurrentGuestPc(kTestPc, 7U);
+    const prism::IrTemp a0 = b.EmitConst(kWatchedAddr);
+    const prism::IrTemp a1 = b.EmitConst(prism::PackMemArg(prism::MemWidth::U64, 7U));
+    const prism::IrTemp a2 = b.EmitConst(kTestPc);
+    const prism::IrTemp a3 = b.EmitConst(0ULL);
+    const prism::IrTemp ret =
+        b.EmitCallHelper(reinterpret_cast<void*>(&prism::HelperLoadSlow), {a0, a1, a2, a3});
+    b.EmitWriteGpr(13U, ret);
+    b.EmitExitDirect(0U, kTestPc + 4ULL, 8U);
+
+    prism::CpuState cpu = reset_cpu();
+    cpu.gpr[13] = 0x7777ULL;
+    prism::RunIrBlock(b.Block(), cpu, hooks);
+    expect_watch_state(cpu, 107ULL);
+    EXPECT_EQ(cpu.gpr[13], 0x7777ULL);
+  }
+
+  // 4. `ExecutionEngine` clear-on-exit invariant in BOTH `IR_INTERP` and `JIT`:
+  //    `StepOne` and `RunSlice` report `hit_watchpoint == true`, unconditionally
+  //    clear `cpu.debug_exit_pending == false`, and preserve `trap_pending == false`,
+  //    `pending_trap == kSentinelTrap`, and `reservation_valid == true`.
+  const prism::RuntimeHelperTable helpers = prism::MakeDefaultRuntimeHelpers();
+  const uint32_t ld_insn = Ld(10U, 11U, 0);  // `ld a0, 0(a1)`
+  ASSERT_TRUE(bus.WritePhys(kTestPc, 4U, ld_insn));
+
+  for (const bool use_jit : {false, true}) {
+    prism::HartContext hart(0U, isa, helpers, bus, nullptr, /*smp_mode=*/false);
+    hart.env.csrs = &hart.csrs;
+    hart.env.mmu = &hart.mmu;
+    hart.env.tlb = &hart.tlb;
+    hart.env.bus = &bus;
+    hart.mmu.SetWatchpoints(&watchpoints);
+    hart.env.gdb_watchpoints = &watchpoints;
+
+    if (use_jit) {
+      auto eng_res = prism::CreateJitExecutionEngine(
+          hart, isa, bus, helpers, prism::ExecutionOptions{}, prism::ExecutionCallbacks{});
+      ASSERT_TRUE(eng_res.IsOk()) << eng_res.GetStatus().Message();
+      hart.engine = std::move(eng_res).Value();
+    } else {
+      hart.engine = prism::CreateIrInterpExecutionEngine(prism::ExecutionOptions{});
+    }
+
+    auto init_hart = [&]() {
+      hart.cpu.pc = kTestPc;
+      hart.cpu.priv = prism::PrivMode::MACHINE;
+      hart.cpu.gpr[10] = 0x5555ULL;
+      hart.cpu.gpr[11] = kWatchedAddr;
+      hart.cpu.tlb_ptr = hart.tlb.Data();
+      hart.cpu.machine_ptr = &hart.env;
+      hart.cpu.trap_pending = false;
+      hart.cpu.debug_exit_pending = false;
+      hart.cpu.pending_trap = kSentinelTrap;
+      hart.cpu.reservation_valid = true;
+      hart.cpu.reservation_paddr = kDramBase + 0x3000ULL;
+    };
+
+    init_hart();
+    auto slice_res = hart.engine->RunSlice(hart, 64ULL, nullptr);
+    ASSERT_TRUE(slice_res.IsOk()) << slice_res.GetStatus().Message();
+    EXPECT_TRUE(slice_res.Value().hit_watchpoint);
+    EXPECT_FALSE(hart.cpu.debug_exit_pending);
+    EXPECT_FALSE(hart.cpu.trap_pending);
+    EXPECT_EQ(hart.cpu.pending_trap.code, kSentinelTrap.code);
+    EXPECT_EQ(hart.cpu.pending_trap.tval, kSentinelTrap.tval);
+    EXPECT_TRUE(hart.cpu.reservation_valid);
+    EXPECT_EQ(hart.cpu.pc, kTestPc);
+    EXPECT_EQ(hart.cpu.gpr[10], 0x5555ULL);
+
+    init_hart();
+    EXPECT_TRUE(hart.engine->StepOne(hart, nullptr));
+    EXPECT_FALSE(hart.cpu.debug_exit_pending);
+    EXPECT_FALSE(hart.cpu.trap_pending);
+    EXPECT_EQ(hart.cpu.pending_trap.code, kSentinelTrap.code);
+    EXPECT_EQ(hart.cpu.pending_trap.tval, kSentinelTrap.tval);
+    EXPECT_TRUE(hart.cpu.reservation_valid);
+    EXPECT_EQ(hart.cpu.pc, kTestPc);
+    EXPECT_EQ(hart.cpu.gpr[10], 0x5555ULL);
+  }
 }
 
 }  // namespace

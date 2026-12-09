@@ -169,7 +169,7 @@ class Machine {
   bool SyncAfterSlice(HartContext& hart, uint64_t max_expected_delta, int& exit_code);
   void AdvanceClintFromRetired(HartContext& hart, uint64_t max_expected_delta);
   bool DeliverPendingIrq(HartContext& hart);
-  bool StepOneInstruction(HartContext& hart, int& exit_code);
+  bool StepOneInstruction(HartContext& hart, int& exit_code, bool& hit_watchpoint);
   void PrintStatsSummary() const;
 
   MachineConfig cfg_;

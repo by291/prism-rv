@@ -213,10 +213,13 @@ void EmitHelperCallAndTrapCheck(EmitCtx& ctx, uint64_t fn_addr) {
   ctx.Check(a.mov(x86::qword_ptr(x86::r12, kSliceStartBudgetOffset), x86::r13),
             "sync slice_start_budget after helper");
 
-  // Exit immediately on any helper-raised trap BEFORE checking the non-trapping
-  // `r14` TLB-bank invariant (preserving `rax` helper return value intact).
+  // Exit immediately on any helper-raised architectural trap OR host debugger
+  // watchpoint stop BEFORE checking the non-trapping `r14` TLB-bank invariant
+  // (preserving `rax` helper return value intact).
   ctx.Check(a.cmp(x86::byte_ptr(x86::r12, kTrapPendingOffset), 0), "cmp trap_pending");
   ctx.Check(a.jne(ctx.exit_trap_label), "jne exit_trap");
+  ctx.Check(a.cmp(x86::byte_ptr(x86::r12, kDebugExitPendingOffset), 0), "cmp debug_exit_pending");
+  ctx.Check(a.jne(ctx.exit_trap_label), "jne exit_debug");
 
 #ifndef NDEBUG
   // Enforce the `r14` (`tlb_ptr`) reload contract in Debug builds: any
