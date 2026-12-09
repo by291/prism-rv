@@ -5,7 +5,7 @@
 // =============================================================================
 //
 // Validates structural and SSA-like def-before-use invariants on `IrBlock`
-// before optimization, IR interpretation, or ARM64 JIT lowering:
+// before optimization, IR interpretation, or native JIT lowering:
 //   - Non-empty instruction stream ending in `ExitDirect` or `ExitIndirect`.
 //   - Valid opcodes, guest register indices (`0..31`), condition codes, memory
 //     widths, exit slots (`0..1`), and helper descriptors (`fn != nullptr`,

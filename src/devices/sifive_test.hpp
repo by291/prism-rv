@@ -12,9 +12,10 @@
 //       * `0x7777` (`kFinisherReset`)             -> `on_reset()` (falls back to `on_poweroff(0)`)
 //       * `(code << 16) | 0x3333` (`kFinisherFail`) -> `on_poweroff(code ? code : 1)`
 //
-// Providing `sifive_test` allows identical freestanding RISC-V kernels and
-// benchmarks (and future Linux `poweroff`) to exit cleanly under both
-// `prism-rv` and `qemu-system-riscv64 -machine virt` with zero special flags.
+// Providing `sifive_test` allows freestanding RISC-V kernels, benchmarks, and
+// Linux `poweroff`/`reboot` (via OpenSBI SRST) to exit or warm-reboot cleanly
+// under both `prism-rv` and `qemu-system-riscv64 -machine virt` with zero
+// special flags.
 // =============================================================================
 
 #include <cstdint>

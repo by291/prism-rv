@@ -50,7 +50,7 @@ Living gap tracker comparing `prism-rv` against `qemu-system-riscv64` across per
 
 ## 3. Devices, VirtIO & Debugging Gaps
 
-- [x] **Core Linux VM Peripherals:** `goldfish-rtc`, `virtio-rng`, `virtio-console` (+ `SIGWINCH` resize), `virtio-net` (rootless `lwIP` user-mode NAT + `hostfwd`), and `virtio-fs` (embedded sandboxed FUSE v7.31 server, up to 4 `--share` mounts in Slots `4..7`).
+- [x] **Core Linux VM Peripherals:** `goldfish-rtc`, `virtio-rng`, `virtio-console` (+ `SIGWINCH` resize), `virtio-net` (rootless `libslirp` user-mode NAT + `hostfwd`), and `virtio-fs` (embedded sandboxed FUSE v7.31 server, up to 4 `--share` mounts in Slots `4..7`).
 - [x] **Async `VirtIO-blk` / `VirtIO-fs` I/O Worker Pool:** Shared bounded multi-worker `AsyncIoPool` (`2..4` workers, `2048`-slot FIFO queue with two-step `TryReserve`/`SubmitReserved` backpressure and capacity watchers) backs both `VirtioBlkBackend` (stateless POSIX `pread`/`pwrite`/`fsync` + `VIRTIO_BLK_T_FLUSH` write-sequence barrier) and `VirtioFsBackend` (internally thread-safe `FuseServer` with lock-free concurrent `READ`/`WRITE`/`FSYNC` via `std::shared_ptr<OwnedFd>`), paired with a deadlock-free VirtIO 1.2 §4.2.2.1 two-phase reset/drain gate (`VirtioMmioDevice::ResetAndDrain`), headless `WFI` in-flight wake tracking, and safe `Machine` drain/shutdown teardown.
 - [ ] **Advanced `VirtIO-fs` features:** DAX windows (`FUSE_SETUPMAPPING`) and multi-queue `virtio-fs` sharding (`num_request_queues > 1`).
 - [ ] **PCIe ECAM Bus:** QEMU `virt` PCIe ECAM transport (`virtio-pci`).

@@ -4,15 +4,17 @@
 // machine/virt_board.hpp — QEMU `virt` Hardware Platform & Boot Image Assembly
 // =============================================================================
 //
-// Owns the physical address space (`AddressSpace`) and all five QEMU `virt`
-// MMIO peripherals (`SifiveTest`, `Clint`, `Plic`, `Uart16550`, `VirtioBlk`),
-// registering every aperture strictly from `prism::virt_map`:
-//   - DRAM:        `virt_map::kDramBase` (`ram_mb` MiB)
-//   - SiFive Test: `virt_map::kSifiveTestBase` (`4 KiB`)
-//   - CLINT:       `virt_map::kClintBase` (`64 KiB`, `num_harts` contexts)
-//   - PLIC:        `virt_map::kPlicBase` (`6 MiB`, `95` IRQ sources, `2 * N` ctx)
-//   - UART0:       `virt_map::kUartBase` (`256 B`, PLIC IRQ 10)
-//   - VirtIO-blk0: `virt_map::kVirtioBlkBase` (`4 KiB`, PLIC IRQ 1)
+// Owns the physical address space (`AddressSpace`), shared `AsyncIoPool`, and
+// QEMU `virt` MMIO peripherals, registering every aperture strictly from
+// `prism::virt_map`:
+//   - DRAM:           `virt_map::kDramBase` (`ram_mb` MiB)
+//   - SiFive Test:    `virt_map::kSifiveTestBase` (`4 KiB`)
+//   - Goldfish RTC:   `virt_map::kGoldfishRtcBase` (`4 KiB`, PLIC IRQ 11)
+//   - CLINT:          `virt_map::kClintBase` (`64 KiB`, `num_harts` contexts)
+//   - PLIC:           `virt_map::kPlicBase` (`6 MiB`, `95` IRQ sources, `2 * N` ctx)
+//   - UART0:          `virt_map::kUartBase` (`256 B`, PLIC IRQ 10)
+//   - VirtIO Slots:   `0..7` (`0x1000_1000..0x1000_8000`, PLIC IRQs `1..8`:
+//                     blk, rng, console, net, and up to 4 virtio-fs shares)
 //
 // Also encapsulates bare-metal ELF64 vs. OpenSBI + Linux firmware/kernel/initrd
 // loading (including CLINT wall-clock activation at `virt_map::kTimebaseHz`)

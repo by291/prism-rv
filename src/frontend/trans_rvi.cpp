@@ -10,7 +10,7 @@
 //     forward `BranchCond` to `ExitDirect` slot 1 and fallthrough slot 0
 //   - Loads (`Lb`..`Lwu`) & Stores (`Sb`..`Sd`) via `GuestLoad` / `GuestStore`
 //   - 64-bit integer ALU and 32-bit `W`-variant ALU (5-bit shift mask + sext32)
-//   - `Fence` (architectural NOP on single-hart Phase 1)
+//   - `Fence` (lowered to a host memory fence / IR barrier)
 // =============================================================================
 
 #include "frontend/trans_context.hpp"

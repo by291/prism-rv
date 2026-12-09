@@ -6,8 +6,8 @@
 //
 // Decouples the GDB Remote Serial Protocol server (`GdbStub`) from `Machine`
 // internals so protocol dispatch, XML generation, and TCP handling can be
-// tested deterministically with a lightweight mock target and later extended
-// to Phase 4 multi-hart SMP without rewriting the RSP layer.
+// tested deterministically with a lightweight mock target and shared across
+// single-hart and multi-hart SMP execution without rewriting the RSP layer.
 //
 // CANONICAL RISC-V GDB REGISTER NUMBERING (matches QEMU & GNU GDB `riscv:rv64`):
 //   - `0..31`           : GPRs `x0..x31` (`zero`..`t6`, 64-bit LE)

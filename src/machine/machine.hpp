@@ -19,7 +19,7 @@
 //
 // HEADER HYGIENE: forward-declares all internal subsystems so `main.cpp` and
 // top-level callers incur zero transitive dependency on peripheral headers,
-// `Arm64Backend`, `Arm64Trampoline`, or `AsmJit`.
+// host JIT backends/trampolines, or `AsmJit`.
 // =============================================================================
 
 #include <cstddef>

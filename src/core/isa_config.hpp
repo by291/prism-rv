@@ -120,7 +120,7 @@ class IsaConfig {
   uint64_t UnimplementedMask() const noexcept { return ext_mask_ & ~ImplementedMask(); }
 
   // Formats enabled but unimplemented extensions as a comma-separated list
-  // (e.g. `"zbb, v"`), or an empty string if all enabled extensions are supported.
+  // (e.g. `"v"`), or an empty string if all enabled extensions are supported.
   std::string FormatUnimplemented() const;
 
   // Formats canonical Devicetree `riscv,isa` (e.g.

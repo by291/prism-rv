@@ -5,7 +5,7 @@
 // =============================================================================
 //
 // Defines the abstract `JitTrampoline` interface shared across all host JIT
-// backends (`Arm64Trampoline`, future `X86Trampoline`):
+// backends (`Arm64Trampoline` and `X86_64Trampoline`):
 //   - Non-virtual `Enter(CpuState&, void* tb_entry)` centralizes the
 //     architecture-independent lazy `instret` accounting:
 //       1. Clamps any negative `cpu.exec_budget` to 0 and anchors

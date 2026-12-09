@@ -113,7 +113,7 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
     return isa_res.GetStatus();
   }
 
-  // Reject reserved but unimplemented extensions (`V`, `Zbb`) before booting so
+  // Reject reserved but unimplemented extensions (e.g. `V`) before booting so
   // the guest never receives false hardware capabilities in `misa` or the DTB.
   if (isa_res.Value().UnimplementedMask() != 0ULL) {
     return Status::Errorf(ErrorCode::INVALID_ARGUMENT,
@@ -176,8 +176,8 @@ Result<std::unique_ptr<Machine>> Machine::Create(const MachineConfig& cfg) {
     }
   };
   // Wire `on_irq_wake` unconditionally for both `--smp 1` and `--smp N` so
-  // async host I/O events (UART RX, future VirtIO-net/console) wake parked WFI
-  // harts immediately on a single unified path.
+  // async host I/O events (UART RX, VirtIO-net/console/blk/fs, RTC alarms) wake
+  // parked WFI harts immediately on a single unified path.
   board_cfg.on_irq_wake = [raw = machine.get()]() {
     if (raw->smp_ != nullptr) {
       raw->smp_->NotifyWakeAll();

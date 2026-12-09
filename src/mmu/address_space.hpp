@@ -4,8 +4,9 @@
 // mmu/address_space.hpp — Physical Memory Map, DRAM Backing, and Code-Page Set
 // =============================================================================
 //
-// Models the guest physical address space (`AddressSpace`) shared by the Sv39
-// MMU, ELF/firmware loaders, VirtIO DMA, and JIT self-modifying-code tracking:
+// Models the guest physical address space (`AddressSpace`) shared by the
+// Sv39/Sv48/Sv57 MMU, ELF/firmware loaders, VirtIO DMA, and JIT
+// self-modifying-code tracking:
 //   - Contiguous 4 KiB host-page-aligned DRAM region (`AlignedDramBuffer`)
 //     covering `[dram_base, dram_base + dram_size)`, zero-initialized at
 //     construction and exposed via overflow-safe `DramHostPtr(paddr, len)`

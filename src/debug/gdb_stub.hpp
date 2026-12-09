@@ -62,7 +62,7 @@ class GdbStub {
   // Returns `true` when a GDB client TCP connection is currently active.
   bool HasClient() const noexcept { return client_fd_.load(std::memory_order_acquire) >= 0; }
 
-  // Returns the socket fd to include in `poll()` during `WFI` idle waits
+  // Returns the socket fd watched by `IoEventLoop` during `WFI` idle waits
   // (`client_fd_` when connected, otherwise `listen_fd_`, or `-1` if unbound).
   int PollFd() const noexcept {
     // Load once into a local so concurrent `CloseClient()`/`TryAcceptClient()`

@@ -5,8 +5,8 @@
 // =============================================================================
 //
 // Implements the VirtIO 1.2 §4.2 modern (non-legacy, version 2) MMIO transport
-// shared across all VirtIO peripherals (`VirtioBlkBackend`, and future RNG,
-// console, network, and virtiofs devices):
+// shared across all VirtIO peripherals (`VirtioBlkBackend`, `VirtioRngBackend`,
+// `VirtioConsoleBackend`, `VirtioNetBackend`, and `VirtioFsBackend`):
 //   - Standard MMIO register file (`0x000..0x0FC`) and 1/2/4/8-byte device
 //     config space (`0x100..0xFFF`) delegated to `VirtioDeviceBackend`.
 //   - Multi-queue split virtqueues (`0..N-1`) with configurable per-queue

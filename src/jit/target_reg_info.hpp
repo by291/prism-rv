@@ -20,7 +20,7 @@
 //   - Reserved: `x16`/`x17` (scratch), `x18` (Darwin platform), `x19` (`CpuState*`),
 //     `x20` (`exec_budget`), `x21` (`tlb_ptr`), `x28` (scratch), `x29`/`x30` (`fp`/`lr`).
 //
-// SysV x86_64 Pool (`MakeX86_64TargetRegInfo`, Phase 6 preparation):
+// SysV x86_64 Pool (`MakeX86_64TargetRegInfo`):
 //   - `caller_saved`: `RAX(0)`, `RCX(1)`, `RDX(2)`, `RSI(6)`, `RDI(7)`, `R8(8)`, `R9(9)` (7 GPRs)
 //   - `callee_saved`: `RBX(3)`, `R15(15)` (2 GPRs)
 //   - Reserved: `RSP(4)`/`RBP(5)` (stack/frame), `R10(10)`/`R11(11)` (scratch),
@@ -108,7 +108,7 @@ inline TargetRegInfo MakeArm64TargetRegInfo() {
 }
 
 // Returns the SysV x86_64 allocatable register pool and two-address / fixed-reg
-// constraints (used for Phase 6 x86_64 backend bring-up and allocator unit tests).
+// constraints (used by the x86_64 JIT backend and allocator unit tests).
 inline TargetRegInfo MakeX86_64TargetRegInfo() {
   constexpr PhysReg kRax = 0;
   constexpr PhysReg kRcx = 1;
