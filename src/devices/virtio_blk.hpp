@@ -23,7 +23,6 @@
 //     synchronously inline for deterministic standalone unit tests.
 // =============================================================================
 
-#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -33,6 +32,7 @@
 #include <string>
 #include <vector>
 
+#include "devices/virtio_async_dispatcher.hpp"
 #include "devices/virtio_mmio.hpp"
 
 namespace prism {
@@ -120,7 +120,6 @@ class VirtioBlkBackend final : public VirtioDeviceBackend {
   };
 
   void CloseFileLocked() noexcept;
-  void DetachAsyncIo();
   void OnQueueNotifySync(VirtioTransportAccess& transport);
   void OnQueueNotifyAsync(VirtioTransportAccess& transport);
   void ExecuteAsyncJob(AsyncBlkJob job);
@@ -139,23 +138,18 @@ class VirtioBlkBackend final : public VirtioDeviceBackend {
   int fd_ = -1;
   uint64_t disk_size_bytes_ = 0ULL;
 
-  // Optional async worker pool & transport wiring (null = synchronous mode).
-  AsyncIoPool* pool_ = nullptr;
-  VirtioMmioDevice* transport_ = nullptr;
-  uint64_t capacity_watcher_id_ = 0ULL;
-
-  // Generation counter incremented in `OnReset()` so stale worker completions
-  // drop their results cleanly without mutating post-reset guest state.
-  std::atomic<uint64_t> reset_gen_{0ULL};
-  std::atomic<bool> pending_redrain_{false};
-
-  // Leaf synchronization for in-flight tracking and `VIRTIO_BLK_T_FLUSH` barriers.
-  // Lock ordering: `VirtioMmioDevice::mu_` -> `async_mu_` (never reversed).
-  std::mutex async_mu_;
-  std::condition_variable drain_cv_;
-  size_t in_flight_ = 0U;
+  // Leaf synchronization for `VIRTIO_BLK_T_FLUSH` write-sequence barriers.
+  // Lock ordering: `VirtioMmioDevice::mu_` -> `flush_mu_` (never nested with
+  // `VirtioAsyncDispatcher::mu_`).
+  std::mutex flush_mu_;
+  std::condition_variable flush_cv_;
   uint64_t next_write_seq_ = 0ULL;
   std::vector<uint64_t> active_write_seqs_;
+
+  // Shared async pool dispatcher. MUST remain the last member so any fallback
+  // destruction drains workers before `flush_mu_` or backing storage tears down
+  // (`~VirtioBlkBackend()` also explicitly detaches before `CloseFileLocked()`).
+  VirtioAsyncDispatcher dispatcher_{1U};
 };
 
 }  // namespace prism

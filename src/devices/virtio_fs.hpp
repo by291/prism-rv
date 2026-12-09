@@ -26,14 +26,13 @@
 
 #include <array>
 #include <atomic>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <mutex>
 #include <span>
 #include <vector>
 
+#include "devices/virtio_async_dispatcher.hpp"
 #include "devices/virtio_mmio.hpp"
 #include "fs/fuse_protocol.hpp"
 #include "fs/fuse_server.hpp"
@@ -97,7 +96,6 @@ class VirtioFsBackend final : public VirtioDeviceBackend {
     std::vector<VirtqDesc> out_descs;
   };
 
-  void DetachAsyncIo();
   void OnQueueNotifySync(uint32_t queue_idx, VirtioTransportAccess& transport);
   void OnQueueNotifyAsync(uint32_t queue_idx, VirtioTransportAccess& transport);
   void ExecuteAsyncJob(AsyncFsJob job);
@@ -110,22 +108,12 @@ class VirtioFsBackend final : public VirtioDeviceBackend {
   std::vector<uint8_t> in_buf_;
   std::vector<uint8_t> out_buf_;
 
-  // Optional async worker pool & transport wiring (null = synchronous mode).
-  AsyncIoPool* pool_ = nullptr;
-  VirtioMmioDevice* transport_ = nullptr;
-  uint64_t capacity_watcher_id_ = 0ULL;
-
-  // Generation counter incremented in `OnReset()` so stale worker completions
-  // drop their results cleanly without mutating post-reset guest state.
-  std::atomic<uint64_t> reset_gen_{0ULL};
   std::atomic<bool> needs_server_reset_{false};
-  std::array<std::atomic<bool>, 2> pending_redrain_{};
 
-  // Leaf synchronization for in-flight tracking during `DrainAsync()`.
-  // Lock ordering: `VirtioMmioDevice::mu_` -> `async_mu_` (never reversed).
-  std::mutex async_mu_;
-  std::condition_variable drain_cv_;
-  size_t in_flight_ = 0U;
+  // Shared async pool dispatcher for hiprio (0) and request (1) queues. MUST
+  // remain the last member so any fallback destruction drains workers before
+  // `server_` is destroyed (`~VirtioFsBackend()` also explicitly detaches first).
+  VirtioAsyncDispatcher dispatcher_{2U};
 };
 
 }  // namespace prism

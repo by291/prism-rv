@@ -9,7 +9,6 @@
 #include <cstring>
 #include <utility>
 
-#include "devices/async_io_pool.hpp"
 #include "fs/fuse_abi_translate.hpp"
 
 namespace prism {
@@ -29,9 +28,6 @@ constexpr size_t kMaxRetainedScratchBytes = 4U * 1024U * 1024U;
 VirtioFsBackend::VirtioFsBackend(std::unique_ptr<FuseServer> server) : server_(std::move(server)) {
   assert(server_ != nullptr);
 
-  pending_redrain_[kQueueHiprio].store(false, std::memory_order_relaxed);
-  pending_redrain_[kQueueRequest].store(false, std::memory_order_relaxed);
-
   // Populate VirtIO 1.2 §5.11.4 `struct virtio_fs_config`:
   //   [0..35]  UTF-8 mount tag (zero-padded when shorter than 36 bytes)
   //   [36..39] little-endian `num_request_queues = 1`
@@ -45,47 +41,25 @@ VirtioFsBackend::VirtioFsBackend(std::unique_ptr<FuseServer> server) : server_(s
 }
 
 VirtioFsBackend::~VirtioFsBackend() {
-  DetachAsyncIo();
-}
-
-void VirtioFsBackend::DetachAsyncIo() {
-  if (pool_ != nullptr && capacity_watcher_id_ != 0ULL) {
-    pool_->UnregisterCapacityWatcher(capacity_watcher_id_);
-    capacity_watcher_id_ = 0ULL;
-  }
-
-  DrainAsync();
-  pool_ = nullptr;
-  transport_ = nullptr;
+  // Drain and detach async workers strictly BEFORE `server_` is destroyed.
+  dispatcher_.Detach([this]() {
+    if (needs_server_reset_.exchange(false, std::memory_order_acq_rel) && server_ != nullptr) {
+      server_->Reset();
+    }
+  });
 }
 
 void VirtioFsBackend::AttachAsyncIo(AsyncIoPool* pool, VirtioMmioDevice* transport) {
-  DetachAsyncIo();
-
-  if (pool == nullptr || transport == nullptr) {
-    return;
-  }
-
-  pool_ = pool;
-  transport_ = transport;
-
-  // Register a capacity watcher so cross-device saturation on the shared
-  // `AsyncIoPool` automatically wakes any waiting hiprio/request queues.
-  capacity_watcher_id_ = pool_->RegisterCapacityWatcher([this]() {
-    if (!pending_redrain_[kQueueHiprio].load(std::memory_order_acquire) &&
-        !pending_redrain_[kQueueRequest].load(std::memory_order_acquire)) {
-      return;
-    }
-
-    transport_->WithLockedAccess([this](VirtioTransportAccess& access) {
-      if (pending_redrain_[kQueueHiprio].load(std::memory_order_acquire)) {
-        OnQueueNotifyAsync(kQueueHiprio, access);
-      }
-      if (pending_redrain_[kQueueRequest].load(std::memory_order_acquire)) {
-        OnQueueNotifyAsync(kQueueRequest, access);
-      }
-    });
-  });
+  dispatcher_.Attach(
+      pool, transport,
+      [this](uint32_t queue_idx, VirtioTransportAccess& access) {
+        OnQueueNotifyAsync(queue_idx, access);
+      },
+      [this]() {
+        if (needs_server_reset_.exchange(false, std::memory_order_acq_rel) && server_ != nullptr) {
+          server_->Reset();
+        }
+      });
 }
 
 uint32_t VirtioFsBackend::DeviceId() const noexcept {
@@ -133,115 +107,63 @@ void VirtioFsBackend::OnQueueNotifySync(uint32_t queue_idx, VirtioTransportAcces
 }
 
 void VirtioFsBackend::OnQueueNotifyAsync(uint32_t queue_idx, VirtioTransportAccess& transport) {
-  VirtqChain chain{};
-  chain.descs.reserve(8U);
+  dispatcher_.DrainQueue(
+      queue_idx, transport,
+      [this, queue_idx](const VirtqChain& chain, VirtioTransportAccess& access,
+                        uint64_t gen) -> VirtioAsyncDispatcher::PreparedWork {
+        VirtqDescriptorPartition part{};
+        if (!chain.Partition(kMaxRequestBytes, kMaxResponseBytes, part) ||
+            part.total_readable < sizeof(fuse::FuseInHeader)) {
+          return VirtioAsyncDispatcher::PreparedWork{
+              .outcome = VirtioAsyncDispatcher::PrepareOutcome::COMPLETED_INLINE,
+              .inline_bytes_written = 0U,
+              .worker_task = {},
+          };
+        }
 
-  bool completed_inline = false;
+        AsyncFsJob job{};
+        job.gen = gen;
+        job.queue_idx = queue_idx;
+        job.head_idx = chain.head_idx;
+        job.total_out = part.total_writable;
 
-  while (true) {
-    // Reserve bounded queue capacity BEFORE popping from `avail` so backpressure
-    // never drops descriptor chains and never executes FUSE syscalls under `mu_`.
-    if (!pool_->TryReserve()) {
-      pending_redrain_[queue_idx].store(true, std::memory_order_release);
-      break;
-    }
+        if (!chain.GatherReadable(access, job.in_buf, kMaxRequestBytes, 0U, part.write_start)) {
+          return VirtioAsyncDispatcher::PreparedWork{
+              .outcome = VirtioAsyncDispatcher::PrepareOutcome::COMPLETED_INLINE,
+              .inline_bytes_written = 0U,
+              .worker_task = {},
+          };
+        }
 
-    if (!transport.PopAvail(queue_idx, chain)) {
-      pool_->CancelReservation();
-      pending_redrain_[queue_idx].store(false, std::memory_order_release);
-      break;
-    }
+        job.out_descs.reserve(chain.descs.size() - part.write_start);
+        for (size_t i = part.write_start; i < chain.descs.size(); ++i) {
+          const VirtqDesc& desc = chain.descs[i];
+          if (desc.len > 0U) {
+            job.out_descs.push_back(desc);
+          }
+        }
 
-    auto complete_invalid_inline = [&]() {
-      pool_->CancelReservation();
-      if (transport.PushUsed(queue_idx, chain.head_idx, 0U)) {
-        completed_inline = true;
-      }
-    };
-
-    VirtqDescriptorPartition part{};
-    if (!chain.Partition(kMaxRequestBytes, kMaxResponseBytes, part) ||
-        part.total_readable < sizeof(fuse::FuseInHeader)) {
-      complete_invalid_inline();
-      continue;
-    }
-
-    AsyncFsJob job{};
-    job.gen = reset_gen_.load(std::memory_order_acquire);
-    job.queue_idx = queue_idx;
-    job.head_idx = chain.head_idx;
-    job.total_out = part.total_writable;
-
-    if (!chain.GatherReadable(transport, job.in_buf, kMaxRequestBytes, 0U, part.write_start)) {
-      complete_invalid_inline();
-      continue;
-    }
-
-    job.out_descs.reserve(chain.descs.size() - part.write_start);
-    for (size_t i = part.write_start; i < chain.descs.size(); ++i) {
-      const VirtqDesc& desc = chain.descs[i];
-      if (desc.len > 0U) {
-        job.out_descs.push_back(desc);
-      }
-    }
-
-    {
-      // Strict lock order: `VirtioMmioDevice::mu_` -> `async_mu_`.
-      std::lock_guard<std::mutex> lock(async_mu_);
-      ++in_flight_;
-    }
-
-    pool_->SubmitReserved(
-        [this, job = std::move(job)]() mutable { ExecuteAsyncJob(std::move(job)); });
-  }
-
-  if (completed_inline) {
-    transport.RaiseUsedIrq();
-  }
+        return VirtioAsyncDispatcher::PreparedWork{
+            .outcome = VirtioAsyncDispatcher::PrepareOutcome::SUBMIT,
+            .inline_bytes_written = 0U,
+            .worker_task = [this,
+                            job = std::move(job)]() mutable { ExecuteAsyncJob(std::move(job)); },
+        };
+      });
 }
 
 void VirtioFsBackend::ExecuteAsyncJob(AsyncFsJob job) {
-  struct InFlightGuard {
-    VirtioFsBackend& self;
-    ~InFlightGuard() {
-      std::lock_guard<std::mutex> lock(self.async_mu_);
-      if (self.in_flight_ > 0U) {
-        --self.in_flight_;
-      }
-      if (self.in_flight_ == 0U) {
-        self.drain_cv_.notify_all();
-      }
-    }
-  } guard{*this};
-
-  // Drop stale jobs queued prior to a guest device reset before touching the host fs.
-  if (reset_gen_.load(std::memory_order_acquire) != job.gen) {
-    return;
-  }
-
   thread_local std::vector<uint8_t> tls_out_buf;
   server_->HandleRequest(job.in_buf, tls_out_buf, job.total_out);
 
-  transport_->WithLockedAccess([&](VirtioTransportAccess& access) {
-    // Re-check reset generation under `VirtioMmioDevice::mu_` so a concurrent
-    // reset never observes stale DMA writes, used entries, or IRQs.
-    if (reset_gen_.load(std::memory_order_acquire) != job.gen) {
-      return;
-    }
-
-    size_t out_written = 0U;
-    if (!tls_out_buf.empty()) {
-      (void)VirtqChain::ScatterToDescs(access, job.out_descs, tls_out_buf, out_written);
-    }
-
-    if (access.PushUsed(job.queue_idx, job.head_idx, static_cast<uint32_t>(out_written))) {
-      access.RaiseUsedIrq();
-    }
-
-    if (pending_redrain_[job.queue_idx].load(std::memory_order_acquire)) {
-      OnQueueNotifyAsync(job.queue_idx, access);
-    }
-  });
+  dispatcher_.CompleteOnTransport(
+      job.gen, job.queue_idx, job.head_idx, [&](VirtioTransportAccess& access) {
+        size_t out_written = 0U;
+        if (!tls_out_buf.empty()) {
+          (void)VirtqChain::ScatterToDescs(access, job.out_descs, tls_out_buf, out_written);
+        }
+        return static_cast<uint32_t>(out_written);
+      });
 
   if (tls_out_buf.capacity() > kMaxRetainedScratchBytes) {
     std::vector<uint8_t>().swap(tls_out_buf);
@@ -253,7 +175,7 @@ void VirtioFsBackend::OnQueueNotify(uint32_t queue_idx, VirtioTransportAccess& t
     return;
   }
 
-  if (pool_ == nullptr || transport_ == nullptr) {
+  if (!dispatcher_.IsAttached()) {
     OnQueueNotifySync(queue_idx, transport);
     return;
   }
@@ -262,31 +184,26 @@ void VirtioFsBackend::OnQueueNotify(uint32_t queue_idx, VirtioTransportAccess& t
 }
 
 void VirtioFsBackend::OnReset() {
-  reset_gen_.fetch_add(1U, std::memory_order_acq_rel);
-  pending_redrain_[kQueueHiprio].store(false, std::memory_order_release);
-  pending_redrain_[kQueueRequest].store(false, std::memory_order_release);
+  (void)dispatcher_.BeginReset();
 
-  if (pool_ == nullptr || transport_ == nullptr) {
-    if (server_ != nullptr) {
-      server_->Reset();
-    }
+  if (dispatcher_.IsAttached()) {
+    // Defer `FuseServer::Reset()` to `DrainAsync()` (outside `VirtioMmioDevice::mu_`)
+    // so no worker still executing `HandleRequest()` races with handle teardown.
+    needs_server_reset_.store(true, std::memory_order_release);
     return;
   }
 
-  // Defer `FuseServer::Reset()` to `DrainAsync()` (outside `VirtioMmioDevice::mu_`)
-  // so no worker still executing `HandleRequest()` races with handle teardown.
-  needs_server_reset_.store(true, std::memory_order_release);
+  if (server_ != nullptr) {
+    server_->Reset();
+  }
 }
 
 void VirtioFsBackend::DrainAsync() {
-  {
-    std::unique_lock<std::mutex> lock(async_mu_);
-    drain_cv_.wait(lock, [this]() { return in_flight_ == 0U; });
-  }
-
-  if (needs_server_reset_.exchange(false, std::memory_order_acq_rel) && server_ != nullptr) {
-    server_->Reset();
-  }
+  dispatcher_.Drain([this]() {
+    if (needs_server_reset_.exchange(false, std::memory_order_acq_rel) && server_ != nullptr) {
+      server_->Reset();
+    }
+  });
 }
 
 uint32_t VirtioFsBackend::ProcessChainSync(const VirtqChain& chain,

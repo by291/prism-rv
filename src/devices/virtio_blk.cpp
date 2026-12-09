@@ -16,7 +16,6 @@
 #include <utility>
 
 #include "core/types.hpp"
-#include "devices/async_io_pool.hpp"
 
 namespace prism {
 namespace {
@@ -32,7 +31,11 @@ constexpr size_t kMaxRetainedScratchBytes = 4U * 1024U * 1024U;
 }  // namespace
 
 VirtioBlkBackend::~VirtioBlkBackend() {
-  DetachAsyncIo();
+  // Drain and detach async workers strictly BEFORE closing `fd_`.
+  dispatcher_.Detach([this]() {
+    std::lock_guard<std::mutex> lock(flush_mu_);
+    active_write_seqs_.clear();
+  });
   CloseFileLocked();
 }
 
@@ -43,41 +46,14 @@ void VirtioBlkBackend::CloseFileLocked() noexcept {
   }
 }
 
-void VirtioBlkBackend::DetachAsyncIo() {
-  if (pool_ != nullptr && capacity_watcher_id_ != 0ULL) {
-    pool_->UnregisterCapacityWatcher(capacity_watcher_id_);
-    capacity_watcher_id_ = 0ULL;
-  }
-
-  DrainAsync();
-  pool_ = nullptr;
-  transport_ = nullptr;
-}
-
 void VirtioBlkBackend::AttachAsyncIo(AsyncIoPool* pool, VirtioMmioDevice* transport) {
-  DetachAsyncIo();
-
-  if (pool == nullptr || transport == nullptr) {
-    return;
-  }
-
-  pool_ = pool;
-  transport_ = transport;
-
-  // Register a capacity watcher so if a sibling device saturates the shared
-  // `AsyncIoPool` while this backend has `in_flight_ == 0`, freeing any slot
-  // wakes this backend to re-drain its pending `avail` ring.
-  capacity_watcher_id_ = pool_->RegisterCapacityWatcher([this]() {
-    if (!pending_redrain_.load(std::memory_order_acquire)) {
-      return;
-    }
-
-    transport_->WithLockedAccess([this](VirtioTransportAccess& access) {
-      if (pending_redrain_.load(std::memory_order_acquire)) {
-        OnQueueNotifyAsync(access);
-      }
-    });
-  });
+  dispatcher_.Attach(
+      pool, transport,
+      [this](uint32_t /*queue_idx*/, VirtioTransportAccess& access) { OnQueueNotifyAsync(access); },
+      [this]() {
+        std::lock_guard<std::mutex> lock(flush_mu_);
+        active_write_seqs_.clear();
+      });
 }
 
 bool VirtioBlkBackend::AttachImage(const std::string& path) {
@@ -328,180 +304,141 @@ void VirtioBlkBackend::OnQueueNotifySync(VirtioTransportAccess& transport) {
 }
 
 void VirtioBlkBackend::OnQueueNotifyAsync(VirtioTransportAccess& transport) {
-  VirtqChain chain;
-  chain.descs.reserve(4U);
-
-  bool completed_inline = false;
-
-  while (true) {
-    // Reserve bounded queue capacity BEFORE popping from the guest `avail`
-    // ring so a full pool leaves unpopped chains intact for automatic re-drain
-    // instead of ever executing blocking I/O or flush barriers under `mu_`.
-    if (!pool_->TryReserve()) {
-      pending_redrain_.store(true, std::memory_order_release);
-      break;
-    }
-
-    if (!transport.PopAvail(0U, chain)) {
-      pool_->CancelReservation();
-      pending_redrain_.store(false, std::memory_order_release);
-      break;
-    }
-
-    // Helper to complete malformed or unsupported chains immediately without
-    // consuming a worker thread.
-    auto complete_error_inline = [&](bool has_status_desc, uint64_t status_addr,
-                                     uint8_t status_byte) {
-      pool_->CancelReservation();
-      uint32_t bytes_written = 0U;
-      if (has_status_desc && transport.DmaWrite(status_addr, &status_byte, 1U)) {
-        bytes_written = 1U;
-      }
-      if (transport.PushUsed(0U, chain.head_idx, bytes_written)) {
-        completed_inline = true;
-      }
-    };
-
-    if (chain.descs.size() < 2U) {
-      complete_error_inline(/*has_status_desc=*/false, 0ULL, kStatusIoErr);
-      continue;
-    }
-
-    const VirtqDesc& status_desc = chain.descs.back();
-    if ((status_desc.flags & VirtioMmioDevice::kDescFlagWrite) == 0U || status_desc.len < 1U) {
-      complete_error_inline(/*has_status_desc=*/false, 0ULL, kStatusIoErr);
-      continue;
-    }
-
-    const VirtqDesc& hdr_desc = chain.descs.front();
-    BlkReqHeader req{};
-    if ((hdr_desc.flags & VirtioMmioDevice::kDescFlagWrite) != 0U || hdr_desc.len < 16U ||
-        !transport.DmaRead(hdr_desc.addr, &req, sizeof(req))) {
-      complete_error_inline(/*has_status_desc=*/true, status_desc.addr, kStatusIoErr);
-      continue;
-    }
-
-    if (req.type != kReqIn && req.type != kReqOut && req.type != kReqFlush) {
-      complete_error_inline(/*has_status_desc=*/true, status_desc.addr, kStatusUnsupp);
-      continue;
-    }
-
-    AsyncBlkJob job{};
-    job.gen = reset_gen_.load(std::memory_order_acquire);
-    job.head_idx = chain.head_idx;
-    job.type = req.type;
-    job.status_addr = status_desc.addr;
-
-    if (req.type == kReqIn || req.type == kReqOut) {
-      const bool is_read = (req.type == kReqIn);
-      const uint64_t max_sectors = disk_size_bytes_ / kSectorSize;
-      size_t total_bytes = 0U;
-      if (!HasImage() || req.sector > max_sectors ||
-          !chain.SumBytes(1U, chain.descs.size() - 1U, is_read, kMaxRequestBytes, total_bytes)) {
-        complete_error_inline(/*has_status_desc=*/true, status_desc.addr, kStatusIoErr);
-        continue;
-      }
-
-      uint64_t disk_offset = req.sector * kSectorSize;
-      if (disk_offset > disk_size_bytes_ || total_bytes > disk_size_bytes_ - disk_offset) {
-        complete_error_inline(/*has_status_desc=*/true, status_desc.addr, kStatusIoErr);
-        continue;
-      }
-
-      bool valid_slices = true;
-      const size_t data_count = chain.descs.size() - 2U;
-      if (is_read) {
-        job.read_disk_offset = disk_offset;
-        job.total_read_bytes = total_bytes;
-        job.read_descs.reserve(data_count);
-      } else {
-        job.write_slices.reserve(data_count);
-      }
-
-      for (size_t i = 1U; i + 1U < chain.descs.size(); ++i) {
-        const VirtqDesc& data_desc = chain.descs[i];
-        uint8_t* const host_ptr = transport.DramHostPtr(data_desc.addr, data_desc.len);
-        if (host_ptr == nullptr) {
-          valid_slices = false;
-          break;
-        }
-
-        if (is_read) {
-          if (data_desc.len > 0U) {
-            job.read_descs.push_back(data_desc);
+  dispatcher_.DrainQueue(
+      0U, transport,
+      [this](const VirtqChain& chain, VirtioTransportAccess& access,
+             uint64_t gen) -> VirtioAsyncDispatcher::PreparedWork {
+        // Helper to complete malformed or unsupported chains immediately without
+        // consuming a worker thread.
+        auto complete_error_inline = [&](bool has_status_desc, uint64_t status_addr,
+                                         uint8_t status_byte) {
+          uint32_t bytes_written = 0U;
+          if (has_status_desc && access.DmaWrite(status_addr, &status_byte, 1U)) {
+            bytes_written = 1U;
           }
-        } else {
-          job.write_slices.push_back(WriteSlice{
-              .disk_offset = disk_offset,
-              .host_ptr = host_ptr,
-              .len = data_desc.len,
-          });
+          return VirtioAsyncDispatcher::PreparedWork{
+              .outcome = VirtioAsyncDispatcher::PrepareOutcome::COMPLETED_INLINE,
+              .inline_bytes_written = bytes_written,
+              .worker_task = {},
+          };
+        };
+
+        if (chain.descs.size() < 2U) {
+          return complete_error_inline(/*has_status_desc=*/false, 0ULL, kStatusIoErr);
         }
-        disk_offset += data_desc.len;
-      }
 
-      if (!valid_slices) {
-        complete_error_inline(/*has_status_desc=*/true, status_desc.addr, kStatusIoErr);
-        continue;
-      }
-    }
+        const VirtqDesc& status_desc = chain.descs.back();
+        if ((status_desc.flags & VirtioMmioDevice::kDescFlagWrite) == 0U || status_desc.len < 1U) {
+          return complete_error_inline(/*has_status_desc=*/false, 0ULL, kStatusIoErr);
+        }
 
-    {
-      // Strict lock order: `VirtioMmioDevice::mu_` -> `async_mu_`.
-      std::lock_guard<std::mutex> lock(async_mu_);
-      ++in_flight_;
-      if (job.type == kReqOut) {
-        job.write_seq = ++next_write_seq_;
-        active_write_seqs_.push_back(job.write_seq);
-      } else if (job.type == kReqFlush) {
-        job.barrier_seq = next_write_seq_;
-      }
-    }
+        const VirtqDesc& hdr_desc = chain.descs.front();
+        BlkReqHeader req{};
+        if ((hdr_desc.flags & VirtioMmioDevice::kDescFlagWrite) != 0U || hdr_desc.len < 16U ||
+            !access.DmaRead(hdr_desc.addr, &req, sizeof(req))) {
+          return complete_error_inline(/*has_status_desc=*/true, status_desc.addr, kStatusIoErr);
+        }
 
-    pool_->SubmitReserved(
-        [this, job = std::move(job)]() mutable { ExecuteAsyncJob(std::move(job)); });
-  }
+        if (req.type != kReqIn && req.type != kReqOut && req.type != kReqFlush) {
+          return complete_error_inline(/*has_status_desc=*/true, status_desc.addr, kStatusUnsupp);
+        }
 
-  if (completed_inline) {
-    transport.RaiseUsedIrq();
-  }
+        AsyncBlkJob job{};
+        job.gen = gen;
+        job.head_idx = chain.head_idx;
+        job.type = req.type;
+        job.status_addr = status_desc.addr;
+
+        if (req.type == kReqIn || req.type == kReqOut) {
+          const bool is_read = (req.type == kReqIn);
+          const uint64_t max_sectors = disk_size_bytes_ / kSectorSize;
+          size_t total_bytes = 0U;
+          if (!HasImage() || req.sector > max_sectors ||
+              !chain.SumBytes(1U, chain.descs.size() - 1U, is_read, kMaxRequestBytes,
+                              total_bytes)) {
+            return complete_error_inline(/*has_status_desc=*/true, status_desc.addr, kStatusIoErr);
+          }
+
+          uint64_t disk_offset = req.sector * kSectorSize;
+          if (disk_offset > disk_size_bytes_ || total_bytes > disk_size_bytes_ - disk_offset) {
+            return complete_error_inline(/*has_status_desc=*/true, status_desc.addr, kStatusIoErr);
+          }
+
+          const size_t data_count = chain.descs.size() - 2U;
+          if (is_read) {
+            job.read_disk_offset = disk_offset;
+            job.total_read_bytes = total_bytes;
+            job.read_descs.reserve(data_count);
+          } else {
+            job.write_slices.reserve(data_count);
+          }
+
+          for (size_t i = 1U; i + 1U < chain.descs.size(); ++i) {
+            const VirtqDesc& data_desc = chain.descs[i];
+            uint8_t* const host_ptr = access.DramHostPtr(data_desc.addr, data_desc.len);
+            if (host_ptr == nullptr) {
+              return complete_error_inline(/*has_status_desc=*/true, status_desc.addr,
+                                           kStatusIoErr);
+            }
+
+            if (is_read) {
+              if (data_desc.len > 0U) {
+                job.read_descs.push_back(data_desc);
+              }
+            } else {
+              job.write_slices.push_back(WriteSlice{
+                  .disk_offset = disk_offset,
+                  .host_ptr = host_ptr,
+                  .len = data_desc.len,
+              });
+            }
+            disk_offset += data_desc.len;
+          }
+        }
+
+        if (job.type == kReqOut || job.type == kReqFlush) {
+          // Strict lock order: `VirtioMmioDevice::mu_` -> `flush_mu_` (never
+          // nested with `VirtioAsyncDispatcher::mu_`).
+          std::lock_guard<std::mutex> lock(flush_mu_);
+          if (job.type == kReqOut) {
+            job.write_seq = ++next_write_seq_;
+            active_write_seqs_.push_back(job.write_seq);
+          } else {
+            job.barrier_seq = next_write_seq_;
+          }
+        }
+
+        return VirtioAsyncDispatcher::PreparedWork{
+            .outcome = VirtioAsyncDispatcher::PrepareOutcome::SUBMIT,
+            .inline_bytes_written = 0U,
+            .worker_task = [this,
+                            job = std::move(job)]() mutable { ExecuteAsyncJob(std::move(job)); },
+        };
+      });
 }
 
 void VirtioBlkBackend::ExecuteAsyncJob(AsyncBlkJob job) {
-  bool write_seq_cleared = (job.type != kReqOut);
-
-  auto clear_write_seq = [&]() {
-    if (write_seq_cleared) {
-      return;
-    }
-    std::lock_guard<std::mutex> lock(async_mu_);
-    const auto it = std::find(active_write_seqs_.begin(), active_write_seqs_.end(), job.write_seq);
-    if (it != active_write_seqs_.end()) {
-      active_write_seqs_.erase(it);
-    }
-    write_seq_cleared = true;
-    drain_cv_.notify_all();
-  };
-
-  struct InFlightGuard {
+  struct WriteSeqGuard {
     VirtioBlkBackend& self;
-    std::function<void()> cleanup_write_seq;
-    ~InFlightGuard() {
-      cleanup_write_seq();
-      std::lock_guard<std::mutex> lock(self.async_mu_);
-      if (self.in_flight_ > 0U) {
-        --self.in_flight_;
-      }
-      if (self.in_flight_ == 0U) {
-        self.drain_cv_.notify_all();
-      }
-    }
-  } guard{*this, clear_write_seq};
+    uint64_t write_seq;
+    bool active;
 
-  // Abort early if the device was already reset while this job sat in the queue.
-  if (reset_gen_.load(std::memory_order_acquire) != job.gen) {
-    return;
-  }
+    void Clear() {
+      if (!active) {
+        return;
+      }
+      std::lock_guard<std::mutex> lock(self.flush_mu_);
+      const auto it =
+          std::find(self.active_write_seqs_.begin(), self.active_write_seqs_.end(), write_seq);
+      if (it != self.active_write_seqs_.end()) {
+        self.active_write_seqs_.erase(it);
+      }
+      active = false;
+      self.flush_cv_.notify_all();
+    }
+
+    ~WriteSeqGuard() { Clear(); }
+  } write_guard{*this, job.write_seq, job.type == kReqOut};
 
   thread_local std::vector<uint8_t> tls_read_buf;
   uint8_t req_status = kStatusOk;
@@ -520,14 +457,14 @@ void VirtioBlkBackend::ExecuteAsyncJob(AsyncBlkJob job) {
     }
     // Release write-barrier waiters immediately after `::pwrite` finishes, before
     // acquiring `VirtioMmioDevice::mu_` for completion.
-    clear_write_seq();
+    write_guard.Clear();
   } else if (job.type == kReqFlush) {
     // Wait until every `kReqOut` submitted prior to this flush (`seq <= barrier_seq`)
     // has finished `WriteDisk`, or until a device reset cancels this job.
     {
-      std::unique_lock<std::mutex> lock(async_mu_);
-      drain_cv_.wait(lock, [this, &job]() {
-        if (reset_gen_.load(std::memory_order_acquire) != job.gen) {
+      std::unique_lock<std::mutex> lock(flush_mu_);
+      flush_cv_.wait(lock, [this, &job]() {
+        if (dispatcher_.ResetGen() != job.gen) {
           return true;
         }
         return std::none_of(active_write_seqs_.begin(), active_write_seqs_.end(),
@@ -535,19 +472,13 @@ void VirtioBlkBackend::ExecuteAsyncJob(AsyncBlkJob job) {
       });
     }
 
-    if (reset_gen_.load(std::memory_order_acquire) != job.gen) {
+    if (dispatcher_.ResetGen() != job.gen) {
       return;
     }
     FlushDisk();
   }
 
-  transport_->WithLockedAccess([&](VirtioTransportAccess& access) {
-    // Re-check reset generation under `VirtioMmioDevice::mu_` so a concurrent
-    // guest reset never observes stale DMA writes, used entries, or IRQs.
-    if (reset_gen_.load(std::memory_order_acquire) != job.gen) {
-      return;
-    }
-
+  dispatcher_.CompleteOnTransport(job.gen, 0U, job.head_idx, [&](VirtioTransportAccess& access) {
     uint32_t bytes_written = 0U;
     if (job.type == kReqIn && req_status == kStatusOk) {
       size_t data_written = 0U;
@@ -560,14 +491,7 @@ void VirtioBlkBackend::ExecuteAsyncJob(AsyncBlkJob job) {
     if (access.DmaWrite(job.status_addr, &req_status, 1U)) {
       bytes_written += 1U;
     }
-
-    if (access.PushUsed(0U, job.head_idx, bytes_written)) {
-      access.RaiseUsedIrq();
-    }
-
-    if (pending_redrain_.load(std::memory_order_acquire)) {
-      OnQueueNotifyAsync(access);
-    }
+    return bytes_written;
   });
 
   if (tls_read_buf.capacity() > kMaxRetainedScratchBytes) {
@@ -580,7 +504,7 @@ void VirtioBlkBackend::OnQueueNotify(uint32_t queue_idx, VirtioTransportAccess& 
     return;
   }
 
-  if (pool_ == nullptr || transport_ == nullptr) {
+  if (!dispatcher_.IsAttached()) {
     OnQueueNotifySync(transport);
     return;
   }
@@ -589,19 +513,21 @@ void VirtioBlkBackend::OnQueueNotify(uint32_t queue_idx, VirtioTransportAccess& 
 }
 
 void VirtioBlkBackend::OnReset() {
-  reset_gen_.fetch_add(1U, std::memory_order_acq_rel);
-  pending_redrain_.store(false, std::memory_order_release);
+  (void)dispatcher_.BeginReset();
 
-  // Wake any `kReqFlush` worker waiting on `drain_cv_` under `async_mu_` so
-  // there is zero lost-wakeup window between checking `reset_gen_` and waiting.
-  std::lock_guard<std::mutex> lock(async_mu_);
-  drain_cv_.notify_all();
+  // Acquire `flush_mu_` around `flush_cv_.notify_all()` (never nested with
+  // `VirtioAsyncDispatcher::mu_`) so a `VIRTIO_BLK_T_FLUSH` worker entering
+  // `flush_cv_.wait` cannot miss the reset wakeup even when a queued `kReqOut`
+  // takes `VirtioAsyncDispatcher`'s early reset abort.
+  std::lock_guard<std::mutex> lock(flush_mu_);
+  flush_cv_.notify_all();
 }
 
 void VirtioBlkBackend::DrainAsync() {
-  std::unique_lock<std::mutex> lock(async_mu_);
-  drain_cv_.wait(lock, [this]() { return in_flight_ == 0U; });
-  active_write_seqs_.clear();
+  dispatcher_.Drain([this]() {
+    std::lock_guard<std::mutex> lock(flush_mu_);
+    active_write_seqs_.clear();
+  });
 }
 
 }  // namespace prism
