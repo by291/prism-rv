@@ -45,6 +45,116 @@
 #include <cstdint>
 
 #include "core/types.hpp"
+
+namespace prism::test_asm::detail {
+
+// Static bit-packing primitives consumed by the generated typed encoders in
+// `tests/rv64_asm_gen.hpp`. Every signed immediate/offset is cast to `uint32_t`
+// prior to masking and shifting to stay UBSan-clean on negative values.
+
+constexpr uint32_t PackR(uint32_t match, RegIdx rd, RegIdx rs1, RegIdx rs2) noexcept {
+  return match | ((static_cast<uint32_t>(rs2) & 0x1FU) << 20) |
+         ((static_cast<uint32_t>(rs1) & 0x1FU) << 15) | ((static_cast<uint32_t>(rd) & 0x1FU) << 7);
+}
+
+constexpr uint32_t PackRUnary(uint32_t match, RegIdx rd, RegIdx rs1) noexcept {
+  return match | ((static_cast<uint32_t>(rs1) & 0x1FU) << 15) |
+         ((static_cast<uint32_t>(rd) & 0x1FU) << 7);
+}
+
+constexpr uint32_t PackI(uint32_t match, RegIdx rd, RegIdx rs1, int32_t imm12) noexcept {
+  return match | ((static_cast<uint32_t>(imm12) & 0xFFFU) << 20) |
+         ((static_cast<uint32_t>(rs1) & 0x1FU) << 15) | ((static_cast<uint32_t>(rd) & 0x1FU) << 7);
+}
+
+constexpr uint32_t PackRs1Only(uint32_t match, RegIdx rs1) noexcept {
+  return match | ((static_cast<uint32_t>(rs1) & 0x1FU) << 15);
+}
+
+constexpr uint32_t PackIShamt6(uint32_t match, RegIdx rd, RegIdx rs1, uint32_t shamt) noexcept {
+  return match | ((shamt & 0x3FU) << 20) | ((static_cast<uint32_t>(rs1) & 0x1FU) << 15) |
+         ((static_cast<uint32_t>(rd) & 0x1FU) << 7);
+}
+
+constexpr uint32_t PackIShamt5(uint32_t match, RegIdx rd, RegIdx rs1, uint32_t shamt) noexcept {
+  return match | ((shamt & 0x1FU) << 20) | ((static_cast<uint32_t>(rs1) & 0x1FU) << 15) |
+         ((static_cast<uint32_t>(rd) & 0x1FU) << 7);
+}
+
+constexpr uint32_t PackS(uint32_t match, RegIdx rs2, RegIdx rs1, int32_t imm12) noexcept {
+  const uint32_t uimm = static_cast<uint32_t>(imm12);
+  return match | (((uimm >> 5) & 0x7FU) << 25) | ((static_cast<uint32_t>(rs2) & 0x1FU) << 20) |
+         ((static_cast<uint32_t>(rs1) & 0x1FU) << 15) | ((uimm & 0x1FU) << 7);
+}
+
+constexpr uint32_t PackB(uint32_t match, RegIdx rs1, RegIdx rs2, int32_t offset) noexcept {
+  const uint32_t uimm = static_cast<uint32_t>(offset);
+  return match | (((uimm >> 12) & 0x1U) << 31) | (((uimm >> 5) & 0x3FU) << 25) |
+         ((static_cast<uint32_t>(rs2) & 0x1FU) << 20) |
+         ((static_cast<uint32_t>(rs1) & 0x1FU) << 15) | (((uimm >> 1) & 0xFU) << 8) |
+         (((uimm >> 11) & 0x1U) << 7);
+}
+
+constexpr uint32_t PackU(uint32_t match, RegIdx rd, uint32_t imm20) noexcept {
+  return match | ((imm20 & 0xFFFFFU) << 12) | ((static_cast<uint32_t>(rd) & 0x1FU) << 7);
+}
+
+constexpr uint32_t PackJ(uint32_t match, RegIdx rd, int32_t offset) noexcept {
+  const uint32_t uimm = static_cast<uint32_t>(offset);
+  return match | (((uimm >> 20) & 0x1U) << 31) | (((uimm >> 1) & 0x3FFU) << 21) |
+         (((uimm >> 11) & 0x1U) << 20) | (((uimm >> 12) & 0xFFU) << 12) |
+         ((static_cast<uint32_t>(rd) & 0x1FU) << 7);
+}
+
+constexpr uint32_t PackLr(uint32_t match, RegIdx rd, RegIdx rs1, bool aq, bool rl) noexcept {
+  return match | ((aq ? 1U : 0U) << 26) | ((rl ? 1U : 0U) << 25) |
+         ((static_cast<uint32_t>(rs1) & 0x1FU) << 15) | ((static_cast<uint32_t>(rd) & 0x1FU) << 7);
+}
+
+constexpr uint32_t PackAmo(uint32_t match, RegIdx rd, RegIdx rs1, RegIdx rs2, bool aq,
+                           bool rl) noexcept {
+  return match | ((aq ? 1U : 0U) << 26) | ((rl ? 1U : 0U) << 25) |
+         ((static_cast<uint32_t>(rs2) & 0x1FU) << 20) |
+         ((static_cast<uint32_t>(rs1) & 0x1FU) << 15) | ((static_cast<uint32_t>(rd) & 0x1FU) << 7);
+}
+
+constexpr uint32_t PackCsr(uint32_t match, RegIdx rd, uint16_t csr, RegIdx rs1_or_zimm) noexcept {
+  return match | ((static_cast<uint32_t>(csr) & 0xFFFU) << 20) |
+         ((static_cast<uint32_t>(rs1_or_zimm) & 0x1FU) << 15) |
+         ((static_cast<uint32_t>(rd) & 0x1FU) << 7);
+}
+
+constexpr uint32_t PackFence(uint32_t match, uint32_t pred, uint32_t succ, uint32_t fm) noexcept {
+  return match | ((fm & 0xFU) << 28) | ((pred & 0xFU) << 24) | ((succ & 0xFU) << 20);
+}
+
+constexpr uint32_t PackRs1Rs2(uint32_t match, RegIdx rs1, RegIdx rs2) noexcept {
+  return match | ((static_cast<uint32_t>(rs2) & 0x1FU) << 20) |
+         ((static_cast<uint32_t>(rs1) & 0x1FU) << 15);
+}
+
+constexpr uint32_t PackRRm(uint32_t match, RegIdx rd, RegIdx rs1, RegIdx rs2,
+                           uint32_t rm) noexcept {
+  return match | ((static_cast<uint32_t>(rs2) & 0x1FU) << 20) |
+         ((static_cast<uint32_t>(rs1) & 0x1FU) << 15) | ((rm & 0x7U) << 12) |
+         ((static_cast<uint32_t>(rd) & 0x1FU) << 7);
+}
+
+constexpr uint32_t PackRRmUnary(uint32_t match, RegIdx rd, RegIdx rs1, uint32_t rm) noexcept {
+  return match | ((static_cast<uint32_t>(rs1) & 0x1FU) << 15) | ((rm & 0x7U) << 12) |
+         ((static_cast<uint32_t>(rd) & 0x1FU) << 7);
+}
+
+constexpr uint32_t PackR4(uint32_t match, RegIdx rd, RegIdx rs1, RegIdx rs2, RegIdx rs3,
+                          uint32_t rm) noexcept {
+  return match | ((static_cast<uint32_t>(rs3) & 0x1FU) << 27) |
+         ((static_cast<uint32_t>(rs2) & 0x1FU) << 20) |
+         ((static_cast<uint32_t>(rs1) & 0x1FU) << 15) | ((rm & 0x7U) << 12) |
+         ((static_cast<uint32_t>(rd) & 0x1FU) << 7);
+}
+
+}  // namespace prism::test_asm::detail
+
 #include "tests/rv64_asm_gen.hpp"
 
 namespace prism::test_asm {

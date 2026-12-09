@@ -481,9 +481,13 @@ class TestConditionalWriteAndCodegen(unittest.TestCase):
         for sig in expected_signatures:
             self.assertIn(sig, asm_hpp)
 
-        # Ensure signed immediates are cast to uint32_t before shifting/masking.
-        self.assertIn("static_cast<uint32_t>(imm12)", asm_hpp)
-        self.assertIn("static_cast<uint32_t>(offset)", asm_hpp)
+        # Ensure signed immediates in static Pack* helpers are cast to uint32_t
+        # before shifting/masking (located in tests/common/rv64_asm.hpp).
+        rv64_asm_hpp = (REPO_ROOT / "tests" / "common" / "rv64_asm.hpp").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("static_cast<uint32_t>(imm12)", rv64_asm_hpp)
+        self.assertIn("static_cast<uint32_t>(offset)", rv64_asm_hpp)
 
 
 if __name__ == "__main__":
