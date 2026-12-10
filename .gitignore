@@ -9,6 +9,7 @@ out/
 *.so
 *.dylib
 *.d
+!scripts/linux_assets/**/init.d/
 compile_commands.json
 
 # vcpkg manifest artifacts if installed outside build/

@@ -1,0 +1,16 @@
+#!/bin/sh
+mount -t proc none /proc 2>/dev/null || true
+mount -t sysfs none /sys 2>/dev/null || true
+mount -t devtmpfs none /dev 2>/dev/null || true
+mkdir -p /dev/pts /run /tmp /mnt/host
+mount -t devpts devpts /dev/pts 2>/dev/null || true
+chmod 1777 /tmp 2>/dev/null || true
+
+hostname -F /etc/hostname 2>/dev/null || true
+
+ip link set lo up 2>/dev/null || true
+ip addr add 127.0.0.1/8 dev lo 2>/dev/null || true
+if [ -d /sys/class/net/eth0 ]; then
+  ip link set eth0 up
+  udhcpc -i eth0 -n -q -t 3 -T 1 -s /etc/udhcpc.script >/dev/null 2>&1 || true
+fi
